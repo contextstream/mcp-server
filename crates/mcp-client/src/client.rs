@@ -1091,6 +1091,36 @@ pub fn local_files_denied() -> bool {
     HTTP_LOCAL_FILES_DENIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The path a project made for the local folder `folder` is given
+/// ([`ContextStreamClient::create_project_for_folder`]): the folder resolved
+/// (absolute, its links followed) as its link records it in `checkout_root`.
+/// On Windows it is written without the `\\?\` that resolving adds, as the
+/// system's own tools and the editors name the folder. Local files only: a
+/// server that may not read them makes no project for a folder.
+pub fn local_project_path(folder: &Path) -> Result<String> {
+    if local_files_denied() {
+        return Err(Error::Validation(
+            "This server cannot read local folders, so it makes no project for one.".to_string(),
+        ));
+    }
+    let resolved = std::fs::canonicalize(folder).map_err(|error| {
+        Error::Validation(format!(
+            "The folder {} could not be read: {error}",
+            folder.display()
+        ))
+    })?;
+    if !resolved.is_dir() {
+        return Err(Error::Validation(format!(
+            "{} is not a folder",
+            folder.display()
+        )));
+    }
+    let path = resolved.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let path = crate::checkout_snapshot::without_verbatim_prefix(&path);
+    Ok(path)
+}
+
 /// The HTTP gateway's sessions were told its MCP is behind: the operators are
 /// told instead, once per newer version per process, by a warning in the
 /// gateway's log (target `contextstream::gateway_version`), since only a
@@ -7600,12 +7630,51 @@ impl ContextStreamClient {
     /// repository URL. Setup and ingest callers use this when a Git remote is
     /// available so the same repository can be resolved on another machine or
     /// in another worktree without falling back to a folder basename.
+    ///
+    /// A project for a local folder is made with
+    /// [`Self::create_project_for_folder`]: the API makes a project that has
+    /// neither a repository nor a path a hosted workspace.
     pub async fn create_project_with_repository(
         &self,
         name: &str,
         description: Option<&str>,
         workspace_id: Option<Uuid>,
         repository_url: Option<&str>,
+    ) -> Result<Project> {
+        self.post_new_project(name, description, workspace_id, repository_url, None)
+            .await
+    }
+
+    /// Create a project for the local folder `folder`, as `on` and setup make
+    /// one: with the folder's path ([`local_project_path`]), and with its
+    /// repository's credential-free address when it has one.
+    ///
+    /// The API makes a project created with neither a repository nor a path a
+    /// scratch workspace hosted on ContextStream, with ContextCode's edit mode
+    /// on. The path keeps a folder's project the folder's: local, its source
+    /// the folder.
+    pub async fn create_project_for_folder(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        workspace_id: Option<Uuid>,
+        repository_url: Option<&str>,
+        folder: &Path,
+    ) -> Result<Project> {
+        let path = local_project_path(folder)?;
+        self.post_new_project(name, description, workspace_id, repository_url, Some(&path))
+            .await
+    }
+
+    /// `POST /projects`, with the repository's address and the folder's path
+    /// when there are any.
+    async fn post_new_project(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        workspace_id: Option<Uuid>,
+        repository_url: Option<&str>,
+        path: Option<&str>,
     ) -> Result<Project> {
         if repository_url.is_some_and(|repository_url| {
             credential_free_canonical_repository_url(repository_url).is_none()
@@ -7634,6 +7703,9 @@ impl ContextStreamClient {
         });
         if let Some(repository_url) = repository_url {
             body["repository_url"] = serde_json::json!(repository_url);
+        }
+        if let Some(path) = path {
+            body["path"] = serde_json::json!(path);
         }
         self.post("/projects", body).await
     }
@@ -31539,6 +31611,89 @@ mod tests {
             .await
             .expect_err("credential-bearing repository URL");
         assert!(matches!(error, Error::Validation(_)));
+    }
+
+    /// A project made for a local folder carries the folder's resolved path,
+    /// and the repository's address when there is one: the API makes a
+    /// project with neither a repository nor a path a hosted scratch
+    /// workspace. A project made for no folder sends no path, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_project_for_a_folder_is_created_with_the_folders_resolved_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let folder = temp.path().join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let through_a_link = temp.path().join("notes-link");
+        std::os::unix::fs::symlink(&folder, &through_a_link).unwrap();
+        let resolved = std::fs::canonicalize(&folder)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let workspace_id = Uuid::new_v4();
+        let created = serde_json::json!({"data": {
+            "id": Uuid::new_v4(),
+            "name": "notes",
+            "workspace_id": workspace_id,
+        }})
+        .to_string();
+        let (client, server) = client_with_http_sequence(vec![
+            ("200 OK", created.clone()),
+            ("200 OK", created.clone()),
+            ("200 OK", created),
+        ])
+        .await;
+
+        client
+            .create_project_for_folder("notes", None, Some(workspace_id), None, &through_a_link)
+            .await
+            .expect("a plain folder's project");
+        client
+            .create_project_for_folder(
+                "notes",
+                None,
+                Some(workspace_id),
+                Some("https://github.com/acme/notes.git"),
+                &folder,
+            )
+            .await
+            .expect("a checkout's project");
+        client
+            .create_project_with_repository("notes", None, Some(workspace_id), None)
+            .await
+            .expect("a project for no folder");
+        // A folder that is not there is refused before any request.
+        let error = client
+            .create_project_for_folder(
+                "gone",
+                None,
+                Some(workspace_id),
+                None,
+                &temp.path().join("gone"),
+            )
+            .await
+            .expect_err("a missing folder");
+        assert!(matches!(error, Error::Validation(_)), "{error}");
+
+        let requests = server.await.expect("project server");
+        assert_eq!(requests.len(), 3);
+        let body = |request: &str| -> serde_json::Value {
+            assert!(request.starts_with("POST /api/v1/projects "), "{request}");
+            serde_json::from_str(request.split_once("\r\n\r\n").expect("a body").1)
+                .expect("a JSON body")
+        };
+        let plain = body(&requests[0]);
+        assert_eq!(plain["path"], resolved.as_str(), "{plain}");
+        assert!(plain.get("repository_url").is_none(), "{plain}");
+        assert_eq!(plain["name"], "notes");
+        assert_eq!(plain["workspace_id"], workspace_id.to_string());
+        let checkout = body(&requests[1]);
+        assert_eq!(checkout["path"], resolved.as_str(), "{checkout}");
+        assert_eq!(
+            checkout["repository_url"], "https://github.com/acme/notes.git",
+            "{checkout}"
+        );
+        let no_folder = body(&requests[2]);
+        assert!(no_folder.get("path").is_none(), "{no_folder}");
     }
 
     #[test]

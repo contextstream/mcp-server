@@ -6399,11 +6399,12 @@ pub(crate) async fn resolve_setup_project_for_current_directory_with_overrides(
                     return Ok(SetupProjectResolution::None);
                 }
                 let project = client
-                    .create_project_with_repository(
+                    .create_project_for_folder(
                         requested_name,
                         None,
                         ws_id,
                         checkout_repository_url.as_deref(),
+                        cwd,
                     )
                     .await?;
                 println!(
@@ -6535,11 +6536,12 @@ pub(crate) async fn resolve_setup_project_for_current_directory_with_overrides(
                 return Ok(SetupProjectResolution::None);
             }
             let project = client
-                .create_project_with_repository(
+                .create_project_for_folder(
                     folder_project_name,
                     None,
                     ws_id,
                     checkout_repository_url.as_deref(),
+                    cwd,
                 )
                 .await?;
             return Ok(SetupProjectResolution::Selected(ProjectInfo {
@@ -6651,11 +6653,12 @@ pub(crate) async fn resolve_setup_project_for_current_directory_with_overrides(
                 );
             }
             let project = client
-                .create_project_with_repository(
+                .create_project_for_folder(
                     folder_project_name,
                     None,
                     ws_id,
                     checkout_repository_url.as_deref(),
+                    cwd,
                 )
                 .await?;
             Ok(SetupProjectResolution::Selected(ProjectInfo {
@@ -7065,7 +7068,7 @@ pub async fn index_project(
             .as_ref()
             .map(mcp_session::RepositoryRemoteIdentity::canonical_https_url);
         client
-            .create_project_with_repository(project_name, None, ws_id, repository_url.as_deref())
+            .create_project_for_folder(project_name, None, ws_id, repository_url.as_deref(), path)
             .await?
             .id
     };
@@ -7363,7 +7366,7 @@ pub async fn index_project_background(
             .as_ref()
             .map(mcp_session::RepositoryRemoteIdentity::canonical_https_url);
         client
-            .create_project_with_repository(project_name, None, ws_id, repository_url.as_deref())
+            .create_project_for_folder(project_name, None, ws_id, repository_url.as_deref(), path)
             .await?
             .id
     };

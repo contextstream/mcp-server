@@ -953,6 +953,7 @@ impl StubApi {
                             "name": body["name"],
                             "workspace_id": body["workspace_id"],
                             "repository_url": body["repository_url"],
+                            "path": body["path"],
                         });
                         made.push(body);
                         stored.lock().unwrap().push(project.clone());
@@ -1016,8 +1017,13 @@ impl Machine {
     }
 
     fn linked_project(&self, folder: &Path) -> Option<String> {
+        self.link_field(folder, "project_id")
+    }
+
+    /// `field` of the link `folder` has, in its `.contextstream/config.json`.
+    fn link_field(&self, folder: &Path, field: &str) -> Option<String> {
         let raw = std::fs::read_to_string(folder.join(".contextstream/config.json")).ok()?;
-        serde_json::from_str::<serde_json::Value>(&raw).ok()?["project_id"]
+        serde_json::from_str::<serde_json::Value>(&raw).ok()?[field]
             .as_str()
             .map(str::to_string)
     }
@@ -1025,8 +1031,9 @@ impl Machine {
 
 /// `on --yes` with no terminal: none of the account's projects fits, so it
 /// makes one named after the folder, with the repository's credential-free
-/// address, in the only workspace, and links the folder to it as it links a
-/// project it found: not pinned, recorded in the link audit.
+/// address and the checkout's path, in the only workspace, and links the
+/// folder to it as it links a project it found: not pinned, recorded in the
+/// link audit.
 #[test]
 fn on_with_yes_makes_the_project_none_fits_and_links_the_folder() {
     let machine = Machine::new();
@@ -1054,6 +1061,13 @@ fn on_with_yes_makes_the_project_none_fits_and_links_the_folder() {
     assert_eq!(
         made[0]["repository_url"],
         "https://github.com/acme/tool.git"
+    );
+    // The checkout's path, as its link records it: with neither a repository
+    // nor a path, the API would make the project a hosted workspace.
+    assert_eq!(made[0]["path"], tool_text, "{}", made[0]);
+    assert_eq!(
+        machine.link_field(&tool, "checkout_root").as_deref(),
+        Some(tool_text)
     );
     for line in [
         format!("Created the project tool in Personal ({id})."),
@@ -1083,6 +1097,40 @@ fn on_with_yes_makes_the_project_none_fits_and_links_the_folder() {
     let output = machine.run(&tool, &["on", "--yes"], &api.env());
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(api.made().len(), 1);
+}
+
+/// `on --yes` in a plain folder, with no Git: the project is made with the
+/// folder's path, so the API keeps it the folder's (local, its source the
+/// folder) rather than making it a scratch workspace hosted on ContextStream.
+/// The path is the one the link records: the folder resolved, here reached
+/// through a symbolic link.
+#[test]
+fn on_with_yes_in_a_plain_folder_makes_the_project_with_the_folders_path() {
+    let machine = Machine::new();
+    let api = StubApi::start(&[(PERSONAL, "Personal")], vec![billing_project()]);
+    let notes = machine.plain_folder("work/notes");
+    let notes_text = notes.to_str().unwrap();
+    let through_a_link = machine.base.join("work/shortcut");
+    std::os::unix::fs::symlink(&notes, &through_a_link).unwrap();
+
+    let output = machine.run(
+        &machine.base,
+        &["on", through_a_link.to_str().unwrap(), "--yes"],
+        &api.env(),
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    let made = api.made();
+    assert_eq!(made.len(), 1, "{said}");
+    assert_eq!(made[0]["name"], "notes", "{}", made[0]);
+    assert_eq!(made[0]["workspace_id"], PERSONAL);
+    assert_eq!(made[0]["path"], notes_text, "{}", made[0]);
+    assert!(made[0].get("repository_url").is_none(), "{}", made[0]);
+    assert_eq!(machine.linked_project(&notes), Some(StubApi::made_id(0)));
+    assert_eq!(
+        machine.link_field(&notes, "checkout_root").as_deref(),
+        Some(notes_text)
+    );
 }
 
 /// `on` with no terminal and no `--yes` makes nothing. It says the folder
@@ -1116,6 +1164,7 @@ fn on_without_a_terminal_or_yes_prints_the_command_that_makes_the_project() {
     assert_eq!(made.len(), 1);
     assert_eq!(made[0]["name"], "notes");
     assert!(made[0].get("repository_url").is_none(), "{}", made[0]);
+    assert_eq!(made[0]["path"], notes_text, "{}", made[0]);
     assert_eq!(machine.linked_project(&notes), Some(StubApi::made_id(0)));
 }
 

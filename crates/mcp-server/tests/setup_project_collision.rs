@@ -29,6 +29,8 @@ const CREATED_PROJECT_ID: &str = "44444444-4444-4444-8444-444444444444";
 struct MockServerHandle {
     api_url: String,
     create_project_hits: Arc<AtomicUsize>,
+    /// The bodies of the `POST /api/v1/projects` requests, in order.
+    created_bodies: Arc<Mutex<Vec<Value>>>,
     join: tokio::task::JoinHandle<()>,
 }
 
@@ -42,6 +44,7 @@ async fn spawn_mock_collision_server(expected_api_key: &'static str) -> MockServ
         "workspace_id": WORKSPACE_ID
     })]));
     let create_project_hits = Arc::new(AtomicUsize::new(0));
+    let created_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
 
     let check_auth = move |headers: &HeaderMap| -> bool {
         headers
@@ -54,6 +57,7 @@ async fn spawn_mock_collision_server(expected_api_key: &'static str) -> MockServ
     let create_projects_state = Arc::clone(&projects);
     let get_project_state = Arc::clone(&projects);
     let create_hits_state = Arc::clone(&create_project_hits);
+    let created_bodies_state = Arc::clone(&created_bodies);
 
     let app = Router::new()
         .route(
@@ -185,6 +189,7 @@ async fn spawn_mock_collision_server(expected_api_key: &'static str) -> MockServ
             .post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let create_projects_state = Arc::clone(&create_projects_state);
                 let create_hits_state = Arc::clone(&create_hits_state);
+                let created_bodies_state = Arc::clone(&created_bodies_state);
                 async move {
                     if !check_auth(&headers) {
                         return (
@@ -193,6 +198,7 @@ async fn spawn_mock_collision_server(expected_api_key: &'static str) -> MockServ
                         );
                     }
                     create_hits_state.fetch_add(1, Ordering::SeqCst);
+                    created_bodies_state.lock().unwrap().push(body.clone());
                     let name = body
                         .get("name")
                         .and_then(Value::as_str)
@@ -214,7 +220,9 @@ async fn spawn_mock_collision_server(expected_api_key: &'static str) -> MockServ
                     let created = json!({
                         "id": CREATED_PROJECT_ID,
                         "name": name,
-                        "workspace_id": WORKSPACE_ID
+                        "workspace_id": WORKSPACE_ID,
+                        "repository_url": body.get("repository_url"),
+                        "path": body.get("path")
                     });
                     stored.push(created.clone());
                     (StatusCode::OK, Json(json!({ "data": created })))
@@ -291,6 +299,7 @@ async fn spawn_mock_collision_server(expected_api_key: &'static str) -> MockServ
     MockServerHandle {
         api_url,
         create_project_hits,
+        created_bodies,
         join,
     }
 }
@@ -482,10 +491,17 @@ async fn setup_yes_guides_and_resolves_project_basename_collision() {
         String::from_utf8_lossy(&create_out.stderr)
     );
     assert_eq!(server.create_project_hits.load(Ordering::SeqCst), 1);
+    // Made with the folder's path, as its link records it: a project with
+    // neither a repository nor a path is a hosted workspace.
+    let m3_root = std::fs::canonicalize(&m3_project).unwrap();
+    let made = server.created_bodies.lock().unwrap().clone();
+    assert_eq!(made[0]["name"], "qa-shared-name-m3", "{}", made[0]);
+    assert_eq!(made[0]["path"], m3_root.to_str().unwrap(), "{}", made[0]);
     let m3_cfg: Value = serde_json::from_str(
         &std::fs::read_to_string(m3_project.join(".contextstream/config.json")).unwrap(),
     )
     .unwrap();
+    assert_eq!(m3_cfg["checkout_root"], made[0]["path"], "{m3_cfg}");
     assert_eq!(
         m3_cfg.get("project_id").and_then(Value::as_str),
         Some(CREATED_PROJECT_ID)
@@ -522,5 +538,53 @@ async fn setup_yes_guides_and_resolves_project_basename_collision() {
 
     stop_spawned_watch_helper_if_any(&m2_home);
     stop_spawned_watch_helper_if_any(&m3_home);
+    server.join.abort();
+}
+
+/// `setup --yes` in a plain folder, with no Git, makes the folder's project
+/// with the folder's path: the API makes a project with neither a repository
+/// nor a path a scratch workspace hosted on ContextStream, with ContextCode's
+/// edit mode on. The path is the one the folder's link records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_yes_in_a_plain_folder_makes_the_project_with_the_folders_path() {
+    let api_key = "cs_test_setup_plain_folder_path";
+    let server = spawn_mock_collision_server(api_key).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let folder = temp.path().join("work").join("plain-notes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let root = std::fs::canonicalize(&folder).unwrap();
+
+    let output = run_setup(
+        &home,
+        &folder,
+        &server.api_url,
+        api_key,
+        &["--workspace-id", WORKSPACE_ID],
+    )
+    .await;
+    let said = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "setup --yes failed:\n{said}");
+
+    let made = server.created_bodies.lock().unwrap().clone();
+    assert_eq!(made.len(), 1, "{said}");
+    assert_eq!(made[0]["name"], "plain-notes", "{}", made[0]);
+    assert_eq!(made[0]["workspace_id"], WORKSPACE_ID, "{}", made[0]);
+    assert_eq!(made[0]["path"], root.to_str().unwrap(), "{}", made[0]);
+    assert!(made[0].get("repository_url").is_none(), "{}", made[0]);
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(folder.join(".contextstream/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["project_id"], CREATED_PROJECT_ID, "{config}");
+    assert_eq!(config["checkout_root"], made[0]["path"], "{config}");
+
+    stop_spawned_watch_helper_if_any(&home);
     server.join.abort();
 }

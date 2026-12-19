@@ -1638,10 +1638,12 @@ fn choose_workspace(root: &Path, workspaces: &[Workspace]) -> Option<Workspace> 
 
 /// Make the project for `root` in `workspace` as `setup --project-path`
 /// makes one (`crate::setup::gather_project_candidates`): named after the
-/// folder, with its Git repository's credential-free address. A project of
-/// that name in the workspace, which the link check did not find to be this
-/// folder's, is not made a second time: the person links it, or makes one
-/// with another name.
+/// folder, with its Git repository's credential-free address, and with the
+/// folder's path, which the link then records as its `checkout_root`. A
+/// project with neither a repository nor a path would be a scratch workspace
+/// hosted on ContextStream. A project of that name in the workspace, which
+/// the link check did not find to be this folder's, is not made a second
+/// time: the person links it, or makes one with another name.
 async fn create_project_for(
     client: &mcp_client::ContextStreamClient,
     candidates: &[ProjectCandidate],
@@ -1676,7 +1678,7 @@ async fn create_project_for(
         .map_err(|error| vec![format!("No project was created: {error:#}.")])?
         .map(|identity| identity.canonical_https_url());
     client
-        .create_project_with_repository(name, None, Some(workspace.id), repository.as_deref())
+        .create_project_for_folder(name, None, Some(workspace.id), repository.as_deref(), root)
         .await
         .map_err(|error| vec![format!("The project could not be created: {error}.")])
 }

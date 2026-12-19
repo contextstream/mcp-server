@@ -1133,7 +1133,7 @@ async fn finish(
         );
     }
 
-    let project_resolution = materialize_project(&client, project).await?;
+    let project_resolution = materialize_project(&client, project, project_path.as_deref()).await?;
     let selected_project = project_resolution.selected_project().cloned();
     if !project_resolution.has_project_target() {
         account_only = true;
@@ -1336,9 +1336,12 @@ async fn finish(
     Ok(())
 }
 
+/// Make what `plan` says for the folder `project_path`: a project created on
+/// Save carries the folder's path, as `on` and `setup --yes` make one.
 async fn materialize_project(
     client: &ContextStreamClient,
     plan: ProjectPlan,
+    project_path: Option<&Path>,
 ) -> Result<super::SetupProjectResolution> {
     match plan {
         ProjectPlan::Unlinked => Ok(super::SetupProjectResolution::None),
@@ -1362,13 +1365,18 @@ async fn materialize_project(
                     repository_url,
                 });
             }
+            // A plan to create is made only for a folder (`plan_project`).
+            let Some(folder) = project_path else {
+                anyhow::bail!("No folder was chosen for the project {name}; nothing was created.");
+            };
             let project = ui::spin(
                 &format!("Creating project {name}"),
-                client.create_project_with_repository(
+                client.create_project_for_folder(
                     &name,
                     None,
                     workspace_id,
                     repository_url.as_deref(),
+                    folder,
                 ),
             )
             .await?;

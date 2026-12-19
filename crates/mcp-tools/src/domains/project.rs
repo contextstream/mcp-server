@@ -2147,13 +2147,16 @@ impl ProjectTool {
             let repository_url = repository_identity
                 .as_ref()
                 .map(mcp_session::RepositoryRemoteIdentity::canonical_https_url);
+            // With the folder's path, which its link records below: a project
+            // with neither a repository nor a path is a hosted workspace.
             let project = self
                 .client
-                .create_project_with_repository(
+                .create_project_for_folder(
                     create_name,
                     None,
                     Some(workspace_id_final),
                     repository_url.as_deref(),
+                    std::path::Path::new(&path),
                 )
                 .await?;
             resolved_project = Some(ResolvedIngestProject {

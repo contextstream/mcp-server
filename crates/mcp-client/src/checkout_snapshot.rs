@@ -411,7 +411,7 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 /// A Windows path without the `\\?\` that resolving it adds: `\\?\C:\a` is
 /// `C:\a`, `\\?\UNC\host\share` is `\\host\share`.
 #[cfg(any(not(unix), test))]
-fn without_verbatim_prefix(path: &str) -> String {
+pub(crate) fn without_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
     }

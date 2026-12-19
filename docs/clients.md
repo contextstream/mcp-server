@@ -78,6 +78,68 @@ contextstream-mcp clients --format json
 npx -y @contextstream/mcp-server@latest clients --format json
 ```
 
+## Where ContextStream is on
+
+ContextStream is on in every folder, or only in your projects: folders linked
+to a project, and folders you turn on with `contextstream-mcp on`. The first
+`setup` on a machine asks which (`setup --active projects|everywhere` answers
+for scripts) and offers your account's choice, else only in your projects. A
+machine set up before keeps its setting, and is told once that it can switch
+with `contextstream-mcp configure --active projects`. `contextstream-mcp off`
+turns ContextStream off in one folder, `contextstream-mcp where` says why it is
+on or off in a folder, and `contextstream-mcp doctor` shows the setting, the
+folders turned off, and what off means in each of your editors.
+
+What ContextStream leaves in a session in a folder where it is off depends on
+the client, because not every client can tell ContextStream which folder it is
+in. **Absent**: no ContextStream tools and nothing added, and the rules are not
+there or tell the agent to do nothing without a hook's sign. **Silent**:
+nothing added and every call refused, though the tools may still be listed.
+**Per project only**: only folders that are on have it. Anything else says what
+still shows. The table follows from the client descriptors and the hosted entry
+setup writes by default; a client marked "not tested" has not been run against
+it.
+
+<!-- BEGIN GENERATED: off-folder table (contextstream-mcp doctor) -->
+| Client | Hooks | Rules | Tools | How | Only in my projects | Everywhere, a folder turned off | Tested with the real client |
+|---|---|---|---|---|---|---|---|
+| Claude Code | Silent | Global block loads, inert without a hook's sign | Absent | connect header (`hook mcp-headers`); tool-call hook refuses the call | Absent | Absent | Claude Code 2.1.352 |
+| Cursor | Silent | Only in folders that are on | Listed; calls refused | tool-call hook refuses the call | Silent | Silent | not tested |
+| Windsurf | Silent | Only in folders that are on; under `everywhere`: global block loads | Listed; calls refused | tool-call hook refuses the call | Silent | Rules still load; calls refused | not tested |
+| GitHub Copilot (VS Code) | None | Only in folders that are on | Listed and usable | nothing | Tools listed and usable | Tools listed and usable | not tested |
+| Cline (VS Code) | Silent | Only in folders that are on; under `everywhere`: global block loads | Listed; calls refused | tool-call hook refuses the call | Silent | Rules still load; calls refused | not tested |
+| Kilo Code | None | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+| Roo Code (VS Code) | Silent | Only in folders that are on; under `everywhere`: global block loads | Listed; calls refused | tool-call hook refuses the call | Silent | Rules still load; calls refused | not tested |
+| OpenAI Codex CLI | Silent | Only in folders that are on; under `everywhere`: global block loads | Absent | relay (`contextstream-mcp relay`) | Absent | Rules still load; no tools | Codex 0.177.4 |
+| Aider | None | Only in folders that are on; under `everywhere`: global block loads | None | no tools (rules only) | Per project only | Rules still load | not tested |
+| Antigravity | Silent | Only in folders that are on; under `everywhere`: global block loads | Absent | relay (`contextstream-mcp relay`); tool-call hook refuses the call | Absent | Rules still load; no tools | agy 1.6.0 |
+| OpenCode CLI | None | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+| Muse Code | None | Only in folders that are on | Listed and usable | nothing | Tools listed and usable | Tools listed and usable | not tested |
+| Kimi Code CLI | Silent | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+| ZCode | None | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+| Qwen Code | Silent | Global block loads, inert without a hook's sign | Listed and usable | nothing | Tools listed and usable | Tools listed and usable | not tested |
+| Gemini CLI | Silent | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+| Zed | None | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+| Claude Desktop | None | None | Listed; refused when a call names the folder | local server refuses a call that names the folder | Tools listed; refused when a call names the folder | Tools listed; refused when a call names the folder | not tested |
+| GitHub Copilot CLI | Silent | Global block loads, inert without a hook's sign | Listed and usable | nothing | Tools listed and usable | Tools listed and usable | not tested |
+| Factory Droid | Silent | Global block loads, inert without a hook's sign | Listed and usable | nothing | Tools listed and usable | Tools listed and usable | not tested |
+| Amp | None | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+| Crush | None | Only in folders that are on; under `everywhere`: global block loads | Listed and usable | nothing | Tools listed and usable | Rules still load; tools listed and usable | not tested |
+
+- Claude Code: A session that moved into an off folder after it connected still lists the tools; its tool-call hook refuses them.
+- OpenAI Codex CLI: Only while its global entry is the relay: setup writes it while this machine uses off by folder (only in your projects, or a folder turned off), and keeps the hosted entry when the key is not in the file.
+- Antigravity: The relay also stands in a project's own `.agents/mcp_config.json`, with no key in it (one Git tracks is left as it is). The plugin's skill stays listed. Seen with `agy`; the Antigravity IDE was not run.
+- Claude Desktop: It starts its local server outside any project, so the server refuses only a call that names an off folder (`folder_path`).
+<!-- END GENERATED: off-folder table -->
+
+On Windows, Claude Code is **Silent**, not Absent. Claude Code runs the connect
+command of its user entry in its own config folder (seen on Linux).
+ContextStream then finds the session's folder from the Claude Code process, or
+from the record the session's start leaves, and it can read neither on Windows.
+So the connection says `default`, the hosted tools are listed in every folder,
+and in an off folder the tool-call hook refuses each call. Windows was not
+tested.
+
 ## Add ContextStream with your client's own command
 
 These commands connect the hosted server at `https://mcp.contextstream.io/mcp`

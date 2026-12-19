@@ -539,6 +539,15 @@ pub async fn handle_codex_notify() -> Result<()> {
     let Some(turn) = codex_payload().as_ref().and_then(codex_turn) else {
         return Ok(());
     };
+    // A session whose start linked its folder keeps the connection it made
+    // while the folder was off, and nothing is sent for it
+    // (`crate::first_session::quiet_session`).
+    if crate::first_session::quiet_session(
+        &super::folder::context(),
+        &serde_json::json!({ "session_id": turn.session }),
+    ) {
+        return Ok(());
+    }
     let cwd = turn
         .cwd
         .clone()

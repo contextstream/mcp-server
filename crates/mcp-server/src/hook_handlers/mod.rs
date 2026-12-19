@@ -12,12 +12,15 @@ pub mod coaching_turn;
 pub mod command_rewrite;
 pub mod common;
 pub mod compliance;
+pub(crate) mod connected_off;
 pub(crate) mod contextagents;
 pub(crate) mod credit_notice;
+pub(crate) mod cwd_changed;
 pub mod dirty_drain;
 pub(crate) mod durable_capture;
 pub(crate) mod durable_paths;
 pub(crate) mod edit_safety_card;
+pub(crate) mod folder;
 pub mod git_bash_observed;
 pub mod git_common;
 pub mod git_post_checkout;
@@ -47,6 +50,7 @@ pub(crate) mod run_step_labels;
 mod save_intent;
 pub mod session_end;
 mod session_file;
+pub(crate) mod session_folder;
 pub mod session_start;
 pub(crate) mod speculative;
 pub mod stop;
@@ -300,15 +304,17 @@ fn current_hook_event_name() -> Option<String> {
 /// It also notes which client sent the input (see [`note_hook_input`]), so
 /// that what the handler writes back is what that client accepts.
 pub fn read_stdin_json() -> Result<Value> {
-    let stdin = std::io::stdin();
     // Read the whole body up front so we can include a snippet in the
     // diagnostic when parsing fails. Hooks always receive small
-    // payloads (a few KB at most), so buffering is fine.
-    let mut body = String::new();
-    if let Err(err) = std::io::Read::read_to_string(&mut stdin.lock(), &mut body) {
-        eprintln!("hook stdin read error: {err}; continuing with empty input");
-        return Ok(serde_json::json!({}));
-    }
+    // payloads (a few KB at most), so buffering is fine. The dispatcher has
+    // read it already when it decided whether the folder is on (`folder`).
+    let body = match folder::stdin_text() {
+        Ok(body) => body,
+        Err(err) => {
+            eprintln!("hook stdin read error: {err}; continuing with empty input");
+            return Ok(serde_json::json!({}));
+        }
+    };
     if body.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
@@ -742,10 +748,106 @@ pub fn hand_off_sent_reports() {
     compliance::hand_off_sent();
 }
 
+/// What a hook answers when it must do nothing: with the machine-wide switch
+/// (`CONTEXTSTREAM_HOOK_ENABLED=false`) and in a folder where ContextStream
+/// is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffAnswer {
+    /// An editor's lifecycle hook that answers JSON: `{}`.
+    EmptyJson,
+    /// A silent or detached hook: nothing on stdout.
+    Silent,
+    /// A managed local Git hook. The machine-wide switch does not stop it
+    /// (it has its own, `CONTEXTSTREAM_GIT_CAPTURE=off` and the checkout's
+    /// config); in an off folder it captures nothing and prints nothing.
+    GitHook,
+}
+
+/// Every hook name the dispatcher runs, with its answer when it must do
+/// nothing. A name [`run_handler`] knows and this list does not is a test
+/// failure (`every_hook_the_dispatcher_runs_has_an_answer_for_an_off_folder`):
+/// a new hook cannot be added without saying what it does in an off folder.
+/// (`mcp-headers` and the hooks named for a client, `droid-session-start`,
+/// are dispatched before this list and answer for themselves.)
+pub const HOOKS: &[(&str, OffAnswer)] = &[
+    ("git-post-commit", OffAnswer::GitHook),
+    ("git-pre-push", OffAnswer::GitHook),
+    ("git-post-checkout", OffAnswer::GitHook),
+    ("git-post-merge", OffAnswer::GitHook),
+    ("codex-notify", OffAnswer::Silent),
+    (mid_run_notices::BACKGROUND_POLL_HOOK, OffAnswer::Silent),
+    (prewarm::PREPARE_HOOK, OffAnswer::Silent),
+    (post_tool_use::LIVE_INDEX_PUSH_HOOK, OffAnswer::Silent),
+    (speculative::SPECULATIVE_HOOK, OffAnswer::Silent),
+    (run_progress::BEAT_HOOK, OffAnswer::Silent),
+    (run_progress::EVENT_HOOK, OffAnswer::Silent),
+    (compliance::SEND_HOOK, OffAnswer::Silent),
+    ("user-prompt-submit", OffAnswer::EmptyJson),
+    ("pre-tool-use", OffAnswer::EmptyJson),
+    ("package-bouncer", OffAnswer::EmptyJson),
+    ("post-tool-use", OffAnswer::EmptyJson),
+    ("post-write", OffAnswer::EmptyJson),
+    ("post-tool-use-failure", OffAnswer::EmptyJson),
+    ("git-bash-observed", OffAnswer::EmptyJson),
+    ("instructions-loaded", OffAnswer::EmptyJson),
+    ("session-start", OffAnswer::EmptyJson),
+    ("session-init", OffAnswer::EmptyJson),
+    ("stop", OffAnswer::EmptyJson),
+    ("stop-failure", OffAnswer::EmptyJson),
+    ("session-end", OffAnswer::EmptyJson),
+    ("subagent-start", OffAnswer::EmptyJson),
+    ("subagent-stop", OffAnswer::EmptyJson),
+    ("task-created", OffAnswer::EmptyJson),
+    ("task-completed", OffAnswer::EmptyJson),
+    ("teammate-idle", OffAnswer::EmptyJson),
+    ("notification", OffAnswer::EmptyJson),
+    ("agy-session-start", OffAnswer::EmptyJson),
+    ("agy-pre-invocation", OffAnswer::EmptyJson),
+    ("agy-pre-tool-use", OffAnswer::EmptyJson),
+    ("agy-post-tool-use", OffAnswer::EmptyJson),
+    ("mid-run-notices", OffAnswer::EmptyJson),
+    ("permission-request", OffAnswer::EmptyJson),
+    ("pre-compact", OffAnswer::EmptyJson),
+    ("post-compact", OffAnswer::EmptyJson),
+    ("on-save-intent", OffAnswer::EmptyJson),
+    ("config-change", OffAnswer::EmptyJson),
+    ("cwd-changed", OffAnswer::EmptyJson),
+    ("file-changed", OffAnswer::EmptyJson),
+    ("worktree-create", OffAnswer::EmptyJson),
+    ("worktree-remove", OffAnswer::EmptyJson),
+    ("elicitation", OffAnswer::EmptyJson),
+    ("elicitation-result", OffAnswer::EmptyJson),
+    ("media-aware", OffAnswer::EmptyJson),
+    ("on-read", OffAnswer::EmptyJson),
+    ("on-bash", OffAnswer::EmptyJson),
+    ("on-task", OffAnswer::EmptyJson),
+    ("on-web", OffAnswer::EmptyJson),
+    ("auto-rules", OffAnswer::EmptyJson),
+];
+
+/// The answer of `name` when it must do nothing; `None` for a name the
+/// dispatcher does not know.
+pub fn off_answer(name: &str) -> Option<OffAnswer> {
+    HOOKS
+        .iter()
+        .find(|(hook, _)| *hook == name)
+        .map(|(_, answer)| *answer)
+}
+
+/// Whether the hook is given JSON on its standard input, which the
+/// dispatcher then reads to learn the folder. Git's hooks are not (pre-push
+/// is given a list of refs, the others nothing) and neither is Codex's
+/// `notify` program (its JSON is an argument): the process's folder decides
+/// for them.
+fn reads_json_input(name: &str) -> bool {
+    !matches!(off_answer(name), Some(OffAnswer::GitHook) | None) && name != "codex-notify"
+}
+
 /// Dispatch a hook by name.
 pub async fn dispatch_hook(name: &str) -> Result<()> {
     // Not an editor hook: Claude Code runs it when it connects to the hosted
-    // server (`headersHelper`), whatever the hooks' own switch says.
+    // server (`headersHelper`), whatever the hooks' own switch says. It says
+    // itself whether ContextStream is on in the session's folder.
     if name == mcp_headers::HOOK {
         return mcp_headers::handle();
     }
@@ -754,64 +856,259 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
         return host::run(client, event).await;
     }
     if editor_hooks_disabled() {
-        match name {
+        match off_answer(name) {
+            Some(OffAnswer::Silent) => return Ok(()),
+            Some(OffAnswer::EmptyJson) => return write_stdout_json(&HookOutput::empty()),
             // Managed local Git hooks have their own dedicated kill-switch
             // (`CONTEXTSTREAM_GIT_CAPTURE=off` / `.contextstream/config.json`).
-            "git-post-commit" | "git-pre-push" | "git-post-checkout" | "git-post-merge" => {}
-            // Silent/detached editor hooks emit nothing on stdout.
-            "codex-notify"
-            | mid_run_notices::BACKGROUND_POLL_HOOK
-            | prewarm::PREPARE_HOOK
-            | post_tool_use::LIVE_INDEX_PUSH_HOOK
-            | speculative::SPECULATIVE_HOOK
-            | run_progress::BEAT_HOOK
-            | run_progress::EVENT_HOOK
-            | compliance::SEND_HOOK => return Ok(()),
-            // Known JSON-stdout editor lifecycle hooks immediately no-op (`{}`).
-            "user-prompt-submit"
-            | "pre-tool-use"
-            | "package-bouncer"
-            | "post-tool-use"
-            | "post-write"
-            | "post-tool-use-failure"
-            | "git-bash-observed"
-            | "instructions-loaded"
-            | "session-start"
-            | "session-init"
-            | "stop"
-            | "stop-failure"
-            | "session-end"
-            | "subagent-start"
-            | "subagent-stop"
-            | "task-created"
-            | "task-completed"
-            | "teammate-idle"
-            | "notification"
-            | "agy-session-start"
-            | "agy-pre-invocation"
-            | "agy-post-tool-use"
-            | "mid-run-notices"
-            | "permission-request"
-            | "pre-compact"
-            | "post-compact"
-            | "on-save-intent"
-            | "config-change"
-            | "cwd-changed"
-            | "file-changed"
-            | "worktree-create"
-            | "worktree-remove"
-            | "elicitation"
-            | "elicitation-result"
-            | "media-aware"
-            | "on-read"
-            | "on-bash"
-            | "on-task"
-            | "on-web"
-            | "auto-rules" => return write_stdout_json(&HookOutput::empty()),
-            _ => {}
+            Some(OffAnswer::GitHook) | None => {}
         }
     }
 
+    // In a folder where ContextStream is off the hook answers what it
+    // answers with the switch above, before its handler reads, records or
+    // sends anything. The one exception is the first session in a folder
+    // that is off for want of a link (`crate::first_session`): from local
+    // files alone, a folder that is plainly one of the person's projects is
+    // linked, and is on from here; one that looks like a project is offered
+    // once to the person ([`answer_in_off_folder`]).
+    let hook_folder = folder::of_hook(reads_json_input(name), job_folder(name));
+    // Where the session's process started, for the command Claude Code runs
+    // when it connects, which is not always run there (`session_folder`):
+    // in an on folder and in an off one alike.
+    if matches!(name, "session-start" | "session-init") {
+        if let Some(input) = &hook_folder.input {
+            session_folder::started(input);
+        }
+    }
+    let mut linked_now = None;
+    if let Some(decision) = hook_folder.off() {
+        if let Some(answer) = off_answer(name) {
+            let input = hook_folder.input.clone().unwrap_or(Value::Null);
+            linked_now = link_at_first_session(name, &input, decision).await;
+            match &linked_now {
+                None => return answer_in_off_folder(name, answer, &input, decision),
+                // On from the session's next start: this one keeps the
+                // connection it made while the folder was off, and its hooks
+                // stay quiet. The person is told so, where the client has a
+                // place for it.
+                Some(linked) if linked.from_next_session => {
+                    note_hook_input(&input);
+                    return write_stdout_json(&match linked.line.clone() {
+                        Some(line) => HookOutput::system_message(line),
+                        None => HookOutput::empty(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    // On in this folder, for a session whose hooks stay quiet: a session
+    // start of a client that keeps the tools it connected with linked the
+    // folder (`crate::first_session::quiet_session`). It answers as in an off
+    // folder until it ends, or starts again and connects again.
+    if let (Some(answer), Some(input), None) = (off_answer(name), &hook_folder.input, &linked_now) {
+        let context = folder::context();
+        if crate::first_session::quiet_session(&context, input) {
+            let starts_again =
+                matches!(name, "session-start" | "session-init" | "agy-session-start")
+                    && crate::first_session::starts_a_connection(input);
+            if starts_again || name == "session-end" {
+                crate::first_session::end_quiet_session(&context, input);
+            }
+            if !starts_again {
+                return match answer {
+                    OffAnswer::Silent | OffAnswer::GitHook => Ok(()),
+                    OffAnswer::EmptyJson => write_stdout_json(&HookOutput::empty()),
+                };
+            }
+        }
+    }
+    // On in this folder. A session whose connection lists no ContextStream
+    // tool (it connected while it was off) is denied and advised nothing; one
+    // whose connection lists them again is given the start text it missed.
+    if let (Some(OffAnswer::EmptyJson), Some(input)) = (off_answer(name), &hook_folder.input) {
+        let tools = connected_off::tools(name, input);
+        if name == "session-end" {
+            connected_off::ended(input);
+        }
+        match tools {
+            connected_off::Tools::Missing(missing) => {
+                if let Some(linked) = linked_now {
+                    // Linked just now, after the session connected off: the
+                    // person is told it is on, and with the next prompt how
+                    // to get the tools (`connected_off::advice_once`).
+                    crate::first_session::project_rules_once(&linked.decision, &folder::context());
+                    note_hook_input(input);
+                    return write_stdout_json(&match linked.line {
+                        Some(line) => HookOutput::system_message(line),
+                        None => HookOutput::empty(),
+                    });
+                }
+                return answer_for_a_session_without_tools(name, input, &missing);
+            }
+            connected_off::Tools::Back(back) => its_tools_are_back(name, input, &back),
+            connected_off::Tools::Listed => {}
+        }
+    }
+    if let Some(line) = linked_now.and_then(|linked| linked.line) {
+        session_start::tell_the_person_first(line);
+    }
+
+    run_handler(name).await
+}
+
+/// What the client of a session start can be told
+/// (`crate::first_session`). Claude Code shows a hook's `systemMessage` to
+/// the person alone, and its hooks know whether its connection lists the
+/// tools; Codex shows it as a warning, outside the model's context; Cursor
+/// and Antigravity have no such place.
+fn first_session_client(name: &str, input: &Value) -> crate::first_session::Client {
+    use crate::first_session::Client;
+    if name == "agy-session-start" || input_is_cursor(input) {
+        Client::NoPlace
+    } else if input_is_codex(input) {
+        Client::ShowsMessages
+    } else {
+        Client::ClaudeCode
+    }
+}
+
+/// The first session start in a folder that is off for want of a link
+/// links it when it is plainly one of the person's projects
+/// (`crate::first_session`). Local files only.
+async fn link_at_first_session(
+    name: &str,
+    input: &Value,
+    decision: &mcp_session::active::ActiveDecision,
+) -> Option<crate::first_session::Linked> {
+    if !matches!(name, "session-start" | "session-init" | "agy-session-start") || !input.is_object()
+    {
+        return None;
+    }
+    crate::first_session::link_at_session_start(
+        input,
+        first_session_client(name, input),
+        decision,
+        &folder::context(),
+    )
+    .await
+}
+
+/// The folder a detached job is for, where its input does not name it: the
+/// pre-warming worker is given the folder as its argument, and the sender
+/// of compliance events is told the folder of the hook that started it
+/// ([`folder::hand_on`]). The other jobs carry `cwd` in their input.
+fn job_folder(name: &str) -> Option<std::path::PathBuf> {
+    if name == prewarm::PREPARE_HOOK {
+        return prewarm::worker_folder(&git_common::hook_args()).map(std::path::PathBuf::from);
+    }
+    if name == compliance::SEND_HOOK {
+        return folder::handed_on();
+    }
+    None
+}
+
+/// The answer of `name` in an on folder for a session whose connection lists
+/// no ContextStream tool (`connected_off`): it connected while the folder it
+/// connects from was off. The first-call rule, the index warm-up stop,
+/// search-first advice, the start text and every other line that names a
+/// ContextStream tool would deny or steer the model toward what it does not
+/// have, so the hook answers what it answers in an off folder, and nothing
+/// is captured or sent for the session. The folder's index is kept fresh by
+/// the sync bridge, as for any on folder. The one thing said: with the next
+/// prompt, once, to the person and the model, how to get the tools.
+fn answer_for_a_session_without_tools(
+    name: &str,
+    input: &Value,
+    missing: &connected_off::Missing,
+) -> Result<()> {
+    if name == "user-prompt-submit" {
+        if let Some(advice) = connected_off::advice_once(input, missing) {
+            let mut output = HookOutput::context(advice.clone());
+            output.system_message = Some(advice);
+            return write_stdout_json(&output);
+        }
+    }
+    write_stdout_json(&HookOutput::empty())
+}
+
+/// A session whose connection lists ContextStream's tools again (it
+/// reconnected from a folder that is on now): the hook runs as in any on
+/// folder, and the session is given what a session start would have given
+/// it, once. A session start does that itself; a prompt opens with the start
+/// text (`session_start::reconnected_text`), whose sign the global rules wait
+/// for, and puts the gate up that has `init` called first.
+fn its_tools_are_back(name: &str, input: &Value, back: &connected_off::Back) {
+    match name {
+        "user-prompt-submit" if connected_off::take_start(input, back) => {
+            let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
+            prompt_state::mark_session_init_required(
+                cwd,
+                input,
+                mid_run_notices::hook_state_wait(input),
+            );
+            user_prompt_submit::open_with(session_start::reconnected_text(cwd));
+        }
+        "session-start" | "session-init" => {
+            connected_off::take_start(input, back);
+        }
+        _ => {}
+    }
+}
+
+/// The answer of `name` in a folder where ContextStream is off: the bytes of
+/// the machine-wide switch, with two exceptions. A tool-call hook refuses a
+/// ContextStream tool (a session that changed directory after it connected
+/// still lists them), and a session start tells the person, not the model,
+/// one line at most: when the machine's list cannot be read, once when this
+/// machine began to follow another choice of the account, or else once for
+/// a folder that looks like a project how to turn ContextStream on there
+/// (`crate::first_session`; at the next session start when another line
+/// took this one's place).
+fn answer_in_off_folder(
+    name: &str,
+    answer: OffAnswer,
+    input: &Value,
+    decision: &mcp_session::active::ActiveDecision,
+) -> Result<()> {
+    match name {
+        "pre-tool-use" | "mid-run-notices" => {
+            return pre_tool_use::answer_in_off_folder(input, decision);
+        }
+        "agy-pre-tool-use" => return antigravity::answer_pre_tool_use_in_off_folder(input),
+        "session-end" => connected_off::ended(input),
+        "session-start" | "session-init" => {
+            // A startup or a resume connects from here, without tools:
+            // remembered for when the session moves into an on folder.
+            connected_off::started_off(input);
+            // All local files only: nothing is asked of the API here.
+            if let Some(notice) = session_start::unreadable_list_notice(input, decision)
+                .or_else(|| session_start::account_choice_notice(input))
+                .or_else(|| {
+                    crate::first_session::offer_at_session_start(
+                        input,
+                        first_session_client(name, input),
+                        decision,
+                        &folder::context(),
+                    )
+                })
+            {
+                note_hook_input(input);
+                return write_stdout_json(&HookOutput::system_message(notice));
+            }
+        }
+        _ => {}
+    }
+    match answer {
+        OffAnswer::Silent | OffAnswer::GitHook => Ok(()),
+        OffAnswer::EmptyJson => write_stdout_json(&HookOutput::empty()),
+    }
+}
+
+/// Run the handler of `name`. A name added here needs an answer in
+/// [`off_answer`] as well.
+async fn run_handler(name: &str) -> Result<()> {
     match name {
         "user-prompt-submit" => user_prompt_submit::handle().await,
         "pre-tool-use" => pre_tool_use::handle().await,
@@ -842,6 +1139,7 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
         // Antigravity (`agy`) lifecycle hooks (~/.gemini/config/hooks.json).
         "agy-session-start" => antigravity::handle_session_start().await,
         "agy-pre-invocation" => antigravity::handle_pre_invocation().await,
+        "agy-pre-tool-use" => antigravity::handle_pre_tool_use().await,
         "agy-post-tool-use" => antigravity::handle_post_tool_use().await,
         // Codex `PreToolUse`: mid-run coordination notices only.
         "mid-run-notices" => mid_run_notices::handle_notice_hook().await,
@@ -863,11 +1161,14 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
         "pre-compact" => pre_compact::handle().await,
         "post-compact" => post_compact::handle().await,
         "on-save-intent" => on_save_intent::handle().await,
+        // The session's folder changed: nothing is said (Claude Code
+        // delivers nothing this hook prints).
+        "cwd-changed" => cwd_changed::handle().await,
         // Lifecycle events earlier versions installed with no-op handlers.
         // `update-hooks` no longer installs them (and removes the managed
         // entries), but configs that still list them must keep working.
-        "config-change" | "cwd-changed" | "file-changed" | "worktree-create"
-        | "worktree-remove" | "elicitation" | "elicitation-result" => handle_legacy_noop_hook(),
+        "config-change" | "file-changed" | "worktree-create" | "worktree-remove"
+        | "elicitation" | "elicitation-result" => handle_legacy_noop_hook(),
         // Backward compatibility for legacy hook names still present in
         // older ~/.claude/settings.json configurations.
         "media-aware" => handle_media_aware_hook(),
@@ -1135,6 +1436,119 @@ mod tests {
             .expect("request succeeds");
 
         server.await.expect("server task")
+    }
+
+    /// The hook names `run_handler` matches, read from its source: the
+    /// patterns of its arms.
+    fn names_run_handler_matches() -> Vec<String> {
+        use super::{
+            compliance, mid_run_notices, post_tool_use, prewarm, run_progress, speculative,
+        };
+        let named = [
+            (
+                "mid_run_notices::BACKGROUND_POLL_HOOK",
+                mid_run_notices::BACKGROUND_POLL_HOOK,
+            ),
+            ("run_progress::BEAT_HOOK", run_progress::BEAT_HOOK),
+            ("prewarm::PREPARE_HOOK", prewarm::PREPARE_HOOK),
+            ("compliance::SEND_HOOK", compliance::SEND_HOOK),
+            (
+                "post_tool_use::LIVE_INDEX_PUSH_HOOK",
+                post_tool_use::LIVE_INDEX_PUSH_HOOK,
+            ),
+            (
+                "speculative::SPECULATIVE_HOOK",
+                speculative::SPECULATIVE_HOOK,
+            ),
+            ("run_progress::EVENT_HOOK", run_progress::EVENT_HOOK),
+        ];
+        let source = include_str!("mod.rs");
+        let opening = ["async fn run_handler(name: &str)", " -> Result<()> {"].concat();
+        let start = source.find(&opening).expect("run_handler");
+        let body = &source[start + opening.len()..];
+        let body = &body[..body.find("\n}\n").expect("the end of run_handler")];
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut names = Vec::new();
+        let chunks: Vec<&str> = code.split("=>").collect();
+        for chunk in &chunks[..chunks.len() - 1] {
+            let pattern = chunk.rsplit([',', '{']).next().unwrap_or_default();
+            for token in pattern.split('|').map(str::trim) {
+                if token == "_" {
+                    continue;
+                }
+                if let Some(literal) = token
+                    .strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix('"'))
+                {
+                    names.push(literal.to_string());
+                } else if let Some((_, value)) = named.iter().find(|(path, _)| *path == token) {
+                    names.push(value.to_string());
+                } else {
+                    panic!("run_handler matches {token:?}: name it in this test");
+                }
+            }
+        }
+        names
+    }
+
+    /// The guard: a hook name added to the dispatcher without an answer for
+    /// an off folder fails here.
+    #[test]
+    fn every_hook_the_dispatcher_runs_has_an_answer_for_an_off_folder() {
+        let handled = names_run_handler_matches();
+        assert!(handled.len() >= 50, "{handled:?}");
+        for name in &handled {
+            assert!(
+                super::off_answer(name).is_some(),
+                "the hook {name:?} has a handler and no answer for a folder where ContextStream is off: add it to HOOKS"
+            );
+        }
+        for (name, _) in super::HOOKS {
+            assert!(
+                handled.iter().any(|handled| handled == name),
+                "HOOKS lists {name:?}, which run_handler does not run"
+            );
+            assert_eq!(
+                super::HOOKS
+                    .iter()
+                    .filter(|(other, _)| other == name)
+                    .count(),
+                1,
+                "{name} is listed twice"
+            );
+            // The two that are dispatched before the list never reach it.
+            assert_ne!(*name, super::mcp_headers::HOOK);
+            assert!(super::host::split_hook_name(name).is_none(), "{name}");
+        }
+    }
+
+    /// The dispatcher reads a hook's input only where the hook is given
+    /// JSON: Git's hooks and Codex's `notify` are decided by the process's
+    /// folder and keep their standard input.
+    #[test]
+    fn the_dispatcher_reads_the_input_of_the_hooks_that_are_given_json() {
+        for name in [
+            "git-post-commit",
+            "git-pre-push",
+            "git-post-checkout",
+            "git-post-merge",
+            "codex-notify",
+            "no-such-hook",
+        ] {
+            assert!(!super::reads_json_input(name), "{name}");
+        }
+        for name in [
+            "session-start",
+            "pre-tool-use",
+            "cwd-changed",
+            "run-progress-beat",
+        ] {
+            assert!(super::reads_json_input(name), "{name}");
+        }
     }
 
     #[tokio::test]

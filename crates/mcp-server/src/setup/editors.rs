@@ -188,6 +188,13 @@ impl Editor {
         clients::descriptor(*self)
     }
 
+    /// How this editor tells a local server it starts which folder its
+    /// session is in ([`clients::FolderSignal`]). Setup registers
+    /// `contextstream-mcp relay` only for an editor whose answer is known.
+    pub fn folder_signal(&self) -> clients::FolderSignal {
+        self.descriptor().folder_signal
+    }
+
     /// Whether this editor is discontinued upstream.
     ///
     /// Deprecated editors are never offered for a new setup (selection or

@@ -159,11 +159,14 @@ pub(crate) fn as_answer(message: &Value) -> Option<(String, Answer)> {
 }
 
 /// Read the client's lines until it closes stdin: answers to this server's requests go to
-/// `pending`, every other non-empty line to `queue`.
+/// `pending`, every other non-empty line to `queue`. A client that says its roots changed
+/// is also told to `roots_changed` at once, for a listing that waits for its roots while
+/// the loop is busy with it (`transport::stdio_roots`).
 pub(crate) async fn read_client<R: AsyncBufRead + Unpin>(
     reader: R,
     pending: Pending,
     queue: mpsc::Sender<String>,
+    roots_changed: Arc<tokio::sync::Notify>,
 ) {
     let mut lines = reader.lines();
     loop {
@@ -179,11 +182,8 @@ pub(crate) async fn read_client<R: AsyncBufRead + Unpin>(
         if line.is_empty() {
             continue;
         }
-        if let Some((id, answer)) = serde_json::from_str::<Value>(line)
-            .ok()
-            .as_ref()
-            .and_then(as_answer)
-        {
+        let message = serde_json::from_str::<Value>(line).ok();
+        if let Some((id, answer)) = message.as_ref().and_then(as_answer) {
             let waiting = pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -198,6 +198,14 @@ pub(crate) async fn read_client<R: AsyncBufRead + Unpin>(
                 ),
             }
             continue;
+        }
+        if message
+            .as_ref()
+            .and_then(|message| message.get("method"))
+            .and_then(Value::as_str)
+            == Some(super::stdio_roots::ROOTS_LIST_CHANGED)
+        {
+            roots_changed.notify_one();
         }
         if queue.send(line.to_string()).await.is_err() {
             break;
@@ -245,10 +253,12 @@ mod tests {
         let writer = Arc::new(LineWriter::new(server_out));
         let peer = Arc::new(StdioPeer::new(writer.clone()));
         let (queue_tx, mut queue_rx) = mpsc::channel(8);
+        let roots_changed = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(read_client(
             BufReader::new(server_in),
             peer.pending(),
             queue_tx,
+            roots_changed.clone(),
         ));
 
         // The question is answered below; its limit only catches a hang, not
@@ -291,6 +301,17 @@ mod tests {
         let queued = queue_rx.recv().await.unwrap();
         assert!(queued.contains("\"ping\""));
         assert!(peer.pending().lock().unwrap().is_empty());
+
+        // A change of roots is queued like any notification, and said at once.
+        client_out
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(60), roots_changed.notified())
+            .await
+            .expect("the change is said");
+        let queued = queue_rx.recv().await.unwrap();
+        assert!(queued.contains("roots/list_changed"));
 
         // A notification goes out as one line.
         peer.notify(

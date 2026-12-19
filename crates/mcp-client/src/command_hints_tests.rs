@@ -212,6 +212,11 @@ fn a_symlink_is_never_written_through_or_read() {
 
 #[test]
 fn each_account_has_its_own_file() {
+    // `cache_path` reads HOME, which other tests in this crate change: the
+    // two folders compared below must come from the same HOME.
+    let _env = crate::test_env_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let a = cache_path(&local_identity("one-key")).unwrap();
     let b = cache_path(&local_identity("another-key")).unwrap();
     assert_ne!(a, b);

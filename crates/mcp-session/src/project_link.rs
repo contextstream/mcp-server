@@ -18,7 +18,7 @@
 //! worktree-named or temporary projects. Only a clear winner is "confident".
 
 use mcp_types::api::{Project, Workspace};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -80,6 +80,78 @@ pub struct CheckoutFacts {
 pub struct ProjectCandidate {
     pub project: Project,
     pub workspace: Workspace,
+}
+
+/// What the ranking reads of one project the account can open, and no more:
+/// all a machine keeps of the account's projects to match a folder without
+/// asking the API (`~/.contextstream/known-projects.json`). Of the folder a
+/// project was indexed from only its last name is kept, and whether the
+/// path looked generated; of its workspace only whether it is a team's and
+/// whether it holds benchmarks or test data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownProject {
+    pub project_id: Uuid,
+    pub project_name: String,
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    /// The repository the project tracks, as a remote identity
+    /// ([`RepositoryRemoteIdentity::as_str`]: host and namespace only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// The last name of the folder the project was indexed from, normalized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// That folder's path looked generated ([`is_generated_path`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated_path: bool,
+    /// The project has indexed files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub indexed: bool,
+    /// The later of when it was indexed and when it changed (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_at: Option<String>,
+    /// The workspace is a team's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub team: bool,
+    /// The workspace holds benchmarks, fixtures or test data
+    /// ([`is_isolated_workspace`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
+}
+
+impl KnownProject {
+    /// What the ranking reads of `candidate`.
+    pub fn of(candidate: &ProjectCandidate) -> Self {
+        let project = &candidate.project;
+        let parsed = |raw: &str| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .ok()
+                .map(|at| at.with_timezone(&chrono::Utc))
+        };
+        let active_at = [project.indexed_at.as_deref(), project.updated_at.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(parsed)
+            .max()
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        Self {
+            project_id: project.id,
+            project_name: project.name.clone(),
+            workspace_id: candidate.workspace.id,
+            workspace_name: candidate.workspace.name.clone(),
+            repository: project
+                .repository_url
+                .as_deref()
+                .and_then(|url| RepositoryRemoteIdentity::from_remote_url(url).ok())
+                .map(|identity| identity.as_str().to_string()),
+            folder: project.path.as_deref().and_then(last_path_segment),
+            generated_path: project.path.as_deref().is_some_and(is_generated_path),
+            indexed: project.file_count.unwrap_or(0) > 0,
+            active_at,
+            team: candidate.workspace.visibility.as_deref() == Some("team"),
+            isolated: is_isolated_workspace(&candidate.workspace),
+        }
+    }
 }
 
 /// A candidate's score and the evidence behind it.
@@ -276,6 +348,17 @@ pub fn score_candidates(
     candidates: &[ProjectCandidate],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<ScoredProject> {
+    let known: Vec<KnownProject> = candidates.iter().map(KnownProject::of).collect();
+    score_known(facts, &known, now)
+}
+
+/// [`score_candidates`] from what the ranking reads of each project
+/// ([`KnownProject`]): the same scores, from a list kept on this machine.
+pub fn score_known(
+    facts: &CheckoutFacts,
+    candidates: &[KnownProject],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<ScoredProject> {
     let folder = normalize_name(&facts.folder_name);
     let folder_generated = is_generated_name(&folder);
     let repository_name = facts.repository_name.as_deref().map(normalize_name);
@@ -285,17 +368,16 @@ pub fn score_candidates(
 
     let mut scored: Vec<ScoredProject> = candidates
         .iter()
-        .map(|candidate| {
-            let project = &candidate.project;
-            let name = normalize_name(&project.name);
+        .map(|project| {
+            let name = normalize_name(&project.project_name);
             let mut score = 0;
             let mut reasons = Vec::new();
             let mut strong = false;
 
             let project_repository = project
-                .repository_url
+                .repository
                 .as_deref()
-                .and_then(|url| RepositoryRemoteIdentity::from_remote_url(url).ok());
+                .and_then(|identity| RepositoryRemoteIdentity::parse(identity).ok());
             if let (Some(ours), Some(theirs)) = (&facts.repository, &project_repository) {
                 if ours == theirs {
                     score += SCORE_REPOSITORY;
@@ -303,7 +385,7 @@ pub fn score_candidates(
                     reasons.push("tracks the same Git repository".to_string());
                 }
             }
-            if siblings.contains(&project.id) {
+            if siblings.contains(&project.project_id) {
                 score += SCORE_SIBLING_LINK;
                 strong = true;
                 reasons.push(
@@ -326,52 +408,49 @@ pub fn score_candidates(
                 score += SCORE_WORKTREE_PREFIX;
                 reasons.push("checkout folder starts with the project name".to_string());
             }
-            if let Some(segment) = project.path.as_deref().and_then(last_path_segment) {
-                if repository_name.as_deref() == Some(segment.as_str())
-                    || main_name.as_deref() == Some(segment.as_str())
+            if let Some(segment) = project.folder.as_deref() {
+                if repository_name.as_deref() == Some(segment)
+                    || main_name.as_deref() == Some(segment)
                     || (!folder_generated && segment == folder)
                 {
                     score += SCORE_KNOWN_PATH;
                     reasons.push("indexed from a folder of the same name before".to_string());
                 }
             }
-            if project.file_count.unwrap_or(0) > 0 {
+            if project.indexed {
                 score += SCORE_INDEXED;
                 reasons.push("has indexed files".to_string());
             }
-            if is_recent(project.indexed_at.as_deref(), now)
-                || is_recent(project.updated_at.as_deref(), now)
-            {
+            if is_recent(project.active_at.as_deref(), now) {
                 score += SCORE_RECENT;
                 reasons.push("active in the last 30 days".to_string());
             }
-            if candidate.workspace.visibility.as_deref() == Some("team") {
+            if project.team {
                 score += SCORE_TEAM;
                 reasons.push("team workspace".to_string());
             }
-            let isolated = is_isolated_workspace(&candidate.workspace);
+            let isolated = project.isolated;
             if isolated {
                 score += PENALTY_ISOLATED_WORKSPACE;
                 reasons.push("workspace is for benchmarks, fixtures or test data".to_string());
             }
-            let generated = is_generated_name(&project.name)
-                || project.path.as_deref().is_some_and(is_generated_path);
+            let generated = is_generated_name(&project.project_name) || project.generated_path;
             if generated {
                 score += PENALTY_GENERATED_PROJECT;
                 reasons.push(
                     "looks generated (worktree, dated, temporary or onboarding name)".to_string(),
                 );
             }
-            if current_project == Some(project.id) && !isolated && !generated {
+            if current_project == Some(project.project_id) && !isolated && !generated {
                 score += SCORE_CURRENT_LINK;
                 reasons.push("this folder is already linked here".to_string());
             }
 
             ScoredProject {
-                project_id: project.id,
-                project_name: project.name.clone(),
-                workspace_id: candidate.workspace.id,
-                workspace_name: candidate.workspace.name.clone(),
+                project_id: project.project_id,
+                project_name: project.project_name.clone(),
+                workspace_id: project.workspace_id,
+                workspace_name: project.workspace_name.clone(),
                 score,
                 reasons,
                 strong_evidence: strong,
@@ -416,7 +495,17 @@ pub fn assess(
     candidates: &[ProjectCandidate],
     now: chrono::DateTime<chrono::Utc>,
 ) -> LinkAssessment {
-    let ranked = score_candidates(facts, candidates, now);
+    let known: Vec<KnownProject> = candidates.iter().map(KnownProject::of).collect();
+    assess_known(facts, &known, now)
+}
+
+/// [`assess`] from what the ranking reads of each project ([`KnownProject`]).
+pub fn assess_known(
+    facts: &CheckoutFacts,
+    candidates: &[KnownProject],
+    now: chrono::DateTime<chrono::Utc>,
+) -> LinkAssessment {
+    let ranked = score_known(facts, candidates, now);
     let verdict = verdict(&ranked);
     let status = match &facts.current {
         None => LinkStatus::Unlinked,
@@ -1129,5 +1218,68 @@ mod tests {
         let unlinked_facts = gather_checkout_facts(&unlinked_pkg, &mappings);
         assert_eq!(unlinked_facts.root, monorepo);
         assert!(unlinked_facts.current.is_none());
+    }
+
+    /// A list kept on this machine ranks a folder exactly as the API's list
+    /// does, and keeps no more of a project than the ranking reads: of the
+    /// folder it was indexed from only the last name.
+    #[test]
+    fn the_kept_list_ranks_as_the_apis_list_and_keeps_no_path() {
+        let engineering = workspace("Engineering", Some("Engineering projects"), true);
+        let benchmark = workspace("Benchmarks", Some("Isolated benchmark corpora"), false);
+        let mut canonical = project(
+            "contextstream",
+            Some("git@github.com:acme/contextstream.git"),
+            Some("/home/dev/clients/acme-secret/contextstream"),
+            900,
+        );
+        canonical.indexed_at = Some("2026-09-30T12:00:00.123Z".to_string());
+        canonical.updated_at = Some("2026-01-01T00:00:00Z".to_string());
+        let candidates = vec![
+            candidate(canonical.clone(), &engineering),
+            candidate(
+                project(
+                    "contextstream",
+                    Some("https://github.com/acme/contextstream"),
+                    Some("/tmp/contextstream"),
+                    10,
+                ),
+                &benchmark,
+            ),
+            candidate(
+                project("contextstream-wt-0912", None, Some("/home/dev/wt"), 0),
+                &engineering,
+            ),
+            candidate(project("other", None, None, 0), &engineering),
+        ];
+        let kept: Vec<KnownProject> = candidates.iter().map(KnownProject::of).collect();
+        let text = serde_json::to_string(&kept).unwrap();
+        assert!(!text.contains("acme-secret"), "{text}");
+        assert!(!text.contains("/home/dev"), "{text}");
+        let reloaded: Vec<KnownProject> = serde_json::from_str(&text).unwrap();
+        assert_eq!(reloaded, kept);
+
+        for checkout in [
+            facts(
+                "contextstream",
+                Some("git@github.com:acme/contextstream.git"),
+                None,
+            ),
+            facts("contextstream-feature", None, Some("contextstream")),
+            facts("other", None, None),
+            facts("nothing-like-it", None, None),
+        ] {
+            assert_eq!(
+                score_known(&checkout, &reloaded, now()),
+                score_candidates(&checkout, &candidates, now())
+            );
+            let (kept, api) = (
+                assess_known(&checkout, &reloaded, now()),
+                assess(&checkout, &candidates, now()),
+            );
+            assert_eq!(kept.verdict, api.verdict);
+            assert_eq!(kept.status, api.status);
+            assert_eq!(kept.safe_to_auto_fix(), api.safe_to_auto_fix());
+        }
     }
 }

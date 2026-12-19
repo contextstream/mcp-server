@@ -476,14 +476,54 @@ fn enumerate_targets() -> Vec<WatchTarget> {
     let Some(dir) = contextstream_dir() else {
         return Vec::new();
     };
+    enumerate_targets_at(&dir, &bridge_active_context())
+}
+
+/// [`enumerate_targets`] for the registries in `dir`, with on or off decided
+/// by `context`.
+fn enumerate_targets_at(
+    dir: &Path,
+    context: &mcp_session::active::ActiveContext,
+) -> Vec<WatchTarget> {
     let indexed = read_json_file(&dir.join("indexed-projects.json"));
     let mappings = read_json_file(&dir.join("mappings.json"));
     collect_watch_targets(indexed.as_ref(), mappings.as_ref(), |p| {
         Path::new(p).is_dir()
     })
     .into_iter()
+    .filter(|target| watch_target_is_on(target, context))
     .filter_map(authorize_watch_target)
     .collect()
+}
+
+/// What decides on or off for the bridge. It is one process for the whole
+/// machine and outlives the session that started it, so that session's
+/// `CONTEXTSTREAM_ACTIVE` does not decide for every folder: the files do
+/// (the checkout's own config, this machine's list, the link, the setting).
+fn bridge_active_context() -> mcp_session::active::ActiveContext {
+    mcp_session::active::ActiveContext {
+        env_value: None,
+        home: dirs::home_dir(),
+    }
+}
+
+/// Whether ContextStream is on in a target's folder
+/// (`mcp_session::active`). The bridge watches nothing in a folder where it
+/// is off, uploads nothing from it and serves no refresh for it; a folder
+/// turned off while the bridge runs is dropped at its next reload
+/// ([`request_active_recheck`]) or re-enumeration, and no flush runs for it
+/// meanwhile ([`flush_project`]).
+fn watch_target_is_on(target: &WatchTarget, context: &mcp_session::active::ActiveContext) -> bool {
+    mcp_session::active::resolve_active_in(Path::new(&target.folder_path), context).is_on()
+}
+
+/// Ask the running bridge to decide again which folders it keeps fresh,
+/// after ContextStream was turned on or off for a folder (`contextstream-mcp
+/// on`, `off`, `configure --active`). Without it the bridge finds out at its
+/// next re-enumeration, up to two minutes later. `Ok(false)`: no bridge is
+/// running, and one that starts reads the current state.
+pub fn request_active_recheck() -> Result<bool> {
+    request_sync_bridge_reload()
 }
 
 /// Require the machine-local, checkout-bound config to agree with a watcher
@@ -695,6 +735,11 @@ async fn process_hosted_refresh_claim(
         }
         return;
     };
+    // Turned off since the targets were listed: the refresh is not served
+    // and nothing is sent about the folder; its lease runs out.
+    if !watch_target_is_on(&target, &bridge_active_context()) {
+        return;
+    }
     if !watch_target_matches_checkout_config(&target) {
         let _ = client
             .acknowledge_sync_bridge_refresh(
@@ -1485,6 +1530,10 @@ async fn flush_project(
             path_chars = target.folder_path.chars().count(),
             "watch: skipped a checkout because its root, checkout binding, or API ownership is not current"
         );
+        return WatchFlushOutcome::NotSent(None);
+    }
+    // Turned off since the targets were listed: nothing leaves the folder.
+    if !watch_target_is_on(target, &bridge_active_context()) {
         return WatchFlushOutcome::NotSent(None);
     }
     let Some(workspace_id) = target.workspace_id else {
@@ -4412,5 +4461,95 @@ mod tests {
         delta.deleted_paths.sort();
         assert_eq!(delta.deleted_paths, rejected_rels);
         assert_eq!(delta.rejected, 0);
+    }
+    /// A linked checkout under `base`, as `link` leaves it.
+    fn linked_checkout(base: &Path, name: &str, project_id: Uuid) -> PathBuf {
+        let root = base.join(name);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let fingerprint =
+            mcp_session::checkout_identity::ensure_repository_fingerprint(&root).unwrap();
+        std::fs::create_dir_all(root.join(".contextstream")).unwrap();
+        std::fs::write(
+            root.join(".contextstream/config.json"),
+            json!({
+                "project_id": project_id.to_string(),
+                "workspace_id": ws().to_string(),
+                "checkout_root": crate::setup::canonical_checkout_root(&root),
+                "repository_fingerprint": fingerprint.as_str(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn the_bridge_skips_a_folder_where_contextstream_is_off() {
+        let temp = tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let home = base.join("home");
+        let state = home.join(".contextstream");
+        std::fs::create_dir_all(&state).unwrap();
+        let kept = linked_checkout(&base, "kept", pid_a());
+        let client = linked_checkout(&base, "client", pid_b());
+        std::fs::write(
+            state.join("mappings.json"),
+            json!({"mappings": [
+                {"path": kept, "project_id": pid_a().to_string(), "workspace_id": ws().to_string()},
+                {"path": client, "project_id": pid_b().to_string(), "workspace_id": ws().to_string()},
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let context = mcp_session::active::ActiveContext {
+            env_value: None,
+            home: Some(home.clone()),
+        };
+        let folders = |context: &mcp_session::active::ActiveContext| -> Vec<String> {
+            enumerate_targets_at(&state, context)
+                .into_iter()
+                .map(|target| target.folder_path)
+                .collect()
+        };
+        let path = |root: &Path| root.to_string_lossy().into_owned();
+
+        // Nothing says off: both are watched, as before.
+        assert_eq!(folders(&context), vec![path(&client), path(&kept)]);
+
+        // This machine's list turns one off: it is not a target, so it is
+        // not watched, flushed, reconciled or advertised for refreshes.
+        std::fs::write(
+            state.join("active.json"),
+            json!({"version": 1, "folders": [{"path": client, "state": "off"}]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(folders(&context), vec![path(&kept)]);
+        let off_target = WatchTarget {
+            folder_path: path(&client),
+            project_id: pid_b(),
+            workspace_id: Some(ws()),
+        };
+        assert!(!watch_target_is_on(&off_target, &context));
+
+        // The checkout's own file turns the other off as well.
+        let config_path = kept.join(".contextstream/config.json");
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        config["active"] = json!(false);
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        assert!(folders(&context).is_empty());
+
+        // A list that cannot be read: off everywhere.
+        config["active"] = json!(true);
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        std::fs::write(state.join("active.json"), "not json").unwrap();
+        assert!(folders(&context).is_empty());
+
+        // Turned on again: both come back at the next enumeration.
+        std::fs::remove_file(state.join("active.json")).unwrap();
+        assert_eq!(folders(&context), vec![path(&client), path(&kept)]);
+
+        // One session's environment does not decide for the bridge.
+        assert_eq!(bridge_active_context().env_value, None);
     }
 }

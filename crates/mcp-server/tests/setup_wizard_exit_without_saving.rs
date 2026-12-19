@@ -481,6 +481,11 @@ async fn wizard_exit_without_saving_leaves_fresh_and_existing_credentials_untouc
             ["password", "Paste your API key", KEY_A],
             [
                 "select",
+                "Where should ContextStream be on?",
+                "Only in my projects"
+            ],
+            [
+                "select",
                 "Ready to set up ContextStream?",
                 "Exit without saving"
             ]
@@ -523,6 +528,11 @@ async fn wizard_exit_without_saving_leaves_fresh_and_existing_credentials_untouc
         json!([
             [
                 "select",
+                "Where should ContextStream be on?",
+                "Only in my projects"
+            ],
+            [
+                "select",
                 "Ready to set up ContextStream?",
                 "Sign in with a different account"
             ],
@@ -559,11 +569,18 @@ async fn wizard_exit_without_saving_leaves_fresh_and_existing_credentials_untouc
         &project_1,
         &api_url,
         Some(KEY_A),
-        json!([[
-            "select",
-            "Ready to set up ContextStream?",
-            "Save and finish"
-        ]]),
+        json!([
+            [
+                "select",
+                "Where should ContextStream be on?",
+                "Only in my projects"
+            ],
+            [
+                "select",
+                "Ready to set up ContextStream?",
+                "Save and finish"
+            ]
+        ]),
     )
     .await;
     stop_spawned_watch_helper_if_any(&save_home);

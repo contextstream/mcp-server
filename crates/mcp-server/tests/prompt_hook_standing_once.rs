@@ -1077,8 +1077,14 @@ fn the_session_start_text_is_at_most_half_of_what_1_0_140_wrote() {
             "{started}"
         );
     }
+    // On or off by folder: the text opens with the line that says
+    // ContextStream is on here, which the global rules depend on. It is
+    // counted apart: the budget is for what the text said before.
+    const ON_LINE: &str = "[CONTEXTSTREAM] ContextStream is on in this folder.\n";
+    assert!(started.starts_with(ON_LINE), "{started}");
+    assert!(ON_LINE.len() <= 60);
     let home = sandbox.home.path().to_string_lossy().to_string();
-    let measured = started.replace(&home, "<home>");
+    let measured = started[ON_LINE.len()..].replace(&home, "<home>");
     assert!(
         measured.len() * 2 <= BYTES_1_0_140,
         "the session-start text is {} bytes with the folder written as <home>",

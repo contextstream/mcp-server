@@ -387,6 +387,8 @@ fn spawn_sender(sends: &[PendingSend]) {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // The events carry no folder: the sender is decided by this hook's.
+    super::folder::hand_on(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

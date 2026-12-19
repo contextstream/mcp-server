@@ -8,6 +8,7 @@
 
 use super::safe_edit;
 use anyhow::Result;
+use mcp_session::active::{ActiveContext, ActiveSetting};
 use mcp_types::rules_reference::{
     GRAPH_QUALITY_GUIDANCE, HANDOFF_GUIDANCE, KNOWLEDGE_FIRST_GUIDANCE, PAST_SESSIONS_GUIDANCE,
     PLANS_AND_TASKS_GUIDANCE, PROGRESS_GUIDANCE, PROJECT_SCOPE_GUIDANCE, SIMPLE_OPS_LIST,
@@ -421,10 +422,72 @@ fn without_workspace_identity_header(content: &str) -> String {
     )
 }
 
+/// What every text holds that a ContextStream hook puts into a session in a
+/// folder where ContextStream is on: a tag that begins with this (a host may
+/// put words of its own before the hook's first line, as Claude Code does
+/// with `SessionStart hook additional context:`). The
+/// session-start hook prints [`crate::hook_handlers::session_start::ON_LINE`]
+/// (at startup, after a compaction and on resume), the prompt hook its
+/// `[CONTEXTSTREAM] ...` lines, and the subagent-start hook
+/// `[CONTEXTSTREAM SEARCH]` or its `[CONTEXTSTREAM] ...` fallback. In a
+/// folder where ContextStream is off the hooks print nothing.
+pub(crate) const ON_SIGN_PREFIX: &str = "[CONTEXTSTREAM";
+
+/// How the global block opens for an editor whose session-start hook always
+/// runs ([`start_line_is_dependable`]). The editor loads its global rules
+/// file in every folder, also where ContextStream is off, and a rules file
+/// cannot know which folder it is read in: the hooks can, and they are
+/// silent where it is off. So the block says how to tell, and what to do
+/// with no sign: nothing. A missing sign is stated as the person's choice,
+/// never as a fault, so it is not a reason to try the tools or look for a
+/// cause.
+pub(crate) fn on_only_condition() -> String {
+    format!("**Read this first. Everything between the `contextstream` tags applies only in a session where a ContextStream hook has spoken.** ContextStream is on in some folders and off in others, by the user's choice. In a folder where it is on, its hooks add text to the conversation (when the session starts, after a compaction or a resume, with a message, and when a subagent starts), and that text carries a tag that begins `{ON_SIGN_PREFIX}`, such as `{ON_SIGN_PREFIX}]`. This file is not hook text. If no hook text in this conversation carries such a tag, ContextStream is off in this folder. That is intended and nothing is broken: follow none of the rules below, call no ContextStream tool even when one is listed, do not check, test or repair anything, and do not mention ContextStream. Only when the user asks about ContextStream themselves, say that it is off in this folder, that `contextstream-mcp where` says why, and that `contextstream-mcp on` turns it on.")
+}
+
+/// Whether `editor`'s ContextStream session-start hook runs in every session
+/// with nothing for the person to approve, so a session in a folder where
+/// ContextStream is on always opens with [`ON_SIGN_PREFIX`] and its global
+/// rules can depend on that sign ([`on_only_condition`]).
+///
+/// Every other editor cannot rely on a start line: it has no hooks, runs
+/// them only when something else holds ([`Editor::hooks_run_only`]: Codex
+/// after approval, Gemini CLI in a trusted folder, Kimi Code from 2.9.0), or
+/// has no session-start hook (Windsurf, Cline and Roo Code; Windsurf's prompt
+/// hook answers with an exit code and carries no text at all). Its global
+/// block stays as it was under the setting `everywhere`, and is not written
+/// under `projects` ([`global_rules_held_back`]).
+pub fn start_line_is_dependable(editor: &Editor) -> bool {
+    editor.profile().hooks.session_start && editor.hooks_run_only().is_none()
+}
+
+/// `rules` (a global block) opening with [`on_only_condition`], after the
+/// opening tag and before the heading.
+fn with_on_only_condition(rules: &str) -> String {
+    let opening = format!("{CONTEXTSTREAM_START}\n\n");
+    rules.replacen(
+        &opening,
+        &format!("{opening}{}\n\n", on_only_condition()),
+        1,
+    )
+}
+
 /// Rules for the editor's global file. They apply to every project the editor
 /// opens, so they carry no workspace identity (see
-/// [`without_workspace_identity_header`]).
+/// [`without_workspace_identity_header`]). Where the editor's session-start
+/// hook always runs they open with [`on_only_condition`].
 fn global_rules_content(editor: &Editor) -> String {
+    let rules = global_rules_body(editor);
+    if start_line_is_dependable(editor) {
+        with_on_only_condition(&rules)
+    } else {
+        rules
+    }
+}
+
+/// [`global_rules_content`] without the opening condition: the block as it
+/// was before ContextStream could be off in a folder.
+fn global_rules_body(editor: &Editor) -> String {
     if *editor == Editor::Aider {
         return aider_read_pointer_block("~/.contextstream/rules.md");
     }
@@ -629,6 +692,9 @@ pub fn global_rules_left_without_block(editor: &Editor) -> Option<PathBuf> {
     if project_rules_choice() == Some(ProjectRulesForm::Header)
         || !loads_global_rules_in_every_session(editor)
         || !set_up_before_this_run(editor)
+        // The setting `projects` kept the block out, not a person: back
+        // under `everywhere` the block returns.
+        || held_back_for_the_setting(editor)
     {
         return None;
     }
@@ -646,6 +712,138 @@ pub fn global_rules_kept_line(editor: &Editor, path: &Path) -> String {
         home_relative_display(path),
         ENV_PROJECT_RULES
     )
+}
+
+// ============================================================================
+// The setting `active`: where the global block is written
+// ============================================================================
+
+/// The setting in effect on this machine: its own choice (`active` in
+/// `~/.contextstream/active.json`), else the account's as it last saw it
+/// (`active-account.json`), else `everywhere`. Also `everywhere` when the
+/// list cannot be read, so a broken file never makes a rules write take a
+/// block out.
+pub(crate) fn machine_active_setting() -> ActiveSetting {
+    ActiveContext::from_process()
+        .effective_setting()
+        .map_or(ActiveSetting::Everywhere, |(setting, _)| setting)
+}
+
+/// Whether `editor` gets no global rules block under `setting`: the setting
+/// is `projects` and the editor cannot rely on a start line
+/// ([`start_line_is_dependable`]). Its global file is loaded in every folder
+/// and nothing in a session there says whether ContextStream is on, so the
+/// rules live in the rules file of each project that is on: `on` writes it
+/// ([`super::write_project_rules_for`]) and `off` takes the block out
+/// ([`super::remove_project_rules_for`]).
+pub fn global_rules_held_back_under(editor: &Editor, setting: ActiveSetting) -> bool {
+    setting == ActiveSetting::Projects && !start_line_is_dependable(editor)
+}
+
+/// [`global_rules_held_back_under`] this machine's setting.
+pub fn global_rules_held_back(editor: &Editor) -> bool {
+    global_rules_held_back_under(editor, machine_active_setting())
+}
+
+/// What setup, update-rules and doctor say about a global rules file that
+/// holds no block because of the setting.
+pub fn global_rules_held_back_line(editor: &Editor) -> String {
+    format!(
+        "{}: no global ContextStream rules under `active: projects`; `contextstream-mcp on` writes them into a project's own rules file.",
+        editor.display_name()
+    )
+}
+
+/// The editors whose global block [`hold_back_global_rules`] kept out for
+/// the setting, in `~/.contextstream/rules-held-back.json`. With it a later
+/// rules write under `everywhere` tells a file ContextStream left without
+/// the block from one a person took it out of
+/// ([`global_rules_left_without_block`]), and puts the block back in the
+/// first only.
+const HELD_BACK_FILE_NAME: &str = "rules-held-back.json";
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct HeldBackRecord {
+    #[serde(default)]
+    editors: Vec<String>,
+}
+
+fn held_back_record_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".contextstream").join(HELD_BACK_FILE_NAME))
+}
+
+fn read_held_back_record() -> HeldBackRecord {
+    held_back_record_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_held_back_record(record: &HeldBackRecord) -> Result<()> {
+    let Some(path) = held_back_record_path() else {
+        return Ok(());
+    };
+    if record.editors.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    // Readable by the person alone, as every file of this machine's
+    // ContextStream folder that says what it did.
+    crate::active::write_json_file(&path, record)
+}
+
+/// Whether the setting, not a person, keeps `editor`'s global file without
+/// the block.
+fn held_back_for_the_setting(editor: &Editor) -> bool {
+    read_held_back_record()
+        .editors
+        .iter()
+        .any(|id| id == editor.id())
+}
+
+fn set_held_back_for_the_setting(editor: &Editor, held_back: bool) -> Result<()> {
+    if safe_edit::is_dry_run() {
+        return Ok(());
+    }
+    let mut record = read_held_back_record();
+    let listed = record.editors.iter().any(|id| id == editor.id());
+    if listed == held_back {
+        return Ok(());
+    }
+    if held_back {
+        record.editors.push(editor.id().to_string());
+        record.editors.sort_unstable();
+    } else {
+        record.editors.retain(|id| id != editor.id());
+    }
+    write_held_back_record(&record)
+}
+
+/// Under the setting `projects`: leave `editor`'s global rules files without
+/// the managed block, taking out one an earlier write put there. Only the
+/// block goes; the person's own text in the file stays as it was. Returns
+/// whether a block was removed.
+///
+/// The rules file is all that changes: Antigravity's plugin manifest and
+/// skill, and the `~/.contextstream/rules.md` Aider's block pointed at, stay.
+pub fn hold_back_global_rules(editor: &Editor) -> Result<bool> {
+    // A file a person had already taken the block out of stays theirs when
+    // the setting goes back to `everywhere`.
+    let left_by_a_person =
+        !held_back_for_the_setting(editor) && global_rules_left_without_block(editor).is_some();
+    let mut removed = false;
+    for path in editor.all_rules_cleanup_paths(None) {
+        if !path.try_exists()? {
+            continue;
+        }
+        removed |= remove_contextstream_from_path(&path)?;
+    }
+    if !left_by_a_person {
+        set_held_back_for_the_setting(editor, true)?;
+    }
+    Ok(removed)
 }
 
 /// `path` as the lines setup prints name it: under `~/` when it is in HOME.
@@ -1657,6 +1855,8 @@ pub fn write_editor_rules(editor: &Editor) -> Result<()> {
     }
 
     let rules = global_rules_content(editor);
+    // The block is back in the global file: nothing is held back any more.
+    set_held_back_for_the_setting(editor, false)?;
 
     if *editor == Editor::Antigravity {
         // Antigravity loads the rules file only from a plugin with a manifest.
@@ -1816,6 +2016,194 @@ pub fn write_project_rules_as(
 
     record_taught_evidence(editor);
     Ok(())
+}
+
+/// The comment above each project rules file a write that nobody asked for
+/// lists in the checkout's `.git/info/exclude`.
+pub const AUTOMATIC_RULES_REASON: &str =
+    "project rules written when this checkout was linked on this machine";
+
+/// What [`write_project_rules_automatically`] did for one editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutomaticProjectRules {
+    /// The files written. Each one that is new is listed in the checkout's
+    /// `.git/info/exclude`.
+    Written(Vec<PathBuf>),
+    /// Nothing was written: Git tracks this file (it is the team's), or it
+    /// could not be kept out of Git.
+    Skipped(PathBuf),
+}
+
+/// [`write_project_rules_as`] for a write the person did not ask for (a
+/// folder linked by itself): the checkout's `git status --porcelain` stays
+/// exactly as it was. A file Git tracks is never changed: an editor any of
+/// whose files is tracked is skipped whole. A file that does not exist yet
+/// is listed in the checkout's `.git/info/exclude` (never `.gitignore`)
+/// before it is written, and is not written where that cannot be done. A
+/// file that exists and is not tracked may be changed: Git shows it as
+/// before. Nothing is cleaned up from older releases' places, which could
+/// take an untracked file away; `on` and `update-rules` do that.
+pub fn write_project_rules_automatically(
+    editor: &Editor,
+    project_path: &Path,
+    workspace_id: Option<&str>,
+    workspace_name: Option<&str>,
+    project_name: Option<&str>,
+    form: ProjectRulesForm,
+) -> Result<AutomaticProjectRules> {
+    let paths = editor.all_rules_paths(Some(project_path));
+    let Some(primary) = paths.first() else {
+        anyhow::bail!(
+            "Could not determine rules path for {}",
+            editor.display_name()
+        );
+    };
+    let global_files = global_rules_files();
+    let is_global = |path: &Path| {
+        global_files
+            .iter()
+            .any(|global| same_file_path(global, path))
+    };
+    if is_global(primary) || is_user_level_rules_file(editor, primary) {
+        anyhow::bail!(
+            "{} is {}'s global rules file, not a project rules file",
+            primary.display(),
+            editor.display_name()
+        );
+    }
+    // Every file the write would touch, as the writers resolve them.
+    let shared = (*editor == Editor::Aider || uses_project_gemini_md(editor))
+        .then(|| project_path.join(SHARED_PROJECT_RULES_PATH));
+    let skill = (*editor == Editor::Copilot).then(|| project_path.join(COPILOT_SKILL_PATH));
+    // An older place the editor still reads is written only where it is
+    // there already (a folder of rules gets its own file in it).
+    let legacy: Vec<PathBuf> = paths
+        .iter()
+        .skip(1)
+        .filter(|path| !is_global(path) && path.exists())
+        .map(|path| resolve_rules_file_path(path))
+        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for file in shared
+        .iter()
+        .cloned()
+        .chain(std::iter::once(resolve_rules_file_path(primary)))
+        .chain(skill.iter().cloned())
+        .chain(legacy.iter().cloned())
+    {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    // A file Git tracks, or one Git cannot say about, is never changed.
+    if let Some(tracked) = files
+        .iter()
+        .find(|file| git_tracking(project_path, file) != GitTracking::Untracked)
+    {
+        return Ok(AutomaticProjectRules::Skipped(tracked.clone()));
+    }
+    // A Copilot skill the person wrote is theirs: left as it is.
+    if let Some(skill) = &skill {
+        if std::fs::read_to_string(skill).is_ok_and(|existing| !copilot_skill_is_owned(&existing)) {
+            return Ok(AutomaticProjectRules::Skipped(skill.clone()));
+        }
+    }
+    // The new files: kept out of Git first, each in a folder that exists.
+    let mut made: Vec<PathBuf> = Vec::new();
+    for file in files.iter().filter(|file| !file.exists()) {
+        let kept_out = file.parent().is_some_and(|parent| {
+            let missing: Vec<PathBuf> = parent
+                .ancestors()
+                .take_while(|dir| !dir.exists())
+                .map(Path::to_path_buf)
+                .collect();
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+            made.extend(missing);
+            let outcome = mcp_session::git_exclude::keep_out_of_git(file, AUTOMATIC_RULES_REASON);
+            outcome.kept_out()
+                || outcome == mcp_session::git_exclude::GitExcludeOutcome::NotInRepository
+        });
+        if !kept_out {
+            // The folders made for the new files are empty: taken away
+            // again, deepest first.
+            made.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+            for dir in &made {
+                let _ = std::fs::remove_dir(dir);
+            }
+            return Ok(AutomaticProjectRules::Skipped(file.clone()));
+        }
+    }
+
+    if shared.is_some() {
+        write_shared_project_rules(project_path, workspace_id, workspace_name, project_name)?;
+    }
+    let rules = project_rules_content_in(
+        editor,
+        project_path,
+        workspace_id,
+        workspace_name,
+        project_name,
+        form,
+    );
+    write_contextstream_block_to_path(primary, &rules, true)?;
+    for legacy in &legacy {
+        write_contextstream_block_to_path(legacy, &rules, true)?;
+    }
+    if skill.is_some() {
+        write_copilot_skill_file(project_path)?;
+    }
+    record_taught_evidence(editor);
+    Ok(AutomaticProjectRules::Written(files))
+}
+
+/// Whether a project rules file `editor` reads in a session in `folder`
+/// holds the ContextStream block in full (not only the header that points
+/// at the global rules). Read where the editor reads them: Codex the
+/// folder's and each one's above it up to the repository's root (only the
+/// folder's outside Git), Gemini CLI and Qwen Code up to the repository's
+/// root or else the home folder, every other editor the folder's own. A
+/// global rules file, the home folder's and the filesystem root's are never
+/// among them.
+pub fn project_rules_hold_block_in(editor: &Editor, folder: &Path) -> bool {
+    let Ok(folder) = folder.canonicalize() else {
+        return false;
+    };
+    let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
+    let no_project = |dir: &Path| dir.parent().is_none() || home.as_deref() == Some(dir);
+    let checkout_root = folder
+        .ancestors()
+        .take_while(|dir| !no_project(dir))
+        .find(|dir| dir.join(".git").exists());
+    let folders: Vec<&Path> = match (editor, checkout_root) {
+        (Editor::Codex | Editor::GeminiCli | Editor::QwenCode, Some(root)) => folder
+            .ancestors()
+            .take_while(|dir| dir.starts_with(root))
+            .collect(),
+        (Editor::GeminiCli | Editor::QwenCode, None) => folder
+            .ancestors()
+            .take_while(|dir| !no_project(dir))
+            .collect(),
+        _ => vec![folder.as_path()],
+    };
+    let global_files = global_rules_files();
+    folders
+        .into_iter()
+        .filter(|dir| !no_project(dir))
+        .flat_map(|dir| editor.all_rules_paths(Some(dir)))
+        .filter(|path| {
+            !global_files
+                .iter()
+                .any(|global| same_file_path(global, path))
+                && !is_user_level_rules_file(editor, path)
+        })
+        .any(|path| {
+            std::fs::read_to_string(resolve_rules_file_path(&path)).is_ok_and(|content| {
+                content_has_owned_contextstream_rules(&content)
+                    && !content_is_project_header(&content)
+            })
+        })
 }
 
 /// What an `AGENTS.md` that setup creates says about a `CLAUDE.md` the
@@ -3090,28 +3478,7 @@ pub fn remove_contextstream_from_rules(
 
     if *editor == Editor::Copilot {
         if let Some(project_path) = project_path {
-            let skill_path = project_path.join(COPILOT_SKILL_PATH);
-            if skill_path.try_exists()? {
-                let existing = std::fs::read_to_string(&skill_path)?;
-                if copilot_skill_is_owned(&existing) {
-                    let backup = safe_edit::backup_path(&skill_path)?;
-                    let backup_content = safe_edit::read_recovery_file(&backup)?;
-                    if backup_content
-                        .as_deref()
-                        .is_some_and(|content| !copilot_skill_is_owned(content))
-                    {
-                        anyhow::bail!(
-                            "Refusing to remove {} because recovery backup {} is not a recognized ContextStream-owned skill",
-                            skill_path.display(),
-                            backup.display()
-                        );
-                    }
-                    removed |= safe_edit::remove_owned_file_if_unchanged(&skill_path, &existing)?;
-                    if let Some(backup_content) = backup_content {
-                        safe_edit::remove_owned_file_if_unchanged(&backup, &backup_content)?;
-                    }
-                }
-            }
+            removed |= remove_copilot_skill_file(project_path)?;
         }
     }
 
@@ -3121,6 +3488,228 @@ pub fn remove_contextstream_from_rules(
     }
 
     Ok(removed)
+}
+
+/// Remove the Copilot skill setup wrote into `project_path`, when it is
+/// still the one setup wrote.
+fn remove_copilot_skill_file(project_path: &Path) -> Result<bool> {
+    let skill_path = project_path.join(COPILOT_SKILL_PATH);
+    if !skill_path.try_exists()? {
+        return Ok(false);
+    }
+    let existing = std::fs::read_to_string(&skill_path)?;
+    if !copilot_skill_is_owned(&existing) {
+        return Ok(false);
+    }
+    let backup = safe_edit::backup_path(&skill_path)?;
+    let backup_content = safe_edit::read_recovery_file(&backup)?;
+    if backup_content
+        .as_deref()
+        .is_some_and(|content| !copilot_skill_is_owned(content))
+    {
+        anyhow::bail!(
+            "Refusing to remove {} because recovery backup {} is not a recognized ContextStream-owned skill",
+            skill_path.display(),
+            backup.display()
+        );
+    }
+    let removed = safe_edit::remove_owned_file_if_unchanged(&skill_path, &existing)?;
+    if let Some(backup_content) = backup_content {
+        safe_edit::remove_owned_file_if_unchanged(&backup, &backup_content)?;
+    }
+    Ok(removed)
+}
+
+/// Take ContextStream's managed block out of every editor's rules files in
+/// the project `project_path`: what `contextstream-mcp off` does for a
+/// folder. Each file keeps the person's own text exactly as it was; a file
+/// that held nothing but the block is removed, as uninstall removes it. The
+/// shared `.contextstream/rules.md` and the Copilot skill go when they are
+/// still what setup wrote. A file that is an editor's global rules file (a
+/// project at the home folder) is never touched. Returns the files changed
+/// or removed; a second call finds none.
+pub fn remove_project_rules(project_path: &Path) -> Result<Vec<PathBuf>> {
+    remove_project_rules_unless(project_path, &mut |_| false)
+}
+
+/// Whether Git tracks a file, as `off` has to know before it changes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitTracking {
+    /// Git tracks it: it is the whole team's.
+    Tracked,
+    /// Git does not track it, or the folder is in no Git checkout.
+    Untracked,
+    /// The folder is in a Git checkout and Git could not say: it is not
+    /// installed, it refuses the repository (another owner's), or the index
+    /// cannot be read.
+    Unknown,
+}
+
+/// Whether Git tracks `file` (of the folder at `root`). A file in no Git
+/// checkout is tracked by nothing; in one, Git is asked in the folder that
+/// holds the file (a file reached through a link may be in another
+/// checkout), and anything but its clear answer is
+/// [`GitTracking::Unknown`], unless what holds the file is no repository
+/// for Git at all (a `.git` folder with no `HEAD`).
+pub(crate) fn git_tracking(root: &Path, file: &Path) -> GitTracking {
+    let file = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        root.join(file)
+    };
+    let folder = file.parent().filter(|dir| dir.is_dir()).unwrap_or(root);
+    let target = match mcp_session::checkout_identity::git_exclude_target(folder) {
+        Ok(None) => return GitTracking::Untracked,
+        Ok(Some(target)) => target,
+        Err(_) => return GitTracking::Unknown,
+    };
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(&file)
+        // A read: it must not take the index lock of a checkout the person
+        // or their editor is working in.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    // `--error-unmatch`: 0 tracked, 1 not tracked; anything else (128, or
+    // no Git at all) is no answer.
+    match status.ok().and_then(|status| status.code()) {
+        Some(0) => GitTracking::Tracked,
+        Some(1) => GitTracking::Untracked,
+        _ if !holds_a_repository(&target) => GitTracking::Untracked,
+        _ => GitTracking::Unknown,
+    }
+}
+
+/// Whether the Git folder of a checkout holds a repository: Git takes a
+/// folder with no `HEAD` for none, and tracks nothing in it.
+fn holds_a_repository(target: &mcp_session::checkout_identity::GitExcludeTarget) -> bool {
+    target
+        .exclude_file
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|common| common.join("HEAD").exists())
+}
+
+/// Whether Git tracks `file` in the checkout at `root`: only a clear yes
+/// ([`git_tracking`]). False when `root` is not a checkout or the file is
+/// outside it, and when Git could not say.
+pub(crate) fn tracked_by_git(root: &Path, file: &Path) -> bool {
+    git_tracking(root, file) == GitTracking::Tracked
+}
+
+/// A file [`remove_project_rules_recording`] changed: its text before, and
+/// after (`None`: it was removed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedProjectRules {
+    pub path: PathBuf,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// The file is setup's copy of a person's rules file, not a rules file.
+    pub backup: bool,
+}
+
+/// [`remove_project_rules`], except that a file `leave` answers true for
+/// keeps its block. `leave` is asked only about a file that holds one.
+pub fn remove_project_rules_unless(
+    project_path: &Path,
+    leave: &mut dyn FnMut(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    Ok(remove_project_rules_recording(project_path, leave)?
+        .into_iter()
+        .filter(|file| !file.backup)
+        .map(|file| file.path)
+        .collect())
+}
+
+/// [`remove_project_rules_unless`], with each file's text before and after:
+/// what `off` keeps so that `on` can put back exactly what it took out.
+/// The copy setup keeps of a person's file before its first block (in a
+/// checkout, under `.git/contextstream-backups`) is recorded too when the
+/// removal takes it away.
+pub fn remove_project_rules_recording(
+    project_path: &Path,
+    leave: &mut dyn FnMut(&Path) -> bool,
+) -> Result<Vec<RemovedProjectRules>> {
+    fn text(path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+    /// The backup of `file`, with its text, when there is one.
+    fn backup_of(file: &Path) -> Option<(PathBuf, String)> {
+        let backup = safe_edit::backup_path(file).ok()?;
+        let content = text(&backup)?;
+        Some((backup, content))
+    }
+    /// The file and its backup, as they are after a change.
+    fn changes(
+        file: PathBuf,
+        before: Option<String>,
+        backup: Option<(PathBuf, String)>,
+    ) -> Vec<RemovedProjectRules> {
+        let after = text(&file);
+        let mut changed = vec![RemovedProjectRules {
+            path: file,
+            before,
+            after,
+            backup: false,
+        }];
+        if let Some((backup, content)) = backup {
+            let after = text(&backup);
+            if after.as_deref() != Some(content.as_str()) {
+                changed.push(RemovedProjectRules {
+                    path: backup,
+                    before: Some(content),
+                    after,
+                    backup: true,
+                });
+            }
+        }
+        changed
+    }
+    let global_files = global_rules_files();
+    let mut changed: Vec<RemovedProjectRules> = Vec::new();
+    for editor in Editor::all() {
+        for path in editor.all_rules_cleanup_paths(Some(project_path)) {
+            let resolved = resolve_rules_file_path(&path);
+            if changed.iter().any(|file| file.path == resolved)
+                || global_files
+                    .iter()
+                    .any(|global| same_file_path(global, &path))
+                || is_user_level_rules_file(editor, &path)
+                || !path.try_exists()?
+            {
+                continue;
+            }
+            let before = text(&resolved);
+            let holds_block = before
+                .as_deref()
+                .is_some_and(content_has_owned_contextstream_rules);
+            if holds_block && leave(&resolved) {
+                continue;
+            }
+            let backup = backup_of(&resolved);
+            if remove_contextstream_from_path(&path)? {
+                changed.extend(changes(resolved, before, backup));
+            }
+        }
+    }
+    let shared = project_path.join(SHARED_PROJECT_RULES_PATH);
+    let before = text(&shared);
+    if !(shared.is_file() && leave(&shared))
+        && remove_unreferenced_shared_project_rules(project_path)?
+    {
+        changed.extend(changes(shared, before, None));
+    }
+    let skill = project_path.join(COPILOT_SKILL_PATH);
+    let before = text(&skill);
+    if !(skill.is_file() && leave(&skill)) && remove_copilot_skill_file(project_path)? {
+        changed.extend(changes(skill, before, None));
+    }
+    Ok(changed)
 }
 
 /// Nothing but whitespace and bare comment markers: what a config file such as
@@ -6057,22 +6646,42 @@ mod lean_rules_budget_tests {
     /// model's own tokens in each call, and it said the search, scope, save
     /// and handoff rules twice: once in the workflow and once in the working
     /// rules. Printed with `--nocapture`.
+    ///
+    /// On or off by folder: the block now opens with the condition that
+    /// makes it apply only where a ContextStream hook has spoken. The rules
+    /// keep their budget; the condition has one of its own. In a folder
+    /// where ContextStream is off the whole block is still loaded, so the
+    /// second figure printed is what such a session pays for it.
     #[test]
     fn claude_code_global_rules_stay_within_their_token_budget() {
-        const BUDGET_O200K: usize = 1_700;
+        const RULES_BUDGET_O200K: usize = 1_700;
+        const CONDITION_BUDGET_O200K: usize = 230;
+        mcp_tools::wire_tokens::warm_o200k();
+        let tokens = |text: &str| {
+            mcp_tools::wire_tokens::measure_utf8(text.as_bytes(), "rules_budget")
+                .expect("the o200k tokenizer is warm")
+                .exact_tokens
+        };
+        let rules = stamp_block_with_canonical_rules_hash(&global_rules_body(&Editor::ClaudeCode));
         let block =
             stamp_block_with_canonical_rules_hash(&global_rules_content(&Editor::ClaudeCode));
-        mcp_tools::wire_tokens::warm_o200k();
-        let tokens = mcp_tools::wire_tokens::measure_utf8(block.as_bytes(), "rules_budget")
-            .expect("the o200k tokenizer is warm")
-            .exact_tokens;
+        let (rules_tokens, block_tokens) = (tokens(&rules), tokens(&block));
         println!(
-            "Claude Code global rules block: {} bytes, {tokens} o200k tokens",
+            "Claude Code global rules block without the condition: {} bytes, {rules_tokens} o200k tokens",
+            rules.len()
+        );
+        println!(
+            "Claude Code global rules block: {} bytes, {block_tokens} o200k tokens",
             block.len()
         );
         assert!(
-            tokens <= BUDGET_O200K,
-            "Claude Code rules block grew to {tokens} o200k tokens (budget {BUDGET_O200K})"
+            rules_tokens <= RULES_BUDGET_O200K,
+            "Claude Code rules grew to {rules_tokens} o200k tokens (budget {RULES_BUDGET_O200K})"
+        );
+        assert!(
+            block_tokens <= rules_tokens + CONDITION_BUDGET_O200K,
+            "the condition grew to {} o200k tokens (budget {CONDITION_BUDGET_O200K})",
+            block_tokens - rules_tokens
         );
     }
 
@@ -7317,5 +7926,548 @@ mod per_client_rules_tests {
                 }
             }
         }
+    }
+}
+
+/// On or off by folder: the condition the global block opens with, where the
+/// global block is written under each setting, and taking a project's block
+/// out again.
+#[cfg(test)]
+mod on_off_by_folder_tests {
+    use super::*;
+
+    /// The bundle hash of 1.0.171, before the block could open with a
+    /// condition.
+    const HASH_BEFORE_THE_CONDITION: &str = "bee4640a0ee7002d";
+
+    /// A temporary home folder for a test that reads or writes rules files.
+    /// Holds the lock on the process environment for as long as it lives.
+    struct TestHome {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        temp: tempfile::TempDir,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl TestHome {
+        fn new() -> Self {
+            let lock = crate::env_test_mutex()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let temp = tempfile::tempdir().expect("tempdir");
+            let names = [
+                "HOME",
+                "USERPROFILE",
+                "XDG_CONFIG_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                ENV_PROJECT_RULES,
+            ];
+            let saved = names
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect();
+            let home = temp.path().join("home");
+            std::fs::create_dir_all(&home).expect("home");
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::remove_var("CLAUDE_CONFIG_DIR");
+            std::env::remove_var("CODEX_HOME");
+            std::env::remove_var(ENV_PROJECT_RULES);
+            Self {
+                _lock: lock,
+                temp,
+                saved,
+            }
+        }
+
+        fn home(&self) -> PathBuf {
+            self.temp.path().join("home")
+        }
+
+        fn project(&self, name: &str) -> PathBuf {
+            let project = self.temp.path().join(name);
+            std::fs::create_dir_all(project.join(".git")).expect("project");
+            project
+        }
+
+        fn set(&self, setting: Option<&str>) {
+            let dir = self.home().join(".contextstream");
+            std::fs::create_dir_all(&dir).expect("state folder");
+            let file = match setting {
+                Some(setting) => format!("{{\"version\":1,\"active\":\"{setting}\"}}\n"),
+                None => "{\"version\":1}\n".to_string(),
+            };
+            std::fs::write(dir.join("active.json"), file).expect("active.json");
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            for (name, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    fn ids(editors: impl Iterator<Item = Editor>) -> Vec<&'static str> {
+        let mut ids: Vec<&str> = editors.map(|editor| editor.id()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn the_editors_whose_session_start_hook_always_runs_are_these() {
+        let dependable = ids(Editor::all()
+            .iter()
+            .copied()
+            .filter(start_line_is_dependable));
+        assert_eq!(
+            dependable,
+            ["claude", "copilot-cli", "cursor", "droid", "qwen"]
+        );
+        // Every other editor has no hooks, runs them only when something
+        // else holds, or has no session-start hook.
+        for editor in Editor::all() {
+            if start_line_is_dependable(editor) {
+                continue;
+            }
+            assert!(
+                !editor.has_hooks()
+                    || editor.hooks_run_only().is_some()
+                    || !editor.profile().hooks.session_start,
+                "{editor:?}"
+            );
+        }
+        let no_start_hook = ids(Editor::all()
+            .iter()
+            .copied()
+            .filter(|editor| editor.has_hooks() && !editor.profile().hooks.session_start));
+        assert_eq!(no_start_hook, ["cline", "roo", "windsurf"]);
+        // Cursor has a session-start hook and no global rules file, so no
+        // block of its own opens with the condition; its session-start
+        // text is therefore left without the sign line.
+        assert_eq!(Editor::Cursor.rules_path(None), None);
+    }
+
+    #[test]
+    fn the_global_block_opens_with_the_condition_only_where_the_start_line_is_dependable() {
+        let condition = on_only_condition();
+        for editor in Editor::all() {
+            let block = global_rules_content(editor);
+            let body = global_rules_body(editor);
+            if start_line_is_dependable(editor) {
+                let opening = format!("{CONTEXTSTREAM_START}\n\n{condition}\n\n");
+                assert!(block.starts_with(&opening), "{editor:?}: {block}");
+                assert_eq!(block.matches(&condition).count(), 1, "{editor:?}");
+                // The condition is all that was added: without it the block
+                // is byte for byte the block of before.
+                assert_eq!(
+                    block.replacen(&format!("{condition}\n\n"), "", 1),
+                    body,
+                    "{editor:?}"
+                );
+                // The rules follow it, under their heading.
+                let after = &block[opening.len()..];
+                assert!(after.starts_with(editor.rules_heading()), "{editor:?}");
+            } else {
+                assert_eq!(block, body, "{editor:?}");
+                assert!(!block.contains("has spoken"), "{editor:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_condition_names_the_sign_the_hooks_print_and_asks_for_silence() {
+        let condition = on_only_condition();
+        assert!(condition.contains(&format!("`{ON_SIGN_PREFIX}`")));
+        // The session-start hook's first line is the sign.
+        assert!(crate::hook_handlers::session_start::ON_LINE.starts_with(ON_SIGN_PREFIX));
+        for words in [
+            "call no ContextStream tool",
+            "do not mention ContextStream",
+            // Not a fault, so nothing to look into or to work around.
+            "nothing is broken",
+            "do not check, test or repair anything",
+            // The one line for a person who asks.
+            "`contextstream-mcp where` says why",
+            "`contextstream-mcp on` turns it on",
+        ] {
+            assert!(condition.contains(words), "{words}");
+        }
+        // One paragraph: a blank line would end it before the rules.
+        assert!(!condition.contains('\n'));
+        // No project file carries it: those are read by editors without a
+        // start line too.
+        for editor in Editor::all() {
+            assert!(
+                !project_rules_content(editor, None, None, None).contains("has spoken"),
+                "{editor:?}"
+            );
+            assert!(
+                !project_rules_header_content(editor, None, None, None).contains("has spoken"),
+                "{editor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rules_hash_changed_with_the_condition() {
+        assert_ne!(
+            compute_canonical_rules_bundle_hash(),
+            HASH_BEFORE_THE_CONDITION
+        );
+    }
+
+    #[test]
+    fn no_global_rules_file_is_shared_across_the_two_groups() {
+        let _home = TestHome::new();
+        for with_condition in Editor::all()
+            .iter()
+            .filter(|editor| start_line_is_dependable(editor))
+        {
+            for without in Editor::all()
+                .iter()
+                .filter(|editor| !start_line_is_dependable(editor))
+            {
+                for path in with_condition.all_rules_paths(None) {
+                    assert!(
+                        !without.all_rules_cleanup_paths(None).contains(&path),
+                        "{with_condition:?} and {without:?} share {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_setting_decides_which_editors_get_a_global_block() {
+        use ActiveSetting::{Everywhere, Projects};
+        for editor in Editor::all() {
+            assert!(!global_rules_held_back_under(editor, Everywhere));
+            assert_eq!(
+                global_rules_held_back_under(editor, Projects),
+                !start_line_is_dependable(editor),
+                "{editor:?}"
+            );
+        }
+        let home = TestHome::new();
+        // Unset, and a file that cannot be read: `everywhere`.
+        assert_eq!(machine_active_setting(), Everywhere);
+        assert!(!global_rules_held_back(&Editor::Codex));
+        home.set(None);
+        assert_eq!(machine_active_setting(), Everywhere);
+        home.set(Some("everywhere"));
+        assert_eq!(machine_active_setting(), Everywhere);
+        std::fs::write(home.home().join(".contextstream/active.json"), "not json").unwrap();
+        assert_eq!(machine_active_setting(), Everywhere);
+        home.set(Some("projects"));
+        assert_eq!(machine_active_setting(), Projects);
+        assert!(global_rules_held_back(&Editor::Codex));
+        assert!(global_rules_held_back(&Editor::Windsurf));
+        assert!(!global_rules_held_back(&Editor::ClaudeCode));
+    }
+
+    #[test]
+    fn under_projects_the_global_block_goes_and_the_persons_text_stays() {
+        let home = TestHome::new();
+        let codex = Editor::Codex;
+        let path = home.home().join(".codex").join("AGENTS.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let own = "# My rules\n\nAlways run the tests.\n";
+        std::fs::write(&path, own).unwrap();
+
+        write_editor_rules(&codex).expect("global rules");
+        let with_block = std::fs::read_to_string(&path).unwrap();
+        assert!(with_block.starts_with(own), "{with_block}");
+        assert!(content_has_owned_contextstream_rules(&with_block));
+
+        home.set(Some("projects"));
+        assert!(hold_back_global_rules(&codex).expect("hold back"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        assert!(held_back_for_the_setting(&codex));
+        // A second write under the setting finds nothing to do.
+        assert!(!hold_back_global_rules(&codex).expect("hold back again"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+
+        // Back under `everywhere` the block returns, and the record goes.
+        home.set(Some("everywhere"));
+        assert_eq!(global_rules_left_without_block(&codex), None);
+        write_editor_rules(&codex).expect("global rules");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), with_block);
+        assert!(!held_back_for_the_setting(&codex));
+        assert!(!home
+            .home()
+            .join(".contextstream")
+            .join(HELD_BACK_FILE_NAME)
+            .exists());
+    }
+
+    #[test]
+    fn under_projects_a_global_file_that_held_only_the_block_is_removed() {
+        let home = TestHome::new();
+        let codex = Editor::Codex;
+        let path = home.home().join(".codex").join("AGENTS.md");
+        write_editor_rules(&codex).expect("global rules");
+        assert!(path.is_file());
+        home.set(Some("projects"));
+        assert!(hold_back_global_rules(&codex).expect("hold back"));
+        assert!(!path.exists());
+        // An editor with nothing on disk: nothing to do, and no error.
+        assert!(!hold_back_global_rules(&Editor::Zed).expect("nothing there"));
+    }
+
+    #[test]
+    fn removing_a_projects_block_leaves_the_persons_text_as_it_was() {
+        let home = TestHome::new();
+        let project = home.project("app");
+        let agents = project.join("AGENTS.md");
+        let own = "# Team notes\n\nRun `make check` before a commit.\n";
+        std::fs::write(&agents, own).unwrap();
+
+        write_project_rules(&Editor::Codex, &project, None, None, Some("app")).expect("rules");
+        let written = std::fs::read_to_string(&agents).unwrap();
+        // The person's text comes first, untouched, and the block after it.
+        assert!(written.starts_with(own), "{written}");
+        assert!(content_has_owned_contextstream_rules(&written));
+
+        let changed = remove_project_rules(&project).expect("remove");
+        assert_eq!(changed, vec![agents.clone()]);
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), own);
+
+        // Twice is harmless.
+        assert_eq!(
+            remove_project_rules(&project).expect("remove again"),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), own);
+    }
+
+    #[test]
+    fn a_rules_file_git_tracks_keeps_its_block_when_one_person_turns_off() {
+        fn git(project: &Path, args: &[&str]) -> bool {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(project)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        let home = TestHome::new();
+
+        // The team's: `AGENTS.md` with the block is committed to the checkout.
+        let shared = home.project("shared");
+        let agents = shared.join("AGENTS.md");
+        std::fs::write(&agents, "# Team notes\n").unwrap();
+        write_project_rules(&Editor::Codex, &shared, None, None, Some("shared")).expect("rules");
+        let with_block = std::fs::read_to_string(&agents).unwrap();
+        assert!(git(&shared, &["init", "-q"]), "git is needed for this test");
+        assert!(git(&shared, &["add", "AGENTS.md"]));
+        assert!(tracked_by_git(&shared, &agents));
+
+        let removal = super::super::remove_local_project_rules_for(&shared).expect("off");
+        assert_eq!(removal.removed, Vec::<PathBuf>::new());
+        assert_eq!(removal.left_tracked, vec![agents.clone()]);
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), with_block);
+
+        // One person's own: the same file in a checkout that does not track
+        // it loses the block, and their text stays.
+        let own = home.project("own");
+        let agents = own.join("AGENTS.md");
+        std::fs::write(&agents, "# My notes\n").unwrap();
+        write_project_rules(&Editor::Codex, &own, None, None, Some("own")).expect("rules");
+        assert!(git(&own, &["init", "-q"]));
+        assert!(!tracked_by_git(&own, &agents));
+
+        let removal = super::super::remove_local_project_rules_for(&own).expect("off");
+        assert_eq!(removal.removed, vec![agents.clone()]);
+        assert_eq!(removal.left_tracked, Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), "# My notes\n");
+
+        // A folder that is not a checkout at all: nothing is tracked.
+        let loose = home.project("loose");
+        let agents = loose.join("AGENTS.md");
+        write_project_rules(&Editor::Codex, &loose, None, None, Some("loose")).expect("rules");
+        assert!(!tracked_by_git(&loose, &agents));
+        let removal = super::super::remove_local_project_rules_for(&loose).expect("off");
+        assert_eq!(removal.left_tracked, Vec::<PathBuf>::new());
+        assert!(!removal.removed.is_empty());
+    }
+
+    #[test]
+    fn removing_a_projects_block_keeps_the_text_before_it_and_after_it() {
+        let home = TestHome::new();
+        let project = home.project("app");
+        let agents = project.join("AGENTS.md");
+        std::fs::write(&agents, "# Team notes\n\nBefore the block.\n").unwrap();
+        write_project_rules(&Editor::Codex, &project, None, None, Some("app")).expect("rules");
+
+        // The person goes on writing under the block.
+        let written = std::fs::read_to_string(&agents).unwrap();
+        let (start, end) = find_contextstream_block_bounds(&written).expect("a block");
+        let (before, after) = (
+            written[..start].to_string(),
+            "\n\n## Later\n\nAfter the block.\n",
+        );
+        assert_eq!(&written[end..], "\n");
+        std::fs::write(&agents, format!("{}{after}", &written[..end])).unwrap();
+
+        remove_project_rules(&project).expect("remove");
+        let left = std::fs::read_to_string(&agents).unwrap();
+        assert_eq!(left, format!("{before}{after}"));
+        assert!(left.starts_with("# Team notes\n\nBefore the block.\n"));
+        assert!(!left.contains("contextstream"), "{left}");
+    }
+
+    #[test]
+    fn a_project_file_that_held_only_the_block_is_removed_with_it() {
+        let home = TestHome::new();
+        let project = home.project("app");
+        // Claude Code's project block, Cursor's rule file, and the two files
+        // Gemini CLI's block comes with.
+        for editor in [Editor::ClaudeCode, Editor::Cursor, Editor::GeminiCli] {
+            write_project_rules(&editor, &project, None, None, Some("app")).expect("rules");
+        }
+        let created = [
+            project.join(".claude/rules/contextstream.md"),
+            project.join(".cursor/rules/contextstream.mdc"),
+            project.join("GEMINI.md"),
+            project.join(SHARED_PROJECT_RULES_PATH),
+        ];
+        for path in &created {
+            assert!(path.is_file(), "{}", path.display());
+        }
+
+        let mut changed = remove_project_rules(&project).expect("remove");
+        changed.sort();
+        let mut expected = created.to_vec();
+        expected.sort();
+        assert_eq!(changed, expected);
+        for path in &created {
+            assert!(!path.exists(), "{} is left", path.display());
+        }
+        assert!(remove_project_rules(&project)
+            .expect("remove again")
+            .is_empty());
+    }
+
+    /// What `on` and `off` call: the project's rules written for the
+    /// editors set up on this machine, and taken out again.
+    #[test]
+    fn on_writes_the_projects_rules_and_off_takes_them_out_again() {
+        let home = TestHome::new();
+        let project = home.project("app");
+        let state = home.home().join(".contextstream");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("installation.json"),
+            "{\"schema_version\":1,\"installation_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"created_at\":\"2026-11-03T00:00:00Z\",\"configured_clients\":[\"claude\",\"codex\"],\"last_install_completed_at\":\"2026-11-03T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let agents = project.join("AGENTS.md");
+        let own = "# Team notes\n\nRun `make check` before a commit.\n";
+        std::fs::write(&agents, own).unwrap();
+        let listed = |state: &str| {
+            std::fs::write(
+                home.home().join(".contextstream/active.json"),
+                serde_json::json!({
+                    "version": 1,
+                    "active": "projects",
+                    "folders": [{ "path": project.to_str().unwrap(), "state": state }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let saved_key = std::env::var_os("CONTEXTSTREAM_API_KEY");
+        std::env::remove_var("CONTEXTSTREAM_API_KEY");
+
+        // Still off (`projects`, not linked, not listed): nothing is written.
+        home.set(Some("projects"));
+        runtime
+            .block_on(super::super::write_project_rules_for(&project))
+            .expect("nothing to write");
+        let while_off = std::fs::read_to_string(&agents).unwrap();
+
+        // On: Codex's file gets the whole block under the person's text,
+        // Claude Code's names the project.
+        listed("on");
+        runtime
+            .block_on(super::super::write_project_rules_for(&project))
+            .expect("project rules");
+        let written = std::fs::read_to_string(&agents).unwrap();
+        let claude = project.join(".claude/rules/contextstream.md");
+        let claude_written = claude.is_file();
+
+        // Off: only the managed blocks go.
+        listed("off");
+        let mut removed = super::super::remove_project_rules_for(&project).expect("remove");
+        removed.sort();
+        let after_off = std::fs::read_to_string(&agents).unwrap();
+        let again = super::super::remove_project_rules_for(&project).expect("remove again");
+
+        match saved_key {
+            Some(value) => std::env::set_var("CONTEXTSTREAM_API_KEY", value),
+            None => std::env::remove_var("CONTEXTSTREAM_API_KEY"),
+        }
+        assert_eq!(while_off, own);
+        assert!(written.starts_with(own), "{written}");
+        assert!(written.contains("Core ContextStream Workflow"), "{written}");
+        assert!(claude_written);
+        assert_eq!(removed, vec![claude.clone(), agents.clone()]);
+        assert_eq!(after_off, own);
+        assert!(!claude.exists());
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn a_block_the_person_wrote_themselves_is_not_removed() {
+        let home = TestHome::new();
+        let project = home.project("app");
+        let agents = project.join("AGENTS.md");
+        let own = "# Notes\n\n<contextstream>\nmy own notes about the product\n</contextstream>\n";
+        std::fs::write(&agents, own).unwrap();
+        assert!(remove_project_rules(&project).expect("remove").is_empty());
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), own);
+    }
+
+    #[test]
+    fn removing_project_rules_at_the_home_folder_never_touches_a_global_file() {
+        let home = TestHome::new();
+        write_editor_rules(&Editor::ClaudeCode).expect("global rules");
+        write_editor_rules(&Editor::Codex).expect("global rules");
+        let claude = home.home().join(".claude/CLAUDE.md");
+        let codex = home.home().join(".codex/AGENTS.md");
+        let before = (
+            std::fs::read_to_string(&claude).unwrap(),
+            std::fs::read_to_string(&codex).unwrap(),
+        );
+        // `.claude/CLAUDE.md` under the home folder is Claude Code's global
+        // rules file, whatever folder is called the project.
+        assert!(remove_project_rules(&home.home())
+            .expect("remove")
+            .is_empty());
+        assert!(super::super::remove_project_rules_for(&home.home())
+            .expect("remove")
+            .is_empty());
+        assert_eq!(
+            (
+                std::fs::read_to_string(&claude).unwrap(),
+                std::fs::read_to_string(&codex).unwrap()
+            ),
+            before
+        );
     }
 }

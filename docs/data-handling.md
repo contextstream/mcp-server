@@ -27,6 +27,7 @@ wizard summarizes its data controls before writing configuration.
 | Usage metadata | on | A random installation ID stored in `~/.contextstream/installation.json` (never derived from a hostname, username, path or hardware), plus the client name and version, OS family and version, and CPU architecture, go in `X-ContextStream-*` headers on the server's API requests; `init` adds the editors setup configured. Two events posted to `/api/v1/activation/events` add workspace, project and session IDs: `first_mcp_action_succeeded` (once per session; tool name and operation category) and `mcp_connection_failed` (stage, error code, HTTP status). The metadata carries no file contents, queries, tool arguments or paths | `CONTEXTSTREAM_ACTIVATION_EVENTS=off` turns off the headers, the `init` fields and the events; the original `CONTEXTSTREAM_ACTIVATION_SCHEMA_VERSION=0` still works |
 | Session header (Claude Code, hosted server) | on where setup wrote Claude Code's hosted entry; the agent name only where you also turned on signs of life (`CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`; off by default) | One header, `X-ContextStream-Client-Session`, with a random id that `contextstream-mcp hook mcp-headers` prints when Claude Code connects (its `headersHelper`). Never derived from a hostname, username, path, key or the editor's session id. With signs of life on, also `X-ContextStream-Agent-Name` with your agent's name (`CONTEXTSTREAM_AGENT_NAME`, else `AGENT_NAME`, else the name in an `agent-<name>` working folder), on every request of that session whatever the workspace. See [The session header](#the-session-header-claude-code) | `CONTEXTSTREAM_RUN_PROGRESS=off` (the command then prints no header); without `CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on` no name is sent |
 | Local Git capture | on | Event type; commit SHA/time; branch/ref names; aggregate additions, deletions and files changed; first-line commit subject bounded to 256 characters and redacted; opaque `checkout-v1:<uuid>`; canonical credential-free repository remote; optional session/agent label | `CONTEXTSTREAM_GIT_CAPTURE=off`, or set `.contextstream/config.json` `git_capture.enabled=false`; restrict `git_capture.events`. Either also keeps the branch name out of the prompt hook's and the mid-run poll's requests |
+| On or off by folder | `everywhere` on a machine set up before (unless the account chose); the first setup on a machine asks, offering the account's choice, else `projects` | In a folder where ContextStream is off, nothing from the hooks, the sync bridge, Git capture, the local server or the relay. Claude Code's connect command and the relay send `x-contextstream-active` (`on` or `off`, never a path). The account's choice (`GET /api/v1/users/me/active`) and, under `projects`, the project listing are read with no folder. See [Folders where ContextStream is off](#folders-where-contextstream-is-off) | `contextstream-mcp configure --active everywhere` or `projects`; `contextstream-mcp off` and `on`; `CONTEXTSTREAM_ACTIVE`; `"active": false` in a checkout's `.contextstream/config.json`; `contextstream-mcp configure --offers off`. `CONTEXTSTREAM_ACTIVE_ACCOUNT_REFRESH=off` stops the two reads |
 
 ## Remote checks and verification
 
@@ -574,6 +575,79 @@ it connects and adds the header it prints to the entry's own.
   the line with `contextstream-mcp update`; until then nothing changes for it.
 - Other editors' entries are unchanged. Not run on Windows.
 
+## Folders where ContextStream is off
+
+ContextStream is on in every folder (`everywhere`) or only in the person's projects (`projects`), and
+`contextstream-mcp off` turns it off in one folder, or in every folder a pattern matches. The rules that decide, in
+order, and the files they read are in [`testing/on-off-by-folder/README.md`](../testing/on-off-by-folder/README.md);
+what off means in each client is the table in [clients.md](clients.md#where-contextstream-is-on). The rules read
+local files only.
+
+- **Not collected or sent from an off folder:** every hook answers before its handler reads, records or sends
+  anything. No hook adds context to the session, no hook transcript is saved, and the mid-run poll, live run
+  progress, preparation, speculative checks and compliance events send nothing. Managed Git hooks capture nothing.
+  The sync bridge drops the folder. When the folder it was started in (else its client's one root) is off, the
+  local server lists no tools and answers every call with one line, without a request to the API; so does the
+  relay, which then opens no connection and reads no key. No project is created. A client whose session start
+  ContextStream can count on still loads its global rules block there: the block opens with the line that tells
+  the agent to follow none of it where no ContextStream hook has spoken (the Rules column in
+  [clients.md](clients.md#where-contextstream-is-on)).
+- **The first session in a folder** that is off only because it is linked to no project (under `projects`) uses
+  local files only: a checkout whose repository is plainly one of the account's projects is linked from
+  `known-projects.json`, and a folder that looks like a project is offered once. Nothing about the folder leaves the
+  machine.
+- **Where it is weaker:** a client that does not tell ContextStream its folder keeps the hosted tools listed and
+  usable there. Off then stops what ContextStream does by itself, not a call the agent makes. Claude Desktop's local
+  server refuses only a call that names an off folder (`folder_path`).
+- **Sent because of the feature:**
+  - Claude Code's connect command (`hook mcp-headers`) prints `x-contextstream-active: off` in an off folder, and no
+    session header; in an on folder, `on` (`default` where it is on only because no setting was chosen) beside the
+    session header. The relay sends the same header when the folder is on. Only that word is sent, never a path.
+    For an off caller the hosted gateway lists no tools, answers a call with the one line, and leaves
+    `instructions` out of the handshake, without a request to the API.
+  - The folder the command decides for is found locally: its own working folder, unless that is Claude Code's
+    config folder (where Claude Code runs the command of its user entry); else the working folder of the Claude
+    Code process above it (Linux: `/proc/<pid>/cwd`; macOS: `proc_pidinfo`); else the folder the session's start
+    recorded in `session-folders/`. When none of these finds it, the word is `default`, as for a connection that
+    names no folder. On Windows only the first applies, so the user entry's connection says `default` in every
+    folder: the hosted tools stay listed, and in an off folder the tool-call hook refuses each call.
+  - The account's choice: `GET /api/v1/users/me/active` with the usual credentials and no folder, by `where`, `on`,
+    `doctor`, `configure --active` and setup, and by the detached process a session start leaves in an on folder,
+    at most once in six hours for the machine. One request with a 1.5 s deadline; a 404, a 401, a timeout or any
+    other failure changes nothing and says nothing.
+  - Under `projects` only, the account's projects, by the workspace and project listings other commands use (3 s
+    deadline), at the same times.
+  - `CONTEXTSTREAM_ACTIVE_ACCOUNT_REFRESH=off` (also `0`, `false`, `no`) stops both reads.
+- **Off deletes nothing:** projects, saved records and indexed content stay, the folder stays linked, and other
+  machines are not affected.
+
+### Local files
+
+In `~/.contextstream/`. Each file is the person's alone (mode 0600 on Unix; one left looser by an earlier version is
+tightened when it is next written), each JSON file is written whole (a new file renamed into place), and none holds a
+key or a token. Only `active.json` and `active-account.json` are part of the contract other programs read.
+
+| File | What it holds | Written by |
+|---|---|---|
+| `active.json` | The machine's own setting (`active`) and its list of folders and patterns, each `on` or `off`, as full paths | `off`, `on`, `configure --active`, setup, and ContextCode's `csc context on` and `off`; nothing that runs by itself |
+| `active-audit.json` | Each change to `active.json`: the time, the program, the command, its folder or pattern, and the whole file before and after; the last 500 | The same commands |
+| `active-account.json` | The account's choice (`everywhere` or `projects`) and when it was read. Removed when the account has none, on signing out, and when another account's key is saved | The account read |
+| `active-account-state.json` | When a session start last asked, and a line still to be told | The account read, session start |
+| `active-offer-told` | The time a machine set up before was told, once, that it can switch to `projects` | Session start |
+| `known-projects.json` | For each project of the account: its id and name, its workspace's id and name, its repository as a credential-free remote identity (host and namespace), the last name of the folder it was indexed from, and flags read by the ranking. No local path. `account` is `local:` and the first 16 hex characters of a SHA-256 digest of the credential it was read with, never the credential; a list of another account's projects is not used. Removed on signing out and when another account's key is saved | The projects read, under `projects` only |
+| `first-sessions.json` | The folders offered once and the linked folders given project rules, each as the first 32 hex characters of the SHA-256 of the folder's path, never the path (at most 2000 each); `"offers": "off"` after `configure --offers off` | Session start, `configure --offers` |
+| `quiet-sessions/` | One empty file for each session of another client than Claude Code whose folder was linked at its start, named by the first 32 hex characters of the SHA-256 of the client's session id; removed after seven days | Session start |
+| `linking/` | A marker named like the digests above while a session start links a folder, kept up to 5 s | Session start |
+| `session-folders/` | For each Claude Code process, the folder of its first session start (a startup or a resume), as a full path (`{"folder": …}`), for the connect command. Named by the first 32 hex characters of the SHA-256 of the process anchor (the messaging socket's path and file identity); one untouched for a week is removed when another is made. Not written on Windows, where Claude Code names no process | Session start, in on and off folders |
+| `connection-answers/` | For each Claude Code process that connected while its folder was off: the header's word (`off`, `on` or `default`), when, and the folder decided for, as a full path. Named by the same digest; removed when the process ends, and one untouched for a week is removed when another is made | `hook mcp-headers` |
+| `connected-off/` | For each Claude Code session that started or resumed in an off folder: that folder as a full path, the name of its process's answer, Claude Code's process id, the advice told, and the answers it was given the start text for or called a tool under. Named by the first 32 hex characters of the SHA-256 of the session id; removed when the process ends, and one untouched for a week is removed when another is made | Session start, the hooks of an on folder, session end |
+| `rules-turned-off.json` | Each rules file `off` changed in a folder: its path, and its text before and after (`null` when `off` removed it), by folder, so that `on` puts it back byte for byte; at most 200 folders, and files up to 1 MiB. A folder's entry is removed by `on`, and the file when it is empty | `off`, `on` |
+| `rules-held-back.json` | The editors whose global rules block is held back under `projects` (editor ids only) | Setup, `configure --active`, `update-rules` |
+
+`active-offer-told` holds only a time. A link made by `on` or at a session start is recorded in `link-audit.json`
+(the time, who linked, the folder's path, and the project and workspace before and after), as other links are; it
+is written 0600 too.
+
 ## VCS minimization boundary
 
 The VCS request serializer rejects filesystem paths and only accepts a valid
@@ -591,7 +665,9 @@ to an event and again immediately before the HTTP request is built.
 
 The client stores credentials and editor configuration on the user's machine.
 The npm launcher stores only the exact-version binary and verification metadata
-in the user cache. Cache files are not transcript or project content.
+in the user cache. Cache files are not transcript or project content. The files
+kept for on or off by folder are listed under
+[Folders where ContextStream is off](#local-files).
 
 ## Deletion and unbinding
 

@@ -1509,6 +1509,25 @@ fn effective_scope_ids(
     )
 }
 
+/// The object of the session-init response that says the API created no
+/// project for the folder: the folder matched none, the account's choice is
+/// `projects`, and the request did not state `skip_project_creation`. Its
+/// shape: `{"reason": "active_setting_projects", "active": "projects",
+/// "message": "<one sentence for the person>", "command": "contextstream-mcp
+/// on"}`. It stays in init's structured answer as the API sent it.
+pub(crate) const PROJECT_NOT_CREATED_FIELD: &str = "project_not_created";
+
+/// The API's sentence for "no project was created here", as it sent it.
+fn project_not_created_message(result: &Value) -> Option<String> {
+    result
+        .get(PROJECT_NOT_CREATED_FIELD)
+        .and_then(|not_created| not_created.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string)
+}
+
 /// The scope line that ends the text of an `init` answer (see
 /// `super::scope_line`), with a blank line before it; the line that names no
 /// scope when no id is usable, so the text always ends with a line `init`
@@ -3767,6 +3786,12 @@ impl ToolHandler for InitTool {
         if let Some(note) = scope_kept_note.as_deref() {
             text.push_str(&format!("\n\n{}", note));
             note_from(&mut notices, note);
+        }
+        // The API created no project because the account keeps ContextStream
+        // to its own projects: its sentence, unchanged.
+        if let Some(note) = project_not_created_message(&result) {
+            text.push_str(&format!("\n\n{}", note));
+            note_from(&mut notices, &note);
         }
         let connection_note = connection_moves_from
             .filter(|from| *from != (resolved_workspace_id, resolved_project_id))

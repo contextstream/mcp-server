@@ -770,7 +770,7 @@ mod tests {
         let hooks = super::super::hooks::antigravity_published_hooks();
         assert_eq!(
             super::super::hooks::validate_published_antigravity_hooks(&hooks),
-            Ok(3)
+            Ok(4)
         );
     }
 
@@ -782,6 +782,7 @@ mod tests {
         for hook in [
             "agy-session-start",
             "agy-pre-invocation",
+            "agy-pre-tool-use",
             "agy-post-tool-use",
         ] {
             assert!(
@@ -790,7 +791,8 @@ mod tests {
             );
         }
         let commands = text.matches("2>/dev/null || echo '{}'").count();
-        assert_eq!(commands, 3, "{text}");
+        assert_eq!(commands, 4, "{text}");
+        assert!(hooks["contextstream"]["PreToolUse"][0]["matcher"] == "*");
         assert!(hooks["contextstream"]["PostToolUse"][0]["matcher"] == "*");
     }
 

@@ -164,6 +164,9 @@ pub struct ClaudeHooksConfig {
     )]
     pub permission_request: Vec<HookEntry>,
 
+    #[serde(rename = "CwdChanged", skip_serializing_if = "Vec::is_empty", default)]
+    pub cwd_changed: Vec<HookEntry>,
+
     // The events below are no longer generated (their handlers are no-ops);
     // the fields remain so existing settings still deserialize and round-trip.
     #[serde(
@@ -172,9 +175,6 @@ pub struct ClaudeHooksConfig {
         default
     )]
     pub config_change: Vec<HookEntry>,
-
-    #[serde(rename = "CwdChanged", skip_serializing_if = "Vec::is_empty", default)]
-    pub cwd_changed: Vec<HookEntry>,
 
     #[serde(rename = "FileChanged", skip_serializing_if = "Vec::is_empty", default)]
     pub file_changed: Vec<HookEntry>,
@@ -1285,10 +1285,11 @@ pub(crate) const CODEX_NOTICE_HOOK: &str = "mid-run-notices";
 /// ContextStream's named entry in the plugin's `hooks.json`.
 const ANTIGRAVITY_HOOK_ENTRY: &str = "contextstream";
 /// `(event, hook name, timeout)`. `SessionStart` and `PreInvocation` list
-/// handlers flat; `PostToolUse` groups them under a matcher.
+/// handlers flat; the tool events group them under a matcher.
 const ANTIGRAVITY_HOOK_SPECS: &[(&str, &str, u64)] = &[
     ("SessionStart", "agy-session-start", 10),
     ("PreInvocation", "agy-pre-invocation", 5),
+    ("PreToolUse", "agy-pre-tool-use", 5),
     ("PostToolUse", "agy-post-tool-use", 5),
 ];
 
@@ -1472,7 +1473,7 @@ fn antigravity_hook_entry_with(command_for: impl Fn(&str) -> String) -> Value {
             "command": command_for(hook_name),
             "timeout": timeout,
         });
-        let handlers = if *event == "PostToolUse" {
+        let handlers = if matches!(*event, "PreToolUse" | "PostToolUse") {
             json!([{ "matcher": "*", "hooks": [handler] }])
         } else {
             json!([handler])
@@ -1864,6 +1865,7 @@ enum ClaudeHookEvent {
     TeammateIdle,
     Notification,
     PermissionRequest,
+    CwdChanged,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2032,7 +2034,16 @@ const CLAUDE_HOOK_SPECS: &[ClaudeHookSpec] = &[
         hook_name: "permission-request",
         timeout: 10,
     },
-    // ConfigChange, CwdChanged, FileChanged, WorktreeCreate, WorktreeRemove,
+    // The session's working directory changed: ContextStream is on or off by
+    // folder, and a session that walks into a folder where it is on is told
+    // so (`hook_handlers::cwd_changed`). The event takes no matcher.
+    ClaudeHookSpec {
+        event: ClaudeHookEvent::CwdChanged,
+        matcher: None,
+        hook_name: "cwd-changed",
+        timeout: 5,
+    },
+    // ConfigChange, FileChanged, WorktreeCreate, WorktreeRemove,
     // Elicitation, and ElicitationResult are intentionally not installed: their
     // handlers are no-ops, so each firing only cost a process spawn (FileChanged
     // with a `.*` matcher fired on every watched file change). Reinstalling
@@ -2468,6 +2479,7 @@ fn push_claude_hook(
         ClaudeHookEvent::TeammateIdle => config.teammate_idle.push(entry),
         ClaudeHookEvent::Notification => config.notification.push(entry),
         ClaudeHookEvent::PermissionRequest => config.permission_request.push(entry),
+        ClaudeHookEvent::CwdChanged => config.cwd_changed.push(entry),
     }
 }
 
@@ -2946,6 +2958,7 @@ const fn claude_hook_event_name(event: ClaudeHookEvent) -> &'static str {
         ClaudeHookEvent::TeammateIdle => "TeammateIdle",
         ClaudeHookEvent::Notification => "Notification",
         ClaudeHookEvent::PermissionRequest => "PermissionRequest",
+        ClaudeHookEvent::CwdChanged => "CwdChanged",
     }
 }
 
@@ -3759,9 +3772,9 @@ mod tests {
         assert!(!hooks.teammate_idle.is_empty());
         assert!(!hooks.notification.is_empty());
         assert!(!hooks.permission_request.is_empty());
+        assert!(!hooks.cwd_changed.is_empty());
         // No-op events are not installed.
         assert!(hooks.config_change.is_empty());
-        assert!(hooks.cwd_changed.is_empty());
         assert!(hooks.file_changed.is_empty());
         assert!(hooks.worktree_create.is_empty());
         assert!(hooks.worktree_remove.is_empty());
@@ -4202,18 +4215,16 @@ mod tests {
 
     /// Events whose handlers are no-ops, paired with the hook names that
     /// earlier versions installed for them.
-    const NO_OP_CLAUDE_HOOK_EVENTS: [&str; 7] = [
+    const NO_OP_CLAUDE_HOOK_EVENTS: [&str; 6] = [
         "ConfigChange",
-        "CwdChanged",
         "FileChanged",
         "WorktreeCreate",
         "WorktreeRemove",
         "Elicitation",
         "ElicitationResult",
     ];
-    const NO_OP_CLAUDE_HOOKS: [(&str, &str, Option<&str>); 7] = [
+    const NO_OP_CLAUDE_HOOKS: [(&str, &str, Option<&str>); 6] = [
         ("ConfigChange", "config-change", None),
-        ("CwdChanged", "cwd-changed", None),
         ("FileChanged", "file-changed", Some(".*")),
         ("WorktreeCreate", "worktree-create", None),
         ("WorktreeRemove", "worktree-remove", None),
@@ -4330,13 +4341,13 @@ mod tests {
                 "hooks": [{ "type": "command", "command": "echo user file hook" }]
             }));
         existing.insert(
-            "CwdChanged".to_string(),
+            "WorktreeCreate".to_string(),
             json!([{
                 "hooks": [
-                    { "type": "command", "command": "echo user cwd hook" },
+                    { "type": "command", "command": "echo user worktree hook" },
                     {
                         "type": "command",
-                        "command": hook_command(&binary, "cwd-changed"),
+                        "command": hook_command(&binary, "worktree-create"),
                         "timeout": 10
                     }
                 ]
@@ -4363,12 +4374,15 @@ mod tests {
             vec!["echo user file hook".to_string()]
         );
         assert_eq!(
-            event_commands(&hooks, "CwdChanged"),
-            vec!["echo user cwd hook".to_string()]
+            event_commands(&hooks, "WorktreeCreate"),
+            vec!["echo user worktree hook".to_string()]
         );
+        // The directory-change hook has a handler again and is installed.
+        assert!(event_commands(&hooks, "CwdChanged")
+            .iter()
+            .any(|command| command.contains("hook cwd-changed ")));
         for event in [
             "ConfigChange",
-            "WorktreeCreate",
             "WorktreeRemove",
             "Elicitation",
             "ElicitationResult",
@@ -5338,6 +5352,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("hook agy-pre-invocation"));
+        // Every tool call: the hook refuses ContextStream's own in an off
+        // folder and answers `{}` to the rest.
+        assert_eq!(entry["PreToolUse"][0]["matcher"], "*");
+        assert!(entry["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook agy-pre-tool-use --contextstream-managed-hook=v1"));
         assert_eq!(entry["PostToolUse"][0]["matcher"], "*");
         assert!(entry["PostToolUse"][0]["hooks"][0]["command"]
             .as_str()
@@ -5345,7 +5366,7 @@ mod tests {
             .contains("hook agy-post-tool-use"));
         assert_eq!(
             validate_managed_hook_config(&Editor::Antigravity, &written),
-            Ok(3)
+            Ok(4)
         );
 
         uninstall_hooks(&Editor::Antigravity).expect("uninstall Antigravity hooks");
@@ -5390,7 +5411,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             validate_managed_hook_config(&Editor::Antigravity, &written),
-            Ok(3)
+            Ok(4)
         );
         assert!(
             plugin.join("plugin.json").exists(),

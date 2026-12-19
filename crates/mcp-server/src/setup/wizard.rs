@@ -9,12 +9,13 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::active::ActiveChoice;
 use anyhow::{Context, Result};
 use mcp_client::ContextStreamClient;
 
 use super::ui::{self, ui, Mark};
 use super::{
-    editors, gather_project_candidates, git_hooks, prompts, safe_edit, ProjectInfo,
+    editors, gather_project_candidates, git_hooks, prompts, safe_edit, where_on, ProjectInfo,
     SetupIndexChoice, SetupTransportPreference, WorkspaceInfo,
 };
 
@@ -163,12 +164,16 @@ struct Choices {
     /// `Some(true)` turns Claude Code auto memory off after saving; `None`
     /// when Claude Code is not being set up or auto memory is already off.
     claude_auto_memory_off: Option<bool>,
+    /// Where ContextStream is on: the answer saved with the rest, or the
+    /// setting left as it is.
+    where_on: where_on::Plan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReviewAction {
     Save,
     Editors,
+    WhereOn,
     Project,
     Indexing,
     AccountLearning,
@@ -190,12 +195,16 @@ fn review_actions(
     index: IndexPlan,
     offer_learning_toggle: bool,
     claude_auto_memory_off: Option<bool>,
+    asked_where_on: bool,
 ) -> Vec<(ReviewAction, &'static str)> {
     let mut actions = vec![
         (ReviewAction::Save, "Save and finish"),
         (ReviewAction::Editors, "Change editors"),
-        (ReviewAction::Project, "Change workspace or project"),
     ];
+    if asked_where_on {
+        actions.push((ReviewAction::WhereOn, "Change where ContextStream is on"));
+    }
+    actions.push((ReviewAction::Project, "Change workspace or project"));
     if matches!(
         index,
         IndexPlan::Background | IndexPlan::Now | IndexPlan::Skip
@@ -281,6 +290,22 @@ pub(super) async fn run(
     if team_capable {
         super::team_guidance::print_workspace_step_team_tips();
     }
+    // Asked once, on a machine no setup finished on before: the answer
+    // offered is the account's choice when it can be read (nothing is kept
+    // before Save), else "Only in my projects".
+    let mut where_on = where_on::Plan::for_process(None);
+    if where_on.ask {
+        let account = crate::active_account::read_choice(&crate::active_account::Api {
+            url: api_url.clone(),
+            api_key: Some(api_key.clone()),
+            jwt: None,
+        })
+        .await
+        .flatten();
+        where_on = where_on::Plan::for_process(account);
+        let offered = where_on.offered();
+        where_on.answer = Some(ActiveChoice::Setting(where_on::ask(offered, account)?));
+    }
     let cwd = std::env::current_dir()?;
     let (project_path, account_only) =
         match super::resolve_setup_project_path(&cwd, explicit_project_path, account_only)? {
@@ -327,6 +352,7 @@ pub(super) async fn run(
         explicit_learning: explicit_learning_choice.is_some(),
         learning_choice,
         claude_auto_memory_off: None,
+        where_on,
     };
     choices.claude_auto_memory_off = claude_auto_memory_default(&choices.editors);
 
@@ -343,6 +369,7 @@ pub(super) async fn run(
             choices.index,
             offer_learning_toggle,
             choices.claude_auto_memory_off,
+            choices.where_on.ask,
         );
         if explicit_checks.is_none()
             && choices
@@ -350,7 +377,14 @@ pub(super) async fn run(
                 .as_ref()
                 .is_some_and(|step| step.is_editable())
         {
-            actions.insert(3, (ReviewAction::RemoteChecks, "Change remote checks"));
+            let after_project = actions
+                .iter()
+                .position(|(action, _)| *action == ReviewAction::Project)
+                .map_or(actions.len(), |index| index + 1);
+            actions.insert(
+                after_project,
+                (ReviewAction::RemoteChecks, "Change remote checks"),
+            );
         }
         let labels: Vec<&str> = actions.iter().map(|(_, label)| *label).collect();
         let choice = prompts::select("Ready to set up ContextStream?", &labels)?;
@@ -361,6 +395,13 @@ pub(super) async fn run(
                     prompts::select_editors_with_defaults(&detected, &choices.editors)?;
                 choices.transport = super::prompt_setup_transport_preference(&choices.editors)?;
                 choices.claude_auto_memory_off = claude_auto_memory_default(&choices.editors);
+            }
+            ReviewAction::WhereOn => {
+                let offered = choices.where_on.offered();
+                choices.where_on.answer = Some(ActiveChoice::Setting(where_on::ask(
+                    offered,
+                    choices.where_on.account,
+                )?));
             }
             ReviewAction::Project => {
                 choices.workspace = choose_workspace(
@@ -945,6 +986,16 @@ fn claude_auto_memory_default(editors: &[editors::Editor]) -> Option<bool> {
     }
 }
 
+/// The review's row for where ContextStream is on: the answer setup saves,
+/// or the setting in effect, left as it is.
+fn where_on_row(plan: &where_on::Plan) -> String {
+    let current = mcp_session::active::ActiveContext::from_process()
+        .effective_setting()
+        .ok()
+        .map(|(setting, _)| setting);
+    plan.review_value(current)
+}
+
 fn print_review(choices: &Choices) {
     let ui = ui();
     let mut account = choices.email.clone();
@@ -974,6 +1025,7 @@ fn print_review(choices: &Choices) {
     if let Some(path) = choices.project_path.as_deref() {
         rows.push(ui.row("Folder", &ui.path(&display_path(path))));
     }
+    rows.push(ui.row("On in", &where_on_row(&choices.where_on)));
     rows.push(ui.row("Indexing", choices.index.summary()));
     if let Some(step) = &choices.remote_checks {
         if step.is_editable() {
@@ -1030,9 +1082,18 @@ async fn finish(
         remote_checks,
         learning_choice: _,
         claude_auto_memory_off,
+        where_on,
     } = choices;
 
     let credentials_saved = super::persist_setup_credentials(&api_key, &api_url)?;
+    // The account's choice of where ContextStream is on, before any rules
+    // are written: a machine that has not chosen follows it.
+    if !safe_edit::is_dry_run() {
+        crate::active_account::refresh().await;
+    }
+    // This machine's answer, before any editor is configured: the rules and
+    // the relay entries setup writes follow it.
+    where_on::apply(&where_on).await;
     if credentials_saved && !safe_edit::is_dry_run() {
         ui::say(
             Mark::Ok,
@@ -1445,7 +1506,7 @@ mod tests {
     #[test]
     fn review_offers_the_claude_auto_memory_toggle_only_when_it_applies() {
         let label = |off| {
-            review_actions(IndexPlan::Background, false, off)
+            review_actions(IndexPlan::Background, false, off, false)
                 .into_iter()
                 .find(|(action, _)| *action == ReviewAction::ClaudeAutoMemory)
                 .map(|(_, label)| label)
@@ -1492,7 +1553,7 @@ mod tests {
 
     #[test]
     fn review_offers_indexing_changes_only_when_there_is_something_to_index() {
-        let with_index: Vec<_> = review_actions(IndexPlan::Background, false, None)
+        let with_index: Vec<_> = review_actions(IndexPlan::Background, false, None, false)
             .into_iter()
             .map(|(action, _)| action)
             .collect();
@@ -1501,12 +1562,33 @@ mod tests {
         assert!(!with_index.contains(&ReviewAction::AccountLearning));
         assert_eq!(with_index.last(), Some(&ReviewAction::Exit));
 
-        let empty: Vec<_> = review_actions(IndexPlan::NothingYet, true, None)
+        let empty: Vec<_> = review_actions(IndexPlan::NothingYet, true, None, false)
             .into_iter()
             .map(|(action, _)| action)
             .collect();
         assert!(!empty.contains(&ReviewAction::Indexing));
         assert!(empty.contains(&ReviewAction::AccountLearning));
+    }
+
+    #[test]
+    fn review_offers_to_change_where_contextstream_is_on_only_when_it_asked() {
+        let actions = |asked| -> Vec<ReviewAction> {
+            review_actions(IndexPlan::Background, false, None, asked)
+                .into_iter()
+                .map(|(action, _)| action)
+                .collect()
+        };
+        assert!(!actions(false).contains(&ReviewAction::WhereOn));
+        let asked = actions(true);
+        assert_eq!(
+            &asked[..4],
+            [
+                ReviewAction::Save,
+                ReviewAction::Editors,
+                ReviewAction::WhereOn,
+                ReviewAction::Project
+            ]
+        );
     }
 
     #[test]
@@ -1527,6 +1609,7 @@ mod tests {
                 IndexPlan::Background,
                 quiet_state.should_prompt_in_wizard(),
                 None,
+                false,
             );
             assert!(!actions
                 .iter()
@@ -1631,6 +1714,15 @@ mod tests {
             remote_checks: None,
             learning_choice: None,
             claude_auto_memory_off: None,
+            where_on: where_on::Plan {
+                answer: Some(crate::active::ActiveChoice::Setting(
+                    mcp_session::active::ActiveSetting::Projects,
+                )),
+                ask: true,
+                given: false,
+                kept: None,
+                account: None,
+            },
         };
         print_review(&choices);
 
@@ -1640,7 +1732,7 @@ mod tests {
             .format_select_prompt(&mut prompt, "Ready to set up ContextStream?")
             .unwrap();
         println!("{prompt}");
-        for (index, (_, label)) in review_actions(IndexPlan::Background, false, None)
+        for (index, (_, label)) in review_actions(IndexPlan::Background, false, None, true)
             .iter()
             .enumerate()
         {

@@ -1780,6 +1780,10 @@ pub struct TaskContextSnapshot {
     model_id: Option<String>,
     installation_id: Option<Uuid>,
     tool_surface_profile: Option<ToolSurfaceProfile>,
+    /// What the caller's machine said about its folder being on
+    /// (`crate::folder_active`): work spawned for the request states the
+    /// same about creating a project.
+    caller_active: Option<crate::folder_active::CallerActive>,
     /// When the edge router gives up on the request (`crate::edge_deadline`).
     /// Work spawned for a request may be cut with it, so its API calls state
     /// this deadline too. For work that outlives the request it only ever
@@ -1798,6 +1802,7 @@ pub fn capture_task_context() -> TaskContextSnapshot {
         model_id: get_task_model_id(),
         installation_id: get_task_installation_id(),
         tool_surface_profile: get_task_tool_surface_profile(),
+        caller_active: crate::folder_active::get_task_caller_active(),
         caller_deadline: crate::edge_deadline::task_caller_deadline(),
     }
 }
@@ -1829,6 +1834,12 @@ where
             let inner = scoped;
             scoped =
                 Box::pin(async move { run_with_tool_surface_profile(profile, || inner).await });
+        }
+        if let Some(active) = context.caller_active {
+            let inner = scoped;
+            scoped = Box::pin(async move {
+                crate::folder_active::run_with_caller_active(active, || inner).await
+            });
         }
         if let Some(installation_id) = context.installation_id {
             let inner = scoped;
@@ -24551,6 +24562,15 @@ impl SessionInitParams {
         } else {
             self.skip_project_creation
         };
+        // Nothing stated so far: say what is known about the folder being
+        // on (`folder_active`). The caller's own value, and the rule above,
+        // always win.
+        let skip_project_creation = skip_project_creation.or_else(|| {
+            crate::folder_active::project_creation_statement(
+                config.local_files_allowed(),
+                self.folder_path.as_deref(),
+            )
+        });
         let checkout_scope = self
             .folder_path
             .as_deref()
@@ -36930,6 +36950,123 @@ mod tests {
         assert!(body(&hosted, SessionInitParams::default())
             .get("skip_project_creation")
             .is_none());
+    }
+
+    /// On/off by folder: what a session init states about creating a
+    /// project when the caller stated nothing (`crate::folder_active`).
+    #[tokio::test]
+    async fn session_init_states_what_is_known_about_the_folder_being_on() {
+        use crate::folder_active::{
+            run_with_caller_active, run_with_local_project_creation, CallerActive,
+            LocalProjectCreation,
+        };
+
+        let hosted = Config {
+            is_http_transport: true,
+            ..Config::default()
+        };
+        let local = Config::default();
+        let readable = tempfile::tempdir().expect("tempdir");
+        let readable = readable.path().to_string_lossy().to_string();
+        let callers_folder = "/Users/ada/dev/app";
+        let folder_only = |folder: &str| SessionInitParams {
+            folder_path: Some(folder.to_string()),
+            ..SessionInitParams::default()
+        };
+        let with_repository = |folder: &str| SessionInitParams {
+            repository_url: Some("https://github.com/acme/app.git".to_string()),
+            ..folder_only(folder)
+        };
+        let stated = |body: &serde_json::Value| body.get("skip_project_creation").cloned();
+
+        // The setting unset and no header: the request of before, whole.
+        let before = with_repository(callers_folder).with_defaults(&hosted);
+        assert_eq!(stated(&before), None);
+
+        // The hosted gateway, header `on`: creating is allowed, and only
+        // that is added to the request.
+        let on = run_with_caller_active(CallerActive::On, || async {
+            with_repository(callers_folder).with_defaults(&hosted)
+        })
+        .await;
+        assert_eq!(stated(&on), Some(serde_json::json!(false)));
+        let mut on_without_it = on.clone();
+        on_without_it
+            .as_object_mut()
+            .unwrap()
+            .remove("skip_project_creation");
+        assert_eq!(on_without_it, before);
+
+        let (named_alone, asked_not_to, with_project, off) =
+            run_with_caller_active(CallerActive::On, || async {
+                (
+                    // A folder known by its name alone creates nothing, as
+                    // before the header existed.
+                    folder_only(callers_folder).with_defaults(&hosted),
+                    // What the caller states always wins.
+                    SessionInitParams {
+                        skip_project_creation: Some(true),
+                        ..with_repository(callers_folder)
+                    }
+                    .with_defaults(&hosted),
+                    SessionInitParams {
+                        project_id: Some(Uuid::new_v4()),
+                        ..folder_only(callers_folder)
+                    }
+                    .with_defaults(&hosted),
+                    run_with_caller_active(CallerActive::Off, || async {
+                        with_repository(callers_folder).with_defaults(&hosted)
+                    })
+                    .await,
+                )
+            })
+            .await;
+        assert_eq!(stated(&named_alone), Some(serde_json::json!(true)));
+        assert_eq!(stated(&asked_not_to), Some(serde_json::json!(true)));
+        assert_eq!(stated(&with_project), Some(serde_json::json!(false)));
+        assert_eq!(stated(&off), Some(serde_json::json!(true)));
+
+        // The local server: what the machine says for the folder.
+        let before = folder_only(&readable).with_defaults(&local);
+        assert_eq!(stated(&before), None);
+        for (machine, expected) in [
+            // `everywhere` or unset, or `projects` with the folder linked.
+            (None, None),
+            // `projects`, on through an entry of its own, not linked.
+            (Some(false), Some(serde_json::json!(false))),
+            // Off.
+            (Some(true), Some(serde_json::json!(true))),
+        ] {
+            let decide: std::sync::Arc<LocalProjectCreation> =
+                std::sync::Arc::new(move |_: &str| machine);
+            let (body, asked_to_create, not_on_this_machine) =
+                run_with_local_project_creation(decide, || async {
+                    (
+                        folder_only(&readable).with_defaults(&local),
+                        SessionInitParams {
+                            skip_project_creation: Some(false),
+                            ..folder_only(&readable)
+                        }
+                        .with_defaults(&local),
+                        folder_only("/no-such-runner/workspace/app").with_defaults(&local),
+                    )
+                })
+                .await;
+            assert_eq!(stated(&body), expected, "{machine:?}");
+            if machine.is_none() {
+                assert_eq!(body, before, "nothing stated: the request of before, whole");
+            }
+            assert_eq!(stated(&asked_to_create), Some(serde_json::json!(false)));
+            assert_eq!(stated(&not_on_this_machine), Some(serde_json::json!(true)));
+            // The gateway never asks its own machine about a caller's folder.
+            let decide: std::sync::Arc<LocalProjectCreation> =
+                std::sync::Arc::new(move |_: &str| machine);
+            let on_the_gateway = run_with_local_project_creation(decide, || async {
+                with_repository(callers_folder).with_defaults(&hosted)
+            })
+            .await;
+            assert_eq!(stated(&on_the_gateway), None);
+        }
     }
 
     #[test]

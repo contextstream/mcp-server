@@ -252,6 +252,18 @@ pub async fn run_setup_with_profile_options(
                 .iter()
                 .any(mcp_config::editor_supports_remote_mcp);
 
+    // Where ContextStream is on, before any editor is configured: as
+    // `setup --yes` decides it (`--active`, else on a machine no setup
+    // finished on the account's choice, else "Only in my projects").
+    if !safe_edit::is_dry_run() {
+        crate::active_account::refresh().await;
+    }
+    let where_on_plan = super::where_on::Plan::for_process(
+        mcp_session::active::ActiveContext::from_process()
+            .account_choice()
+            .map(|account| account.active),
+    );
+    super::where_on::apply(&where_on_plan).await;
     super::persist_setup_editor_selection(&editors_to_configure)?;
     if !editors_to_configure.is_empty() {
         // Keep the repair source of truth in sync even when a later editor

@@ -12,13 +12,79 @@ use std::path::Path;
 use super::prompt_state;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
+/// What a session start in a folder where ContextStream is off tells the
+/// person: nothing, unless this machine's list of folders cannot be read
+/// (ContextStream is then off everywhere and nothing else says why). Told
+/// when the session starts, resumes or is cleared, not again when it
+/// compacts, and only where the client has a place for a message to the
+/// person that the model does not read (`systemMessage`; Cursor has none).
+pub(super) fn unreadable_list_notice(
+    input: &Value,
+    decision: &mcp_session::active::ActiveDecision,
+) -> Option<String> {
+    let source = input
+        .get("trigger")
+        .or_else(|| input.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("startup");
+    if source == "compact" || super::input_is_cursor(input) {
+        return None;
+    }
+    super::folder::unreadable_list_notice(decision)
+}
+
+/// What a session start tells the person, once, after this machine began to
+/// follow another choice of the account (`crate::active_account`): which it
+/// is, and the command that chooses differently for this machine. Local
+/// files only. Told where [`unreadable_list_notice`] is told: not at a
+/// compaction, and not to a client with no place for a message to the
+/// person (Cursor, and a named client that drops a hook's `systemMessage`),
+/// which leaves it for a session that has one. It is told in a folder that
+/// is off as well: under the account's `projects` that is where the person
+/// sees the change.
+pub(super) fn account_choice_notice(input: &Value) -> Option<String> {
+    let source = input
+        .get("trigger")
+        .or_else(|| input.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("startup");
+    let no_place_for_it = super::input_is_cursor(input)
+        || super::host::named_host().is_some_and(|host| !host.shows_system_message());
+    if source == "compact" || no_place_for_it {
+        return None;
+    }
+    crate::active_account::take_notice(&super::folder::context())
+}
+
+/// The line this session start tells the person first: that it linked the
+/// folder, which is on now (`crate::first_session`). Set by the dispatcher
+/// before the handler runs; one hook process serves one session start.
+static TOLD_FIRST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Tell the person `line` with this session start's text.
+pub(super) fn tell_the_person_first(line: String) {
+    *TOLD_FIRST.lock().unwrap_or_else(|err| err.into_inner()) = Some(line);
+}
+
+fn take_told_first() -> Option<String> {
+    TOLD_FIRST
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+}
+
 /// Handle the SessionStart hook.
 pub async fn handle() -> Result<()> {
     if std::env::var("CONTEXTSTREAM_SESSION_INIT_ENABLED")
         .map(|v| v == "false")
         .unwrap_or(false)
     {
-        write_stdout_json(&HookOutput::empty())?;
+        // No start text; a folder linked just now is still told.
+        let output = match take_told_first() {
+            Some(line) => HookOutput::system_message(line),
+            None => HookOutput::empty(),
+        };
+        write_stdout_json(&output)?;
         return Ok(());
     }
 
@@ -143,6 +209,8 @@ pub async fn handle() -> Result<()> {
     };
     // Drain pending edits in a separate process so startup can proceed.
     // The first search waits for uploads in `dirty_drain::drain_now_sync`.
+    // The same process asks for the account's choice of where ContextStream
+    // is on (`crate::active_account`), so that adds nothing to this hook.
     let drain_fut = async {
         if !super::post_tool_use::spawn_session_start_drain(&cwd) {
             super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(8)).await;
@@ -159,15 +227,17 @@ pub async fn handle() -> Result<()> {
         HarnessId::ClaudeCode
     };
     // Claude Code loads `~/.claude/CLAUDE.md` in every session, Codex its
-    // global `AGENTS.md`, and a named client its own global rules file. When
-    // that file holds the rules block, repeating its workflow and reminders
-    // here would consume context on each model call.
+    // global `AGENTS.md`, and a named client its own global rules file;
+    // Codex and the named clients also read the project's rules file in the
+    // session's folder, which is where their block is under the setting
+    // `projects`. When one of them holds the rules block, repeating its
+    // workflow and reminders here would consume context on each model call.
     let rules_loaded = if let Some(client) = named {
-        client.rules_are_loaded()
+        client.rules_are_loaded(Path::new(&cwd))
     } else if super::input_is_cursor(&input) {
         false
     } else if codex {
-        crate::setup::codex_rules_are_loaded()
+        crate::setup::codex_rules_are_loaded(Path::new(&cwd))
     } else {
         crate::setup::claude_code_rules_are_loaded()
     };
@@ -384,6 +454,18 @@ pub async fn handle() -> Result<()> {
     } else if let Some(hint) = remote_checks_hint(&config, refreshed_hints.as_ref(), false) {
         output_text.push_str(hint);
     }
+    // The sign the global rules depend on (`ON_LINE`), first, where no host
+    // cuts it: for Claude Code and the named clients whose global block
+    // opens with the condition. The others are written what they were.
+    let conditional_rules = match named {
+        Some(client) => crate::setup::global_rules_wait_for_a_hook(&client.editor()),
+        None => !codex && !super::input_is_cursor(&input),
+    };
+    let output_text = if conditional_rules {
+        with_on_line(&output_text)
+    } else {
+        output_text
+    };
     // Whether a host shows a long hook text whole is not known: Codex passes
     // up to 10,000 bytes whole and cuts the middle out above that, and other
     // hosts may shorten or file away a long text. Only a text within that
@@ -394,10 +476,13 @@ pub async fn handle() -> Result<()> {
         String::new()
     };
     super::prewarm::maybe_spawn(&cwd);
-    // For the person only: the credit hold, and once an old key found in
-    // this folder's editor configs.
+    // For the person only: that this session start linked the folder, the
+    // credit hold, once a change of the choice this machine follows, and
+    // once an old key found in this folder's editor configs.
     let user_message = [
+        take_told_first(),
         credit_hold.as_ref().map(super::credit_notice::user_message),
+        account_choice_notice(&input),
         old_keys.as_ref().and_then(|notice| notice.message()),
     ]
     .into_iter()
@@ -414,6 +499,14 @@ pub async fn handle() -> Result<()> {
     if let Some(notice) = old_keys {
         notice.mark_told();
     }
+    // After the text, so it waits on nothing: the first session start in a
+    // linked folder gives it the project rules of the editors set up here
+    // that have no global block (`crate::first_session`). Local files only.
+    if !cwd.is_empty() {
+        let context = super::folder::context();
+        let decision = mcp_session::active::resolve_active_in(Path::new(&cwd), &context);
+        crate::first_session::project_rules_once(&decision, &context);
+    }
     // Only after the text is written, and never waiting long on the record:
     // the session's standing window starts over, with what was printed above
     // as delivered. A record that cannot be made leaves the next prompt
@@ -423,6 +516,49 @@ pub async fn handle() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The first line of the session-start text for an editor whose global
+/// rules open with the condition: the sign that ContextStream is on in this
+/// folder. An editor's global rules file is loaded in every
+/// folder, and where the session-start hook always runs its block applies
+/// only in a session that holds a line beginning `[CONTEXTSTREAM`
+/// (`setup::rules::on_only_condition`). This hook runs at startup, after a
+/// compaction and on resume, and prints nothing in a folder where
+/// ContextStream is off, so the line is there exactly when it is on. Without
+/// it a session in a folder that is on and not linked had no fixed sign: the
+/// `Start with:` line is printed only for a linked folder. Codex, Gemini CLI
+/// and Kimi Code have no such condition in their rules (their hooks may not
+/// run at all), and Cursor has no global rules file: their text is unchanged.
+pub(crate) const ON_LINE: &str = "[CONTEXTSTREAM] ContextStream is on in this folder.";
+
+/// What a Claude Code session in `cwd` is told with its next prompt when its
+/// connection lists ContextStream's tools again after it listed none
+/// (`super::connected_off`), in place of the session start it did not have:
+/// the sign the global rules wait for ([`ON_LINE`]), that the tools are
+/// there now, and, in a linked folder, its `init` call. Local files only.
+pub(crate) fn reconnected_text(cwd: &str) -> String {
+    let mut text = format!("{ON_LINE} This session's ContextStream tools are loaded now.");
+    let rules_loaded = crate::setup::claude_code_rules_are_loaded();
+    if let Some(line) = linked_init_line(cwd, &load_config(cwd), rules_loaded) {
+        let line = if super::hook_init::enabled() && cfg!(unix) {
+            with_hook_init(&line)
+        } else {
+            line
+        };
+        text.push('\n');
+        text.push_str(&line);
+    }
+    text
+}
+
+/// `text` under [`ON_LINE`].
+fn with_on_line(text: &str) -> String {
+    if text.is_empty() {
+        ON_LINE.to_string()
+    } else {
+        format!("{ON_LINE}\n{text}")
+    }
 }
 
 /// Ticket f2ef22bd: after an exhaustive search the measured agent ran

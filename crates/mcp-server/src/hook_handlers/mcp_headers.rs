@@ -9,8 +9,8 @@
 //! machine, the person, the folder or the key is in it. Where the machine
 //! turned signs of life on (`CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`, off as
 //! shipped) and the session names its agent the way a local server reads it
-//! (`CONTEXTSTREAM_AGENT_NAME` or `AGENT_NAME`, else an `agent-<name>`
-//! working folder), it also prints [`mcp_client::agent_handle::HEADER`] with
+//! (`CONTEXTSTREAM_AGENT_NAME` or `AGENT_NAME`, else a session folder named
+//! `agent-<name>`), it also prints [`mcp_client::agent_handle::HEADER`] with
 //! that name, so the hosted server reports the session's runs under it.
 //! Otherwise nothing more is sent, as before.
 //!
@@ -21,16 +21,43 @@
 //! session sends the same id. Where the socket is not named or cannot be
 //! read (Windows), every connect gets a new id.
 //!
-//! The command never keeps a session waiting: it reads no network and waits
-//! on nothing, and it ends itself, silent, two seconds after it started.
-//! Claude Code then connects with the headers the config holds, as it does
-//! when the command is missing or fails, and the session is named by its API
-//! key as before.
+//! Every run also prints [`ACTIVE_HEADER`], `on`, `default` or `off`
+//! ([`ActiveHeader`]): whether ContextStream is on in the folder the session
+//! connects from (`mcp_session::active`), and, where it is on, whether this
+//! machine decided that or has never chosen. The hosted gateway, which
+//! cannot see the folder, lists and runs tools by this header. Claude Code
+//! runs the command in that folder, except the command of its user entry,
+//! which it runs in its own config folder: the folder is found as
+//! `super::session_folder` says, and where it cannot be found the word is
+//! `default`, as for a connection that names no folder. Only the word is
+//! sent, never a path or a folder's name. It is decided first, from local
+//! files, and it is printed where the command printed no header before (live
+//! progress turned off). In an off folder it is the only header: no id is
+//! made or kept and no agent is named. The answer is kept on this machine
+//! for the session's process when it is `off`, and replaced when the process
+//! connects again, so that the session's hooks know whether its connection
+//! lists the tools (`super::connected_off`).
+//!
+//! The command never keeps a session waiting: it reads no network, and it
+//! waits on two things only, together no longer than 1.2 seconds: the
+//! session start's record of its folder, where nothing else names the folder
+//! (`super::session_folder`), and, in a folder that is off for want of a
+//! link while the session's start is linking it, or is about to
+//! (`crate::first_session::wait_for_linking`), for that to end, so the
+//! connection is made as the folder is after. It ends itself two seconds
+//! after it started. A command
+//! that prints nothing leaves Claude Code connecting with the headers the
+//! config holds, as when the command is missing or fails, and the gateway
+//! then cannot tell an off folder; so when the deadline comes and the
+//! folder is decided, it prints that one header before it ends. Only a
+//! command that could not even decide by then ends without a word.
 
 use mcp_client::client_session;
+use mcp_session::active::{ActiveDecision, ActiveReason};
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::durable_capture::{sha256_hex, state_dir};
 
@@ -40,6 +67,11 @@ pub(crate) const HOOK: &str = "mcp-headers";
 /// How long the command may take before it ends itself without a word.
 const DEADLINE: Duration = Duration::from_secs(2);
 
+/// How long the command waits, at most, for the session's start: its record
+/// of the session's folder (`super::session_folder`) and its link of the
+/// folder (`crate::first_session`), together. Well within [`DEADLINE`].
+const LINKING_WAIT: Duration = Duration::from_millis(1200);
+
 /// Turns live progress off altogether; no id is sent then.
 const ENABLED_ENV: &str = "CONTEXTSTREAM_RUN_PROGRESS";
 
@@ -47,18 +79,105 @@ const ENABLED_ENV: &str = "CONTEXTSTREAM_RUN_PROGRESS";
 /// before it prints, to show that it ends itself at its deadline.
 const DELAY_ENV: &str = "CONTEXTSTREAM_MCP_HEADERS_DELAY_MS";
 
-/// How Claude Code names the session's process to the command.
-const SOCKET_ENV: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
+/// How Claude Code names the session's process to the command, and to every
+/// hook of that process (`super::connected_off`).
+pub(crate) const SOCKET_ENV: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 
 /// Ids of sessions that connected longest ago are dropped after a week.
 const STALE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Says whether ContextStream is on in the session's folder
+/// ([`ActiveHeader`]). The hosted gateway reads it by this name.
+pub(crate) use mcp_client::folder_active::ACTIVE_HEADER;
+
+/// The value of [`ACTIVE_HEADER`]. This is the one place the decision for a
+/// folder becomes the word the gateway reads ([`ActiveHeader::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveHeader {
+    /// On because this machine decided something: the environment says on,
+    /// an entry of its list says on, the folder is linked to a project, or
+    /// the person set the machine's setting to `everywhere`. The gateway
+    /// reads it as a statement (creating a project is allowed).
+    On,
+    /// On only because this machine has never chosen (the setting is unset
+    /// and nothing more specific decided). Nothing is stated: the account's
+    /// own choice applies, as with no header.
+    Default,
+    /// Off in this folder.
+    Off,
+}
+
+impl ActiveHeader {
+    pub(crate) fn of(decision: &ActiveDecision) -> Self {
+        if !decision.is_on() {
+            Self::Off
+        } else if decision.reason == ActiveReason::SettingEverywhere && !decision.setting_explicit {
+            Self::Default
+        } else {
+            Self::On
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Default => "default",
+            Self::Off => "off",
+        }
+    }
+
+    pub(crate) const fn is_off(self) -> bool {
+        matches!(self, Self::Off)
+    }
+}
+
+/// Whether the command's one line is printed. Held while printing, so the
+/// main thread and the deadline never both print and the deadline never
+/// ends the process in the middle of the line.
+static PRINTED: Mutex<bool> = Mutex::new(false);
+
+/// What the folder was decided to be, once it is.
+static DECIDED: OnceLock<ActiveHeader> = OnceLock::new();
+
+/// Print `body` as the command's one line, unless it is printed already.
+fn print_once(body: &serde_json::Value) {
+    let mut printed = PRINTED.lock().unwrap_or_else(|err| err.into_inner());
+    if *printed {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{body}");
+    let _ = out.flush();
+    *printed = true;
+}
+
 /// Print the headers of this connection as one JSON object.
 pub fn handle() -> anyhow::Result<()> {
+    let started = Instant::now();
     std::thread::spawn(|| {
         std::thread::sleep(DEADLINE);
+        // Out of time. What is decided is said; the rest is not waited for.
+        if let Some(state) = DECIDED.get() {
+            // The saved key too: Claude Code's user entry keeps its own key
+            // only as the fallback for a helper that prints nothing.
+            let mut alone = active_alone(*state);
+            crate::setup::mcp_config::old_keys::add_saved_key(&mut alone);
+            print_once(&alone);
+        }
         std::process::exit(0);
     });
+    // First, before anything that can be slow: the folder the session
+    // connects from, and whether ContextStream is on there.
+    let folder = super::session_folder::of_connection(started + LINKING_WAIT);
+    let state = match folder.as_deref() {
+        Some(folder) => decided(folder, LINKING_WAIT.saturating_sub(started.elapsed())),
+        // Not found: what a connection that names no folder is told.
+        None => ActiveHeader::Default,
+    };
+    let _ = DECIDED.set(state);
+    // What this process's hooks read: whether its connection lists the
+    // tools (a local file, and only for a process that connected off).
+    super::connected_off::answered(state, folder.as_deref());
     if let Some(delay) = std::env::var(DELAY_ENV)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -66,51 +185,74 @@ pub fn handle() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(delay.min(60_000)));
     }
     let mut body = headers(
+        state,
         std::env::var(ENABLED_ENV).ok().as_deref(),
         connection_token,
-        agent_name(),
+        || agent_name(folder.as_deref()),
     );
     // The line in Claude Code's user entry also sends the saved key.
     crate::setup::mcp_config::old_keys::add_saved_key(&mut body);
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{body}");
-    let _ = out.flush();
+    print_once(&body);
     Ok(())
 }
 
+/// What the header says for `folder`. Off for want of a link while the
+/// session's start links the folder, or is about to (`crate::first_session`,
+/// which starts about 60 ms before this command): the connection is made as
+/// the folder is once that is done, waited for no longer than `wait`.
+fn decided(folder: &Path, wait: Duration) -> ActiveHeader {
+    let mut decision = super::folder::decide(folder);
+    if !decision.is_on()
+        && decision.reason == ActiveReason::SettingProjects
+        && crate::first_session::wait_for_linking(&super::folder::context(), &decision, wait)
+    {
+        decision = super::folder::decide(folder);
+    }
+    ActiveHeader::of(&decision)
+}
+
 /// The session's agent name, by the rule a local server uses: its
-/// `CONTEXTSTREAM_AGENT_NAME` (or `AGENT_NAME`), else a working folder named
+/// `CONTEXTSTREAM_AGENT_NAME` (or `AGENT_NAME`), else the session's folder
+/// (`folder`, as `super::session_folder` found it) where it is named
 /// `agent-<name>` (`mcp_client::agent_handle::agent_handle`). Claude Code
 /// runs this command in the session's own environment. Only where signs of
 /// life are on (`CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`, off as shipped):
 /// otherwise a hosted session's runs keep the name they had.
-fn agent_name() -> Option<String> {
+fn agent_name(folder: Option<&Path>) -> Option<String> {
     if !super::run_progress::Settings::from_env().signs {
         return None;
     }
-    let folder = std::env::current_dir().ok();
-    mcp_client::agent_handle::agent_handle(folder.as_deref().and_then(|path| path.to_str()))
+    mcp_client::agent_handle::agent_handle(folder.and_then(Path::to_str))
 }
 
-/// What the command prints: the one header (and the agent's name, when it
-/// is given), or no header at all where live progress is turned off.
+/// The one header that is always printed, by itself.
+fn active_alone(state: ActiveHeader) -> serde_json::Value {
+    serde_json::json!({ ACTIVE_HEADER: state.as_str() })
+}
+
+/// What the command prints: whether ContextStream is on in the folder, and,
+/// where it is on, the connection's id (and the agent's name, when it is
+/// given) unless live progress is turned off. In an off folder no id is
+/// made and no name is read.
 fn headers(
+    state: ActiveHeader,
     enabled: Option<&str>,
     token: impl FnOnce() -> String,
-    name: Option<String>,
+    name: impl FnOnce() -> Option<String>,
 ) -> serde_json::Value {
-    let off = enabled.is_some_and(|value| {
+    let progress_off = enabled.is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "no" | "off" | "disabled"
         )
     });
-    if off {
-        return serde_json::json!({});
-    }
     let mut body = serde_json::Map::new();
+    body.insert(ACTIVE_HEADER.to_string(), state.as_str().into());
+    if progress_off || state.is_off() {
+        return serde_json::Value::Object(body);
+    }
     body.insert(client_session::HEADER.to_string(), token().into());
-    if let Some(name) = name {
+    if let Some(name) = name() {
         body.insert(mcp_client::agent_handle::HEADER.to_string(), name.into());
     }
     serde_json::Value::Object(body)
@@ -131,7 +273,7 @@ fn kept_token() -> Option<String> {
 /// What tells one session process from every other, also from a later one
 /// that was given the same process id: the socket's path and the file it is.
 #[cfg(unix)]
-fn process_anchor(socket: &Path) -> Option<String> {
+pub(crate) fn process_anchor(socket: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(socket).ok()?;
     Some(format!(
@@ -145,7 +287,7 @@ fn process_anchor(socket: &Path) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn process_anchor(_socket: &Path) -> Option<String> {
+pub(crate) fn process_anchor(_socket: &Path) -> Option<String> {
     None
 }
 
@@ -216,50 +358,150 @@ fn prune(dir: &Path) {
 mod tests {
     use super::*;
 
+    const ON: ActiveHeader = ActiveHeader::On;
+    const OFF: ActiveHeader = ActiveHeader::Off;
+    const DEFAULT: ActiveHeader = ActiveHeader::Default;
+
+    /// The three words, from the decision of a folder on a machine with a
+    /// temporary home.
     #[test]
-    fn the_command_prints_one_header_with_a_token_the_gateway_accepts() {
-        let body = headers(None, client_session::new_token, None);
+    fn the_word_says_whether_this_machine_decided_or_never_chose() {
+        use mcp_session::active::{resolve_active_in, ActiveContext};
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let state = base.join("home/.contextstream");
+        let folder = base.join("work");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let word = |env: Option<&str>| {
+            let decision = resolve_active_in(
+                &folder,
+                &ActiveContext {
+                    env_value: env.map(str::to_string),
+                    home: Some(base.join("home")),
+                },
+            );
+            (ActiveHeader::of(&decision).as_str(), decision.reason.code())
+        };
+        let list = |text: String| std::fs::write(state.join("active.json"), text).unwrap();
+
+        // Never chosen: no file, and a file that holds no setting.
+        assert_eq!(word(None), ("default", "setting_everywhere"));
+        list(r#"{"version":1,"folders":[]}"#.to_string());
+        assert_eq!(word(None), ("default", "setting_everywhere"));
+        // The person set `everywhere`.
+        list(r#"{"version":1,"active":"everywhere"}"#.to_string());
+        assert_eq!(word(None), ("on", "setting_everywhere"));
+        // The environment says on, or off.
+        list(r#"{"version":1}"#.to_string());
+        assert_eq!(word(Some("on")), ("on", "env"));
+        assert_eq!(word(Some("off")), ("off", "env"));
+        // An entry of the list says on, under `projects`.
+        list(
+            serde_json::json!({"version": 1, "active": "projects",
+                "folders": [{"path": folder, "state": "on"}]})
+            .to_string(),
+        );
+        assert_eq!(word(None), ("on", "machine_list"));
+        // `projects` and nothing else: off. A list that cannot be read: off.
+        list(r#"{"version":1,"active":"projects"}"#.to_string());
+        assert_eq!(word(None), ("off", "setting_projects"));
+        list("not json".to_string());
+        assert_eq!(word(None), ("off", "list_unreadable"));
+    }
+
+    #[test]
+    fn a_machine_that_never_chose_sends_what_an_on_folder_sends_with_its_own_word() {
+        assert_eq!(
+            headers(DEFAULT, None, || "a".repeat(32), || None),
+            serde_json::json!({ ACTIVE_HEADER: "default", client_session::HEADER: "a".repeat(32) })
+        );
+        assert_eq!(
+            active_alone(DEFAULT).to_string(),
+            r#"{"x-contextstream-active":"default"}"#
+        );
+    }
+
+    #[test]
+    fn the_command_prints_the_state_and_a_token_the_gateway_accepts() {
+        let body = headers(ON, None, client_session::new_token, || None);
         let fields = body.as_object().expect("an object");
-        assert_eq!(fields.len(), 1, "{body}");
+        assert_eq!(fields.len(), 2, "{body}");
+        assert_eq!(fields[ACTIVE_HEADER], "on");
         let token = fields[client_session::HEADER].as_str().expect("a string");
         assert_eq!(client_session::accepted(token), Some(token));
         for on in ["on", "1", "true", "", "auto"] {
             assert_eq!(
-                headers(Some(on), || "t".repeat(32), None)
+                headers(ON, Some(on), || "t".repeat(32), || None)
                     .as_object()
                     .map(|o| o.len()),
-                Some(1),
+                Some(2),
                 "{on:?}"
             );
         }
     }
 
     #[test]
-    fn no_header_is_sent_where_live_progress_is_turned_off() {
+    fn the_header_the_gateway_reads_is_spelled_as_agreed() {
+        assert_eq!(ACTIVE_HEADER, "x-contextstream-active");
+        assert_eq!(
+            active_alone(ON).to_string(),
+            r#"{"x-contextstream-active":"on"}"#
+        );
+        assert_eq!(
+            active_alone(OFF).to_string(),
+            r#"{"x-contextstream-active":"off"}"#
+        );
+    }
+
+    #[test]
+    fn only_the_state_is_sent_where_live_progress_is_turned_off() {
         for off in ["off", "OFF", " 0 ", "false", "no", "disabled"] {
+            for state in [ON, DEFAULT, OFF] {
+                let body = headers(
+                    state,
+                    Some(off),
+                    || panic!("no token is made when it is off"),
+                    || panic!("no name is read when it is off"),
+                );
+                assert_eq!(body, active_alone(state), "{off:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn in_an_off_folder_only_the_state_is_sent_and_nothing_is_made_or_read() {
+        for enabled in [None, Some("on")] {
             let body = headers(
-                Some(off),
-                || panic!("no token is made when it is off"),
-                Some("floor-live-runs".to_string()),
+                OFF,
+                enabled,
+                || panic!("no token is made in an off folder"),
+                || panic!("no name is read in an off folder"),
             );
-            assert_eq!(body, serde_json::json!({}), "{off:?}");
+            assert_eq!(body, serde_json::json!({ ACTIVE_HEADER: "off" }));
         }
     }
 
     #[test]
     fn a_named_agent_goes_beside_the_token_and_an_unnamed_one_sends_what_it_did() {
-        let named = headers(None, || "a".repeat(32), Some("floor-live-runs".to_string()));
+        let named = headers(
+            ON,
+            None,
+            || "a".repeat(32),
+            || Some("floor-live-runs".to_string()),
+        );
         assert_eq!(
             named,
             serde_json::json!({
+                ACTIVE_HEADER: "on",
                 client_session::HEADER: "a".repeat(32),
                 mcp_client::agent_handle::HEADER: "floor-live-runs",
             })
         );
-        // No name: exactly the one header, as before.
+        // No name: the state and the id.
         assert_eq!(
-            headers(None, || "a".repeat(32), None),
-            serde_json::json!({ client_session::HEADER: "a".repeat(32) })
+            headers(ON, None, || "a".repeat(32), || None),
+            serde_json::json!({ ACTIVE_HEADER: "on", client_session::HEADER: "a".repeat(32) })
         );
     }
 

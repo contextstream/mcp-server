@@ -426,7 +426,7 @@ fn worker_command(exe: &Path, cwd: &str) -> Command {
 /// The folder a worker was started for: its one argument
 /// ([`worker_command`]). Without one, or with an empty one, there is none,
 /// and the worker prepares nothing: never the folder it happens to run in.
-fn worker_folder(args: &[String]) -> Option<&str> {
+pub(super) fn worker_folder(args: &[String]) -> Option<&str> {
     match args {
         [folder] if !folder.trim().is_empty() => Some(folder.as_str()),
         _ => None,

@@ -26,6 +26,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures::stream::{self, Stream};
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use mcp_client::folder_active::CallerActive;
 use mcp_client::{
     get_task_config_override, run_with_auth_override, run_with_caller_cache_identity,
     run_with_config_override, run_with_installation_id, run_with_session_key,
@@ -968,7 +969,9 @@ async fn handle_jsonrpc(
                 handle_initialize_method(&state, &request.params)
             })
             .await
+            .map(|result| without_off_folder_guidance("initialize", result))
         }
+        method if answered_as_off_folder(method) => Ok(off_folder_result(method)),
         "tools/list" => handle_list_tools_method(&state, None).await,
         "tools/call" => {
             handle_call_tool_method(
@@ -1154,7 +1157,11 @@ async fn serve_mcp_message(
     // (#252, #303). The stateless protocol has no initialize: every request
     // stands alone, and Claude Code's health check is its server/discover
     // and tools/list, so each one is checked (a cached verdict, mostly).
-    if request.method == "initialize" || uses_stateless_http_contract(&headers, &request) {
+    // A listing or a call from an off folder is answered without the API,
+    // this check included.
+    if !answered_as_off_folder(&request.method)
+        && (request.method == "initialize" || uses_stateless_http_contract(&headers, &request))
+    {
         if let Some(refusal) = credential_refused(&state, &headers).await {
             let path = matched_path.as_ref().map_or("/mcp", |path| path.as_str());
             return oauth_unauthorized_response(&headers, path, refusal, refusal);
@@ -1244,6 +1251,12 @@ async fn serve_mcp_streamable(
     // Handle notifications (requests without an id) — return 202
     if request.id.is_none() {
         return StatusCode::ACCEPTED.into_response();
+    }
+
+    // The caller's machine said ContextStream is off in this folder: no
+    // tools, and one line for a call, on both protocol generations.
+    if answered_as_off_folder(&request.method) {
+        return off_folder_response(stateless_request, request);
     }
 
     // Acquire concurrency permit; reject with 503 if all slots are busy
@@ -1627,6 +1640,7 @@ async fn serve_mcp_streamable(
         };
     let response = match result {
         Ok(value) => {
+            let value = without_off_folder_guidance(&request.method, value);
             let value = if stateless_request {
                 match request.method.as_str() {
                     "tools/list" => decorate_stateless_cacheable_result(
@@ -1671,6 +1685,73 @@ async fn serve_mcp_streamable(
     }
 
     http_response
+}
+
+/// What the caller's machine said about ContextStream in the folder of its
+/// session: the `x-contextstream-active` header its connect-time command
+/// prints (`contextstream-mcp hook mcp-headers`), `on` or `off`. Only that
+/// word is sent, never a path. None for a request without the header or with
+/// any other value: clients already in the field, and a connect-time command
+/// that failed. Such a request is served as before the header existed.
+fn caller_active(headers: &HeaderMap) -> Option<CallerActive> {
+    header_str(headers, mcp_client::folder_active::ACTIVE_HEADER)
+        .and_then(CallerActive::from_header)
+}
+
+/// Whether this request comes from a folder where the caller's machine said
+/// ContextStream is off, and is one the gateway answers itself: a tool
+/// listing (no tools) or a tool call (one line). Nothing is read or written
+/// for either and no request is sent to the API.
+fn answered_as_off_folder(method: &str) -> bool {
+    matches!(method, "tools/list" | "tools/call")
+        && mcp_client::folder_active::get_task_caller_active().is_some_and(CallerActive::is_off)
+}
+
+/// The result of a request [`answered_as_off_folder`].
+fn off_folder_result(method: &str) -> Value {
+    if method == "tools/list" {
+        crate::active_gate::empty_tools_list()
+    } else {
+        crate::active_gate::refused_call_result()
+    }
+}
+
+/// The handshake of a session in an off folder carries no guidance for tools
+/// that are not listed: `instructions` is taken out of an `initialize` or
+/// `server/discover` result when the caller's machine said off. Everything
+/// else in the result is as before.
+fn without_off_folder_guidance(method: &str, mut result: Value) -> Value {
+    if matches!(method, "initialize" | "server/discover")
+        && mcp_client::folder_active::get_task_caller_active().is_some_and(CallerActive::is_off)
+    {
+        if let Some(result) = result.as_object_mut() {
+            result.remove("instructions");
+        }
+    }
+    result
+}
+
+/// The Streamable HTTP answer to a request [`answered_as_off_folder`], in
+/// the shape of its protocol generation. An off folder's empty list is
+/// cached as an on folder's list is: by its own caller only.
+fn off_folder_response(stateless_request: bool, request: JsonRpcRequest) -> Response {
+    let result = off_folder_result(&request.method);
+    let result = match (stateless_request, request.method.as_str()) {
+        (true, "tools/list") => decorate_stateless_cacheable_result(
+            result,
+            MCP_TOOLS_LIST_TTL_MS,
+            McpCacheScope::Private,
+        ),
+        (true, _) => decorate_stateless_result(result),
+        (false, _) => result,
+    };
+    Json(JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id: request.id,
+        result: Some(result),
+        error: None,
+    })
+    .into_response()
 }
 
 /// The tool surface for one request, first match wins:
@@ -1867,7 +1948,10 @@ fn apply_cloud_client_init_defaults(request: &mut JsonRpcRequest, headers: &Head
 /// Handle initialize request.
 async fn handle_initialize(State(state): State<HttpState>) -> impl IntoResponse {
     match handle_initialize_method(&state, &serde_json::json!({})).await {
-        Ok(value) => (StatusCode::OK, Json(value)),
+        Ok(value) => (
+            StatusCode::OK,
+            Json(without_off_folder_guidance("initialize", value)),
+        ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.message })),
@@ -1880,6 +1964,9 @@ async fn handle_list_tools(
     State(state): State<HttpState>,
     Query(params): Query<ListParams>,
 ) -> impl IntoResponse {
+    if answered_as_off_folder("tools/list") {
+        return Json(off_folder_result("tools/list"));
+    }
     let registry = effective_registry(&state).await;
     let mut tools = contextstream_tools_list(&registry, params.category.as_deref());
     if !registry.is_review_credential_only() {
@@ -1930,6 +2017,9 @@ fn observed_rest_tool_response(
 
 /// Execute a tool and return the response.
 async fn execute_tool(state: &HttpState, name: &str, input: Value) -> Response {
+    if answered_as_off_folder("tools/call") {
+        return (StatusCode::FORBIDDEN, Json(off_folder_result("tools/call"))).into_response();
+    }
     let registry = effective_registry(state).await;
     let wire_observation = mcp_tools::wire_tokens::WireTokenObservation::default();
     let review_cred_only = registry.is_review_credential_only();
@@ -4136,6 +4226,14 @@ pub async fn auth_middleware(
     } else {
         extract_edge_geography(&headers)
     };
+    // What the caller's machine said about its folder (`caller_active`).
+    // Like the other per-connection headers, not read for a review
+    // credential.
+    let active = if review_cred_only {
+        None
+    } else {
+        caller_active(&headers)
+    };
     let caller_deadline = edge_caller_deadline(&headers, request.method().as_str(), path);
     let request_installation_id = if review_cred_only {
         None
@@ -4307,10 +4405,18 @@ pub async fn auth_middleware(
             (None, None) => run_with_session_key(session_key, run_inner).await,
         }
     };
+    let exec_with_caller_active = || async move {
+        match active {
+            Some(active) => mcp_client::folder_active::run_with_caller_active(active, exec).await,
+            None => exec().await,
+        }
+    };
     let exec_with_installation = || async move {
         match request_installation_id {
-            Some(installation_id) => run_with_installation_id(installation_id, exec).await,
-            None => exec().await,
+            Some(installation_id) => {
+                run_with_installation_id(installation_id, exec_with_caller_active).await
+            }
+            None => exec_with_caller_active().await,
         }
     };
     let exec_with_caller_cache = || async move {
@@ -11096,5 +11202,494 @@ mod review_cache_reader_identity_tests {
             kept_for, token_alone,
             "an answer the API gave for member B's key is kept for member A's token, whose next request with the token alone is given it"
         );
+    }
+}
+
+/// On/off by folder on the hosted gateway: the caller's machine states its
+/// folder's answer in `x-contextstream-active`.
+#[cfg(test)]
+mod off_folder_tests {
+    use super::*;
+    use crate::server::build_registry;
+    use http_body_util::BodyExt;
+    use mcp_client::folder_active::{ACTIVE_HEADER, OFF_FOLDER_REFUSAL};
+    use mcp_types::config::Config;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt as _;
+
+    /// An API that counts every request that reaches it and answers 404.
+    async fn counting_api() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind api");
+        let address = listener.local_addr().expect("api address");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = vec![0u8; 16 * 1024];
+                let _ = socket.read(&mut buffer).await;
+                let body = r#"{"success":false,"error":"no"}"#;
+                let response = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{address}"), hits)
+    }
+
+    /// The hosted gateway: credentials come with each request, and it cannot
+    /// read the caller's folders.
+    fn hosted_gateway(api_url: String) -> Router {
+        let config = Config {
+            api_url,
+            api_key: None,
+            is_http_transport: true,
+            ..Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
+        let registry = build_registry(&config, client.clone(), session.clone());
+        create_router(HttpState {
+            registry: Arc::new(registry),
+            client: client.clone(),
+            session: session.clone(),
+            jwt_secret: None,
+            require_auth: true,
+            telemetry: AgenticTelemetry::new(client, session),
+            tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            metrics_handle: None,
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Generation {
+        /// 2026-07-28: every request stands alone.
+        Stateless,
+        /// Initialize-era (2025-11-25 and older).
+        Legacy,
+    }
+
+    /// A `tools/list` or `tools/call` at `/mcp` with the header as `active`
+    /// (None: not sent).
+    fn mcp_request(
+        generation: Generation,
+        api_key: &str,
+        active: Option<&str>,
+        method: &str,
+        call: Option<(&str, Value)>,
+    ) -> Request<Body> {
+        let mut params = match generation {
+            Generation::Stateless => json!({
+                "_meta": {
+                    mcp_types::MCP_META_PROTOCOL_VERSION: MCP_PROTOCOL_2026_07_28,
+                    mcp_types::MCP_META_CLIENT_INFO: {"name": "claude-code", "version": "2.1.351"},
+                    mcp_types::MCP_META_CLIENT_CAPABILITIES: {}
+                }
+            }),
+            Generation::Legacy => json!({}),
+        };
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("x-contextstream-api-key", api_key);
+        if generation == Generation::Stateless {
+            builder = builder
+                .header(MCP_PROTOCOL_VERSION_HEADER, MCP_PROTOCOL_2026_07_28)
+                .header(MCP_METHOD_HEADER, method);
+        }
+        if let Some((name, arguments)) = call {
+            params["name"] = json!(name);
+            params["arguments"] = arguments;
+            if generation == Generation::Stateless {
+                builder = builder.header(MCP_NAME_HEADER, name);
+            }
+        }
+        if let Some(active) = active {
+            builder = builder.header(ACTIVE_HEADER, active);
+        }
+        builder
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string(),
+            ))
+            .expect("request")
+    }
+
+    async fn answer(router: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+        let response = router.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes()
+            .to_vec();
+        (status, body)
+    }
+
+    fn parsed(body: &[u8]) -> Value {
+        serde_json::from_slice(body).expect("a JSON answer")
+    }
+
+    #[tokio::test]
+    async fn header_off_lists_no_tools_and_refuses_every_call_without_a_request_to_the_api() {
+        let (api_url, hits) = counting_api().await;
+        let router = hosted_gateway(api_url);
+        for generation in [Generation::Stateless, Generation::Legacy] {
+            let key = format!("off-folder-{generation:?}");
+            for active in ["off", "OFF", " off "] {
+                let (status, body) = answer(
+                    &router,
+                    mcp_request(generation, &key, Some(active), "tools/list", None),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{generation:?} {active:?}");
+                let listed = parsed(&body);
+                assert_eq!(listed["id"], 7);
+                assert_eq!(listed["result"]["tools"], json!([]), "{listed}");
+                match generation {
+                    Generation::Stateless => {
+                        // Cached as an on folder's list is: by its own
+                        // caller only.
+                        assert_eq!(listed["result"]["resultType"], "complete");
+                        assert_eq!(listed["result"]["ttlMs"], MCP_TOOLS_LIST_TTL_MS);
+                        assert_eq!(listed["result"]["cacheScope"], "private");
+                    }
+                    Generation::Legacy => {
+                        assert_eq!(listed["result"], json!({"tools": []}));
+                    }
+                }
+            }
+            // Whatever was listed, and whatever the call asks for: a tool
+            // that exists, one that does not, one that writes.
+            for (name, arguments) in [
+                ("init", json!({"folder_path": "/home/ada/clients/acme"})),
+                ("search", json!({"query": "anything"})),
+                ("no_such_tool", json!({})),
+                (
+                    "session_capture",
+                    json!({"title": "a note", "content": "kept nowhere"}),
+                ),
+            ] {
+                let (status, body) = answer(
+                    &router,
+                    mcp_request(
+                        generation,
+                        &key,
+                        Some("off"),
+                        "tools/call",
+                        Some((name, arguments)),
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{generation:?} {name}");
+                let refused = parsed(&body);
+                assert!(refused.get("error").is_none(), "{refused}");
+                assert_eq!(refused["result"]["isError"], true, "{refused}");
+                assert_eq!(
+                    refused["result"]["content"],
+                    json!([{"type": "text", "text": OFF_FOLDER_REFUSAL}]),
+                    "{generation:?} {name}"
+                );
+                if generation == Generation::Stateless {
+                    assert_eq!(refused["result"]["resultType"], "complete");
+                }
+            }
+        }
+        // A batch of an initialize-era client is answered member by member.
+        let batch = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("x-contextstream-api-key", "off-folder-batch")
+            .header(ACTIVE_HEADER, "off")
+            .body(Body::from(
+                json!([
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": "init", "arguments": {}}}
+                ])
+                .to_string(),
+            ))
+            .unwrap();
+        let (status, body) = answer(&router, batch).await;
+        assert_eq!(status, StatusCode::OK);
+        let members = parsed(&body);
+        assert_eq!(members[0]["result"], json!({"tools": []}));
+        assert_eq!(
+            members[1]["result"]["content"][0]["text"],
+            OFF_FOLDER_REFUSAL
+        );
+
+        // Nothing was read or written: no request left the process.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // The control: the same listing without the header asks the API
+        // (the credential check of a stateless request), so the count above
+        // would have seen a request.
+        let (status, _) = answer(
+            &router,
+            mcp_request(
+                Generation::Stateless,
+                "off-folder-control",
+                None,
+                "tools/list",
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(hits.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn header_on_missing_or_unknown_answers_exactly_as_before() {
+        let (api_url, _hits) = counting_api().await;
+        let router = hosted_gateway(api_url);
+        for generation in [Generation::Stateless, Generation::Legacy] {
+            let key = format!("on-folder-{generation:?}");
+            // A client already in the field sends no header.
+            let (status, expected_list) = answer(
+                &router,
+                mcp_request(generation, &key, None, "tools/list", None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let listed = parsed(&expected_list);
+            assert!(
+                listed["result"]["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "init")),
+                "{generation:?}: the full list"
+            );
+            let call = || Some(("no_such_tool", json!({"anything": 1})));
+            let (expected_status, expected_call) = answer(
+                &router,
+                mcp_request(generation, &key, None, "tools/call", call()),
+            )
+            .await;
+            assert!(
+                !String::from_utf8_lossy(&expected_call).contains(OFF_FOLDER_REFUSAL),
+                "{generation:?}"
+            );
+
+            for active in ["on", "ON", "", "true", "0", "disabled", "off,on"] {
+                let (status, list) = answer(
+                    &router,
+                    mcp_request(generation, &key, Some(active), "tools/list", None),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{generation:?} {active:?}");
+                assert_eq!(
+                    list, expected_list,
+                    "{generation:?} {active:?}: the list, byte for byte"
+                );
+                let (status, called) = answer(
+                    &router,
+                    mcp_request(generation, &key, Some(active), "tools/call", call()),
+                )
+                .await;
+                assert_eq!(status, expected_status, "{generation:?} {active:?}");
+                assert_eq!(
+                    called, expected_call,
+                    "{generation:?} {active:?}: the call, byte for byte"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn header_off_answers_the_same_on_the_json_rpc_and_rest_routes() {
+        let (api_url, hits) = counting_api().await;
+        let router = hosted_gateway(api_url);
+        let send = |method: &str, path: &str, body: Option<Value>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-contextstream-api-key", "off-folder-rest")
+                .header(ACTIVE_HEADER, "off");
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            builder
+                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+                .unwrap()
+        };
+
+        let (status, body) = answer(
+            &router,
+            send(
+                "POST",
+                "/api/v1/rpc",
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parsed(&body)["result"], json!({"tools": []}));
+        let (status, body) = answer(
+            &router,
+            send(
+                "POST",
+                "/api/v1/rpc",
+                Some(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                            "params": {"name": "search", "arguments": {"query": "x"}}})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            parsed(&body)["result"]["content"][0]["text"],
+            OFF_FOLDER_REFUSAL
+        );
+
+        let (status, body) = answer(&router, send("GET", "/api/v1/tools/list", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parsed(&body), json!({"tools": []}));
+        for (path, body) in [
+            (
+                "/api/v1/tools/call",
+                json!({"tool": "search", "input": {"query": "x"}}),
+            ),
+            ("/api/v1/tools/search", json!({"query": "x"})),
+        ] {
+            let (status, answered) = answer(&router, send("POST", path, Some(body))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            let answered = parsed(&answered);
+            assert_eq!(answered["isError"], true);
+            assert_eq!(answered["content"][0]["text"], OFF_FOLDER_REFUSAL);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// The handshake of each generation at `/mcp`, with the header as
+    /// `active`.
+    fn handshake(generation: Generation, api_key: &str, active: Option<&str>) -> Request<Body> {
+        let (method, params) = match generation {
+            Generation::Stateless => (
+                "server/discover",
+                json!({"_meta": {
+                    mcp_types::MCP_META_PROTOCOL_VERSION: MCP_PROTOCOL_2026_07_28,
+                    mcp_types::MCP_META_CLIENT_INFO: {"name": "claude-code", "version": "2.1.351"},
+                    mcp_types::MCP_META_CLIENT_CAPABILITIES: {}
+                }}),
+            ),
+            Generation::Legacy => (
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "claude-code", "version": "2.1.351"}
+                }),
+            ),
+        };
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("x-contextstream-api-key", api_key);
+        if generation == Generation::Stateless {
+            builder = builder
+                .header(MCP_PROTOCOL_VERSION_HEADER, MCP_PROTOCOL_2026_07_28)
+                .header(MCP_METHOD_HEADER, method);
+        }
+        if let Some(active) = active {
+            builder = builder.header(ACTIVE_HEADER, active);
+        }
+        builder
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": 3, "method": method, "params": params}).to_string(),
+            ))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn header_off_takes_the_guidance_out_of_the_handshake_and_nothing_else() {
+        let (api_url, _hits) = counting_api().await;
+        let router = hosted_gateway(api_url);
+        for generation in [Generation::Stateless, Generation::Legacy] {
+            let key = format!("handshake-{generation:?}");
+            let (status, before) = answer(&router, handshake(generation, &key, None)).await;
+            assert_eq!(status, StatusCode::OK, "{generation:?}");
+            let before = parsed(&before);
+            if crate::protocol_harness_teaching_enabled() {
+                assert!(
+                    before["result"]["instructions"].is_string(),
+                    "{generation:?}: the handshake carries guidance without the header: {before}"
+                );
+            }
+
+            let (status, off) = answer(&router, handshake(generation, &key, Some("off"))).await;
+            assert_eq!(status, StatusCode::OK, "{generation:?}");
+            let off = parsed(&off);
+            assert!(
+                off["result"].get("instructions").is_none(),
+                "{generation:?}: {off}"
+            );
+            // Only that is gone.
+            let mut expected = before.clone();
+            expected["result"]
+                .as_object_mut()
+                .unwrap()
+                .remove("instructions");
+            assert_eq!(off, expected, "{generation:?}");
+
+            // Header `on`: the handshake of before.
+            let (_, on) = answer(&router, handshake(generation, &key, Some("on"))).await;
+            assert_eq!(parsed(&on), before, "{generation:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guidance_is_taken_out_only_for_an_off_folders_handshake() {
+        let result = || json!({"instructions": "Call init first.", "capabilities": {}});
+        let stripped = json!({"capabilities": {}});
+        let (initialize, discover, list) =
+            mcp_client::folder_active::run_with_caller_active(CallerActive::Off, || async {
+                (
+                    without_off_folder_guidance("initialize", result()),
+                    without_off_folder_guidance("server/discover", result()),
+                    without_off_folder_guidance("tools/list", result()),
+                )
+            })
+            .await;
+        assert_eq!(initialize, stripped);
+        assert_eq!(discover, stripped);
+        assert_eq!(list, result());
+        let on = mcp_client::folder_active::run_with_caller_active(CallerActive::On, || async {
+            without_off_folder_guidance("initialize", result())
+        })
+        .await;
+        assert_eq!(on, result());
+        assert_eq!(
+            without_off_folder_guidance("initialize", result()),
+            result()
+        );
+    }
+
+    #[test]
+    fn only_the_words_on_and_off_are_read_from_the_header() {
+        let with = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACTIVE_HEADER, value.parse().unwrap());
+            caller_active(&headers)
+        };
+        assert_eq!(caller_active(&HeaderMap::new()), None);
+        assert_eq!(with("on"), Some(CallerActive::On));
+        assert_eq!(with("off"), Some(CallerActive::Off));
+        assert_eq!(with("projects"), None);
+        assert_eq!(with("/home/ada/clients/acme"), None);
     }
 }

@@ -1,0 +1,2662 @@
+{
+  "version": 1,
+  "about": "Shared cases for 'is ContextStream on in this folder'. Every implementation runs this file; see README.md next to it.",
+  "fixtures": {
+    "plain_folder": {
+      "dirs": [
+        "work/notes/drafts"
+      ]
+    },
+    "git_app": {
+      "dirs": [
+        "work/app/.git",
+        "work/app/src/deep"
+      ]
+    },
+    "linked_app": {
+      "dirs": [
+        "work/app/.git",
+        "work/app/src/deep"
+      ],
+      "files": {
+        "work/app/.git/contextstream/repository-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/app/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/app",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      }
+    },
+    "app_worktree": {
+      "files": {
+        "work/app/.git/worktrees/feature/commondir": "../..\n",
+        "work/app/.git/worktrees/feature/gitdir": "{base}/work/app-feature/.git\n",
+        "work/app-feature/.git": "gitdir: {base}/work/app/.git/worktrees/feature\n"
+      },
+      "dirs": [
+        "work/app-feature/src"
+      ]
+    },
+    "mapped_app": {
+      "dirs": [
+        "work/app/.git",
+        "work/app/src/deep"
+      ],
+      "files": {
+        "work/app/.git/contextstream/repository-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "home/.contextstream/mappings.json": {
+          "mappings": [
+            {
+              "path": "{base}/work/app",
+              "workspace_id": "22222222-2222-4222-8222-222222222222",
+              "workspace_name": "Engineering",
+              "project_id": "33333333-3333-4333-8333-333333333333",
+              "project_name": "app",
+              "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+            }
+          ]
+        }
+      }
+    },
+    "home_project": {
+      "dirs": [
+        "home/dev/app/.git",
+        "home/dev/app/src"
+      ]
+    },
+    "repo_in_parent": {
+      "dirs": [
+        "work/clients/acme/.git",
+        "work/clients/acme/src"
+      ]
+    },
+    "linked_parent": {
+      "files": {
+        "work/clients/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/clients/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "clients",
+          "checkout_root": "{base}/work/clients",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "unset_setting_is_everywhere",
+      "note": "Nothing is written down: on, as before the setting existed.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "work/notes"
+      }
+    },
+    {
+      "name": "unset_setting_in_a_git_checkout",
+      "note": "The same for a Git checkout that is not linked.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "setting_everywhere",
+      "note": "The setting written as everywhere.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "setting": "everywhere",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "setting_projects_plain_folder",
+      "note": "Under projects, a folder that is not linked is off.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/notes"
+      }
+    },
+    {
+      "name": "setting_projects_unlinked_checkout",
+      "note": "Under projects, a Git checkout that is not linked is off, and the answer is for its root.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app/src/deep",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/app",
+        "unverified_link": false
+      }
+    },
+    {
+      "name": "folder_that_does_not_exist",
+      "note": "A folder that is not there yet still gets an answer.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes/not-yet",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/notes/not-yet"
+      }
+    },
+    {
+      "name": "home_folder_itself_under_projects",
+      "note": "The home folder is never a project, and its .contextstream is the machine's own state, not a checkout config.",
+      "files": {
+        "home/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "active": false
+        }
+      },
+      "folder": "home",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "home"
+      }
+    },
+    {
+      "name": "home_folder_config_is_not_a_repo_file",
+      "note": "The same file with the setting unset: on, not repo_file.",
+      "files": {
+        "home/.contextstream/config.json": {
+          "active": false
+        }
+      },
+      "folder": "home",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "home"
+      }
+    },
+    {
+      "name": "linked_by_link_file",
+      "note": "A verified link file at the checkout root: on under projects.",
+      "use": [
+        "linked_app"
+      ],
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/app",
+        "link_source": "link_file",
+        "unverified_link": false
+      }
+    },
+    {
+      "name": "linked_subfolder_agrees_with_root",
+      "note": "A subfolder gets the root's answer.",
+      "use": [
+        "linked_app"
+      ],
+      "folder": "work/app/src/deep",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/app",
+        "link_source": "link_file"
+      }
+    },
+    {
+      "name": "linked_under_everywhere_names_the_link",
+      "note": "Linked comes before the setting, so the reason is the link.",
+      "use": [
+        "linked_app"
+      ],
+      "folder": "work/app",
+      "setting": "everywhere",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project"
+      }
+    },
+    {
+      "name": "worktree_of_a_linked_checkout",
+      "note": "A Git worktree without a link of its own is on through the checkout it belongs to.",
+      "use": [
+        "linked_app",
+        "app_worktree"
+      ],
+      "folder": "work/app-feature/src",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/app-feature",
+        "link_source": "worktree"
+      }
+    },
+    {
+      "name": "worktree_of_an_unlinked_checkout",
+      "note": "A worktree of a checkout that is not linked is not linked.",
+      "use": [
+        "git_app",
+        "app_worktree"
+      ],
+      "folder": "work/app-feature",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/app-feature"
+      }
+    },
+    {
+      "name": "linked_by_mapping",
+      "note": "No link file, and a verified entry for the root in ~/.contextstream/mappings.json.",
+      "use": [
+        "mapped_app"
+      ],
+      "folder": "work/app/src",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/app",
+        "link_source": "mapping"
+      }
+    },
+    {
+      "name": "mapping_without_fingerprint_is_not_a_link",
+      "note": "A project entry in mappings.json without the checkout's fingerprint is not a link.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "home/.contextstream/mappings.json": {
+          "mappings": [
+            {
+              "path": "{base}/work/app",
+              "workspace_id": "22222222-2222-4222-8222-222222222222",
+              "project_id": "33333333-3333-4333-8333-333333333333"
+            }
+          ]
+        }
+      },
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects"
+      }
+    },
+    {
+      "name": "mapping_for_a_parent_folder_is_not_a_link",
+      "note": "An entry for a folder above the checkout does not link the checkout.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "home/.contextstream/mappings.json": {
+          "mappings": [
+            {
+              "path": "{base}/work",
+              "workspace_id": "22222222-2222-4222-8222-222222222222",
+              "project_id": "33333333-3333-4333-8333-333333333333",
+              "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+            }
+          ]
+        }
+      },
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "shipped_link_file_cannot_turn_on",
+      "note": "A link file that came with the repository (no fingerprint in this machine's .git) is not a link: a file a repository ships never turns ContextStream on.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/app",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/app",
+        "unverified_link": true
+      }
+    },
+    {
+      "name": "link_file_copied_from_another_folder",
+      "note": "A link file whose checkout_root is another folder is not a link.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.git/contextstream/repository-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/app/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/elsewhere",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "unverified_link": true
+      }
+    },
+    {
+      "name": "unverified_link_file_is_reported_under_everywhere",
+      "note": "The same file with the setting unset: on by the setting, and the unverified link file is still reported.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/app",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "folder": "work/app",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "unverified_link": true
+      }
+    },
+    {
+      "name": "link_file_without_project",
+      "note": "A link file that names a workspace and no project is not a link to a project.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.git/contextstream/repository-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/app/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "checkout_root": "{base}/work/app",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "unverified_link": false
+      }
+    },
+    {
+      "name": "unreadable_link_file_hides_a_mapping",
+      "note": "A checkout config that is there decides alone: a broken one is not healed by mappings.json.",
+      "use": [
+        "mapped_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": "{ not json"
+      },
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "unverified_link": false
+      }
+    },
+    {
+      "name": "linked_sub_package",
+      "note": "A linked folder inside an unlinked repository is its own root.",
+      "use": [
+        "git_app"
+      ],
+      "dirs": [
+        "work/app/packages/api/src",
+        "work/app/packages/web"
+      ],
+      "files": {
+        "work/app/packages/api/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/app/packages/api/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/app/packages/api",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      },
+      "folder": "work/app/packages/api/src",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/app/packages/api",
+        "link_source": "link_file"
+      }
+    },
+    {
+      "name": "sibling_of_a_linked_sub_package",
+      "note": "The rest of that repository is not linked.",
+      "use": [
+        "git_app"
+      ],
+      "dirs": [
+        "work/app/packages/api/src",
+        "work/app/packages/web"
+      ],
+      "files": {
+        "work/app/packages/api/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/app/packages/api/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/app/packages/api",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      },
+      "folder": "work/app/packages/web",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "linked_plain_folder",
+      "note": "A folder without Git, linked with its own folder fingerprint.",
+      "dirs": [
+        "work/notes/drafts"
+      ],
+      "files": {
+        "work/notes/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/notes/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/notes",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      },
+      "folder": "work/notes/drafts",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/notes",
+        "link_source": "link_file"
+      }
+    },
+    {
+      "name": "repository_inside_a_linked_parent_folder",
+      "note": "Session start works in the project of the nearest checkout config above a folder, past a repository root. A repository inside a linked folder is on under projects; the root stays the repository.",
+      "use": [
+        "repo_in_parent",
+        "linked_parent"
+      ],
+      "folder": "work/clients/acme/src",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/clients/acme",
+        "link_source": "parent_folder"
+      }
+    },
+    {
+      "name": "parent_folder_link_not_verified",
+      "note": "The parent's config does not pass the checks: not linked, and the file is reported.",
+      "use": [
+        "repo_in_parent"
+      ],
+      "files": {
+        "work/clients/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "clients",
+          "checkout_root": "{base}/work/clients",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      },
+      "folder": "work/clients/acme",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/clients/acme",
+        "unverified_link": true
+      }
+    },
+    {
+      "name": "nearer_unverified_parent_blocks_a_farther_linked_one",
+      "note": "The nearest config above the root decides alone.",
+      "use": [
+        "linked_parent"
+      ],
+      "dirs": [
+        "work/clients/eu/acme/.git"
+      ],
+      "files": {
+        "work/clients/eu/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "clients",
+          "checkout_root": "{base}/work/elsewhere",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      },
+      "folder": "work/clients/eu/acme",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/clients/eu/acme",
+        "unverified_link": true
+      }
+    },
+    {
+      "name": "nearer_parent_config_without_project_blocks_a_farther_linked_one",
+      "note": "Also when that nearest config names no project: nothing is reported as an unverified link.",
+      "use": [
+        "linked_parent"
+      ],
+      "dirs": [
+        "work/clients/eu/acme/.git"
+      ],
+      "files": {
+        "work/clients/eu/.contextstream/config.json": {
+          "note": "no project"
+        }
+      },
+      "folder": "work/clients/eu/acme",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "unverified_link": false
+      }
+    },
+    {
+      "name": "own_link_wins_over_the_parent_folder",
+      "note": "The repository's own link comes first.",
+      "use": [
+        "repo_in_parent",
+        "linked_parent"
+      ],
+      "files": {
+        "work/clients/acme/.git/contextstream/repository-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/clients/acme/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "project_id": "44444444-4444-4444-8444-444444444444",
+          "project_name": "acme",
+          "checkout_root": "{base}/work/clients/acme",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "folder": "work/clients/acme",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "link_source": "link_file"
+      }
+    },
+    {
+      "name": "own_unverified_config_hides_the_parent_folder",
+      "note": "A config of the repository's own decides alone, as at session start: the linked parent is not consulted.",
+      "use": [
+        "repo_in_parent",
+        "linked_parent"
+      ],
+      "files": {
+        "work/clients/acme/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "project_id": "44444444-4444-4444-8444-444444444444",
+          "checkout_root": "{base}/work/clients/acme",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "folder": "work/clients/acme",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "unverified_link": true
+      }
+    },
+    {
+      "name": "mapping_for_a_parent_folder_still_does_not_link",
+      "note": "Only a checkout config counts for a parent; a mapping counts for exactly the root.",
+      "use": [
+        "repo_in_parent"
+      ],
+      "files": {
+        "work/clients/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "home/.contextstream/mappings.json": {
+          "mappings": [
+            {
+              "path": "{base}/work/clients",
+              "workspace_id": "22222222-2222-4222-8222-222222222222",
+              "project_id": "33333333-3333-4333-8333-333333333333",
+              "checkout_identity_kind": "folder",
+              "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+            }
+          ]
+        }
+      },
+      "folder": "work/clients/acme",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects"
+      }
+    },
+    {
+      "name": "home_folder_config_never_links_what_is_under_it",
+      "note": "The walk stops before the home folder: its config never counts, even a valid one.",
+      "dirs": [
+        "home/dev/app/.git"
+      ],
+      "files": {
+        "home/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "home/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "clients",
+          "checkout_root": "{base}/home",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      },
+      "folder": "home/dev/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "home/dev/app",
+        "unverified_link": false
+      }
+    },
+    {
+      "name": "home_folder_config_never_turns_off_what_is_under_it",
+      "note": "Nor does active false there.",
+      "dirs": [
+        "home/dev/app/.git"
+      ],
+      "files": {
+        "home/.contextstream/config.json": {
+          "active": false
+        }
+      },
+      "folder": "home/dev/app",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "parent_folder_config_off",
+      "note": "The nearest config above the root says active false: off for the repository inside.",
+      "use": [
+        "repo_in_parent"
+      ],
+      "files": {
+        "work/clients/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/clients/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "clients",
+          "checkout_root": "{base}/work/clients",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder",
+          "active": false
+        }
+      },
+      "folder": "work/clients/acme/src",
+      "setting": "everywhere",
+      "expect": {
+        "state": "off",
+        "reason": "repo_file",
+        "root": "work/clients/acme"
+      }
+    },
+    {
+      "name": "parent_folder_config_off_does_not_reach_a_repository_with_its_own_config",
+      "note": "A repository with a config of its own is its own scope: the parent's file does not speak for it.",
+      "use": [
+        "repo_in_parent"
+      ],
+      "files": {
+        "work/clients/.contextstream/config.json": {
+          "active": false
+        },
+        "work/clients/acme/.git/contextstream/repository-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/clients/acme/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "project_id": "44444444-4444-4444-8444-444444444444",
+          "checkout_root": "{base}/work/clients/acme",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111"
+        }
+      },
+      "folder": "work/clients/acme",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "link_source": "link_file"
+      }
+    },
+    {
+      "name": "list_off_beats_the_parent_folder_link",
+      "note": "An off entry for the repository still comes before the parent's link.",
+      "use": [
+        "repo_in_parent",
+        "linked_parent"
+      ],
+      "folder": "work/clients/acme",
+      "setting": "projects",
+      "list": [
+        {
+          "path": "{base}/work/clients/acme",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "work/clients/acme",
+        "entry": "{base}/work/clients/acme"
+      }
+    },
+    {
+      "name": "worktree_inside_a_linked_parent_folder",
+      "note": "A worktree of an unlinked checkout, inside a linked folder.",
+      "use": [
+        "linked_parent"
+      ],
+      "dirs": [
+        "work/clients/acme/.git",
+        "work/clients/acme-feature/src"
+      ],
+      "files": {
+        "work/clients/acme/.git/worktrees/feature/commondir": "../..\n",
+        "work/clients/acme/.git/worktrees/feature/gitdir": "{base}/work/clients/acme-feature/.git\n",
+        "work/clients/acme-feature/.git": "gitdir: {base}/work/clients/acme/.git/worktrees/feature\n"
+      },
+      "folder": "work/clients/acme-feature/src",
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "root": "work/clients/acme-feature",
+        "link_source": "parent_folder"
+      }
+    },
+    {
+      "name": "list_off_beats_linked_project",
+      "note": "An off entry on this machine turns a linked project off.",
+      "use": [
+        "linked_app"
+      ],
+      "folder": "work/app",
+      "setting": "everywhere",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "work/app",
+        "entry": "{base}/work/app"
+      }
+    },
+    {
+      "name": "list_on_beats_setting_projects",
+      "note": "An on entry turns an unlinked folder on under projects (what `on` writes when the folder cannot be linked yet).",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "setting": "projects",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "machine_list",
+        "entry": "{base}/work/app"
+      }
+    },
+    {
+      "name": "list_entry_covers_everything_under_it",
+      "note": "An entry covers the folder and everything under it.",
+      "use": [
+        "git_app",
+        "plain_folder"
+      ],
+      "folder": "work/app/src/deep",
+      "list": [
+        {
+          "path": "{base}/work",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "work/app",
+        "entry": "{base}/work"
+      }
+    },
+    {
+      "name": "list_entry_for_a_subfolder_does_not_cover_the_checkout",
+      "note": "The answer is for the checkout root, so an entry for a folder inside the checkout does not match.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app/src/deep",
+      "list": [
+        {
+          "path": "{base}/work/app/src",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "list_entry_for_a_sibling_with_the_same_prefix",
+      "note": "An entry matches whole folder names, not text prefixes.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "{base}/work/ap",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "list_longest_match_wins_on",
+      "note": "The longest entry wins: on inside an off folder.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "{base}/work",
+          "state": "off"
+        },
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "machine_list",
+        "entry": "{base}/work/app"
+      }
+    },
+    {
+      "name": "list_longest_match_wins_off",
+      "note": "The longest entry wins: off inside an on folder, whatever the order in the file.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "setting": "projects",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "off"
+        },
+        {
+          "path": "{base}/work",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "{base}/work/app"
+      }
+    },
+    {
+      "name": "list_same_folder_off_beats_on",
+      "note": "Two entries for the same folder: off wins.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        },
+        {
+          "path": "{base}/work/app/",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list"
+      }
+    },
+    {
+      "name": "list_glob_one_level",
+      "note": "A pattern: * matches within one folder name.",
+      "dirs": [
+        "work/client-acme/.git",
+        "work/client-acme/site",
+        "work/clients"
+      ],
+      "folder": "work/client-acme/site",
+      "list": [
+        {
+          "glob": "{base}/work/client-*",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "work/client-acme",
+        "entry": "{base}/work/client-*"
+      }
+    },
+    {
+      "name": "list_glob_does_not_match_other_names",
+      "note": "The same pattern does not match a folder with another name.",
+      "dirs": [
+        "work/client-acme/.git",
+        "work/clients"
+      ],
+      "folder": "work/clients",
+      "list": [
+        {
+          "glob": "{base}/work/client-*",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "work/clients"
+      }
+    },
+    {
+      "name": "list_glob_double_star",
+      "note": "** matches any number of folders, including none.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes/drafts",
+      "list": [
+        {
+          "glob": "{base}/**/drafts",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "{base}/**/drafts"
+      }
+    },
+    {
+      "name": "list_glob_question_mark",
+      "note": "? matches exactly one character.",
+      "dirs": [
+        "work/v2",
+        "work/v10"
+      ],
+      "folder": "work/v2",
+      "list": [
+        {
+          "glob": "{base}/work/v?",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "{base}/work/v?"
+      }
+    },
+    {
+      "name": "list_glob_question_mark_no_match",
+      "note": "? does not match two characters.",
+      "dirs": [
+        "work/v2",
+        "work/v10"
+      ],
+      "folder": "work/v10",
+      "list": [
+        {
+          "glob": "{base}/work/v?",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "list_path_beats_glob_of_the_same_length",
+      "note": "At the same length a path entry beats a pattern, so one folder can be on inside an off pattern.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list": [
+        {
+          "glob": "{base}/work/*",
+          "state": "off"
+        },
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "machine_list",
+        "entry": "{base}/work/app"
+      }
+    },
+    {
+      "name": "list_glob_double_star_is_as_long_as_its_fixed_part",
+      "note": "{base}/work/** covers from work down, so an entry for work/app is longer.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list": [
+        {
+          "glob": "{base}/work/**",
+          "state": "off"
+        },
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "machine_list",
+        "entry": "{base}/work/app"
+      }
+    },
+    {
+      "name": "list_home_entry_does_not_reach_projects",
+      "note": "An entry for the home folder covers the home folder alone, not every project under it.",
+      "use": [
+        "home_project"
+      ],
+      "folder": "home/dev/app",
+      "list": [
+        {
+          "path": "{home}",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "home/dev/app"
+      }
+    },
+    {
+      "name": "list_tilde_entry_does_not_reach_projects",
+      "note": "The same written as ~.",
+      "use": [
+        "home_project"
+      ],
+      "folder": "home/dev/app/src",
+      "list": [
+        {
+          "path": "~",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "home/dev/app"
+      }
+    },
+    {
+      "name": "list_entry_above_home_does_not_reach_projects",
+      "note": "Nor does an entry for a folder above the home folder.",
+      "use": [
+        "home_project"
+      ],
+      "folder": "home/dev/app",
+      "list": [
+        {
+          "path": "{base}",
+          "state": "off"
+        },
+        {
+          "path": "/",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "list_home_on_entry_does_not_turn_projects_on",
+      "note": "The same rule for an on entry under projects.",
+      "use": [
+        "home_project"
+      ],
+      "folder": "home/dev/app",
+      "setting": "projects",
+      "list": [
+        {
+          "path": "~",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects"
+      }
+    },
+    {
+      "name": "list_home_entry_covers_home_itself",
+      "note": "The home entry does cover the home folder itself.",
+      "folder": "home",
+      "list": [
+        {
+          "path": "~",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "home",
+        "entry": "~"
+      }
+    },
+    {
+      "name": "list_home_glob_reaches_projects",
+      "note": "A pattern that says so reaches every folder under home.",
+      "use": [
+        "home_project"
+      ],
+      "folder": "home/dev/app",
+      "list": [
+        {
+          "glob": "~/**",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "~/**"
+      }
+    },
+    {
+      "name": "list_tilde_path_below_home",
+      "note": "~ expands to the home folder in an ordinary entry.",
+      "use": [
+        "home_project"
+      ],
+      "folder": "home/dev/app",
+      "list": [
+        {
+          "path": "~/dev",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "~/dev"
+      }
+    },
+    {
+      "name": "list_symlinked_folder",
+      "note": "The folder is reached through a symbolic link; the entry names the real folder.",
+      "use": [
+        "git_app"
+      ],
+      "symlinks": {
+        "link-to-app": "work/app"
+      },
+      "folder": "link-to-app/src",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "work/app",
+        "entry": "{base}/work/app"
+      }
+    },
+    {
+      "name": "list_entry_written_through_a_symlink",
+      "note": "The entry names a symbolic link to the folder.",
+      "use": [
+        "git_app"
+      ],
+      "symlinks": {
+        "link-to-work": "work"
+      },
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "{base}/link-to-work/app",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "work/app",
+        "entry": "{base}/link-to-work/app"
+      }
+    },
+    {
+      "name": "list_glob_written_through_a_symlink",
+      "note": "A pattern whose fixed part is a symbolic link.",
+      "use": [
+        "git_app"
+      ],
+      "symlinks": {
+        "link-to-work": "work"
+      },
+      "folder": "work/app",
+      "list": [
+        {
+          "glob": "{base}/link-to-work/*",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "{base}/link-to-work/*"
+      }
+    },
+    {
+      "name": "list_relative_entry_is_ignored",
+      "note": "An entry that is not an absolute path matches nothing.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "work/app",
+          "state": "off"
+        },
+        {
+          "glob": "*",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "list_unreadable_is_off",
+      "note": "A list that is there and cannot be read: off until it is fixed, because its off entries are unknown.",
+      "use": [
+        "linked_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{ \"folders\": [",
+      "expect": {
+        "state": "off",
+        "reason": "list_unreadable",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "list_with_unknown_state_is_unreadable",
+      "note": "An entry with a state other than on or off makes the file unreadable.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{\"folders\":[{\"path\":\"/x\",\"state\":\"paused\"}]}",
+      "expect": {
+        "state": "off",
+        "reason": "list_unreadable"
+      }
+    },
+    {
+      "name": "list_empty_file_is_the_default",
+      "note": "An empty file is the same as no file.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "list_unknown_fields_are_kept_readable",
+      "note": "Fields this version does not know are ignored.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{\"version\":1,\"active\":\"projects\",\"synced_at\":\"2026-12-17\",\"folders\":[{\"path\":\"{base}/work/app\",\"state\":\"off\",\"note\":\"client\"}]}",
+      "expect": {
+        "state": "off",
+        "reason": "machine_list"
+      }
+    },
+    {
+      "name": "repo_file_off",
+      "note": "The checkout's own config says active false.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": false
+        }
+      },
+      "folder": "work/app/src",
+      "expect": {
+        "state": "off",
+        "reason": "repo_file",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "repo_file_off_beats_list_on",
+      "note": "The checkout's file comes before this machine's list.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": false
+        }
+      },
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "repo_file"
+      }
+    },
+    {
+      "name": "repo_file_off_beats_link",
+      "note": "A linked checkout whose file says active false is off.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.git/contextstream/repository-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/app/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/app",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "active": false
+        }
+      },
+      "folder": "work/app",
+      "setting": "everywhere",
+      "expect": {
+        "state": "off",
+        "reason": "repo_file"
+      }
+    },
+    {
+      "name": "repo_file_true_is_ignored",
+      "note": "active true in the checkout's file never turns ContextStream on.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": true
+        }
+      },
+      "folder": "work/app",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects"
+      }
+    },
+    {
+      "name": "repo_file_true_does_not_beat_list_off",
+      "note": "Nor does it beat an off entry.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": true
+        }
+      },
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list"
+      }
+    },
+    {
+      "name": "repo_file_off_must_be_the_boolean",
+      "note": "Only the JSON value false counts.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": "false"
+        }
+      },
+      "folder": "work/app",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "repo_file_off_in_the_repository_root_covers_a_sub_package",
+      "note": "The repository root's file covers a linked sub-package.",
+      "use": [
+        "git_app"
+      ],
+      "dirs": [
+        "work/app/packages/api"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": false
+        },
+        "work/app/packages/api/.contextstream/folder-id": "git-common-dir-v1:11111111-1111-4111-8111-111111111111\n",
+        "work/app/packages/api/.contextstream/config.json": {
+          "workspace_id": "22222222-2222-4222-8222-222222222222",
+          "workspace_name": "Engineering",
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "project_name": "app",
+          "checkout_root": "{base}/work/app/packages/api",
+          "repository_fingerprint": "git-common-dir-v1:11111111-1111-4111-8111-111111111111",
+          "checkout_identity_kind": "folder"
+        }
+      },
+      "folder": "work/app/packages/api",
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "repo_file",
+        "root": "work/app/packages/api"
+      }
+    },
+    {
+      "name": "repo_file_off_in_the_main_checkout_covers_a_worktree",
+      "note": "A worktree follows the checkout it belongs to.",
+      "use": [
+        "git_app",
+        "app_worktree"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": false
+        }
+      },
+      "folder": "work/app-feature",
+      "expect": {
+        "state": "off",
+        "reason": "repo_file",
+        "root": "work/app-feature"
+      }
+    },
+    {
+      "name": "repo_file_off_in_a_plain_folder",
+      "note": "A folder without Git: the nearest config above the folder decides.",
+      "use": [
+        "plain_folder"
+      ],
+      "files": {
+        "work/notes/.contextstream/config.json": {
+          "active": false
+        }
+      },
+      "folder": "work/notes/drafts",
+      "expect": {
+        "state": "off",
+        "reason": "repo_file",
+        "root": "work/notes"
+      }
+    },
+    {
+      "name": "env_off_beats_everything",
+      "note": "The environment comes first: off in a linked checkout with an on entry.",
+      "use": [
+        "linked_app"
+      ],
+      "folder": "work/app",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "off"
+      },
+      "setting": "everywhere",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "env",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "env_on_beats_everything",
+      "note": "On against the checkout's file, an off entry and the projects setting.",
+      "use": [
+        "git_app"
+      ],
+      "files": {
+        "work/app/.contextstream/config.json": {
+          "active": false
+        }
+      },
+      "folder": "work/app",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "on"
+      },
+      "setting": "projects",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "env",
+        "root": "work/app"
+      }
+    },
+    {
+      "name": "env_on_beats_unreadable_list",
+      "note": "The environment also comes before an unreadable list.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "on"
+      },
+      "list_raw": "{",
+      "expect": {
+        "state": "on",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_1",
+      "note": "The value '0' means off.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "0"
+      },
+      "setting": "everywhere",
+      "expect": {
+        "state": "off",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_2",
+      "note": "The value 'false' means off.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "false"
+      },
+      "setting": "everywhere",
+      "expect": {
+        "state": "off",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_3",
+      "note": "The value 'no' means off.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "no"
+      },
+      "setting": "everywhere",
+      "expect": {
+        "state": "off",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_4",
+      "note": "The value ' OFF ' means off.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": " OFF "
+      },
+      "setting": "everywhere",
+      "expect": {
+        "state": "off",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_5",
+      "note": "The value 'False' means off.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "False"
+      },
+      "setting": "everywhere",
+      "expect": {
+        "state": "off",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_6",
+      "note": "The value '1' means on.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "1"
+      },
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_7",
+      "note": "The value 'true' means on.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "true"
+      },
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_8",
+      "note": "The value 'yes' means on.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "yes"
+      },
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_spelling_9",
+      "note": "The value 'On' means on.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "On"
+      },
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "env_unknown_value_is_ignored",
+      "note": "A value that is neither on nor off decides nothing.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "maybe"
+      },
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects"
+      }
+    },
+    {
+      "name": "env_empty_value_is_ignored",
+      "note": "Nor does an empty value.",
+      "use": [
+        "plain_folder"
+      ],
+      "folder": "work/notes",
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": ""
+      },
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "home_in_git_loose_folder_is_its_own_root",
+      "note": "The home folder is itself a Git repository (dotfiles kept in Git). That repository is not a checkout: a loose folder under it is its own root.",
+      "dirs": [
+        "home/.git",
+        "home/scratch/notes"
+      ],
+      "folder": "home/scratch/notes",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "home/scratch/notes"
+      }
+    },
+    {
+      "name": "home_in_git_home_entry_does_not_reach_a_loose_folder",
+      "note": "So an entry for the home folder still covers the home folder alone.",
+      "dirs": [
+        "home/.git",
+        "home/scratch/notes"
+      ],
+      "folder": "home/scratch/notes",
+      "list": [
+        {
+          "path": "~",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "home/scratch/notes"
+      }
+    },
+    {
+      "name": "home_in_git_off_entry_covers_its_own_folder",
+      "note": "Off in one loose folder is off there.",
+      "dirs": [
+        "home/.git",
+        "home/scratch/notes",
+        "home/scratch/other"
+      ],
+      "folder": "home/scratch/notes",
+      "list": [
+        {
+          "path": "~/scratch/notes",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "root": "home/scratch/notes",
+        "entry": "~/scratch/notes"
+      }
+    },
+    {
+      "name": "home_in_git_off_entry_leaves_the_sibling_on",
+      "note": "And nowhere else: the folder beside it stays on.",
+      "dirs": [
+        "home/.git",
+        "home/scratch/notes",
+        "home/scratch/other"
+      ],
+      "folder": "home/scratch/other",
+      "list": [
+        {
+          "path": "~/scratch/notes",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "home/scratch/other"
+      }
+    },
+    {
+      "name": "home_in_git_on_entry_under_projects_leaves_the_sibling_off",
+      "note": "The same for an on entry under projects: one loose folder turned on does not turn on the others.",
+      "dirs": [
+        "home/.git",
+        "home/scratch/notes",
+        "home/scratch/other"
+      ],
+      "folder": "home/scratch/other",
+      "setting": "projects",
+      "list": [
+        {
+          "path": "~/scratch/notes",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "home/scratch/other"
+      }
+    },
+    {
+      "name": "home_in_git_nested_repository_keeps_its_root",
+      "note": "A repository of its own under such a home folder is a checkout as usual.",
+      "dirs": [
+        "home/.git",
+        "home/dev/app/.git",
+        "home/dev/app/src"
+      ],
+      "folder": "home/dev/app/src",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "home/dev/app"
+      }
+    },
+    {
+      "name": "windows_path_entry",
+      "note": "A Windows path: either separator, any case.",
+      "facts": {
+        "root": "C:\\Users\\Ada\\Clients\\Acme",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "path": "c:/users/ada/clients",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "c:/users/ada/clients"
+      }
+    },
+    {
+      "name": "windows_verbatim_root",
+      "note": "The root as Windows returns it for a resolved path.",
+      "facts": {
+        "root": "\\\\?\\C:\\Users\\Ada\\Clients\\Acme",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "path": "C:\\Users\\Ada\\Clients",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list"
+      }
+    },
+    {
+      "name": "windows_other_drive",
+      "note": "Another drive does not match.",
+      "facts": {
+        "root": "D:\\Users\\Ada\\Clients\\Acme",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "path": "C:\\Users\\Ada\\Clients",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "windows_glob",
+      "note": "A Windows pattern.",
+      "facts": {
+        "root": "C:\\Users\\Ada\\scratch\\try-1",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "glob": "C:\\Users\\Ada\\scratch\\*",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "C:\\Users\\Ada\\scratch\\*"
+      }
+    },
+    {
+      "name": "windows_home_entry_does_not_reach_projects",
+      "note": "The home rule on Windows.",
+      "facts": {
+        "root": "C:\\Users\\Ada\\dev\\app",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "path": "C:\\Users\\Ada",
+          "state": "off"
+        },
+        {
+          "path": "C:\\",
+          "state": "off"
+        },
+        {
+          "path": "~",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "windows_tilde_glob_reaches_projects",
+      "note": "~ expands to the Windows home folder.",
+      "facts": {
+        "root": "C:\\Users\\Ada\\dev\\app",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "glob": "~\\**",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list",
+        "entry": "~\\**"
+      }
+    },
+    {
+      "name": "windows_network_share",
+      "note": "A network share.",
+      "facts": {
+        "root": "\\\\files\\Team\\app",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "path": "//files/team",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list"
+      }
+    },
+    {
+      "name": "posix_paths_keep_their_case",
+      "note": "A POSIX path compares with its case.",
+      "facts": {
+        "root": "/srv/Work/app",
+        "home": "/home/ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "list": [
+        {
+          "path": "/srv/work",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere"
+      }
+    },
+    {
+      "name": "facts_order_env_first",
+      "note": "The whole order on facts alone: environment.",
+      "facts": {
+        "root": "/srv/app",
+        "home": "/home/ada",
+        "linked": true,
+        "repo_file_off": true
+      },
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "on"
+      },
+      "setting": "projects",
+      "list": [
+        {
+          "path": "/srv/app",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "on",
+        "reason": "env"
+      }
+    },
+    {
+      "name": "facts_order_repo_file_second",
+      "note": "Then the checkout's file.",
+      "facts": {
+        "root": "/srv/app",
+        "home": "/home/ada",
+        "linked": true,
+        "repo_file_off": true
+      },
+      "setting": "everywhere",
+      "list": [
+        {
+          "path": "/srv/app",
+          "state": "on"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "repo_file"
+      }
+    },
+    {
+      "name": "facts_order_list_third",
+      "note": "Then the list.",
+      "facts": {
+        "root": "/srv/app",
+        "home": "/home/ada",
+        "linked": true,
+        "repo_file_off": false
+      },
+      "setting": "everywhere",
+      "list": [
+        {
+          "path": "/srv/app",
+          "state": "off"
+        }
+      ],
+      "expect": {
+        "state": "off",
+        "reason": "machine_list"
+      }
+    },
+    {
+      "name": "facts_order_link_fourth",
+      "note": "Then the link.",
+      "facts": {
+        "root": "/srv/app",
+        "home": "/home/ada",
+        "linked": true,
+        "repo_file_off": false
+      },
+      "setting": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "linked_project"
+      }
+    },
+    {
+      "name": "facts_order_setting_last",
+      "note": "Then the setting.",
+      "facts": {
+        "root": "/srv/app",
+        "home": "/home/ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "setting": "projects",
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects"
+      }
+    },
+    {
+      "name": "account_projects_unlinked_folder_is_off",
+      "note": "This machine has not chosen (it has no list at all) and the account's choice, as this machine last saw it, is projects: a folder that is not linked is off, and the setting is the account's.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app/src",
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/app",
+        "setting_source": "account",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "account_projects_linked_folder_is_on",
+      "note": "Under the account's projects a linked folder is on, as under this machine's own. A list without active is a machine that has not chosen.",
+      "use": [
+        "linked_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{\"version\":1,\"folders\":[]}",
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "on",
+        "reason": "linked_project",
+        "link_source": "link_file",
+        "setting_source": "account",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "machine_everywhere_beats_account_projects",
+      "note": "This machine's own choice comes before the account's.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "setting": "everywhere",
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "machine",
+        "setting_explicit": true
+      }
+    },
+    {
+      "name": "machine_projects_beats_account_everywhere",
+      "note": "The same the other way round: this machine says projects, the account everywhere.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "setting": "projects",
+      "account": {
+        "version": 1,
+        "active": "everywhere",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "setting_source": "machine",
+        "setting_explicit": true
+      }
+    },
+    {
+      "name": "account_everywhere_machine_unset",
+      "note": "The account's everywhere with this machine unset: on, by the account's choice. This machine has not decided (setting_explicit is false), so it states nothing to the API that the default would not state.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "account": {
+        "version": 1,
+        "active": "everywhere",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "account",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "account_file_with_an_unknown_value_is_never_read",
+      "note": "An account file whose active this version does not know counts as never read: the default applies.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "account": {
+        "version": 1,
+        "active": "sometimes",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "account_file_that_is_not_an_object_is_never_read",
+      "note": "The same for an account file that is JSON but not an object.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "account": "projects",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default"
+      }
+    },
+    {
+      "name": "account_file_without_active_is_never_read",
+      "note": "The same for an account file with no active.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "account": {
+        "version": 1,
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default"
+      }
+    },
+    {
+      "name": "account_file_that_is_not_json_is_never_read_not_off",
+      "note": "An account file that cannot be parsed counts as never read (the default), never as off: it is only a copy of what the API said. This machine's list is different: one that cannot be read is off everywhere.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "account_raw": "{\"version\":1,\"active\":\"projects\"",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "account_file_that_cannot_be_read_is_never_read_not_off",
+      "note": "The same for an account file that cannot be read at all: here a folder stands in its place.",
+      "use": [
+        "git_app"
+      ],
+      "dirs": [
+        "home/.contextstream/active-account.json"
+      ],
+      "folder": "work/app",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default"
+      }
+    },
+    {
+      "name": "account_file_without_read_at_counts",
+      "note": "read_at is only shown: a choice without it is still the account's choice.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "account": {
+        "version": 1,
+        "active": "projects"
+      },
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "setting_source": "account"
+      }
+    },
+    {
+      "name": "account_file_with_unknown_keys_counts",
+      "note": "Keys of the account file this version does not know decide nothing.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z",
+        "updated_at": "2026-12-17T10:00:00Z",
+        "later": {
+          "a": [
+            1,
+            2
+          ]
+        }
+      },
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "setting_source": "account"
+      }
+    },
+    {
+      "name": "unknown_list_key_is_ignored",
+      "note": "A top-level key of this machine's list this version does not know decides nothing, and does not make the list unreadable.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{\"version\":1,\"offers\":{\"declined\":[\"{base}/work/app\"]},\"folders\":[]}",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "account_key_in_the_list_is_not_the_accounts_choice",
+      "note": "An account key in this machine's list is not the account's choice (that has a file of its own): it is ignored like any other unknown key.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{\"version\":1,\"account\":{\"active\":\"projects\",\"read_at\":\"2026-12-17T10:00:00Z\"},\"folders\":[]}",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "list_on_entry_beats_account_projects",
+      "note": "An on entry of the list comes before the account's projects, as before this machine's.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list": [
+        {
+          "path": "{base}/work/app",
+          "state": "on"
+        }
+      ],
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "on",
+        "reason": "machine_list",
+        "entry": "{base}/work/app",
+        "setting_source": "account"
+      }
+    },
+    {
+      "name": "list_left_by_configure_active_account_follows_the_account",
+      "note": "The list as `configure --active account` leaves it: no active, its entries and the keys this version does not know kept. A folder no entry covers is decided by the account's choice, and this machine has not chosen.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{\"version\":1,\"folders\":[{\"path\":\"{base}/work/other\",\"state\":\"off\"}],\"synced_at\":\"2026-12-17T10:00:00Z\"}",
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "root": "work/app",
+        "setting_source": "account",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "list_left_by_configure_active_account_without_an_account_choice_is_the_default",
+      "note": "The same list with no account's choice known: the default, everywhere, and this machine has not chosen.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{\"version\":1,\"folders\":[{\"path\":\"{base}/work/other\",\"state\":\"off\"}],\"synced_at\":\"2026-12-17T10:00:00Z\"}",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "root": "work/app",
+        "setting_source": "default",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "unreadable_list_setting_is_not_known_whatever_the_account_says",
+      "note": "With a list that cannot be read the setting is not known, whatever the account's file says: this machine's own choice, which comes first, is in that list. Off, with no setting and no source (null), never everywhere.",
+      "use": [
+        "git_app"
+      ],
+      "folder": "work/app",
+      "list_raw": "{ \"active\": ",
+      "account": {
+        "version": 1,
+        "active": "everywhere",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "off",
+        "reason": "list_unreadable",
+        "setting_source": null,
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "facts_account_projects_unlinked",
+      "note": "On facts: the account's projects, this machine unset, the root not linked.",
+      "facts": {
+        "root": "C:\\Users\\Ada\\scratch",
+        "home": "C:\\Users\\Ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "off",
+        "reason": "setting_projects",
+        "setting_source": "account",
+        "setting_explicit": false
+      }
+    },
+    {
+      "name": "facts_env_on_beats_account_projects",
+      "note": "The environment comes before the account's choice too; the setting's source is still reported.",
+      "facts": {
+        "root": "/srv/app",
+        "home": "/home/ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "env": {
+        "CONTEXTSTREAM_ACTIVE": "on"
+      },
+      "account": {
+        "version": 1,
+        "active": "projects",
+        "read_at": "2026-12-17T10:00:00Z"
+      },
+      "expect": {
+        "state": "on",
+        "reason": "env",
+        "setting_source": "account"
+      }
+    },
+    {
+      "name": "facts_account_file_not_json_is_never_read",
+      "note": "On facts: an account file that cannot be parsed is never read, and the default applies.",
+      "facts": {
+        "root": "/srv/app",
+        "home": "/home/ada",
+        "linked": false,
+        "repo_file_off": false
+      },
+      "account_raw": "not json",
+      "expect": {
+        "state": "on",
+        "reason": "setting_everywhere",
+        "setting_source": "default",
+        "setting_explicit": false
+      }
+    }
+  ]
+}

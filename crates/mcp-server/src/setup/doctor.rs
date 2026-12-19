@@ -276,6 +276,187 @@ pub struct DoctorRepairReport {
     pub failures: Vec<String>,
 }
 
+/// Where ContextStream is on, as `doctor` reports it.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorActive {
+    /// `everywhere` or `projects`; `null` when this machine's `active.json`
+    /// cannot be read, so it is not known.
+    pub setting: Option<mcp_session::active::ActiveSetting>,
+    /// `machine`, `account` or `default`; `null` with `setting`.
+    pub setting_source: Option<mcp_session::active::SettingSource>,
+    /// The account's choice as this machine last saw it, and when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<mcp_session::active::AccountSetting>,
+    /// The three above, as a sentence.
+    pub summary: String,
+    /// The project folder's own state and the reason, when doctor looks at
+    /// a project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The folders and patterns this machine's list turns off, as written
+    /// (the home folder as `~`).
+    pub turned_off: Vec<String>,
+    /// For each editor doctor looks at, what ContextStream leaves in its
+    /// session in a folder where it is off (`docs/clients.md`).
+    pub off_folder: Vec<DoctorOffFolder>,
+}
+
+/// What ContextStream leaves in one editor's session in a folder where it
+/// is off, on this machine.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorOffFolder {
+    pub editor: &'static str,
+    pub name: &'static str,
+    /// "Absent", "Silent", "Per project only", or what still shows, under
+    /// the setting in effect.
+    pub grade: &'static str,
+    /// What keeps ContextStream's tools out, in words.
+    pub how: String,
+    /// Why it falls short of "Absent", when it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    /// The command that makes it hold, when one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// [`DoctorOffFolder`] for `editor`: its row of the clients table
+/// ([`super::clients::off_folder_row`]) under `setting`, and what this
+/// machine's files change in it: a client the relay serves whose global
+/// entry is still hosted while this machine uses off by folder, and the
+/// project's own hosted entry of such a client when the project is off.
+fn doctor_off_folder(
+    editor: &Editor,
+    setting: mcp_session::active::ActiveSetting,
+    uses_off_by_folder: bool,
+    project_off: Option<&Path>,
+) -> DoctorOffFolder {
+    use super::clients::{OffMechanism, OffTools};
+    use super::mcp_config::relay::{self, Form};
+    let mut row = super::clients::off_folder_row(*editor);
+    // What the client itself cannot do, then what this machine's files
+    // change in it.
+    let mut short: Vec<String> = row.shortfall(setting).into_iter().collect();
+    let mut fix = None;
+    let mut how = row.how();
+    if row.mechanism == OffMechanism::Relay {
+        let hosted_tools = if row.backup.is_some() {
+            OffTools::Refused
+        } else {
+            OffTools::Usable
+        };
+        match relay::global_form(editor) {
+            Some(Form::Hosted) if uses_off_by_folder => {
+                row.tools = hosted_tools;
+                short.push(
+                    "its global entry is still the hosted one, so the tools stay listed in an off folder"
+                        .to_string(),
+                );
+                fix = Some(format!(
+                    "contextstream-mcp update-configs --scope global --editors {}",
+                    editor.id()
+                ));
+            }
+            Some(Form::Hosted) => {
+                how = format!("{how}, written once a folder is turned off");
+            }
+            _ => {}
+        }
+        if let Some(root) = project_off {
+            if let Some((Form::Hosted, path, tracked)) =
+                super::mcp_config::project_entry_form(editor, root)
+            {
+                row.tools = hosted_tools;
+                let file = path.strip_prefix(root).map_or_else(
+                    |_| path.display().to_string(),
+                    |rest| rest.display().to_string(),
+                );
+                if tracked {
+                    short.push(format!(
+                        "this project's {file} holds a hosted entry that reaches ContextStream past the relay, and Git tracks it: it is the team's"
+                    ));
+                } else {
+                    short.push(format!(
+                        "this project's {file} holds a hosted entry that reaches ContextStream past the relay"
+                    ));
+                    fix.get_or_insert_with(|| {
+                        format!(
+                            "contextstream-mcp update-configs --scope project --editors {}",
+                            editor.id()
+                        )
+                    });
+                }
+            }
+        }
+    }
+    DoctorOffFolder {
+        editor: editor.id(),
+        name: editor.display_name(),
+        grade: row.grade(setting),
+        how,
+        short: (!short.is_empty()).then(|| short.join("; ")),
+        fix,
+    }
+}
+
+/// `path` with the home folder written as `~`.
+fn home_tilde(path: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.map(|home| home.to_string_lossy().to_string()) else {
+        return path.to_string();
+    };
+    match path.strip_prefix(&home) {
+        Some("") => "~".to_string(),
+        Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// [`DoctorActive`] from local files, for the project doctor looks at (else
+/// the folder it runs in: the setting is the same in every folder), and
+/// what off means in each of `targets`.
+fn doctor_active(project_path: Option<&Path>, targets: &[Editor]) -> DoctorActive {
+    use mcp_session::active::{read_active_file, ActiveContext, ActiveSetting, ActiveState};
+    let folder = project_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let context = ActiveContext::from_process();
+    let decision = mcp_session::active::resolve_active_in(&folder, &context);
+    let report = crate::active::where_report(&decision);
+    let turned_off = context
+        .active_file_path()
+        .and_then(|path| read_active_file(&path).ok())
+        .map(|list| {
+            list.folders
+                .iter()
+                .filter(|entry| entry.state == ActiveState::Off)
+                .filter_map(|entry| entry.path.as_deref().or(entry.glob.as_deref()))
+                .map(|written| home_tilde(written, context.home.as_deref()))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The rules are written for this setting (`everywhere` when the list
+    // cannot be read, as `rules::machine_active_setting`).
+    let setting = decision.setting.unwrap_or(ActiveSetting::Everywhere);
+    let uses_off_by_folder = context.uses_off_by_folder().unwrap_or(false);
+    let project_off = project_path
+        .filter(|_| !decision.is_on())
+        .map(|_| decision.root.as_path());
+    let off_folder = targets
+        .iter()
+        .map(|editor| doctor_off_folder(editor, setting, uses_off_by_folder, project_off))
+        .collect();
+    DoctorActive {
+        setting: report.decision.setting,
+        setting_source: report.decision.setting_source,
+        account: report.decision.account.clone(),
+        folder: project_path.map(|_| report.summary),
+        summary: report.setting_summary,
+        turned_off,
+        off_folder,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub schema_version: u16,
@@ -294,6 +475,11 @@ pub struct DoctorReport {
     /// are executable. Absent when the project has no managed hooks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_hooks: Option<SurfaceCheck>,
+    /// Where ContextStream is on, on this machine: the setting, whose choice
+    /// it is, and the account's choice with the time it was read.
+    /// Information, not a check: it is not counted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<DoctorActive>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repair: Option<DoctorRepairReport>,
     pub pass: usize,
@@ -689,6 +875,8 @@ fn check_codex_mcp_config_with_api_key(
     let shape = if super::mcp_config::toml_item_string(entry, "url").is_some_and(|v| !v.is_empty())
     {
         "remote url configured"
+    } else if super::mcp_config::relay::codex_is_relay(entry) {
+        RELAY_ENTRY
     } else if super::mcp_config::toml_item_string(entry, "command").is_some_and(|v| !v.is_empty()) {
         "local command configured"
     } else {
@@ -748,6 +936,10 @@ fn check_codex_mcp_config_with_api_key(
     }
 }
 
+/// What doctor calls a relay entry (`contextstream-mcp relay` in place of
+/// the hosted entry, which keeps ContextStream off in an off folder).
+const RELAY_ENTRY: &str = "relay entry (`contextstream-mcp relay`)";
+
 /// Validate the transport shape of a contextstream server entry for `editor`.
 /// Returns Err(detail) when the entry cannot work as written.
 fn validate_entry_shape(editor: &Editor, entry: &Value) -> std::result::Result<String, String> {
@@ -797,6 +989,8 @@ fn validate_entry_shape(editor: &Editor, entry: &Value) -> std::result::Result<S
                 let bare = binary.trim_matches('"');
                 if Path::new(bare).is_absolute() && !Path::new(bare).exists() {
                     Err(format!("local binary not found: {}", bare))
+                } else if super::mcp_config::relay::json_is_relay(entry) {
+                    Ok(RELAY_ENTRY.to_string())
                 } else {
                     Ok("local command configured".to_string())
                 }
@@ -929,6 +1123,63 @@ fn check_mcp_config_file_with_api_key(
 }
 
 /// Check a rules file for the managed ContextStream block.
+/// The global rules of an editor that gets no global block under the setting
+/// `projects` ([`super::rules::global_rules_held_back`]): a file without the
+/// block is as it should be, and one that still holds it is what the next
+/// rules write takes out.
+fn check_held_back_global_rules(editor: &Editor, path: &Path, fix: &str) -> SurfaceCheck {
+    let holds_block = editor.all_rules_paths(None).iter().any(|path| {
+        std::fs::read_to_string(super::rules::resolve_rules_file_path(path))
+            .is_ok_and(|content| content_has_owned_contextstream_rules(&content))
+    });
+    if holds_block {
+        SurfaceCheck::problem(
+            "rules_global",
+            CheckStatus::Warn,
+            "holds the ContextStream block, which under `active: projects` belongs in each project's own rules file",
+            Some(path),
+            fix,
+        )
+    } else {
+        SurfaceCheck::pass(
+            "rules_global",
+            "no ContextStream block, on purpose: under `active: projects` the rules are in the rules file of each project that is on",
+            Some(path),
+        )
+    }
+}
+
+/// A project's rules file in a folder where ContextStream is off: `off`
+/// took the managed block out on purpose, so its absence is no finding. A
+/// block that is still there is.
+fn check_project_rules_in_an_off_folder(path: &Path, project: &Path) -> SurfaceCheck {
+    let resolved = super::rules::resolve_rules_file_path(path);
+    let holds_block = std::fs::read_to_string(&resolved)
+        .is_ok_and(|content| content_has_owned_contextstream_rules(&content));
+    if holds_block && super::rules::tracked_by_git(project, &resolved) {
+        // `off` leaves a file Git tracks alone: it is the whole team's.
+        SurfaceCheck::pass(
+            "rules_project",
+            "holds the ContextStream block, left in place on purpose: Git tracks this file, and ContextStream is off in this folder on this machine only",
+            Some(&resolved),
+        )
+    } else if holds_block {
+        SurfaceCheck::problem(
+            "rules_project",
+            CheckStatus::Warn,
+            "ContextStream is off in this folder, and its rules file still holds the ContextStream block",
+            Some(&resolved),
+            &format!("contextstream-mcp off {}", project.display()),
+        )
+    } else {
+        SurfaceCheck::pass(
+            "rules_project",
+            "no ContextStream block, on purpose: ContextStream is off in this folder",
+            Some(&resolved),
+        )
+    }
+}
+
 fn check_rules_file(
     surface: &'static str,
     path: &Path,
@@ -1553,14 +1804,20 @@ fn check_editor_surfaces(
                     "contextstream-mcp update-rules --scope project --editors {}",
                     editor.id()
                 );
-                let mut check = check_rules_file("rules_project", &path, CheckStatus::Fail, &fix);
-                // A project header names only the project; the whole block
-                // has to come from the editor's global rules file.
-                let header_only =
-                    std::fs::read_to_string(super::rules::resolve_rules_file_path(&path))
-                        .is_ok_and(|content| super::rules::content_is_project_header(&content));
-                if header_only && super::rules::project_header_lacks_global_rules(editor) {
-                    check = SurfaceCheck::problem(
+                // ContextStream is off in this folder: `off` took the block
+                // out, so a file without it is as it should be.
+                if !mcp_session::active::resolve_active(project).is_on() {
+                    checks.push(check_project_rules_in_an_off_folder(&path, project));
+                } else {
+                    let mut check =
+                        check_rules_file("rules_project", &path, CheckStatus::Fail, &fix);
+                    // A project header names only the project; the whole block
+                    // has to come from the editor's global rules file.
+                    let header_only =
+                        std::fs::read_to_string(super::rules::resolve_rules_file_path(&path))
+                            .is_ok_and(|content| super::rules::content_is_project_header(&content));
+                    if header_only && super::rules::project_header_lacks_global_rules(editor) {
+                        check = SurfaceCheck::problem(
                         "rules_project",
                         CheckStatus::Fail,
                         "project rules name only the project, and the global rules they rely on are missing",
@@ -1570,23 +1827,24 @@ fn check_editor_surfaces(
                             editor.id()
                         ),
                     );
-                }
-                // A ContextStream block an older release left in a project file
-                // the rules no longer live in (Claude Code's project CLAUDE.md):
-                // every session in this project loads it. Only the person's own
-                // `update-rules --scope project` here takes it out.
-                if check.status == CheckStatus::Pass {
-                    if let Some(left) = legacy_project_block(editor, project) {
-                        check = SurfaceCheck::problem(
+                    }
+                    // A ContextStream block an older release left in a project file
+                    // the rules no longer live in (Claude Code's project CLAUDE.md):
+                    // every session in this project loads it. Only the person's own
+                    // `update-rules --scope project` here takes it out.
+                    if check.status == CheckStatus::Pass {
+                        if let Some(left) = legacy_project_block(editor, project) {
+                            check = SurfaceCheck::problem(
                             "rules_project",
                             CheckStatus::Warn,
                             "an older release's ContextStream block is still in a project file the rules no longer live in",
                             Some(&left),
                             &fix,
                         );
+                        }
                     }
+                    checks.push(check);
                 }
-                checks.push(check);
             }
         } else {
             checks.push(SurfaceCheck::problem(
@@ -1606,7 +1864,10 @@ fn check_editor_surfaces(
                 "contextstream-mcp update-rules --scope global --editors {}",
                 editor.id()
             );
-            checks.push(
+            checks.push(if super::rules::global_rules_held_back(editor) {
+                // The setting `projects`: no block here on purpose.
+                check_held_back_global_rules(editor, &path, &fix)
+            } else {
                 match super::rules::global_rules_left_without_block(editor) {
                     // The rules live in this machine's project files, which the
                     // project rules check covers.
@@ -1616,8 +1877,8 @@ fn check_editor_surfaces(
                         Some(&kept),
                     ),
                     None => check_rules_file("rules_global", &path, CheckStatus::Warn, &fix),
-                },
-            );
+                }
+            });
         }
 
         checks.push(check_hooks(editor));
@@ -3414,12 +3675,41 @@ async fn build_report_for_targets(
         old_api_keys,
         project_link,
         git_hooks,
+        active: Some(doctor_active(options.project_path.as_deref(), targets)),
         repair,
         pass,
         warn,
         fail,
         skipped,
     }
+}
+
+/// What `doctor` prints under "Where ContextStream is on": the setting
+/// with whose choice it is (and the account's choice with its read time),
+/// the folders turned off, the project folder's own state, and what off
+/// means in each editor, with why it falls short where it does.
+fn active_lines(active: &DoctorActive) -> Vec<String> {
+    let mut lines = vec![active.summary.clone()];
+    lines.push(if active.turned_off.is_empty() {
+        "Turned off: no folder.".to_string()
+    } else {
+        format!("Turned off: {}", active.turned_off.join(", "))
+    });
+    lines.extend(active.folder.iter().cloned());
+    if !active.off_folder.is_empty() {
+        lines.push("In a folder where it is off:".to_string());
+        for editor in &active.off_folder {
+            let mut line = format!("  {} · {} · {}", editor.name, editor.grade, editor.how);
+            if let Some(short) = &editor.short {
+                line.push_str(&format!(" · falls short: {short}"));
+            }
+            if let Some(fix) = &editor.fix {
+                line.push_str(&format!(" · fix: {fix}"));
+            }
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// Whether the managed Local Git capture hooks will run. Git silently skips a
@@ -3660,6 +3950,11 @@ pub async fn run_doctor(mut options: DoctorOptions, json: bool, support: bool) -
     }
 
     let (targets, source, detection_fallback_allowed) = resolve_doctor_targets(&options)?;
+    // The account's choice of where ContextStream is on, before anything
+    // reads the setting: silent, bounded, and nothing without credentials.
+    if !options.dry_run {
+        crate::active_account::refresh().await;
+    }
     if options.repair {
         let cwd = std::env::current_dir().ok();
         resolve_repair_project(&mut options, cwd.as_deref());
@@ -3795,6 +4090,17 @@ pub async fn run_doctor(mut options: DoctorOptions, json: bool, support: bool) -
         print_check(git_hooks, "");
     }
     println!();
+    if let Some(active) = &report.active {
+        println!(
+            "{}{}",
+            super::ui::GUTTER,
+            ui.kicker("Where ContextStream is on")
+        );
+        for line in active_lines(active) {
+            println!("{}  {}", super::ui::GUTTER, ui.muted(&line));
+        }
+        println!();
+    }
     for editor_report in &report.editors {
         println!(
             "{}{}",
@@ -4689,6 +4995,7 @@ mod tests {
             installation: SurfaceCheck::pass("installation", "ok", None),
             project_link: None,
             git_hooks: None,
+            active: None,
             credentials: SurfaceCheck::skipped("credentials", "not checked"),
             repair: None,
             old_api_keys: Vec::new(),
@@ -4752,6 +5059,7 @@ mod tests {
         let report = DoctorReport {
             project_link: None,
             git_hooks: None,
+            active: None,
             schema_version: DOCTOR_REPORT_SCHEMA_VERSION,
             targeting: DoctorTargeting {
                 scope: DoctorScope::All,
@@ -4974,6 +5282,7 @@ mod tests {
             installation: SurfaceCheck::pass("installation", "ok", None),
             project_link: None,
             git_hooks: None,
+            active: None,
             credentials: SurfaceCheck::pass("credentials", "ok", None),
             repair: None,
             old_api_keys: Vec::new(),

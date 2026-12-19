@@ -451,6 +451,10 @@ pub(crate) fn compact_structured_asked(
         // session keeps its own; see `session`).
         "answered_scope",
         "repository_url_ignored",
+        // Why the API created no project for the folder (the account keeps
+        // ContextStream to its own projects): its reason, for a caller that
+        // reads the structured answer.
+        crate::domains::session::PROJECT_NOT_CREATED_FIELD,
         "project_relations",
         "scope_alerts",
         // Whether search can be relied on for this checkout.

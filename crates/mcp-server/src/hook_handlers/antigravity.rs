@@ -23,18 +23,24 @@
 //!   calls and local code searches for the next `PreInvocation`, and reads
 //!   tool arguments (`CommandLine`, `TargetFile`, ...) so a scratch-folder
 //!   session is scoped to the repository it works in. Outputs `{}`.
-//!
-//! There is no `PreToolUse` hook: Antigravity denies a tool call when a
-//! `PreToolUse` hook answers `{}`, and `"allow"` would skip the person's own
-//! permission settings, so such a hook could not stay out of the way.
+//! - `PreToolUse` (`agy-pre-tool-use`, matcher `*`): in a folder where
+//!   ContextStream is off, denies a ContextStream call with the line the
+//!   local server and the hosted gateway refuse with
+//!   ([`pre_tool_use_answer`]); every other call, and every call in a folder
+//!   where it is on, gets `{}`. Antigravity lets a call go on when a
+//!   `PreToolUse` hook answers `{}` (its own permission settings then apply
+//!   as before), and stops it when the hook answers
+//!   `{"decision": "deny", "reason": ...}`, showing the model the reason.
+//!   The hook never answers `"allow"`, which would skip those settings.
 //!
 //! Per-conversation state lives in `~/.contextstream/agy-sessions/`.
 
 use anyhow::Result;
 use chrono::Utc;
+use mcp_session::active::ActiveDecision;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::common;
@@ -357,6 +363,94 @@ pub async fn handle_pre_invocation() -> Result<()> {
     write_agy_steps(steps)
 }
 
+/// Whether the hook's tool call is a call of a ContextStream tool
+/// (`call_mcp_tool` to a server whose name says ContextStream).
+fn is_contextstream_call(input: &Value) -> bool {
+    let Some(call) = input.get("toolCall") else {
+        return false;
+    };
+    let args = call.get("args").unwrap_or(&Value::Null);
+    call.get("name").and_then(Value::as_str) == Some(MCP_TOOL)
+        && is_contextstream_server(&string_arg(
+            args,
+            &["ServerName", "serverName", "server_name"],
+        ))
+}
+
+/// The folder of the session a hook runs for: the input's `cwd`, unless that
+/// is the home folder or the filesystem root (`agy` started there, with
+/// `--add-dir`); then the one other folder of `workspacePaths`, as the local
+/// server takes its client's one root (`active_gate`). None when no folder
+/// says where the session is.
+fn session_folder(input: &Value, home: Option<&Path>) -> Option<PathBuf> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(cwd) = input.get("cwd").and_then(text) {
+        if crate::active_gate::names_a_session_folder(&cwd, home) {
+            return Some(cwd);
+        }
+    }
+    let workspace = input
+        .get("workspacePaths")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(text);
+    crate::active_gate::the_one_session_folder(workspace, home)
+}
+
+/// The `PreToolUse` answer: `{"decision": "deny", "reason": <the line>}` for
+/// a ContextStream call from a session whose folder is off, `{}` for
+/// everything else. `decide` is `folder::decide_in_time`: a folder that
+/// cannot be decided in time is not refused, as before folders could be off.
+fn pre_tool_use_answer(
+    input: &Value,
+    home: Option<&Path>,
+    decide: impl FnOnce(&Path) -> Option<ActiveDecision>,
+) -> Value {
+    if !is_contextstream_call(input) {
+        return json!({});
+    }
+    let Some(folder) = session_folder(input, home) else {
+        return json!({});
+    };
+    match decide(&folder) {
+        Some(decision) if !decision.is_on() => json!({
+            "decision": "deny",
+            "reason": super::folder::tool_refusal(&decision),
+        }),
+        _ => json!({}),
+    }
+}
+
+fn write_pre_tool_use_answer(input: &Value) -> Result<()> {
+    let home = dirs::home_dir();
+    let answer = pre_tool_use_answer(input, home.as_deref(), super::folder::decide_in_time);
+    println!("{}", serde_json::to_string(&answer)?);
+    Ok(())
+}
+
+/// `agy-pre-tool-use` where the dispatcher found the hook's folder on. The
+/// session's folder may still be off: `agy` started in the home folder, which
+/// is on, for a workspace folder that is off.
+pub async fn handle_pre_tool_use() -> Result<()> {
+    let input = read_stdin_json()?;
+    write_pre_tool_use_answer(&input)
+}
+
+/// `agy-pre-tool-use` where the dispatcher found the hook's folder off. The
+/// session's folder may still be on: `agy` started in the home folder, off
+/// under the setting `projects`, for a linked workspace folder. Either way
+/// the hook only decides: nothing is recorded or sent.
+pub(super) fn answer_pre_tool_use_in_off_folder(input: &Value) -> Result<()> {
+    write_pre_tool_use_answer(input)
+}
+
 pub async fn handle_post_tool_use() -> Result<()> {
     let input = read_stdin_json()?;
     let cwd = common::extract_cwd(&input);
@@ -517,6 +611,148 @@ mod tests {
         conversation.begin_request("r2", false);
         assert!(!conversation.searched);
         assert!(!conversation.initialized);
+    }
+
+    /// A temporary home under the setting `projects`, with a folder its list
+    /// turns on and one it turns off.
+    struct Machine {
+        _base: tempfile::TempDir,
+        home: PathBuf,
+        on: PathBuf,
+        off: PathBuf,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let base = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(base.path()).unwrap();
+            let (home, on, off) = (root.join("home"), root.join("app"), root.join("notes"));
+            for folder in [&home.join(".contextstream"), &on, &off] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            std::fs::write(
+                home.join(".contextstream/active.json"),
+                json!({"version": 1, "active": "projects", "folders": [
+                    {"path": on, "state": "on"}, {"path": off, "state": "off"}
+                ]})
+                .to_string(),
+            )
+            .unwrap();
+            Self {
+                _base: base,
+                home,
+                on,
+                off,
+            }
+        }
+
+        fn answer(&self, input: &Value) -> Value {
+            let context = mcp_session::active::ActiveContext {
+                env_value: None,
+                home: Some(self.home.clone()),
+            };
+            pre_tool_use_answer(input, Some(&self.home), |folder| {
+                Some(mcp_session::active::resolve_active_in(folder, &context))
+            })
+        }
+    }
+
+    /// What `agy` gives its `PreToolUse` hook for a call of `server`'s `tool`.
+    fn agy_call(cwd: &Path, workspace: &[&Path], server: &str, arguments: Value) -> Value {
+        json!({
+            "hookEventName": "PreToolUse",
+            "cwd": cwd,
+            "workspacePaths": workspace,
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": server, "ToolName": "init", "Arguments": arguments},
+            },
+        })
+    }
+
+    fn denied(answer: &Value) -> bool {
+        answer
+            == &json!({
+                "decision": "deny",
+                "reason": mcp_client::folder_active::OFF_FOLDER_REFUSAL,
+            })
+    }
+
+    #[test]
+    fn a_contextstream_call_is_denied_in_an_off_folder_and_nothing_else_is() {
+        let machine = Machine::new();
+        let (on, off) = (machine.on.as_path(), machine.off.as_path());
+        let empty = json!({});
+
+        // In the off folder: ContextStream's calls are denied with the line
+        // the servers refuse with, whatever they name.
+        for arguments in [
+            json!({}),
+            json!({"folder_path": off}),
+            json!({"folder_path": on}),
+        ] {
+            let answer = machine.answer(&agy_call(off, &[off], "contextstream", arguments));
+            assert!(denied(&answer), "{answer}");
+        }
+        assert!(denied(&machine.answer(&agy_call(
+            off,
+            &[off],
+            "ContextStream",
+            json!({})
+        ))));
+        // Another server's tool, and Antigravity's own tools, are not
+        // ContextStream's business.
+        assert_eq!(
+            machine.answer(&agy_call(off, &[off], "github", json!({}))),
+            empty
+        );
+        let edit = json!({
+            "cwd": off, "workspacePaths": [off],
+            "toolCall": {"name": "write_to_file", "args": {"TargetFile": off.join("a.txt")}},
+        });
+        assert_eq!(machine.answer(&edit), empty);
+
+        // In the on folder nothing that could deny is answered: a call that
+        // names the off folder is the local server's to refuse.
+        for arguments in [json!({}), json!({"folder_path": off})] {
+            assert_eq!(
+                machine.answer(&agy_call(on, &[on], "contextstream", arguments)),
+                empty
+            );
+        }
+    }
+
+    #[test]
+    fn started_in_the_home_folder_the_one_workspace_folder_decides() {
+        let machine = Machine::new();
+        let (home, on, off) = (
+            machine.home.as_path(),
+            machine.on.as_path(),
+            machine.off.as_path(),
+        );
+        let call = |cwd: &Path, workspace: &[&Path]| {
+            machine.answer(&agy_call(cwd, workspace, "contextstream", json!({})))
+        };
+        // `agy --add-dir` from the home folder, which is off under `projects`
+        // and on under `everywhere` alike: the added folder decides.
+        assert!(denied(&call(home, &[home, off])));
+        assert_eq!(call(home, &[home, on]), json!({}));
+        // No folder, or more than one: nothing says where the session is.
+        assert_eq!(call(home, &[home]), json!({}));
+        assert_eq!(call(home, &[home, on, off]), json!({}));
+        assert_eq!(call(Path::new("/"), &[Path::new("/")]), json!({}));
+        assert!(denied(&call(Path::new("/"), &[Path::new("/"), off])));
+        // A payload without `cwd`.
+        let mut input = agy_call(off, &[off], "contextstream", json!({}));
+        input.as_object_mut().unwrap().remove("cwd");
+        assert!(denied(&machine.answer(&input)));
+        // A folder that cannot be decided in time is not refused.
+        let undecided = pre_tool_use_answer(
+            &agy_call(off, &[off], "contextstream", json!({})),
+            Some(home),
+            |_| None,
+        );
+        assert_eq!(undecided, json!({}));
     }
 
     #[test]

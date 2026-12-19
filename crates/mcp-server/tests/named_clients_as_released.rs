@@ -395,12 +395,12 @@ fn droid_with_its_rules_loaded_is_sent_what_1_0_142_sent() {
     let url = api();
     let env = [("CONTEXTSTREAM_API_URL", url.as_str())];
     let client = &clients()[0];
-    let started = droid_text(&run_hook(
+    let started = without_the_on_line(&droid_text(&run_hook(
         &home,
         client.session_start,
         &(client.start_input)(&home),
         &env,
-    ));
+    )));
     let prompt = droid_text(&run_hook(
         &home,
         client.prompt,
@@ -428,6 +428,23 @@ fn droid_with_its_rules_loaded_is_sent_what_1_0_142_sent() {
             "what Droid is sent at {name} changed"
         );
     }
+}
+
+/// A session-start text without the line that says ContextStream is on in
+/// the folder, which must be there, once, as the text's first line.
+///
+/// On or off by folder added that line for the clients whose global rules
+/// apply only where a ContextStream hook has spoken (Droid is one; Codex is
+/// not, and its text is compared whole). Everything else Droid is sent is
+/// still what 1.0.142 sent, byte for byte.
+fn without_the_on_line(text: &str) -> String {
+    const ON_LINE: &str = "[CONTEXTSTREAM] ContextStream is on in this folder.\n";
+    assert_eq!(text.matches(ON_LINE).count(), 1, "{text}");
+    assert!(
+        text.starts_with(ON_LINE) || text.starts_with(&format!("<system-reminder>\n{ON_LINE}")),
+        "{text}"
+    );
+    text.replacen(ON_LINE, "", 1)
 }
 
 /// Put ContextStream's rules in `editor`'s global rules file, as setup does.
@@ -534,12 +551,12 @@ fn droid_in_a_checkout_the_sync_bridge_uploads_is_sent_what_1_0_142_sent() {
         ("CONTEXTSTREAM_WATCH", "1"),
     ];
     let client = &clients()[0];
-    let started = droid_text(&run_hook(
+    let started = without_the_on_line(&droid_text(&run_hook(
         &home,
         client.session_start,
         &(client.start_input)(&home),
         &env,
-    ));
+    )));
     fs2::FileExt::unlock(&lock).unwrap();
     assert!(
         started.contains("the sync bridge uploads its changes as you edit"),

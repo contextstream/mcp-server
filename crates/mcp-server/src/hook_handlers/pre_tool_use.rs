@@ -2992,6 +2992,41 @@ async fn team_memory_action_guard(
     None
 }
 
+/// The tool-call hook's answer in a folder where ContextStream is off. A
+/// call of a ContextStream tool is refused with one line that says so and
+/// how to turn it on: a session that changed directory after it connected
+/// still lists the tools. Every other call gets the `{}` the hook answers
+/// with `CONTEXTSTREAM_HOOK_ENABLED=false`. Nothing is read, recorded or
+/// sent either way.
+pub(super) fn answer_in_off_folder(
+    input: &Value,
+    decision: &mcp_session::active::ActiveDecision,
+) -> Result<()> {
+    let editor = detect_editor(input);
+    let tool = extract_tool_name(input);
+    let tool_input = extract_tool_input(input);
+    let server = extract_mcp_server_name(input);
+    if !is_contextstream_tool_call(&editor, input, &server, &tool, &tool_input) {
+        println!("{{}}");
+        return Ok(());
+    }
+    super::note_hook_input(input);
+    give(
+        &editor,
+        HookDecision::BlockWithMessage(super::folder::tool_refusal(decision)),
+        Vec::new(),
+    )
+}
+
+/// Whether a tool hook's input is a call of a ContextStream tool.
+pub(super) fn calls_a_contextstream_tool(input: &Value) -> bool {
+    let editor = detect_editor(input);
+    let tool = extract_tool_name(input);
+    let tool_input = extract_tool_input(input);
+    let server = extract_mcp_server_name(input);
+    is_contextstream_tool_call(&editor, input, &server, &tool, &tool_input)
+}
+
 /// Handle the PreToolUse hook.
 /// Whether the pre-search index drain should fire before this tool runs: only
 /// for the ContextStream search/context calls that read the code index, so a

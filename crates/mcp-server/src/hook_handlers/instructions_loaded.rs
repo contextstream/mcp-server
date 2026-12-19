@@ -4,6 +4,7 @@
 //! guidance entered Claude's context during the session.
 
 use anyhow::Result;
+use mcp_session::active::{resolve_active_in, ActiveContext};
 use mcp_types::HarnessId;
 use serde_json::Value;
 use std::fs::{File, Metadata};
@@ -208,11 +209,23 @@ fn record_loaded_evidence(input: &Value) {
     }
 }
 
+/// Whether the session that loaded the file is in a folder where
+/// ContextStream is off. Claude Code loads its global rules file there too,
+/// with the block in it, and a project's file whose block `off` took out:
+/// neither load is recorded or sent anywhere.
+fn loaded_in_an_off_folder(cwd: &str, context: &ActiveContext) -> bool {
+    !cwd.trim().is_empty() && !resolve_active_in(Path::new(cwd), context).is_on()
+}
+
 /// Handle the InstructionsLoaded hook.
 pub async fn handle() -> Result<()> {
     let input = read_stdin_json()?;
-    record_loaded_evidence(&input);
     let cwd = extract_cwd(&input);
+    if loaded_in_an_off_folder(&cwd, &ActiveContext::from_process()) {
+        write_stdout_json(&HookOutput::empty())?;
+        return Ok(());
+    }
+    record_loaded_evidence(&input);
     let config = load_config(&cwd);
 
     if config.is_configured() {
@@ -360,6 +373,77 @@ mod tests {
             })),
             None,
             "the Claude hook event name must not override a conflicting exact client id"
+        );
+    }
+
+    fn machine(home: &Path, active_json: &str) -> ActiveContext {
+        let state = home.join(".contextstream");
+        std::fs::create_dir_all(&state).expect("state folder");
+        std::fs::write(state.join("active.json"), active_json).expect("active.json");
+        ActiveContext {
+            env_value: None,
+            home: Some(home.to_path_buf()),
+        }
+    }
+
+    // In a folder where ContextStream is off the hook answers with nothing
+    // before it records or sends anything; in one where it is on it goes on.
+    #[test]
+    fn a_load_in_an_off_folder_is_neither_recorded_nor_sent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(temp.path()).expect("base");
+        let folder = base.join("work").join("app");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let cwd = folder.to_str().expect("utf-8 path");
+
+        let everywhere = machine(&base.join("home-a"), r#"{"version":1}"#);
+        assert!(!loaded_in_an_off_folder(cwd, &everywhere));
+
+        let projects = machine(&base.join("home-b"), r#"{"version":1,"active":"projects"}"#);
+        assert!(loaded_in_an_off_folder(cwd, &projects));
+
+        let listed_off = machine(
+            &base.join("home-c"),
+            &serde_json::json!({
+                "version": 1,
+                "folders": [{ "path": cwd, "state": "off" }]
+            })
+            .to_string(),
+        );
+        assert!(loaded_in_an_off_folder(cwd, &listed_off));
+
+        let listed_on = machine(
+            &base.join("home-d"),
+            &serde_json::json!({
+                "version": 1,
+                "active": "projects",
+                "folders": [{ "path": cwd, "state": "on" }]
+            })
+            .to_string(),
+        );
+        assert!(!loaded_in_an_off_folder(cwd, &listed_on));
+
+        let off_by_environment = ActiveContext {
+            env_value: Some("off".to_string()),
+            home: Some(base.join("home-a")),
+        };
+        assert!(loaded_in_an_off_folder(cwd, &off_by_environment));
+        // An event that names no folder is handled as before.
+        assert!(!loaded_in_an_off_folder("", &projects));
+    }
+
+    // A rules file whose managed block was taken out on purpose (`off` for a
+    // project's file, the setting `projects` for a global one) loads as the
+    // person's own text: no hash, so nothing is recorded and nothing is
+    // reported as missing or stale.
+    #[test]
+    fn a_file_whose_block_was_removed_on_purpose_is_not_a_finding() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("AGENTS.md");
+        std::fs::write(&path, "# Team notes\n\nRun make check.\n").expect("rules");
+        assert_eq!(
+            loaded_contextstream_rules_hash(&input(&path)).expect("read"),
+            None
         );
     }
 

@@ -1,0 +1,26 @@
+{
+  "account": {
+    "active": "projects",
+    "seen_at": "2026-12-17T10:00:00Z"
+  },
+  "version": 1,
+  "active": "projects",
+  "folders": [
+    {
+      "path": "/srv/contextcode-golden/work/tool",
+      "state": "off",
+      "note": "kept <as it is> & whole"
+    },
+    {
+      "path": "/srv/contextcode-golden/work/acme",
+      "state": "off"
+    }
+  ],
+  "later": [
+    1,
+    2.50,
+    {
+      "a": null
+    }
+  ]
+}

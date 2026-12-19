@@ -9465,6 +9465,226 @@ mod init_scope_resolution_tests {
         assert_eq!(mock.init_bodies()[0]["skip_project_creation"], true);
         assert!(text_of(&result).contains("[SCOPE_RESOLUTION]"));
     }
+
+    // ------------------------------------------------------------------
+    // On/off by folder: what init states about creating a project, and the
+    // API's sentence when it created none (`mcp_client::folder_active`).
+    // ------------------------------------------------------------------
+
+    /// One init of a new readable folder on a local server whose machine
+    /// answers `machine` for it, with `asked` as the caller's own
+    /// `skip_project_creation`. Returns the request body.
+    async fn local_init_body(machine: Option<bool>, asked: Option<bool>) -> Value {
+        let workspace_id = Uuid::new_v4();
+        let mock = workspace_mock(workspace_id, Vec::new()).await;
+        let (client, session) = mock.client_and_session();
+        let parent = tempfile::tempdir().expect("tempdir");
+        let folder = parent.path().join("acme-billing");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let folder = folder.to_string_lossy().to_string();
+
+        let mut input = hosted_init_input(workspace_id);
+        input["folder_path"] = json!(folder);
+        if let Some(asked) = asked {
+            input["skip_project_creation"] = json!(asked);
+        }
+        let named = folder.clone();
+        let decide: Arc<mcp_client::folder_active::LocalProjectCreation> =
+            Arc::new(move |asked_about: &str| {
+                assert_eq!(
+                    asked_about, named,
+                    "the machine is asked about init's folder"
+                );
+                machine
+            });
+        mcp_client::folder_active::run_with_local_project_creation(decide, || async {
+            InitTool::new(client, session)
+                .execute(input)
+                .await
+                .expect("init");
+        })
+        .await;
+        let bodies = mock.init_bodies();
+        assert_eq!(bodies.len(), 1, "{:?}", mock.calls());
+        bodies[0].clone()
+    }
+
+    #[tokio::test]
+    async fn local_init_states_what_the_machine_decided_about_creating_a_project() {
+        // Setting `everywhere` or unset, or `projects` with the folder
+        // linked: nothing is stated, the request of before.
+        let unchanged = local_init_body(None, None).await;
+        assert!(
+            unchanged.get("skip_project_creation").is_none(),
+            "{unchanged}"
+        );
+        // Setting `projects`, folder on through an entry of its own and not
+        // linked: creating is allowed, and the request says so.
+        assert_eq!(
+            local_init_body(Some(false), None).await["skip_project_creation"],
+            false
+        );
+        // An off folder: never create.
+        assert_eq!(
+            local_init_body(Some(true), None).await["skip_project_creation"],
+            true
+        );
+        // What the caller states always wins.
+        assert_eq!(
+            local_init_body(Some(false), Some(true)).await["skip_project_creation"],
+            true
+        );
+        assert_eq!(
+            local_init_body(Some(true), Some(false)).await["skip_project_creation"],
+            false
+        );
+    }
+
+    /// One init on the hosted gateway for a folder it cannot read, with the
+    /// header the caller's machine sent (`active`) and, when
+    /// `with_repository`, a repository that matches no project. Returns the
+    /// request body.
+    async fn hosted_init_body(
+        active: Option<mcp_client::folder_active::CallerActive>,
+        with_repository: bool,
+        asked: Option<bool>,
+    ) -> Value {
+        let workspace_id = Uuid::new_v4();
+        let mock = workspace_mock(workspace_id, Vec::new()).await;
+        let (client, session) = mock.hosted_client_and_session();
+        let mut input = hosted_init_input(workspace_id);
+        if with_repository {
+            input["repository_url"] = json!("https://github.com/acme/new-thing.git");
+        }
+        if let Some(asked) = asked {
+            input["skip_project_creation"] = json!(asked);
+        }
+        let init = async {
+            InitTool::new(client, session)
+                .execute(input)
+                .await
+                .expect("init");
+        };
+        match active {
+            Some(active) => {
+                mcp_client::folder_active::run_with_caller_active(active, || init).await
+            }
+            None => init.await,
+        }
+        let bodies = mock.init_bodies();
+        assert_eq!(bodies.len(), 1, "{:?}", mock.calls());
+        bodies[0].clone()
+    }
+
+    #[tokio::test]
+    async fn hosted_init_states_creating_is_allowed_only_when_the_callers_machine_said_on() {
+        use mcp_client::folder_active::CallerActive;
+
+        // No header (clients in the field, a connect-time command that
+        // failed): nothing is stated, and the account's saved choice applies
+        // at the API.
+        let missing = hosted_init_body(None, true, None).await;
+        assert!(missing.get("skip_project_creation").is_none(), "{missing}");
+        // Header `on`: the person's machine decided this folder is on.
+        assert_eq!(
+            hosted_init_body(Some(CallerActive::On), true, None).await["skip_project_creation"],
+            false
+        );
+        // A folder known by its name alone still creates nothing, header or
+        // not: the rule of before the header existed comes first.
+        for active in [None, Some(CallerActive::On)] {
+            assert_eq!(
+                hosted_init_body(active, false, None).await["skip_project_creation"],
+                true,
+                "{active:?}"
+            );
+        }
+        // What the caller states always wins.
+        assert_eq!(
+            hosted_init_body(Some(CallerActive::On), true, Some(true)).await
+                ["skip_project_creation"],
+            true
+        );
+        // Header `off` never reaches init (the gateway refuses the call);
+        // an init built all the same creates nothing.
+        assert_eq!(
+            hosted_init_body(Some(CallerActive::Off), true, None).await["skip_project_creation"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn init_passes_on_the_apis_sentence_when_it_created_no_project() {
+        const SENTENCE: &str = "No project was created for this folder: your account keeps ContextStream to your own projects. Run `contextstream-mcp on` here to add it.";
+        for sent in [Some(SENTENCE), None] {
+            let workspace_id = Uuid::new_v4();
+            let mock = ScopeMock::spawn(move |line, body| {
+                if line.starts_with("POST /api/v1/session/init") {
+                    let folder = body["folder_path"].as_str().unwrap_or_default();
+                    let mut answer = unresolved_init_answer(workspace_id, folder);
+                    if let Some(sentence) = sent {
+                        answer[crate::domains::session::PROJECT_NOT_CREATED_FIELD] = json!({
+                            "reason": "active_setting_projects",
+                            "active": "projects",
+                            "message": sentence,
+                            "command": "contextstream-mcp on",
+                        });
+                    }
+                    (200, answer)
+                } else if line.starts_with(&format!("GET /api/v1/workspaces/{workspace_id}")) {
+                    (200, workspace_json(workspace_id, "Engineering"))
+                } else if line.starts_with("GET /api/v1/projects?") {
+                    (200, project_page(Vec::new()))
+                } else {
+                    (404, json!({"error": "not found"}))
+                }
+            })
+            .await;
+            let (client, session) = mock.client_and_session();
+            let parent = tempfile::tempdir().expect("tempdir");
+            let folder = parent.path().join("scratch");
+            std::fs::create_dir_all(&folder).expect("folder");
+            let mut input = hosted_init_input(workspace_id);
+            input["folder_path"] = json!(folder.to_string_lossy());
+
+            let result = InitTool::new(client, session)
+                .execute(input)
+                .await
+                .expect("init");
+
+            let text = text_of(&result);
+            let notices = result
+                .structured_content
+                .as_ref()
+                .and_then(|structured| structured.get("notices"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            match sent {
+                Some(sentence) => {
+                    assert!(text.contains(sentence), "{text}");
+                    assert!(
+                        notices.iter().any(|notice| notice == sentence),
+                        "the structured answer carries it unchanged: {notices:?}"
+                    );
+                    // The reason stays readable in the default answer.
+                    let structured = result.structured_content.as_ref().unwrap();
+                    assert_eq!(
+                        structured["project_not_created"]["reason"], "active_setting_projects",
+                        "{structured}"
+                    );
+                    assert_eq!(structured["project_not_created"]["message"], sentence);
+                }
+                None => {
+                    assert!(!text.contains("No project was created"), "{text}");
+                    assert!(result
+                        .structured_content
+                        .as_ref()
+                        .is_some_and(|structured| structured.get("project_not_created").is_none()));
+                }
+            }
+        }
+    }
 }
 
 #[test]

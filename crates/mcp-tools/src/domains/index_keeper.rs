@@ -1293,6 +1293,30 @@ fn enumerate_keep_warm_targets() -> Vec<KeepWarmTarget> {
         .collect()
 }
 
+/// Whether ContextStream is on in a keep-warm target's folder
+/// (`mcp_session::active`). The daemon keeps every mapped project of the
+/// machine warm, not only the one its session is in, so each folder is
+/// asked for itself, at every scan: a folder turned off is left alone from
+/// the next scan on, and one turned on is picked up again.
+///
+/// `CONTEXTSTREAM_ACTIVE` set to off is about every folder and stops all of
+/// them. Set to on it is about the session that set it, not about the other
+/// folders of the machine: for those the files decide (the checkout's own
+/// config, this machine's list, the link, the setting), as for the sync
+/// bridge.
+fn keep_warm_folder_is_on(folder: &str, context: &mcp_session::active::ActiveContext) -> bool {
+    use mcp_session::active::{parse_active_env, resolve_active_in, ActiveContext, ActiveState};
+    let env = context.env_value.as_deref().and_then(parse_active_env);
+    if env == Some(ActiveState::Off) {
+        return false;
+    }
+    let files_only = ActiveContext {
+        env_value: None,
+        home: context.home.clone(),
+    };
+    resolve_active_in(Path::new(folder), &files_only).is_on()
+}
+
 /// Decide whether (and why) a project needs a keep-warm refresh. Returns
 /// `None` when the index is fresh enough to skip. Pure function — unit-tested.
 fn classify_refresh(
@@ -1358,7 +1382,12 @@ pub fn spawn_keep_warm_daemon(client: ContextStreamClient) {
 
             // Collect everything due this tick: (target, reason, age_secs).
             let mut due: Vec<(KeepWarmTarget, &'static str, Option<i64>)> = Vec::new();
+            let active_context = mcp_session::active::ActiveContext::from_process();
             for target in enumerate_keep_warm_targets() {
+                // Nothing is read from or sent for a folder that is off.
+                if !keep_warm_folder_is_on(&target.folder_path, &active_context) {
+                    continue;
+                }
                 let target_key = keep_warm_target_key(&target);
                 if let Some(t) = last_refresh.get(&target_key) {
                     if now.duration_since(*t).as_secs() < cooldown_secs {
@@ -1475,6 +1504,62 @@ fn keeper_sees_index_ready(path: &str) -> bool {
 #[cfg(test)]
 mod keep_warm_tests {
     use super::*;
+
+    /// A mapped project whose folder is off is skipped, whatever the folder
+    /// the server was started in: each target is asked for itself.
+    #[test]
+    fn a_mapped_project_whose_folder_is_off_is_skipped() {
+        use mcp_session::active::ActiveContext;
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".contextstream")).unwrap();
+        let listed = base.join("work/client");
+        let plain = base.join("work/tool");
+        std::fs::create_dir_all(listed.join(".git")).unwrap();
+        std::fs::create_dir_all(plain.join(".git")).unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let context = |env: Option<&str>| ActiveContext {
+            env_value: env.map(str::to_string),
+            home: Some(home.clone()),
+        };
+        let write = |list: serde_json::Value| {
+            std::fs::write(home.join(".contextstream/active.json"), list.to_string()).unwrap();
+        };
+
+        // Nothing written down: both are on.
+        assert!(keep_warm_folder_is_on(&text(&listed), &context(None)));
+        assert!(keep_warm_folder_is_on(&text(&plain), &context(None)));
+
+        // An off entry stops that folder and no other.
+        write(serde_json::json!({"version": 1, "folders": [{"path": listed, "state": "off"}]}));
+        assert!(!keep_warm_folder_is_on(&text(&listed), &context(None)));
+        assert!(keep_warm_folder_is_on(&text(&plain), &context(None)));
+        // The session's CONTEXTSTREAM_ACTIVE=on is about its own folder, not
+        // about the others the daemon would refresh.
+        assert!(!keep_warm_folder_is_on(
+            &text(&listed),
+            &context(Some("on"))
+        ));
+        // Set to off it stops every folder.
+        assert!(!keep_warm_folder_is_on(
+            &text(&plain),
+            &context(Some("off"))
+        ));
+
+        // The account's `projects`, this machine not having chosen: a folder
+        // that is not linked is off.
+        write(serde_json::json!({"version": 1, "folders": []}));
+        std::fs::write(
+            home.join(".contextstream/active-account.json"),
+            r#"{"version":1,"active":"projects","read_at":"2026-12-17T10:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(!keep_warm_folder_is_on(&text(&plain), &context(None)));
+        // A list that cannot be read: off everywhere.
+        std::fs::write(home.join(".contextstream/active.json"), "{ nope").unwrap();
+        assert!(!keep_warm_folder_is_on(&text(&plain), &context(None)));
+    }
 
     /// The keeper's readiness is the index's age, as before the file
     /// selection was recorded: an index an older selection wrote is ready

@@ -81,8 +81,7 @@ pub async fn handle() -> Result<()> {
         return Ok(());
     }
 
-    let input: Value =
-        serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
+    let input: Value = super::folder::stdin_json_or(serde_json::json!({}));
     let editor = detect_editor(&input);
 
     // Claude Code and Codex run `user-prompt-submit` for the same event, and it

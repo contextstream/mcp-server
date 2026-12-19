@@ -42,6 +42,10 @@ jobs:
         run: python3 -m unittest discover -s testing/grounding -p test_qualify.py
       - name: Test search adoption metric
         run: python3 -m unittest discover -s testing/adoption -p test_search_adoption.py
+      - name: Test rules on/off evaluation tool
+        run: python3 -m unittest discover -s testing/adoption -p test_rules_off_eval.py
+      - name: Test the real-client on/off harness
+        run: python3 -m unittest discover -s testing/clients -p test_off_by_folder.py
       - name: Test npm launcher
         run: npm test
       - name: Inspect npm package payload

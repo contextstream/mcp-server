@@ -736,7 +736,8 @@ fn resolved_remote_mcp_url(existing_server: Option<&Value>) -> String {
         .unwrap_or_else(default_remote_mcp_url)
 }
 
-fn default_remote_mcp_url() -> String {
+/// The hosted server's MCP endpoint, as a hosted entry names it.
+pub(crate) fn default_remote_mcp_url() -> String {
     format!("{DEFAULT_REMOTE_MCP_URL}?default_context_mode={DEFAULT_REMOTE_CONTEXT_MODE}")
 }
 
@@ -2099,6 +2100,15 @@ fn apply_managed_config_metadata(
 /// remote server; it adds the headers the command prints to the entry's own.
 const HEADERS_HELPER_FIELD: &str = "headersHelper";
 
+/// Whether `editor`'s hosted entry runs `contextstream-mcp hook mcp-headers`
+/// when it connects ([`HEADERS_HELPER_FIELD`]): the command also states
+/// whether ContextStream is on in the session's folder
+/// (`x-contextstream-active`), and the hosted gateway lists no tools for a
+/// folder that is off. Claude Code only.
+pub(crate) fn states_folder_on_connect(editor: &Editor) -> bool {
+    matches!(editor, Editor::ClaudeCode)
+}
+
 /// Claude Code's hosted entry runs `contextstream-mcp hook mcp-headers` when
 /// it connects: the command prints one header with a random id, so the
 /// hosted server can tell one session of a person from another (Claude Code
@@ -2110,7 +2120,7 @@ const HEADERS_HELPER_FIELD: &str = "headersHelper";
 /// put there is theirs and stays, and an entry that is not hosted loses
 /// ours. No other editor gets the field.
 fn apply_session_headers_helper(editor: &Editor, server: &mut Value) {
-    if !matches!(editor, Editor::ClaudeCode) {
+    if !states_folder_on_connect(editor) {
         return;
     }
     let Some(entry) = server.as_object_mut() else {
@@ -3776,9 +3786,14 @@ fn write_json_mcp_config(
     }
     require_objects_along(&config, &server_path, editor.display_name())?;
 
-    let existing_server = server_map(&config, &server_path)
-        .and_then(|servers| servers.get("contextstream"))
-        .cloned()
+    let in_file =
+        server_map(&config, &server_path).and_then(|servers| servers.get("contextstream"));
+    // The relay is the hosted entry run through a local process: setup's
+    // builders see the hosted entry it stands for, and the result takes the
+    // form this machine needs (`relay`).
+    let was = in_file.map_or(relay::Form::Other, relay::json_form);
+    let existing_server = in_file
+        .map(|server| relay::json_to_hosted(editor, server).unwrap_or_else(|| server.clone()))
         .or_else(|| legacy_managed_server_seed(editor, &server_path));
     let mut server = build_json_like_server_for_editor_with_identity(
         editor,
@@ -3793,6 +3808,8 @@ fn write_json_mcp_config(
         identity,
     )?;
     settle_json_entry_account(&path, existing_server.as_ref(), &mut server);
+    relay::json_in_form(editor, &mut server, relay::want(editor), was);
+    relay::note_form_change(editor, was, relay::json_form(&server));
 
     insert_contextstream_server(&mut config, &server_path, server)?;
     apply_root_fields(editor, &mut config);
@@ -4212,6 +4229,12 @@ fn write_codex_config(
         };
         parse_codex_toml(&new_block, &path)
             .context("Internal error: generated Codex configuration is invalid")?;
+        let new_block = relay::codex_text_in_form(
+            &new_block,
+            &path,
+            relay::want(&Editor::Codex),
+            relay::Form::Other,
+        )?;
         safe_edit::write_private_text(&path, &new_block, None, true)?;
         return Ok(());
     }
@@ -4219,7 +4242,12 @@ fn write_codex_config(
     let raw_existing = std::fs::read_to_string(&path)
         .with_context(|| format!("Could not read Codex config {}", path.display()))?;
     parse_codex_toml(&raw_existing, &path)?;
-    let existing = raw_existing.as_str();
+    // The relay is the hosted entry run through a local process: setup's
+    // builders see the hosted entry it stands for, and the result takes the
+    // form this machine needs (`relay`).
+    let (hosted_view, was) = relay::codex_text_as_hosted(&raw_existing, &path)?;
+    let relay_want = relay::want(&Editor::Codex);
+    let existing = hosted_view.as_str();
 
     let resolved_workspace_id = workspace_id
         .filter(|value| !value.is_empty())
@@ -4259,12 +4287,19 @@ fn write_codex_config(
             identity,
         )
     };
-    let Some(new_block) = settle_codex_block_account(&path, existing, new_block)? else {
-        // The entry stays exactly as it is.
-        return Ok(());
+    let result = match settle_codex_block_account(&path, existing, new_block)? {
+        Some(new_block) => upsert_contextstream_toml(existing, &new_block, &path)?,
+        // The entry stays as it is, in the form this machine needs.
+        None => existing.to_string(),
     };
-
-    let result = upsert_contextstream_toml(existing, &new_block, &path)?;
+    let result = relay::codex_text_in_form(&result, &path, relay_want, was)?;
+    if result == raw_existing {
+        return Ok(());
+    }
+    let document = parse_codex_toml(&result, &path)?;
+    if let Some(item) = contextstream_toml_item(&document) {
+        relay::note_form_change(&Editor::Codex, was, relay::codex_form(item));
+    }
     safe_edit::write_private_text(&path, &result, Some(&raw_existing), true)?;
     Ok(())
 }
@@ -5180,6 +5215,14 @@ fn write_project_mcp_config_with_transport_mode(
         existing_server.as_ref(),
         "project ContextStream MCP server entry",
     )?;
+    // A project's relay entry is the hosted entry run through a local
+    // process: the builders see the hosted entry it stands for, and the
+    // result takes the form this machine needs (`relay`).
+    let was = existing_server
+        .as_ref()
+        .map_or(relay::Form::Other, relay::json_form);
+    let existing_server =
+        existing_server.map(|server| relay::project_json_as_hosted(editor, &server));
 
     let mut server = if dialect == ConfigDialect::OpenCode {
         if should_use_remote_http(editor, existing_server.as_ref(), transport_mode) {
@@ -5233,6 +5276,12 @@ fn write_project_mcp_config_with_transport_mode(
         None if !new_project_entry_settled(project_path, &mcp_path, &server) => return Ok(false),
         None => {}
     }
+    // Antigravity's project entry, while this machine uses off by folder:
+    // the relay, with no key in it, so ContextStream stays off there in an
+    // off folder. Not in a file Git tracks: that one is the team's.
+    relay::project_json_in_form(editor, &mut server, was, || {
+        super::rules::tracked_by_git(project_path, &mcp_path)
+    });
     let carries_key = [Some(api_key), remote_auth_api_key]
         .into_iter()
         .flatten()
@@ -5255,6 +5304,99 @@ fn write_project_mcp_config_with_transport_mode(
     record_configured_evidence(editor);
 
     Ok(true)
+}
+
+/// What `contextstream-mcp off` did with a folder's own entries of the
+/// clients the relay serves (Antigravity's `.agents/mcp_config.json`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProjectEntriesRelayed {
+    /// Entries that are the relay now, with no key in them.
+    pub relayed: Vec<(Editor, PathBuf)>,
+    /// Hosted entries left as they are because Git tracks their file.
+    pub left_tracked: Vec<(Editor, PathBuf)>,
+    /// Hosted entries left as they are because Git could not say whether it
+    /// tracks their file.
+    pub left_unknown: Vec<(Editor, PathBuf)>,
+}
+
+/// For one person's `off`: the folder's own hosted entry of a client the
+/// relay serves becomes the relay, with no key in it, so ContextStream stays
+/// off there as it does through the client's global entry. A file Git tracks
+/// is the whole team's: it is left exactly as it is and named in
+/// `left_tracked`. Only an entry setup wrote changes.
+pub fn relay_project_entries_for(root: &Path) -> Result<ProjectEntriesRelayed> {
+    let mut done = ProjectEntriesRelayed::default();
+    if !super::setup_path_is_project_candidate(root) {
+        return Ok(done);
+    }
+    for editor in Editor::all() {
+        if !relay::supports_relay(editor) || relay::want(editor) != relay::Want::Relay {
+            continue;
+        }
+        let Some(path) = editor.project_mcp_config_path(root) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+        let loaded = safe_edit::read_for_edit(&path, mcp_json_dialect(editor, &path))?;
+        let server_path = project_server_map_path(editor);
+        let Some(server) =
+            server_map(&loaded.value, server_path).and_then(|map| map.get("contextstream"))
+        else {
+            continue;
+        };
+        if !json_like_server_is_contextstream_managed(server)
+            || relay::json_form(server) != relay::Form::Hosted
+        {
+            continue;
+        }
+        match super::rules::git_tracking(root, &path) {
+            super::rules::GitTracking::Untracked => {}
+            super::rules::GitTracking::Tracked => {
+                done.left_tracked.push((*editor, path));
+                continue;
+            }
+            super::rules::GitTracking::Unknown => {
+                done.left_unknown.push((*editor, path));
+                continue;
+            }
+        }
+        let Some(converted) = relay::json_to_project_relay(editor, server) else {
+            continue;
+        };
+        let mut config = loaded.value.clone();
+        insert_contextstream_server(&mut config, server_path, converted)?;
+        let kind = classify_project_mcp_value(&config, server_path);
+        if kind == ProjectMcpConfigKind::HoldsKey {
+            safe_edit::commit(&path, &loaded, &config)?;
+        } else {
+            safe_edit::commit_public(&path, &loaded, &config)?;
+        }
+        keep_project_mcp_config_out_of_git(&path, kind);
+        done.relayed.push((*editor, path));
+    }
+    Ok(done)
+}
+
+/// The form of a folder's own ContextStream entry for `editor`, when it has
+/// one setup wrote, and whether Git tracks its file.
+pub(crate) fn project_entry_form(
+    editor: &Editor,
+    root: &Path,
+) -> Option<(relay::Form, PathBuf, bool)> {
+    let path = editor.project_mcp_config_path(root)?;
+    if !path.is_file() {
+        return None;
+    }
+    let loaded = safe_edit::read_for_edit(&path, mcp_json_dialect(editor, &path)).ok()?;
+    let server =
+        server_map(&loaded.value, project_server_map_path(editor))?.get("contextstream")?;
+    if !json_like_server_is_contextstream_managed(server) {
+        return None;
+    }
+    let tracked = super::rules::tracked_by_git(root, &path);
+    Some((relay::json_form(server), path, tracked))
 }
 
 /// Whether a write may create `server` as a new project entry at `new_path`:
@@ -9080,6 +9222,168 @@ url = "https://mcp.contextstream.io/mcp?default_context_mode=fast"
             std::env::set_var("HOME", value);
         } else {
             std::env::remove_var("HOME");
+        }
+    }
+
+    #[test]
+    fn an_antigravity_project_entry_is_the_relay_with_no_key_while_off_by_folder_is_used() {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _home = HomeGuard::isolate_under(temp.path());
+        let _xdg = XdgConfigGuard::isolate_under(temp.path());
+        let previous_api_url = std::env::var_os("CONTEXTSTREAM_API_URL");
+        std::env::set_var("CONTEXTSTREAM_API_URL", DEFAULT_API_URL);
+        let project = temp.path().join("billing-api");
+        std::fs::create_dir_all(&project).expect("project");
+        let path = Editor::Antigravity
+            .project_mcp_config_path(&project)
+            .expect("project path");
+        let write = |want: Option<relay::Want>| {
+            relay::TEST_WANT.set(want);
+            // As setup's project step and `update-configs --scope project`
+            // write it: the key offered for the hosted entry.
+            write_project_mcp_config_force_remote_with_auth(
+                &Editor::Antigravity,
+                &project,
+                "test-key",
+                Some("ws-id"),
+                Some("project-id"),
+                None,
+                None,
+                Some("test-key"),
+            )
+            .expect("write");
+            relay::TEST_WANT.set(None);
+            std::fs::read_to_string(&path).expect("project config")
+        };
+        let entry = |text: &str| -> Value {
+            let config: Value = serde_json::from_str(text).expect("JSON");
+            config["mcpServers"]["contextstream"].clone()
+        };
+
+        let hosted = write(None);
+        assert_eq!(relay::json_form(&entry(&hosted)), relay::Form::Hosted);
+
+        // This machine uses off by folder: the relay, with no key anywhere
+        // in the file; the relay reads the saved credentials.
+        let relayed = write(Some(relay::Want::Relay));
+        let server = entry(&relayed);
+        assert_eq!(relay::json_form(&server), relay::Form::Relay);
+        assert!(!relayed.contains("test-key"), "{relayed}");
+        assert!(server["env"].get("CONTEXTSTREAM_API_KEY").is_none());
+        assert!(server["env"]
+            .get(crate::transport::relay::URL_ENV)
+            .is_some());
+        assert!(json_like_server_is_contextstream_managed(&server));
+        // Written again: the same.
+        assert_eq!(write(Some(relay::Want::Relay)), relayed);
+        // No longer used: hosted again.
+        assert_eq!(relay::json_form(&entry(&write(None))), relay::Form::Hosted);
+        // A file Git tracks is the team's: it stays hosted.
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.email=qa@example.test", "-c", "user.name=QA"])
+                .args(args)
+                .current_dir(&project)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-f", ".agents/mcp_config.json"]);
+        git(&["commit", "-qm", "team entry"]);
+        let shared = write(Some(relay::Want::Relay));
+        assert_eq!(relay::json_form(&entry(&shared)), relay::Form::Hosted);
+
+        if let Some(value) = previous_api_url {
+            std::env::set_var("CONTEXTSTREAM_API_URL", value);
+        } else {
+            std::env::remove_var("CONTEXTSTREAM_API_URL");
+        }
+    }
+
+    #[test]
+    fn codex_and_antigravity_entries_take_the_form_this_machine_needs() {
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _home = HomeGuard::isolate_under(temp.path());
+        let _xdg = XdgConfigGuard::isolate_under(temp.path());
+        let previous_api_url = std::env::var_os("CONTEXTSTREAM_API_URL");
+        std::env::set_var("CONTEXTSTREAM_API_URL", DEFAULT_API_URL);
+        let _ = relay::take_new_session_line();
+        let codex_path = temp.path().join(".codex").join("config.toml");
+        let antigravity_path = Editor::Antigravity.mcp_config_path().expect("path");
+        let write = |want: Option<relay::Want>| {
+            relay::TEST_WANT.set(want);
+            // As `update` writes them: the key in the hosted entry.
+            for editor in [Editor::Codex, Editor::Antigravity] {
+                write_mcp_config_force_remote_with_auth(
+                    &editor,
+                    "test-key",
+                    Some("ws-id"),
+                    None,
+                    None,
+                    None,
+                    Some("test-key"),
+                )
+                .expect("write");
+            }
+            relay::TEST_WANT.set(None);
+            (
+                std::fs::read_to_string(&codex_path).expect("codex config"),
+                std::fs::read_to_string(&antigravity_path).expect("antigravity config"),
+            )
+        };
+
+        let hosted = write(None);
+        assert!(hosted
+            .0
+            .contains(&format!(r#"url = "{}""#, default_remote_mcp_url())));
+        assert_eq!(relay::take_new_session_line(), None);
+
+        // This machine uses off by folder: both run `contextstream-mcp relay`
+        // with the key in the entry's own variables.
+        let relayed = write(Some(relay::Want::Relay));
+        let document = parse_codex_toml(&relayed.0, &codex_path).unwrap();
+        let item = contextstream_toml_item(&document).unwrap();
+        assert_eq!(relay::codex_form(item), relay::Form::Relay);
+        assert_eq!(
+            toml_nested_string(item, "env", "CONTEXTSTREAM_API_KEY"),
+            Some("test-key")
+        );
+        assert_eq!(toml_item_string(item, "url"), None);
+        let config: Value = serde_json::from_str(&relayed.1).unwrap();
+        let server = server_map(&config, &server_map_path(&Editor::Antigravity))
+            .and_then(|servers| servers.get("contextstream"))
+            .expect("antigravity entry");
+        assert_eq!(relay::json_form(server), relay::Form::Relay);
+        assert_eq!(server["env"]["CONTEXTSTREAM_API_KEY"], "test-key");
+        assert_eq!(
+            relay::take_new_session_line(),
+            Some(format!(
+                "Start a new {} and {} session: ContextStream there now stays off in the \
+                 folders that are off on this machine.",
+                Editor::Codex.display_name(),
+                Editor::Antigravity.display_name()
+            ))
+        );
+
+        // Written again: nothing changes, nobody is told.
+        assert_eq!(write(Some(relay::Want::Relay)), relayed);
+        assert_eq!(relay::take_new_session_line(), None);
+
+        // No longer used: the hosted entries again, as they were.
+        assert_eq!(write(None), hosted);
+        assert!(relay::take_new_session_line()
+            .unwrap()
+            .contains("connects to the hosted server directly again"));
+
+        if let Some(value) = previous_api_url {
+            std::env::set_var("CONTEXTSTREAM_API_URL", value);
+        } else {
+            std::env::remove_var("CONTEXTSTREAM_API_URL");
         }
     }
 
@@ -12953,3 +13257,8 @@ mod session_headers_helper_tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "client_contract_tests.rs"]
 mod client_contract_tests;
+
+/// `contextstream-mcp relay` in place of the hosted entry, for a client that
+/// tells a local server its session's folder.
+#[path = "relay_entry.rs"]
+pub(crate) mod relay;

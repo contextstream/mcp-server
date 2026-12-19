@@ -32,6 +32,13 @@ struct InstallationState {
     keep_claude_auto_memory: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_install_completed_at: Option<DateTime<Utc>>,
+    /// When a setup put its question "Where should ContextStream be on?" to
+    /// this machine: asked it, or took the answer from `--active` or from
+    /// its default. Written by the first setup that has the question, so a
+    /// machine with an earlier finished setup and no such time was set up
+    /// before setup asked ([`SetupRecord`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_question_at: Option<DateTime<Utc>>,
     /// Preserve fields written by newer installers so an older runtime
     /// updating only the configured-client selection never erases them.
     #[serde(flatten)]
@@ -242,6 +249,7 @@ fn new_installation_state() -> InstallationState {
         configured_clients: Vec::new(),
         keep_claude_auto_memory: false,
         last_install_completed_at: None,
+        active_question_at: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -749,6 +757,69 @@ fn configured_client_selection_at(path: &Path) -> std::io::Result<ConfiguredClie
     })
 }
 
+/// What `installation.json` says about the setups that ran on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SetupRecord {
+    /// A setup finished here: it saved its editor selection
+    /// (`last_install_completed_at`, which every setup that saved has
+    /// written, and uninstall after it).
+    pub setup_finished: bool,
+    /// When a setup put "Where should ContextStream be on?" to this machine.
+    pub active_question_at: Option<DateTime<Utc>>,
+}
+
+impl SetupRecord {
+    /// Set up before setup asked where ContextStream should be on: a setup
+    /// finished here, and none put the question. Such a machine keeps the
+    /// setting it had; setup and `update` never ask it.
+    pub fn set_up_before_the_question(&self) -> bool {
+        self.setup_finished && self.active_question_at.is_none()
+    }
+}
+
+/// The path of `installation.json` under `home`.
+pub fn installation_path_in(home: &Path) -> PathBuf {
+    home.join(".contextstream").join("installation.json")
+}
+
+/// [`SetupRecord`] of this process's home folder. Read straight from disk
+/// with no side effects, and no lock: a hook may read it.
+pub fn setup_record() -> std::io::Result<SetupRecord> {
+    setup_record_at(&installation_path())
+}
+
+/// [`SetupRecord`] of the `installation.json` at `path`. A file that is not
+/// there is a machine no setup finished on. A file that is not a regular
+/// file, is too large or does not parse is an error.
+pub fn setup_record_at(path: &Path) -> std::io::Result<SetupRecord> {
+    Ok(read_state(path)?
+        .map(|state| SetupRecord {
+            setup_finished: state.last_install_completed_at.is_some(),
+            active_question_at: state.active_question_at,
+        })
+        .unwrap_or_default())
+}
+
+/// Record that setup put "Where should ContextStream be on?" to this
+/// machine now. Nothing is written while installation-state persistence is
+/// off (a dry run, a wizard before Save).
+pub fn record_active_question() -> std::io::Result<()> {
+    if !installation_state_persistence_enabled() {
+        return Ok(());
+    }
+    record_active_question_at(&installation_path())
+}
+
+fn record_active_question_at(path: &Path) -> std::io::Result<()> {
+    let _lock = lock_state(path)?;
+    let mut state = read_state(path)?.unwrap_or_else(new_installation_state);
+    if state.active_question_at.is_some() {
+        return Ok(());
+    }
+    state.active_question_at = Some(Utc::now());
+    write_state(path, &state)
+}
+
 fn runtime_headers_for(metadata: &RuntimeMetadata) -> Vec<(&'static str, String)> {
     let mut headers = vec![
         ("X-ContextStream-MCP-Runtime", "1".to_string()),
@@ -1195,6 +1266,43 @@ mod tests {
         replace_configured_clients_at(&path, &many).unwrap();
         let loaded = configured_client_selection_at(&path).unwrap();
         assert_eq!(loaded.clients, many);
+    }
+
+    #[test]
+    fn setup_record_tells_a_machine_set_up_before_the_question_from_a_new_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("installation.json");
+        // No file: no setup finished here.
+        assert_eq!(setup_record_at(&path).unwrap(), SetupRecord::default());
+        assert!(!setup_record_at(&path).unwrap().set_up_before_the_question());
+
+        // An identity only (written by a config writer or the runtime): not
+        // a finished setup.
+        ensure_installation_id_at(&path).unwrap();
+        assert!(!setup_record_at(&path).unwrap().setup_finished);
+
+        // An earlier setup saved its selection and never asked.
+        replace_configured_clients_at(&path, &["claude".to_string()]).unwrap();
+        let record = setup_record_at(&path).unwrap();
+        assert!(record.setup_finished);
+        assert!(record.set_up_before_the_question());
+
+        // Once asked, never again "before", and the time is kept.
+        record_active_question_at(&path).unwrap();
+        let asked = setup_record_at(&path).unwrap();
+        assert!(asked.active_question_at.is_some());
+        assert!(!asked.set_up_before_the_question());
+        record_active_question_at(&path).unwrap();
+        assert_eq!(setup_record_at(&path).unwrap(), asked);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["configured_clients"], serde_json::json!(["claude"]));
+
+        // A later selection keeps the time.
+        replace_configured_clients_at(&path, &["codex".to_string()]).unwrap();
+        assert_eq!(
+            setup_record_at(&path).unwrap().active_question_at,
+            asked.active_question_at
+        );
     }
 
     #[test]

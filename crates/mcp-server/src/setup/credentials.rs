@@ -208,7 +208,14 @@ fn write_credentials_document(
     // the new secret. The private commit below never creates one, so even a
     // crash between atomic replacement and cleanup cannot strand the old key.
     remove_credentials_backup(&path)?;
-    safe_edit::commit_private(&path, &loaded, &updated, &["api_url", "jwt", "guest"])
+    let saved = safe_edit::commit_private(&path, &loaded, &updated, &["api_url", "jwt", "guest"])?;
+    // Another key may be another account: its choice of where ContextStream
+    // is on is not this one's. What this machine kept is dropped, and the
+    // next refresh reads the choice of the account the new key belongs to.
+    if key_changed && !safe_edit::is_dry_run() {
+        crate::active_account::forget_for_process();
+    }
+    Ok(saved)
 }
 
 /// Build an API client [`mcp_types::Config`] for setup and `configure`
@@ -264,6 +271,10 @@ pub fn delete_saved_credentials() -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     remove_credentials_backup(&path)?;
+    // Signed out: the account's choice this machine kept goes with it.
+    if !safe_edit::is_dry_run() {
+        crate::active_account::forget_for_process();
+    }
 
     Ok(())
 }
@@ -653,6 +664,37 @@ mod tests {
         let saved = read_saved_credentials().unwrap();
         assert!(saved.guest.is_none());
         assert_eq!(saved.api_key.as_deref(), Some("account-key"));
+    }
+
+    #[test]
+    fn another_key_or_signing_out_forgets_the_accounts_choice_of_where_it_is_on() {
+        let _lock = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _environment = EnvironmentGuard::capture();
+        let home = tempdir().expect("temporary home");
+        std::env::set_var("HOME", home.path());
+        let active = contextstream_config_dir().join("active.json");
+        let account = contextstream_config_dir().join("active-account.json");
+        let list = r#"{"version":1,"folders":[],"zeta":7}"#;
+        let choice = r#"{"version":1,"active":"projects","read_at":"2026-12-17T10:00:00Z"}"#;
+
+        write_saved_credentials("first-key", None).unwrap();
+        std::fs::write(&active, list).unwrap();
+        std::fs::write(&account, choice).unwrap();
+        // The same key saved again (setup run again): the choice stays.
+        write_saved_credentials("first-key", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&account).unwrap(), choice);
+
+        // Another key may be another account: its choice is not this one's.
+        write_saved_credentials("second-key", None).unwrap();
+        assert!(!account.exists());
+        // This machine's own list is never written by it.
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), list);
+
+        // Signing out does the same.
+        std::fs::write(&account, choice).unwrap();
+        delete_saved_credentials().unwrap();
+        assert!(!account.exists());
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), list);
     }
 
     #[test]

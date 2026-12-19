@@ -347,3 +347,78 @@ async fn setup_yes_preflight_failure_does_not_mutate_installation_json() {
         "aborted setup must not write setup-transport.json before preflight succeeds"
     );
 }
+
+/// Setup follows the machine's setting `active` (on or off by folder): under
+/// `projects` an editor that cannot rely on a start line (Codex) gets no
+/// global rules block, and Claude Code's opens with the condition.
+#[tokio::test]
+async fn setup_under_the_projects_setting_writes_no_global_block_for_codex() {
+    const SECRET: &str = "multi-ws-projects-setting-secret";
+    let (api_url, server) = spawn_multi_workspace_mock_server(SECRET).await;
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().to_path_buf();
+
+    let cfg_home = home_path.clone();
+    let cfg_url = api_url.clone();
+    tokio::task::spawn_blocking(move || save_credentials_via_stdin(&cfg_home, &cfg_url, SECRET))
+        .await
+        .unwrap();
+    std::fs::write(
+        home.path().join(".contextstream/active.json"),
+        "{\"version\":1,\"active\":\"projects\"}\n",
+    )
+    .unwrap();
+
+    let setup = |home: std::path::PathBuf| {
+        tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+                .args(["setup", "--yes", "--account-only", "--editors=claude,codex"])
+                .env_clear()
+                .env("CONTEXTSTREAM_WATCH", "0")
+                .env("HOME", &home)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("CONTEXTSTREAM_NO_BROWSER", "1")
+                .env("NO_COLOR", "1")
+                .current_dir(&home)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        })
+    };
+    let output = setup(home_path.clone()).await.unwrap();
+    assert!(
+        output.status.success(),
+        "setup failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let read = |path: &str| std::fs::read_to_string(home.path().join(path)).unwrap_or_default();
+    let claude = read(".claude/CLAUDE.md");
+    assert!(claude.contains("<contextstream>"), "{claude}");
+    assert!(
+        claude.contains("applies only in a session where a ContextStream hook has spoken"),
+        "{claude}"
+    );
+    assert!(
+        !read(".codex/AGENTS.md").contains("<contextstream>"),
+        "Codex got a global block under `projects`"
+    );
+    // Its MCP config is still written: only the rules follow the setting.
+    assert!(home.path().join(".codex/config.toml").is_file());
+
+    // Under `everywhere` the same setup writes Codex's block, without the
+    // condition.
+    std::fs::write(
+        home.path().join(".contextstream/active.json"),
+        "{\"version\":1,\"active\":\"everywhere\"}\n",
+    )
+    .unwrap();
+    let output = setup(home_path.clone()).await.unwrap();
+    stop_spawned_watch_helper_if_any(home.path());
+    server.abort();
+    assert!(output.status.success());
+    let codex = read(".codex/AGENTS.md");
+    assert!(codex.contains("<contextstream>"), "{codex}");
+    assert!(!codex.contains("has spoken"), "{codex}");
+    assert_eq!(read(".claude/CLAUDE.md"), claude);
+}

@@ -2402,7 +2402,7 @@ fn run_ident(run: &Run) -> String {
 
 /// `contextstream-mcp hook run-progress-beat`: the job is on stdin.
 pub async fn run_beater() -> anyhow::Result<()> {
-    let job: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap_or(Value::Null);
+    let job: Value = super::folder::stdin_json_or(Value::Null);
     let (Some(state), Some(cwd)) = (
         job.get("state").and_then(Value::as_str),
         job.get("cwd").and_then(Value::as_str),
@@ -2433,7 +2433,7 @@ async fn beat(path: &Path, cwd: &str) {
         prune(dir);
     }
     if settings.signs_only() {
-        signs(path, &config).await;
+        signs(path, cwd, &config).await;
         return;
     }
     let every_ms = beat_secs() * 1000;
@@ -2447,6 +2447,11 @@ async fn beat(path: &Path, cwd: &str) {
             tokio::time::sleep(tick).await;
         }
         first_tick = false;
+        // ContextStream was turned off in the session's folder: nothing more
+        // is sent for it, its runs' end included.
+        if !super::folder::is_on(cwd) {
+            break;
+        }
         let now = now_ms();
         if has_prompt_marker(path) {
             update(path, |_| {});
@@ -2590,11 +2595,14 @@ fn sign_every_ms() -> u64 {
 /// two intervals (the next one starts it again), when the API refuses, or
 /// when it cannot be reached five times in a row. No timer: a sign goes out
 /// only after a hook event ([`SessionFile::signs_due`]).
-async fn signs(path: &Path, config: &ApiConfig) {
+async fn signs(path: &Path, cwd: &str, config: &ApiConfig) {
     let every_ms = sign_every_ms();
     let mut failures = 0_u32;
     loop {
         tokio::time::sleep(TICK).await;
+        if !super::folder::is_on(cwd) {
+            break;
+        }
         let now = now_ms();
         if has_prompt_marker(path) {
             update(path, |_| {});

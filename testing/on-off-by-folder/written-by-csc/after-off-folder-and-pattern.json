@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "folders": [
+    {
+      "path": "/srv/contextcode-golden/work/acme",
+      "state": "off"
+    },
+    {
+      "glob": "~/clients/**",
+      "state": "off"
+    },
+    {
+      "path": "/srv/contextcode-golden/work/tool",
+      "state": "off"
+    }
+  ]
+}

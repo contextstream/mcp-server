@@ -21,18 +21,24 @@ pub const SELECTION_CATCH_UP_ENV: &str = "CONTEXTSTREAM_INDEX_CATCH_UP";
 
 pub mod acceleration;
 pub mod account_tool;
+pub mod active;
+pub mod active_account;
+pub mod active_gate;
 pub mod agentic_telemetry;
 pub mod atlas;
 pub mod auth;
 pub mod await_answer;
 pub mod config;
 pub mod connect;
+pub mod first_session;
 pub mod guest_trial;
 pub mod hook_handlers;
 pub mod hooks;
 pub mod hosted_run;
+pub mod known_projects;
 pub mod limited_mode;
 pub mod link;
+pub mod project_folder;
 pub mod server;
 // Relocated to `mcp-session` so the `context()` tool (in `mcp-tools`) can read
 // the per-session model too. Re-exported here so existing

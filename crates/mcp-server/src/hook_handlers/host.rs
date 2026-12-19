@@ -249,10 +249,11 @@ impl HookHost {
         .rendered_guidance
     }
 
-    /// Whether the global rules file this client loads in every session holds
-    /// ContextStream's block: its sessions then carry the workflow already.
-    pub fn rules_are_loaded(self) -> bool {
-        crate::setup::editor_rules_are_loaded(&self.editor())
+    /// Whether the global rules file this client loads in every session, or
+    /// the project rules file it reads in a session in `folder`, holds
+    /// ContextStream's block: its sessions there carry the workflow already.
+    pub fn rules_are_loaded(self, folder: &std::path::Path) -> bool {
+        crate::setup::editor_rules_are_loaded(&self.editor(), folder)
     }
 
     /// `text` with ContextStream's tools named as this client lists them:
@@ -361,6 +362,14 @@ pub(crate) fn named_host() -> Option<HookHost> {
 /// a panic in ContextStream's code is no reason to keep a message from the
 /// model (Gemini CLI refuses the message for any exit code but 0 and 1 that
 /// comes with text, a panic's included).
+///
+/// In a folder where ContextStream is off the answer is the `{}` of the
+/// machine-wide switch ([`off_folder_answer`]), except at a session start
+/// that links the folder or tells the person one line. A session whose start
+/// linked its folder keeps the connection it made while the folder was off,
+/// and its hooks answer `{}` until it starts again ([`stays_quiet`]). The
+/// folder is learned from the hook's input once the deadline runs, so an
+/// input that never comes is not waited for past it.
 pub(super) async fn run(host: HookHost, event: HostEvent) -> Result<()> {
     let _ = NAMED.set((host, event));
     let report = std::panic::take_hook();
@@ -385,6 +394,21 @@ pub(super) async fn run(host: HookHost, event: HostEvent) -> Result<()> {
         let _ = std::io::Write::flush(&mut std::io::stdout());
         std::process::exit(0);
     });
+    let folder = super::folder::of_hook(true, None);
+    let input = adapt_input_for(host, event, folder.input.clone().unwrap_or(Value::Null));
+    if let Some(decision) = folder.off() {
+        let answer = off_folder_answer(host, event, &input, decision).await;
+        if claim_the_answer() {
+            println!("{answer}");
+        }
+        return Ok(());
+    }
+    if stays_quiet(event, &input) {
+        if claim_the_answer() {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
     let result = match event {
         HostEvent::SessionStart => super::session_start::handle().await,
         HostEvent::Prompt => super::user_prompt_submit::handle().await,
@@ -396,6 +420,67 @@ pub(super) async fn run(host: HookHost, event: HostEvent) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The one line a named client's hook prints in a folder where ContextStream
+/// is off. At a session start in a folder that is plainly one of the
+/// person's projects, the folder is linked (`crate::first_session`): on from
+/// the session's next start, which a client that shows the person a message
+/// the model does not read says, and the others leave unsaid. Else, where
+/// the client has that place, one line at most, as Claude Code's hook says
+/// it (the list cannot be read; the account's choice changed; else, once for
+/// a folder that looks like a project, how to turn ContextStream on there).
+async fn off_folder_answer(
+    host: HookHost,
+    event: HostEvent,
+    input: &Value,
+    decision: &mcp_session::active::ActiveDecision,
+) -> String {
+    use crate::first_session::Client;
+    if event != HostEvent::SessionStart {
+        return "{}".to_string();
+    }
+    let context = super::folder::context();
+    let client = if host.shows_system_message() {
+        Client::ShowsMessages
+    } else {
+        Client::NoPlace
+    };
+    let notice = match crate::first_session::link_at_session_start(
+        input, client, decision, &context,
+    )
+    .await
+    {
+        Some(linked) => linked.line,
+        None if client == Client::ShowsMessages => {
+            super::session_start::unreadable_list_notice(input, decision)
+                .or_else(|| super::session_start::account_choice_notice(input))
+                .or_else(|| {
+                    crate::first_session::offer_at_session_start(input, client, decision, &context)
+                })
+        }
+        None => None,
+    };
+    match notice {
+        Some(notice) => serde_json::json!({ "systemMessage": notice }).to_string(),
+        None => "{}".to_string(),
+    }
+}
+
+/// Whether the hook answers `{}` in a folder where ContextStream is on: its
+/// session start linked the folder, and the session keeps the connection it
+/// made while the folder was off (`crate::first_session::quiet_session`).
+/// A session start that connects again (a resume) ends that.
+fn stays_quiet(event: HostEvent, input: &Value) -> bool {
+    let context = super::folder::context();
+    if !crate::first_session::quiet_session(&context, input) {
+        return false;
+    }
+    if event == HostEvent::SessionStart && crate::first_session::starts_a_connection(input) {
+        crate::first_session::end_quiet_session(&context, input);
+        return false;
+    }
+    true
 }
 
 /// Whether the one answer this hook process gives has been taken.

@@ -89,6 +89,27 @@ fn write_regular_text_snapshot(
     expected: Option<&str>,
     content: &str,
 ) -> std::result::Result<bool, CheckoutIdentityError> {
+    write_text_snapshot(path, expected, content, false)
+}
+
+/// [`write_regular_text_snapshot`] for a file of the person's alone
+/// (`~/.contextstream/mappings.json`: folder paths and projects): readable by
+/// them alone (0600 on Unix), and a file others could read before is made so
+/// as it is written, instead of keeping its mode.
+fn write_private_text_snapshot(
+    path: &Path,
+    expected: Option<&str>,
+    content: &str,
+) -> std::result::Result<bool, CheckoutIdentityError> {
+    write_text_snapshot(path, expected, content, true)
+}
+
+fn write_text_snapshot(
+    path: &Path,
+    expected: Option<&str>,
+    content: &str,
+    private: bool,
+) -> std::result::Result<bool, CheckoutIdentityError> {
     let current = read_regular_text_snapshot(path)?;
     if current.as_deref() != expected {
         return Err(CheckoutIdentityError::io(
@@ -130,8 +151,11 @@ fn write_regular_text_snapshot(
 
     let prepared = (|| -> std::io::Result<()> {
         file.write_all(content.as_bytes())?;
-        if let Ok(metadata) = std::fs::metadata(path) {
-            file.set_permissions(metadata.permissions())?;
+        // A private file keeps the mode it was made with: 0600.
+        if !private {
+            if let Ok(metadata) = std::fs::metadata(path) {
+                file.set_permissions(metadata.permissions())?;
+            }
         }
         file.sync_all()
     })();
@@ -531,6 +555,28 @@ fn select_best_mapping<'a>(
         .then_some(best_match)
         .flatten()
         .map(|(_, mapping)| mapping)
+}
+
+/// The folders the entries of `mappings.json` are for, as written (with `~`
+/// expanded and a trailing `/*` removed).
+pub(crate) fn mapping_entry_paths(mappings: &[serde_json::Value]) -> Vec<String> {
+    mappings
+        .iter()
+        .filter_map(|mapping| mapping.get("path").and_then(|value| value.as_str()))
+        .map(normalize_mapping_prefix)
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+/// The project an entry of `mappings.json` links exactly `root` to, under the
+/// same checks as session resolution: a project-bearing entry must carry the
+/// fingerprint of the checkout that is there now.
+pub(crate) fn exact_project_mapping(
+    mappings: &[serde_json::Value],
+    root: &str,
+) -> Option<WorkspaceMapping> {
+    let mapping = select_best_mapping(mappings, root, true)?;
+    parse_workspace_mapping(mapping, root).filter(|mapping| mapping.project_id.is_some())
 }
 
 fn normalize_mapping_prefix(raw: &str) -> String {
@@ -1291,7 +1337,7 @@ async fn refresh_global_mapping_if_valid(
     }
     mapping["updated_at"] = serde_json::json!(chrono::Utc::now().to_rfc3339());
     if let Ok(rendered) = serde_json::to_string_pretty(&root) {
-        let _ = write_regular_text_snapshot(&path, Some(&existing), &rendered);
+        let _ = write_private_text_snapshot(&path, Some(&existing), &rendered);
     }
 }
 
@@ -1487,7 +1533,7 @@ async fn write_established_global_mapping(
             std::io::Error::new(ErrorKind::InvalidData, error),
         )
     })?;
-    write_regular_text_snapshot(path, existing.as_deref(), &rendered)?;
+    write_private_text_snapshot(path, existing.as_deref(), &rendered)?;
     Ok(())
 }
 
@@ -1537,7 +1583,7 @@ pub async fn remove_global_mapping(folder_path: &str) -> bool {
         let Ok(rendered) = serde_json::to_string_pretty(&root) else {
             return false;
         };
-        if write_regular_text_snapshot(&path, Some(&existing), &rendered).is_err() {
+        if write_private_text_snapshot(&path, Some(&existing), &rendered).is_err() {
             return false;
         }
     }
@@ -1604,6 +1650,31 @@ mod tests {
     fn create_git_checkout(root: &Path) {
         fs::create_dir_all(root.join(".git")).expect("create .git");
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+    }
+
+    /// `mappings.json` holds folder paths and projects: written readable by
+    /// the person alone, and a file others could read is made so. Any other
+    /// state file keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn the_mappings_file_is_written_for_the_person_alone() {
+        use super::{write_private_text_snapshot, write_regular_text_snapshot};
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let temp = tempdir().unwrap();
+        let mappings = temp.path().join("machine/mappings.json");
+        assert!(write_private_text_snapshot(&mappings, None, "{}").unwrap());
+        assert_eq!(mode(&mappings), 0o600);
+        fs::set_permissions(&mappings, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(write_private_text_snapshot(&mappings, Some("{}"), "{\"mappings\":[]}").unwrap());
+        assert_eq!(mode(&mappings), 0o600);
+        assert_eq!(fs::read_to_string(&mappings).unwrap(), "{\"mappings\":[]}");
+
+        let config = temp.path().join("checkout/.contextstream/config.json");
+        assert!(write_regular_text_snapshot(&config, None, "{}").unwrap());
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(write_regular_text_snapshot(&config, Some("{}"), "{\"a\":1}").unwrap());
+        assert_eq!(mode(&config), 0o644);
     }
 
     fn write_origin(root: &Path, url: &str) {

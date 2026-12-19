@@ -281,6 +281,26 @@ fn extract_session_id(input: &Value) -> Option<String> {
         .map(String::from)
 }
 
+/// What every answer of this prompt opens with, when the dispatcher set it
+/// ([`open_with`]).
+static OPENING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Open this prompt's answer with `text`, whatever else it carries and also
+/// when its deadline answers for it: the start text of a Claude Code session
+/// whose connection lists ContextStream's tools again (`super::connected_off`).
+pub(super) fn open_with(text: String) {
+    let _ = OPENING.set(text);
+}
+
+/// `context` under the opening, where there is one.
+fn opened(context: Option<String>) -> Option<String> {
+    match (OPENING.get(), context) {
+        (Some(opening), Some(text)) => Some(format!("{opening}\n\n{text}")),
+        (Some(opening), None) => Some(opening.clone()),
+        (None, context) => context,
+    }
+}
+
 /// The line the editor reads for this answer, or `None` for an editor that
 /// reads the exit code alone. For a client with hook names of its own this
 /// is its one answer of the process: render it only to print it.
@@ -291,7 +311,7 @@ fn editor_line(
 ) -> Result<Option<String>> {
     Ok(match editor {
         EditorFormat::Claude => {
-            let output = match context {
+            let output = match opened(context) {
                 Some(text) => {
                     let mut output = HookOutput::context(text);
                     output.system_message = user_message;
@@ -679,8 +699,7 @@ struct ContextPart {
 /// the hook or its deadline (`super::answer`).
 pub async fn handle() -> Result<()> {
     let started = answer::process_started();
-    let input: Value =
-        serde_json::from_reader(std::io::stdin().lock()).unwrap_or_else(|_| serde_json::json!({}));
+    let input: Value = super::folder::stdin_json_or(serde_json::json!({}));
     // A client with hook names of its own (`super::host`) sends its own
     // fields and takes its own answer; the handler reads Claude Code's.
     let input = super::host::adapt_input(input);
@@ -780,12 +799,14 @@ pub async fn handle() -> Result<()> {
     // hook that makes the next prompt full again after a compaction. Editors
     // without that hook keep getting everything with every prompt.
     // The workflow is in Claude Code's or Codex's session already when its
-    // global rules file holds the block (see `session_start`).
+    // global rules file holds the block, and for Codex and the named clients
+    // when the project rules file they read in this folder does (see
+    // `session_start`).
     let rules_loaded = matches!(editor, EditorFormat::Claude)
         && if let Some(client) = named {
-            client.rules_are_loaded()
+            client.rules_are_loaded(Path::new(&cwd))
         } else if codex {
-            crate::setup::codex_rules_are_loaded()
+            crate::setup::codex_rules_are_loaded(Path::new(&cwd))
         } else {
             crate::setup::claude_code_rules_are_loaded()
         };

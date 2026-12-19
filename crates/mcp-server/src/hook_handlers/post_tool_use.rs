@@ -1696,7 +1696,22 @@ pub(crate) async fn run_live_index_push() -> Result<()> {
     };
     match job.get("drain").and_then(Value::as_str) {
         Some(SESSION_START_DRAIN) => {
-            super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(60)).await;
+            // Beside the drain, in this detached process and never in the
+            // hook: the account's choice of where ContextStream is on, and
+            // under `projects` the account's projects, each at most once in
+            // six hours for the machine. The dispatcher runs this job only
+            // for a folder where ContextStream is on.
+            tokio::join!(
+                super::dirty_drain::drain_at_session_start(std::time::Duration::from_secs(60)),
+                async {
+                    // The choice first: it decides whether the list is
+                    // wanted, and a choice that makes the setting `projects`
+                    // has the list asked for at once.
+                    let before = crate::known_projects::setting_in_effect();
+                    crate::active_account::refresh_after_session_start().await;
+                    crate::known_projects::refresh_after_session_start(before).await;
+                },
+            );
             return Ok(());
         }
         Some(QUEUED_FLUSH) => {

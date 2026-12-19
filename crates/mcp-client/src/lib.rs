@@ -27,6 +27,7 @@ pub mod credit_hold;
 pub mod deliveries;
 pub mod edge_deadline;
 pub mod environment;
+pub mod folder_active;
 pub mod frames;
 pub mod grant_session;
 pub mod grant_store;

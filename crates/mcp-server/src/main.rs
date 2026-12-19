@@ -43,6 +43,13 @@ Non-interactive shortcuts (CI, scripts, refresh after login):
   printf %s "$KEY" | contextstream-mcp configure --api-key-stdin
   contextstream-mcp setup --yes --workspace-id=<UUID> --editors=claude
 
+On or off by folder (this machine only; nothing is deleted):
+  contextstream-mcp where [path]            is it on here, and why (--json)
+  contextstream-mcp off [path-or-pattern]   off in a folder and under it
+  contextstream-mcp on [path]               on again; links the folder if needed
+  contextstream-mcp configure --active everywhere|projects|account
+  CONTEXTSTREAM_ACTIVE=on|off               for one session; comes first
+
   Use update-hooks/update-rules after upgrading or joining a team workspace.
   migrate-remote converts legacy local MCP configs to hosted remote (default).
 
@@ -198,6 +205,15 @@ enum Commands {
         #[arg(long)]
         keep_claude_auto_memory: bool,
 
+        /// Where ContextStream is on, on this machine: the answer to setup's
+        /// question, for scripts. `account` removes this machine's own
+        /// setting, so it follows your account's choice, else everywhere.
+        /// Omitted: the first setup on a machine follows your account's
+        /// choice, else saves `projects`; a machine set up before keeps its
+        /// setting.
+        #[arg(long, value_enum, value_name = "WHERE")]
+        active: Option<ActiveSettingArg>,
+
         /// Show every file that would change, without writing anything.
         #[arg(long)]
         dry_run: bool,
@@ -277,6 +293,13 @@ enum Commands {
         #[arg(long, default_value = "8787")]
         port: u16,
     },
+
+    /// Serve the hosted MCP server over stdio for a client that starts a
+    /// local server in its session's folder, with ContextStream off where it
+    /// is off: no tools, one line for a call, nothing sent. Setup registers
+    /// it for Codex and Antigravity on a machine that turns folders off.
+    #[command(hide = true)]
+    Relay,
 
     /// Verify API key and show account info
     VerifyKey {
@@ -497,7 +520,7 @@ enum Commands {
 
     /// Configure deep project learning, transcript defaults, editors, and credentials
     #[command(
-        long_about = "Configure deep project learning consent, transcript defaults, editors, workspace, and credentials. With no flags, opens an interactive menu.\n\nNon-interactive examples:\n  contextstream-mcp configure --account-learning status\n  contextstream-mcp configure --account-learning on\n  contextstream-mcp configure --account-learning off\n  contextstream-mcp configure --transcripts=off --scope=all\n  printf %s \"$KEY\" | contextstream-mcp configure --api-key-stdin"
+        long_about = "Configure deep project learning consent, transcript defaults, editors, workspace, and credentials. With no flags, opens an interactive menu.\n\nNon-interactive examples:\n  contextstream-mcp configure --account-learning status\n  contextstream-mcp configure --account-learning on\n  contextstream-mcp configure --account-learning off\n  contextstream-mcp configure --transcripts=off --scope=all\n  contextstream-mcp configure --active projects\n  contextstream-mcp configure --offers off\n  printf %s \"$KEY\" | contextstream-mcp configure --api-key-stdin"
     )]
     Configure {
         /// Print configurable options and exit
@@ -520,6 +543,28 @@ enum Commands {
         /// key out of the process list and shell history.
         #[arg(long, conflicts_with_all = ["list_options", "transcripts", "hook_transcripts"])]
         api_key_stdin: bool,
+
+        /// Where ContextStream is on, on this machine: everywhere (every
+        /// folder) or projects (only folders linked to a project, and
+        /// folders turned on with `contextstream-mcp on`). Until this
+        /// machine chooses, it follows your account's choice, else
+        /// everywhere; account takes this machine's own choice away again.
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["list_options", "account_learning", "api_key_stdin", "transcripts", "hook_transcripts"]
+        )]
+        active: Option<ActiveSettingArg>,
+
+        /// Whether the first session in a folder that looks like a project,
+        /// where ContextStream is off, tells you once how to turn it on:
+        /// on (the default) or off. Changes nothing about where it is on.
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["list_options", "account_learning", "api_key_stdin", "active", "transcripts", "hook_transcripts"]
+        )]
+        offers: Option<ToggleValue>,
 
         /// Set default transcript capture for context() calls: on|off
         #[arg(long, value_enum)]
@@ -695,6 +740,49 @@ enum Commands {
         json: bool,
     },
 
+    /// Turn ContextStream on in a folder on this machine
+    #[command(
+        long_about = "Turn ContextStream on in a folder on this machine, and print what is on and how to undo it.\n\nThe folder's off entry is removed from this machine's list (~/.contextstream/active.json). When a wider entry still turns it off (a parent folder or a pattern), an on entry is added for this folder alone. A folder that is not linked to a project is linked: without asking when its Git repository names one of your projects, after a question (or with --yes) when only names match, and to an exact project with --project-id. A project given with --project-id is kept: the background link check and `link --fix` leave the link as you chose it, and `on --project-id` with another project changes it. When no project fits, the command prints the one to run to create it. Given a pattern that `off` added, it removes that pattern.\n\nA folder too broad to be a project (the home folder and the folders that hold it, the filesystem root, a temporary folder itself, and Downloads, Desktop and Documents themselves) is never linked or turned on: there `on` only takes out the off entry `off` wrote for it, and otherwise says that ContextStream is on there already or to open a project folder.\n\nThe answer is always for the whole checkout. `CONTEXTSTREAM_ACTIVE=off` and a checkout whose own .contextstream/config.json says \"active\": false come first and are not overridden. Exit status: 1 when `on` refuses, as with --project-id in a folder too broad to be a project, or for a pattern that is not in the list. Otherwise 0 when ContextStream is on in the folder afterwards or `on` took out the entry `off` wrote for a folder too broad to be a project, and 1 when the folder is still off."
+    )]
+    On {
+        /// Folder (defaults to the current directory), or a pattern given to `off`
+        target: Option<String>,
+
+        /// Link the folder to this exact project, and keep it linked there
+        #[arg(long, value_name = "UUID")]
+        project_id: Option<uuid::Uuid>,
+
+        /// Only consider projects in this workspace
+        #[arg(long, value_name = "UUID")]
+        workspace_id: Option<uuid::Uuid>,
+
+        /// Link to the best match without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Turn ContextStream off in a folder on this machine
+    #[command(
+        long_about = "Turn ContextStream off in a folder and everything under it, on this machine. It deletes nothing: the project and its memory stay, the folder stays linked, and other machines are not affected. `contextstream-mcp on` undoes it.\n\nGive a folder (default: the current one; inside a checkout the entry is for the whole checkout) or a pattern in quotes: * matches within one folder name, ** any number of folders, ? one character, as in '~/clients/**'. An entry for the home folder covers the home folder alone; use a pattern to cover the folders under it. The entry is added to ~/.contextstream/active.json and the change is recorded with the file's previous content in ~/.contextstream/active-audit.json."
+    )]
+    Off {
+        /// Folder or pattern (defaults to the current directory)
+        target: Option<String>,
+    },
+
+    /// Show whether ContextStream is on in a folder, and why
+    #[command(
+        long_about = "Show whether ContextStream is on in a folder, the reason, and the command that changes it.\n\nThe first that applies decides: CONTEXTSTREAM_ACTIVE in the environment (env); \"active\": false in the checkout's own .contextstream/config.json (repo_file); the longest entry of this machine's list that covers the folder (machine_list); a link to a project (linked_project); then the setting (setting_everywhere, setting_projects): this machine's own choice, else your account's choice as this machine last read it, else everywhere. list_unreadable means ~/.contextstream/active.json is there and cannot be read. --json prints the same with these reason codes, and setting_source: machine, account or default. When you are signed in, your account's choice is read first, with one short request; the answer itself comes from local files only."
+    )]
+    Where {
+        /// Folder (defaults to the current directory)
+        path: Option<std::path::PathBuf>,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Import Claude Code auto memory files into ContextStream (one time)
     #[command(
         long_about = "Copy each Claude Code auto memory file (~/.claude/projects/*/memory/*.md) into a ContextStream memory node: feedback and user memories become preferences, lessons become lessons, project and reference memories become facts. Each file's project is matched to the workspace/project its folder is linked to. Files already imported are skipped, and the local files are left in place.\n\nTurn auto memory off with `contextstream-mcp doctor --repair --scope global --editors claude` so new memories go to ContextStream."
@@ -824,6 +912,28 @@ enum ToggleValue {
 impl ToggleValue {
     fn as_bool(self) -> bool {
         matches!(self, Self::On)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ActiveSettingArg {
+    /// On in every folder, except the folders turned off
+    Everywhere,
+    /// On only in folders linked to a project, and folders turned on
+    Projects,
+    /// No setting of this machine's own: your account's choice, else everywhere
+    Account,
+}
+
+impl ActiveSettingArg {
+    fn choice(self) -> mcp_server::active::ActiveChoice {
+        use mcp_server::active::ActiveChoice;
+        use mcp_session::active::ActiveSetting;
+        match self {
+            Self::Everywhere => ActiveChoice::Setting(ActiveSetting::Everywhere),
+            Self::Projects => ActiveChoice::Setting(ActiveSetting::Projects),
+            Self::Account => ActiveChoice::Account,
+        }
     }
 }
 
@@ -1120,7 +1230,11 @@ fn keeps_ignoring_sigpipe(command: &Option<Commands>) -> bool {
     matches!(
         command,
         None | Some(
-            Commands::Http { .. } | Commands::Hook { .. } | Commands::Watch | Commands::Run { .. }
+            Commands::Http { .. }
+                | Commands::Relay
+                | Commands::Hook { .. }
+                | Commands::Watch
+                | Commands::Run { .. }
         )
     )
 }
@@ -1156,7 +1270,9 @@ fn unwritable_output_message(panic_message: &str) -> Option<String> {
 fn exit_on_unwritable_output(command: &Option<Commands>) {
     let owns_output = matches!(
         command,
-        None | Some(Commands::Http { .. } | Commands::Hook { .. } | Commands::Watch)
+        None | Some(
+            Commands::Http { .. } | Commands::Relay | Commands::Hook { .. } | Commands::Watch
+        )
     );
     if owns_output {
         return;
@@ -1185,7 +1301,9 @@ fn exit_on_unwritable_output(command: &Option<Commands>) {
 fn silence_stdout_when_quiet(quiet: bool, command: &Option<Commands>) {
     let owns_output = matches!(
         command,
-        None | Some(Commands::Http { .. } | Commands::Hook { .. } | Commands::Watch)
+        None | Some(
+            Commands::Http { .. } | Commands::Relay | Commands::Hook { .. } | Commands::Watch
+        )
     );
     if !quiet || owns_output {
         return;
@@ -1199,6 +1317,7 @@ fn silence_stdout_when_quiet(quiet: bool, command: &Option<Commands>) {
                 | Commands::VerifyKey { json: true, .. }
                 | Commands::RemoteChecks { json: true, .. }
                 | Commands::Link { json: true, .. }
+                | Commands::Where { json: true, .. }
                 | Commands::Clients { .. }
                 | Commands::DetectEditors { .. }
                 | Commands::GenerateConfigs { .. }
@@ -1347,9 +1466,11 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             project_name,
             dry_run,
             keep_claude_auto_memory,
+            active,
         }) => {
             setup::safe_edit::set_dry_run(dry_run);
             setup::set_keep_claude_auto_memory(keep_claude_auto_memory);
+            setup::where_on::set_answer(active.map(ActiveSettingArg::choice));
             setup::set_guest_requested(guest);
             // `--yes` and a setup profile run unattended: they keep a key
             // that belongs to another account unless --switch-account is given.
@@ -1446,6 +1567,10 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
 
         Some(Commands::Http { host, port }) => {
             run_http_server(&host, port).await?;
+        }
+
+        Some(Commands::Relay) => {
+            mcp_server::transport::relay::run().await?;
         }
 
         Some(Commands::RemoteChecks {
@@ -1685,6 +1810,8 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             list_options,
             account_learning,
             api_key_stdin,
+            active,
+            offers,
             transcripts,
             hook_transcripts,
             scope,
@@ -1692,6 +1819,16 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             only_configured,
             dry_run,
         }) => {
+            if let Some(offers) = offers {
+                // This machine's own choice; nothing else changes.
+                return mcp_server::first_session::run_configure_offers(offers.as_bool());
+            }
+            if let Some(active) = active {
+                // This machine's own setting, and the global rules, the
+                // relay entries and the sync bridge with it.
+                mcp_server::active::run_configure_active(active.choice()).await?;
+                return Ok(());
+            }
             setup::safe_edit::set_dry_run(dry_run);
             let explicit = match parse_editor_ids(&editors) {
                 Ok(list) => list,
@@ -1861,6 +1998,32 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             if !all_correct {
                 std::process::exit(1);
             }
+        }
+
+        Some(Commands::On {
+            target,
+            project_id,
+            workspace_id,
+            yes,
+        }) => {
+            let on = mcp_server::active::run_on(mcp_server::active::OnCommand {
+                target,
+                project_id,
+                workspace_id,
+                yes,
+            })
+            .await?;
+            if !on {
+                std::process::exit(1);
+            }
+        }
+
+        Some(Commands::Off { target }) => {
+            mcp_server::active::run_off(target)?;
+        }
+
+        Some(Commands::Where { path, json }) => {
+            mcp_server::active::run_where(path, json).await?;
         }
 
         Some(Commands::ImportLocalMemory {
@@ -5537,6 +5700,160 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn on_off_where_and_configure_active_parse() {
+        let project = "33333333-3333-4333-8333-333333333333";
+        let workspace = "22222222-2222-4222-8222-222222222222";
+        let on = Cli::try_parse_from([
+            "contextstream-mcp",
+            "on",
+            "/work/app",
+            "--project-id",
+            project,
+            "--workspace-id",
+            workspace,
+            "--yes",
+        ])
+        .unwrap();
+        match on.command {
+            Some(Commands::On {
+                target,
+                project_id,
+                workspace_id,
+                yes,
+            }) => {
+                assert_eq!(target.as_deref(), Some("/work/app"));
+                assert_eq!(project_id.unwrap().to_string(), project);
+                assert_eq!(workspace_id.unwrap().to_string(), workspace);
+                assert!(yes);
+            }
+            _ => panic!("expected on"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["contextstream-mcp", "on"])
+                .unwrap()
+                .command,
+            Some(Commands::On {
+                target: None,
+                project_id: None,
+                workspace_id: None,
+                yes: false,
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["contextstream-mcp", "on", "--project-id", "not-a-uuid"]).is_err()
+        );
+
+        match Cli::try_parse_from(["contextstream-mcp", "off", "~/clients/**"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Off { target }) => assert_eq!(target.as_deref(), Some("~/clients/**")),
+            _ => panic!("expected off"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["contextstream-mcp", "off"])
+                .unwrap()
+                .command,
+            Some(Commands::Off { target: None })
+        ));
+
+        match Cli::try_parse_from(["contextstream-mcp", "where", "/work/app", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Where { path, json }) => {
+                assert_eq!(path, Some(std::path::PathBuf::from("/work/app")));
+                assert!(json);
+            }
+            _ => panic!("expected where"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["contextstream-mcp", "where"])
+                .unwrap()
+                .command,
+            Some(Commands::Where {
+                path: None,
+                json: false
+            })
+        ));
+
+        for (value, expected) in [
+            ("everywhere", ActiveSettingArg::Everywhere),
+            ("projects", ActiveSettingArg::Projects),
+            ("account", ActiveSettingArg::Account),
+        ] {
+            match Cli::try_parse_from(["contextstream-mcp", "configure", "--active", value])
+                .unwrap()
+                .command
+            {
+                Some(Commands::Configure { active, .. }) => assert_eq!(active, Some(expected)),
+                _ => panic!("expected configure"),
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["contextstream-mcp", "configure", "--active", "sometimes"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["contextstream-mcp", "configure", "--active"]).is_err());
+        assert!(Cli::try_parse_from([
+            "contextstream-mcp",
+            "configure",
+            "--active",
+            "projects",
+            "--transcripts=off"
+        ])
+        .is_err());
+        // Without the flag nothing about `configure` changes.
+        assert!(matches!(
+            Cli::try_parse_from(["contextstream-mcp", "configure", "--list-options"])
+                .unwrap()
+                .command,
+            Some(Commands::Configure {
+                active: None,
+                offers: None,
+                ..
+            })
+        ));
+        for (value, expected) in [("on", true), ("off", false)] {
+            match Cli::try_parse_from(["contextstream-mcp", "configure", "--offers", value])
+                .unwrap()
+                .command
+            {
+                Some(Commands::Configure {
+                    offers: Some(offers),
+                    active: None,
+                    ..
+                }) => assert_eq!(offers.as_bool(), expected),
+                _ => panic!("expected configure --offers"),
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "contextstream-mcp",
+            "configure",
+            "--offers",
+            "off",
+            "--active",
+            "projects"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn the_help_text_lists_the_on_off_commands() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_long_help().to_string();
+        for line in [
+            "contextstream-mcp where [path]",
+            "contextstream-mcp off [path-or-pattern]",
+            "contextstream-mcp on [path]",
+            "contextstream-mcp configure --active everywhere|projects|account",
+            "CONTEXTSTREAM_ACTIVE=on|off",
+        ] {
+            assert!(help.contains(line), "{line}");
+        }
     }
 
     #[test]

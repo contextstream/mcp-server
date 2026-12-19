@@ -35,6 +35,7 @@ pub mod safe_edit;
 mod team_guidance;
 pub mod ui;
 mod watch_service;
+pub mod where_on;
 mod wizard;
 mod wizard_config;
 
@@ -46,6 +47,9 @@ pub use hooks::managed_binary_path;
 pub use hooks::MANAGED_HOOK_ARGUMENT;
 pub use pending_connection::*;
 pub use prompts::*;
+pub(crate) use rules::AutomaticProjectRules;
+#[cfg(test)]
+pub(crate) use rules::RemovedProjectRules;
 pub use watch_service::{
     register_managed_sync_bridge, sync_bridge_registration_status, unregister_managed_sync_bridge,
     SyncBridgeActivationState, SyncBridgeRegistrationState, SyncBridgeServiceRegistration,
@@ -1930,6 +1934,10 @@ async fn update_configs_scoped_with_interactivity(
         }
     }
 
+    if let Some(line) = mcp_config::relay::take_new_session_line() {
+        note!("{} {line}", info_label());
+    }
+
     if !use_local_transport && has_mcp_targets && crate::watch::watch_enabled() {
         // The sync bridge's helper is a precondition here, not news: the hook
         // refresh that runs alongside (doctor --repair) reports it once.
@@ -2261,6 +2269,9 @@ pub async fn migrate_remote_scoped(
     if migrated == 0 {
         eprintln!("No MCP configs were migrated for scope '{}'.", scope);
     }
+    if let Some(line) = mcp_config::relay::take_new_session_line() {
+        note!("{} {line}", info_label());
+    }
 
     if scope == "global" || scope == "all" {
         if let Err(e) = update_hooks_scoped("global", Some(&detected), true).await {
@@ -2301,17 +2312,28 @@ pub(crate) fn claude_code_rules_are_loaded() -> bool {
     !rules::project_header_lacks_global_rules(&editors::Editor::ClaudeCode)
 }
 
-/// The same for Codex: whether the global rules file Codex reads in every
-/// session (`AGENTS.md`, or a non-empty `AGENTS.override.md`, in
-/// `$CODEX_HOME` or `~/.codex`) holds the block.
-pub(crate) fn codex_rules_are_loaded() -> bool {
-    !rules::project_header_lacks_global_rules(&editors::Editor::Codex)
+/// The same for a Codex session in `folder`: whether the global rules file
+/// Codex reads in every session (`AGENTS.md`, or a non-empty
+/// `AGENTS.override.md`, in `$CODEX_HOME` or `~/.codex`) holds the block, or
+/// the `AGENTS.md` it reads in that folder does. Under the setting
+/// `projects` Codex has no global block, and its rules are the project's.
+pub(crate) fn codex_rules_are_loaded(folder: &Path) -> bool {
+    editor_rules_are_loaded(&editors::Editor::Codex, folder)
 }
 
-/// The same for any editor: whether the global rules file it reads in every
-/// session holds the block.
-pub(crate) fn editor_rules_are_loaded(editor: &editors::Editor) -> bool {
+/// The same for any editor's session in `folder`: whether the global rules
+/// file it reads in every session holds the block, or a project rules file
+/// it reads in that folder does ([`rules::project_rules_hold_block_in`]).
+pub(crate) fn editor_rules_are_loaded(editor: &editors::Editor, folder: &Path) -> bool {
     !rules::project_header_lacks_global_rules(editor)
+        || rules::project_rules_hold_block_in(editor, folder)
+}
+
+/// Whether `editor`'s global rules open with the condition that they apply
+/// only where a ContextStream hook has spoken, so its session-start hook
+/// must print the sign ([`rules::start_line_is_dependable`]).
+pub(crate) fn global_rules_wait_for_a_hook(editor: &editors::Editor) -> bool {
+    rules::start_line_is_dependable(editor)
 }
 
 /// Non-interactive rules update, scoped to the editors the user chose.
@@ -2326,8 +2348,173 @@ pub async fn update_rules_scoped(
     only: Option<&[editors::Editor]>,
     only_configured: bool,
 ) -> Result<()> {
-    validate_editor_scope(scope, "update-rules")?;
     let cwd = std::env::current_dir()?;
+    update_rules_scoped_in(
+        &cwd,
+        scope,
+        workspace_id,
+        workspace_name,
+        only,
+        only_configured,
+    )
+    .await
+}
+
+/// What `contextstream-mcp on` does for the rules of the folder it turned on
+/// (`root`, the checkout root the decision is made for): write the project's
+/// own rules files for the editors set up on this machine, exactly as
+/// `update-rules --scope project --only-configured` run in `root` does.
+///
+/// Under the setting `projects` this is where the rules live for an editor
+/// that gets no global block ([`rules::global_rules_held_back`]). Nothing is
+/// written while the folder is still off, or for the home folder.
+pub async fn write_project_rules_for(root: &Path) -> Result<()> {
+    update_rules_scoped_in(root, "project", None, None, None, true).await
+}
+
+/// What `contextstream-mcp off` does for the rules of the folder it turned
+/// off (`root`): take ContextStream's managed block out of every editor's
+/// project rules files there, leaving the person's own text exactly as it
+/// was ([`rules::remove_project_rules`]). Returns the files changed or
+/// removed. The home folder and the filesystem root hold no project rules.
+pub fn remove_project_rules_for(root: &Path) -> Result<Vec<PathBuf>> {
+    if !setup_path_is_project_candidate(root) {
+        return Ok(Vec::new());
+    }
+    rules::remove_project_rules(root)
+}
+
+/// The project's rules files for the editors that have no global block under
+/// the machine's setting ([`rules::global_rules_held_back`]), among the
+/// editors set up on this machine, and for no other, in a folder that became
+/// on: by itself (`crate::first_session`), or by `contextstream-mcp on`
+/// after it put back what `off` took out. An editor that keeps its global
+/// block already has its rules, an editor the person does not use needs
+/// none, and turning a folder on must not add files to a checkout that
+/// nothing needs: under `everywhere` this writes nothing. Written so that
+/// the checkout's `git status --porcelain` stays exactly as it was
+/// ([`rules::write_project_rules_automatically`]): an editor whose project
+/// rules file Git tracks (or cannot say about) is skipped, and each new file
+/// is listed in the checkout's `.git/info/exclude`. An editor whose project
+/// file holds the block already is left as it is. Local files only, and
+/// silent: the workspace is the folder's link (`workspace_id`, and the name
+/// its config keeps). Returns what was done for each editor.
+pub(crate) fn write_held_back_project_rules_automatically(
+    root: &Path,
+    workspace_id: Option<uuid::Uuid>,
+) -> Vec<(editors::Editor, rules::AutomaticProjectRules)> {
+    if !setup_path_is_project_candidate(root) || !mcp_session::active::resolve_active(root).is_on()
+    {
+        return Vec::new();
+    }
+    let Ok((configured, _)) = resolve_hook_refresh_editors(None, true) else {
+        return Vec::new();
+    };
+    let config = read_project_config(root).ok().flatten().unwrap_or_default();
+    let workspace_id = config
+        .workspace_id
+        .or_else(|| workspace_id.map(|id| id.to_string()));
+    let workspace_name = config.workspace_name;
+    let project_name = config.project_name.or_else(|| {
+        root.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    configured
+        .into_iter()
+        .filter(rules::global_rules_held_back)
+        .filter(|editor| editor.rules_path(Some(root)).is_some())
+        .filter(|editor| !rules::project_rules_hold_block_in(editor, root))
+        .filter_map(|editor| {
+            let (form, _) = rules::project_rules_decision_after(&editor, false);
+            rules::write_project_rules_automatically(
+                &editor,
+                root,
+                workspace_id.as_deref(),
+                workspace_name.as_deref(),
+                project_name.as_deref(),
+                form,
+            )
+            .ok()
+            .map(|done| (editor, done))
+        })
+        .collect()
+}
+
+/// Why a rules file of `root` was left as it is when the folder was turned
+/// on ([`AutomaticProjectRules::Skipped`]), in words.
+pub(crate) fn why_rules_left(root: &Path, file: &Path) -> &'static str {
+    match rules::git_tracking(root, file) {
+        rules::GitTracking::Tracked => "Git tracks it, so it is the whole team's",
+        rules::GitTracking::Unknown => {
+            "Git could not say whether it tracks it, so it may be the whole team's"
+        }
+        rules::GitTracking::Untracked => {
+            "it could not be kept out of Git, or it is a file of your own"
+        }
+    }
+}
+
+/// What `contextstream-mcp off` did with a folder's rules files.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProjectRulesRemoval {
+    /// Files the managed block was taken out of, or that were removed.
+    pub removed: Vec<PathBuf>,
+    /// Files that keep their block because Git tracks them.
+    pub left_tracked: Vec<PathBuf>,
+    /// Files that keep their block because Git could not say whether it
+    /// tracks them ([`rules::GitTracking::Unknown`]).
+    pub left_unknown: Vec<PathBuf>,
+    /// Every file changed, with its text before and after: what `on` puts
+    /// back.
+    pub(crate) changes: Vec<rules::RemovedProjectRules>,
+}
+
+/// [`remove_project_rules_for`] for one person's `off`: a rules file Git
+/// tracks is the whole team's, so it is left exactly as it is and named in
+/// `left_tracked`. Turning ContextStream off on one machine must not leave a
+/// change in the checkout that removes the rules for everyone once committed.
+/// A file in a checkout whose Git cannot say whether it tracks it (Git is
+/// missing, refuses the repository, or cannot read its index) may be the
+/// team's too: it is left the same way and named in `left_unknown`.
+pub fn remove_local_project_rules_for(root: &Path) -> Result<ProjectRulesRemoval> {
+    let mut removal = ProjectRulesRemoval::default();
+    if !setup_path_is_project_candidate(root) {
+        return Ok(removal);
+    }
+    let (mut left_tracked, mut left_unknown) = (Vec::new(), Vec::new());
+    let changes = rules::remove_project_rules_recording(root, &mut |file| {
+        let left: &mut Vec<PathBuf> = match rules::git_tracking(root, file) {
+            rules::GitTracking::Untracked => return false,
+            rules::GitTracking::Tracked => &mut left_tracked,
+            rules::GitTracking::Unknown => &mut left_unknown,
+        };
+        if !left.iter().any(|left| left == file) {
+            left.push(file.to_path_buf());
+        }
+        true
+    })?;
+    removal.removed = changes
+        .iter()
+        .filter(|change| !change.backup)
+        .map(|change| change.path.clone())
+        .collect();
+    removal.changes = changes;
+    removal.left_tracked = left_tracked;
+    removal.left_unknown = left_unknown;
+    Ok(removal)
+}
+
+/// [`update_rules_scoped`] for the project folder `cwd`.
+async fn update_rules_scoped_in(
+    cwd: &Path,
+    scope: &str,
+    workspace_id: Option<&str>,
+    workspace_name: Option<&str>,
+    only: Option<&[editors::Editor]>,
+    only_configured: bool,
+) -> Result<()> {
+    validate_editor_scope(scope, "update-rules")?;
+    let cwd = cwd.to_path_buf();
     let project_name = cwd
         .file_name()
         .and_then(|n| n.to_str())
@@ -2343,7 +2530,18 @@ pub async fn update_rules_scoped(
             cwd.display()
         );
     }
-    let include_project = (scope == "project" || scope == "all") && project_folder;
+    // A folder where ContextStream is off gets no project rules: `off` took
+    // them out, and `on` writes them again.
+    let folder_off = (scope == "project" || scope == "all")
+        && project_folder
+        && !mcp_session::active::resolve_active(&cwd).is_on();
+    if folder_off {
+        note!(
+            "Project rules: skipped. ContextStream is off in {} (`contextstream-mcp where` says why; `contextstream-mcp on` turns it on and writes them).",
+            cwd.display()
+        );
+    }
+    let include_project = (scope == "project" || scope == "all") && project_folder && !folder_off;
 
     // Rules are injected into every session of an editor. Existing file paths
     // are not proof of current selection or ContextStream ownership, so never
@@ -2416,7 +2614,21 @@ pub async fn update_rules_scoped(
                     }
                 }
             }
-            if let Some(kept) = rules::global_rules_left_without_block(editor) {
+            if rules::global_rules_held_back(editor) {
+                // The setting `projects`: this editor's rules live in the
+                // rules file of each project that is on.
+                match rules::hold_back_global_rules(editor) {
+                    Ok(true) => updated.push("global rules removed"),
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!("global rules for {}: {}", editor.display_name(), e);
+                        failures.push(format!("{} global rules: {e}", editor.display_name()));
+                    }
+                }
+                if editor.rules_path(None).is_some() {
+                    note!("{}", rules::global_rules_held_back_line(editor));
+                }
+            } else if let Some(kept) = rules::global_rules_left_without_block(editor) {
                 note!("{}", rules::global_rules_kept_line(editor, &kept));
             } else {
                 match rules::write_editor_rules(editor) {
@@ -2685,7 +2897,11 @@ pub(crate) fn resolve_setup_project_path(
     if let Some(path) = explicit {
         return canonical_setup_project_path(path, cwd).map(Some);
     }
-    if setup_path_is_project_candidate(cwd) {
+    // A folder of a person's files (Downloads, Desktop, Documents, the
+    // temporary folder itself, a folder holding the home folder) is never
+    // taken for the project by itself: an installer is often run there.
+    // `--project-path` still links one.
+    if setup_path_is_project_candidate(cwd) && !where_on::broad_folder(cwd) {
         return cwd
             .canonicalize()
             .context("Could not resolve the current project directory")
@@ -3305,6 +3521,7 @@ async fn run_setup_noninteractive(
     if !account_only
         && explicit_learning_choice.is_none()
         && remote_checks.is_none()
+        && where_on::given_answer_holds()
         && try_short_circuit_healthy_noninteractive_setup(
             only,
             explicit_project_path,
@@ -3356,6 +3573,19 @@ async fn run_setup_noninteractive(
         })?
         .map_err(|e| unattended_key_check_failure(&e, &api_url))?;
     let credentials_saved = persist_setup_credentials(&api_key, &api_url)?;
+    // The account's choice of where ContextStream is on, before any rules
+    // are written: a machine that has not chosen follows it.
+    if !safe_edit::is_dry_run() {
+        crate::active_account::refresh().await;
+    }
+    // Where ContextStream is on: `--active`, else on a machine no setup
+    // finished on the account's choice, else "Only in my projects". Decided
+    // before this run records its editor selection.
+    let where_on_plan = where_on::Plan::for_process(
+        mcp_session::active::ActiveContext::from_process()
+            .account_choice()
+            .map(|account| account.active),
+    );
     let account = account_display(&user.email);
     if credentials_saved && !safe_edit::is_dry_run() {
         ui::say(
@@ -3402,6 +3632,7 @@ async fn run_setup_noninteractive(
             remote_checks,
         )
         .await;
+        where_on::apply(&where_on_plan).await;
         persist_setup_editor_selection(&editors_to_configure)?;
         ui::say(
             ui::Mark::Warn,
@@ -3506,6 +3737,9 @@ async fn run_setup_noninteractive(
     )
     .await;
 
+    // This machine's answer first: the rules and the relay entries the
+    // editors get below follow it.
+    where_on::apply(&where_on_plan).await;
     // Record the selected editors and transport only after workspace/project
     // preflight succeeds so an aborted `--yes` run never leaves
     // `installation.json` claiming unconfigured editors. Recording before the
@@ -4081,6 +4315,27 @@ pub(crate) fn local_repo_snapshot(root: &Path) -> Option<String> {
     }
 }
 
+/// Where ContextStream is on, in the closing summary: on in the folder
+/// setup ran for or not, where else, and the command that turns it on in
+/// another folder.
+fn print_where_on_lines(project_path: Option<&Path>) {
+    let Some(folder) = project_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+    else {
+        return;
+    };
+    let ui = ui::ui();
+    let width = ui.card_width().saturating_sub(ui::GUTTER.len());
+    let context = mcp_session::active::ActiveContext::from_process();
+    for line in crate::active::setup_summary_lines(&context, &folder) {
+        for row in ui::wrap(&line, width) {
+            println!("{}{}", ui::GUTTER, row);
+        }
+    }
+    println!();
+}
+
 fn print_setup_outcome(
     email: &str,
     team_capable: bool,
@@ -4178,6 +4433,9 @@ fn print_setup_outcome(
     println!();
     println!("{}", ui.card(&rows));
     println!();
+    if !matches!(outcome.state, SetupCompletionState::DryRunPreview) {
+        print_where_on_lines(project_path);
+    }
 
     let step = |number: usize, text: &str| {
         println!(
@@ -5004,6 +5262,9 @@ pub(crate) async fn configure_editor_with_workspace_and_project_name(
         match global_config_result {
             Ok(()) => {
                 mcp_targets.push("global");
+                if let Some(line) = mcp_config::relay::take_new_session_line() {
+                    note!("{} {line}", info_label());
+                }
             }
             Err(e) => {
                 issues.push(format!("MCP global config: {}", e));
@@ -5086,7 +5347,21 @@ pub(crate) async fn configure_editor_with_workspace_and_project_name(
 
     // Generate AI rules (global), where this machine keeps them.
     let mut rules_notes = Vec::new();
-    if let Some(kept) = rules::global_rules_left_without_block(editor) {
+    if rules::global_rules_held_back(editor) {
+        // The setting `projects`: this editor's rules live in the rules file
+        // of each project that is on, written below for this one.
+        if let Err(e) = rules::hold_back_global_rules(editor) {
+            warn!(
+                "Could not remove global rules for {}: {}",
+                editor.display_name(),
+                e
+            );
+            issues.push(format!("global rules: {}", e));
+        }
+        if editor.rules_path(None).is_some() {
+            rules_notes.push(rules::global_rules_held_back_line(editor));
+        }
+    } else if let Some(kept) = rules::global_rules_left_without_block(editor) {
         rules_notes.push(rules::global_rules_kept_line(editor, &kept));
     } else {
         match rules::write_editor_rules(editor) {

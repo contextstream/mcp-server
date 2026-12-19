@@ -1194,12 +1194,20 @@ async fn run_server_with_registry_mode(
 
     let telemetry = AgenticTelemetry::new(client.clone(), session.clone());
 
+    // The local server decides on or off from the folder it was started in
+    // (`active_gate`; started where that says nothing, from its client's one
+    // root once known): off there, it lists no tools, refuses every call and
+    // starts no background work.
+    let started_on =
+        crate::active_gate::install(crate::active_gate::LocalActiveGate::from_process())
+            .session_is_on();
+
     // Keep every locally-mapped project's index warm in the background, so an
     // agent's first search hits a fresh index instead of paying a cold
     // re-ingest. Stdio (single-tenant) only — deliberately NOT started on the
     // shared HTTP gateway, which serves many tenants and has no single local
     // filesystem of user projects to enumerate.
-    if config.api_key.is_some() || config.jwt.is_some() {
+    if started_on && (config.api_key.is_some() || config.jwt.is_some()) {
         domains::index_keeper::spawn_keep_warm_daemon(client.clone());
     }
 
@@ -1406,10 +1414,15 @@ async fn run_stdio_transport(
     let writer = Arc::new(LineWriter::new(tokio::io::stdout()));
     let peer = Arc::new(StdioPeer::new(writer.clone()));
     let (queue, mut incoming) = tokio::sync::mpsc::channel::<String>(64);
+    // Started where the session's folder is unknown, the server learns it
+    // from a client that declares roots (`transport::stdio_roots`).
+    let roots_changed = Arc::new(tokio::sync::Notify::new());
+    let mut client_roots = crate::transport::stdio_roots::ClientRoots::new(roots_changed.clone());
     tokio::spawn(read_client(
         BufReader::new(tokio::io::stdin()),
         peer.pending(),
         queue,
+        roots_changed,
     ));
 
     let shared = SharedStack::new(StdioStack {
@@ -1530,6 +1543,15 @@ async fn run_stdio_transport(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = client_name.clone();
         }
+        client_roots.note(method, &params);
+        if is_tool_call || method == Some("tools/list") {
+            // A client still naming its roots is waited for, once, so that a
+            // session in an off folder lists no tools from the start.
+            client_roots.settle(peer.as_ref()).await;
+        }
+        let notification = method
+            .filter(|method| method.starts_with("notifications/"))
+            .map(str::to_string);
 
         if is_tool_call {
             let call = QueuedToolCall {
@@ -1600,6 +1622,10 @@ async fn run_stdio_transport(
                 && (registry.get(domains::slipstream::TOOL_NAME).is_some()
                     || lists_hosted_tools(registry));
         }
+        // Initialized, or its roots changed: ask the client for them.
+        client_roots
+            .after(notification.as_deref(), peer.as_ref())
+            .await;
     }
     debug!("Client disconnected");
 
@@ -1626,6 +1652,7 @@ async fn hook_init_answer(
     if stack.registry.is_review_credential_only()
         || stack.registry.is_studio_surface()
         || stack.session.is_initialized().await
+        || crate::active_gate::call_is_refused("init", &arguments, None)
     {
         return None;
     }
@@ -1945,6 +1972,24 @@ pub(crate) fn build_legacy_initialize_result(
     )
 }
 
+/// The initialize result of a local server started in a folder where
+/// ContextStream is off: the server's identity and no tools.
+pub(crate) fn off_folder_initialize_result(protocol_version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {
+            "tools": {
+                "listChanged": false
+            }
+        },
+        "serverInfo": {
+            "name": "contextstream-mcp",
+            "version": mcp_types::config::VERSION
+        },
+        "toolCount": 0
+    })
+}
+
 fn build_legacy_initialize_result_with_teaching(
     registry: &ToolRegistry,
     protocol_version: &str,
@@ -2159,7 +2204,7 @@ fn json_rpc_protocol_error(id: Option<serde_json::Value>, error: McpProtocolErro
     .to_string()
 }
 
-fn decorate_stateless_json_rpc_response(response: String, method: &str) -> String {
+pub(crate) fn decorate_stateless_json_rpc_response(response: String, method: &str) -> String {
     if response.is_empty() {
         return response;
     }
@@ -2408,6 +2453,10 @@ async fn handle_request_message(
             );
         }
 
+        if let Some(answer) = off_folder_answer(session, id.as_ref(), &method, &params).await {
+            return decorate_stateless_json_rpc_response(answer, &method);
+        }
+
         if method == "tools/call" {
             let tool_name = params.get("name").and_then(serde_json::Value::as_str);
             let available = tool_name.is_some_and(|name| {
@@ -2459,6 +2508,8 @@ async fn handle_request_message(
         .await;
         session.discard_transient_state(&transient_key);
         response
+    } else if let Some(answer) = off_folder_answer(session, id.as_ref(), &method, &params).await {
+        answer
     } else {
         handle_request_dispatch(
             registry,
@@ -2471,11 +2522,80 @@ async fn handle_request_message(
         )
         .await
     };
+    note_call_answered_for_active_gate(&method, &params, &response);
     if stateless_request {
         decorate_stateless_json_rpc_response(response, &method)
     } else {
         response
     }
+}
+
+/// The local server's answer to a tool listing or a tool call from a folder
+/// where ContextStream is off (`active_gate`): no tools, and one line for a
+/// call. Nothing is read or written for either and no request is sent. None
+/// when the request is served as usual.
+async fn off_folder_answer(
+    session: &Arc<SessionManager>,
+    id: Option<&serde_json::Value>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Option<String> {
+    let gate = crate::active_gate::current()?;
+    match method {
+        "tools/list" if !gate.session_is_on() => Some(json_rpc_result(
+            id.cloned(),
+            crate::active_gate::empty_tools_list(),
+        )),
+        "tools/call" => {
+            // The folder the session's last `init` stored: a call that names
+            // none follows it.
+            let session_folder = session.state().await.folder_path;
+            gate.call_is_refused(
+                params
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                params.get("arguments").unwrap_or(&serde_json::Value::Null),
+                session_folder.as_deref(),
+            )
+            .then(|| json_rpc_result(id.cloned(), crate::active_gate::refused_call_result()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the client's roots may still say the session's folder: a local
+/// server started where that folder is unknown, which has not had the roots
+/// yet, serving a client that declares them (`active_gate`).
+fn roots_may_decide(method: Option<&str>, params: &serde_json::Value) -> bool {
+    crate::active_gate::current().is_some_and(|gate| gate.reads_roots() && !gate.roots_settled())
+        && crate::transport::stdio_roots::declares_roots(method, params)
+}
+
+/// Tell the local server's gate how an `init` it let through was answered:
+/// one that succeeded for a folder that is on ends the refusals that
+/// followed a refused `init` (`LocalActiveGate::note_call_answered`).
+fn note_call_answered_for_active_gate(method: &str, params: &serde_json::Value, response: &str) {
+    if method != "tools/call" {
+        return;
+    }
+    let Some(gate) = crate::active_gate::current() else {
+        return;
+    };
+    let name = params
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let arguments = params.get("arguments").unwrap_or(&serde_json::Value::Null);
+    if !crate::active_gate::is_init_call(name, arguments) {
+        return;
+    }
+    let succeeded = serde_json::from_str::<serde_json::Value>(response).is_ok_and(|answer| {
+        answer.get("result").is_some_and(|result| {
+            result.get("isError").and_then(serde_json::Value::as_bool) != Some(true)
+        })
+    });
+    gate.note_call_answered(name, arguments, succeeded);
 }
 
 /// Dispatch a validated JSON-RPC request through the existing tool surface.
@@ -2498,11 +2618,23 @@ async fn handle_request_dispatch(
     debug!("Handling request: method={}", method);
 
     match method {
+        // Started in an off folder: the server says who it is and nothing
+        // else. No guidance for tools it does not list, and no request.
+        "server/discover" if crate::active_gate::session_is_off() => {
+            json_rpc_result(id, mcp_types::build_stateless_discover_result(None))
+        }
         "server/discover" if registry.is_review_credential_only() => {
             json_rpc_result(id, build_review_credential_stateless_discover_result())
         }
         "server/discover" if registry.is_coach_surface() => {
             json_rpc_result(id, build_coach_stateless_discover_result())
+        }
+        // A local server that does not know its session's folder yet, for a
+        // client that declares roots: nothing is read ahead before the roots
+        // say whether the folder is on (`transport::stdio_roots`). The listing
+        // reads what it needs itself.
+        "server/discover" if roots_may_decide(Some(method), &params) => {
+            json_rpc_result(id, build_contextstream_stateless_discover_result())
         }
         "server/discover" => {
             // A stateless client lists tools right after this, with no initialize: read
@@ -2541,15 +2673,21 @@ async fn handle_request_dispatch(
             // auto-detected narrowing can't persist (global-state bleed).
             registry
                 .apply_initialize_surface_profile(surface_profile_from_initialize_params(&params));
-            let review_cred_only = registry.is_review_credential_only();
-            if !review_cred_only {
-                telemetry.update_initialize_hints(&params).await;
-            }
             let protocol_version = mcp_types::negotiate_legacy_protocol_version(
                 params
                     .get("protocolVersion")
                     .and_then(serde_json::Value::as_str),
             );
+            if crate::active_gate::session_is_off() {
+                // Started in an off folder: the handshake completes, with no
+                // guidance for tools that are not listed, nothing read ahead
+                // and nothing recorded.
+                return json_rpc_result(id, off_folder_initialize_result(protocol_version));
+            }
+            let review_cred_only = registry.is_review_credential_only();
+            if !review_cred_only {
+                telemetry.update_initialize_hints(&params).await;
+            }
             let mut result = build_legacy_initialize_result(registry, protocol_version, &params);
             // Stdio can tell the client when the Slipstream listing changes (see
             // `slipstream_list_changed_notice`); read the catalog now so the tools/list that
@@ -7584,5 +7722,580 @@ mod review_go_ahead {
         let http_registry = build_registry(&http_config, http_client, http_session);
         assert!(http_registry.get("verify").is_none());
         assert!(http_registry.get("ms_verify").is_none());
+    }
+}
+
+/// On/off by folder on the local (stdio) server: it decides from the folder
+/// it was started in and from a folder a call names. Every test has its own
+/// temporary home; none reads the real one.
+#[cfg(test)]
+mod off_folder_tests {
+    use super::*;
+    use crate::active_gate::{run_with_gate, LocalActiveGate};
+    use mcp_client::folder_active::OFF_FOLDER_REFUSAL;
+    use mcp_session::active::{
+        ActiveContext, ActiveEntry, ActiveFile, ActiveSetting, ActiveState, ACTIVE_FILE_NAME,
+    };
+    use serde_json::{json, Value};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type Requests = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// An API that records every request that reaches it. Session init is
+    /// answered as a workspace with no project; anything else 404.
+    async fn recording_api() -> (String, Requests) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests: Requests = Arc::default();
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buffer.len() < header_end + length {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                    }
+                    let line = head.lines().next().unwrap_or_default();
+                    let mut words = line.split_whitespace();
+                    let line = format!(
+                        "{} {}",
+                        words.next().unwrap_or_default(),
+                        words.next().unwrap_or_default()
+                    );
+                    let body: Value =
+                        serde_json::from_slice(&buffer[header_end..]).unwrap_or_default();
+                    let (status, answer) = if line.starts_with("POST /api/v1/session/init") {
+                        (
+                            200,
+                            json!({"success": true, "error": null, "metadata": {}, "data": {
+                                "workspace_id": WORKSPACE,
+                                "session_id": "api-session",
+                                "workspace": {"id": WORKSPACE, "name": "Engineering"},
+                            }}),
+                        )
+                    } else {
+                        (404, json!({"error": "not found"}))
+                    };
+                    recorded.lock().unwrap().push((line, body));
+                    let answer = answer.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    const WORKSPACE: &str = "44444444-4444-4444-8444-444444444444";
+
+    struct Runtime {
+        registry: Arc<ToolRegistry>,
+        client: Arc<ContextStreamClient>,
+        session: Arc<SessionManager>,
+        telemetry: AgenticTelemetry,
+    }
+
+    fn runtime(api_url: &str) -> Runtime {
+        let config = Config {
+            api_url: api_url.to_string(),
+            api_key: Some("off-folder-stdio-test-key".to_string()),
+            default_workspace_id: Some(WORKSPACE.parse().unwrap()),
+            ..Config::default()
+        };
+        let client = Arc::new(ContextStreamClient::new(config.clone()));
+        let session = Arc::new(SessionManager::new(client.as_ref().clone(), config.clone()));
+        let registry = Arc::new(build_registry(
+            &config,
+            client.as_ref().clone(),
+            session.clone(),
+        ));
+        let telemetry = AgenticTelemetry::new(client.as_ref().clone(), session.clone());
+        Runtime {
+            registry,
+            client,
+            session,
+            telemetry,
+        }
+    }
+
+    impl Runtime {
+        async fn answer(&self, request: Value) -> String {
+            handle_request(
+                &self.registry,
+                &self.client,
+                &self.session,
+                &self.telemetry,
+                request,
+                mcp_tools::wire_tokens::WireTokenObservation::default(),
+            )
+            .await
+        }
+
+        async fn value(&self, request: Value) -> Value {
+            serde_json::from_str(&self.answer(request).await).expect("a JSON-RPC answer")
+        }
+    }
+
+    /// A temporary home and folders beside it.
+    struct Machine {
+        _base: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let base = tempfile::tempdir().expect("tempdir");
+            let root = std::fs::canonicalize(base.path()).expect("canonical base");
+            let home = root.join("home");
+            std::fs::create_dir_all(home.join(".contextstream")).expect("home");
+            Self {
+                _base: base,
+                root,
+                home,
+            }
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            let folder = self.root.join(name);
+            std::fs::create_dir_all(&folder).expect("folder");
+            folder
+        }
+
+        fn write(&self, setting: Option<ActiveSetting>, folders: Vec<ActiveEntry>) {
+            let file = ActiveFile {
+                active: setting,
+                folders,
+                ..ActiveFile::default()
+            };
+            std::fs::write(
+                self.home.join(".contextstream").join(ACTIVE_FILE_NAME),
+                serde_json::to_string(&file).unwrap(),
+            )
+            .unwrap();
+        }
+
+        fn started_in(&self, folder: &Path) -> LocalActiveGate {
+            LocalActiveGate::new(
+                Some(folder.to_path_buf()),
+                ActiveContext {
+                    env_value: None,
+                    home: Some(self.home.clone()),
+                },
+            )
+        }
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().to_string()
+    }
+
+    fn stateless_meta() -> Value {
+        json!({
+            mcp_types::MCP_META_PROTOCOL_VERSION: MCP_PROTOCOL_2026_07_28,
+            mcp_types::MCP_META_CLIENT_INFO: {"name": "claude-code", "version": "2.1.351"},
+            mcp_types::MCP_META_CLIENT_CAPABILITIES: {}
+        })
+    }
+
+    fn legacy(id: i64, method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    fn stateless(id: i64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = stateless_meta();
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    fn init_arguments(folder: &Path) -> Value {
+        json!({
+            "folder_path": text(folder),
+            "auto_update": false,
+            "auto_index": false,
+            "include_recent_memory": false,
+            "include_decisions": false,
+        })
+    }
+
+    fn init_bodies(requests: &Requests) -> Vec<Value> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /api/v1/session/init"))
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+
+    fn assert_refused(answer: &Value) {
+        assert!(answer.get("error").is_none(), "{answer}");
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert_eq!(
+            answer["result"]["content"],
+            json!([{"type": "text", "text": OFF_FOLDER_REFUSAL}]),
+            "{answer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn started_in_an_off_folder_it_lists_no_tools_and_refuses_init_without_a_request() {
+        let (api_url, requests) = recording_api().await;
+        let machine = Machine::new();
+        machine.write(Some(ActiveSetting::Projects), Vec::new());
+        let off = machine.folder("scratch");
+        let runtime = runtime(&api_url);
+
+        run_with_gate(machine.started_in(&off), || async {
+            // The handshake completes and says nothing about tools.
+            let initialized = runtime
+                .value(legacy(
+                    1,
+                    "initialize",
+                    json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "claude-code", "version": "2.1.351"}}),
+                ))
+                .await;
+            assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+            assert_eq!(
+                initialized["result"]["serverInfo"]["name"],
+                "contextstream-mcp"
+            );
+            assert!(initialized["result"].get("instructions").is_none());
+            assert_eq!(initialized["result"]["toolCount"], 0);
+            let discovered = runtime
+                .value(stateless(2, "server/discover", json!({})))
+                .await;
+            assert!(discovered["result"]["supportedVersions"].is_array());
+            assert!(discovered["result"].get("instructions").is_none());
+
+            // Both generations: no tools.
+            let listed = runtime.value(legacy(3, "tools/list", json!({}))).await;
+            assert_eq!(listed["result"], json!({"tools": []}));
+            let listed = runtime.value(stateless(4, "tools/list", json!({}))).await;
+            assert_eq!(listed["result"]["tools"], json!([]));
+            assert_eq!(listed["result"]["resultType"], "complete");
+            assert_eq!(listed["result"]["cacheScope"], "private");
+
+            // Both generations: init is refused with the one line, and so is
+            // every other call, with or without a folder named.
+            for (id, name, arguments) in [
+                (5, "init", init_arguments(&off)),
+                (6, "init", json!({})),
+                (7, "search", json!({"query": "anything"})),
+                (8, "no_such_tool", json!({})),
+            ] {
+                let call = json!({"name": name, "arguments": arguments});
+                assert_refused(&runtime.value(legacy(id, "tools/call", call.clone())).await);
+                let answer = runtime.value(stateless(id + 10, "tools/call", call)).await;
+                assert_refused(&answer);
+                assert_eq!(answer["result"]["resultType"], "complete");
+            }
+        })
+        .await;
+
+        // Nothing was read or written: no request left the process.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "{:?}",
+            requests.lock().unwrap()
+        );
+        assert!(!runtime.session.is_initialized().await);
+    }
+
+    #[tokio::test]
+    async fn started_in_an_on_folder_its_answers_are_unchanged() {
+        let (api_url, _requests) = recording_api().await;
+        let machine = Machine::new();
+        let on = machine.folder("project");
+        let runtime = runtime(&api_url);
+        let requests = || {
+            vec![
+                legacy(
+                    1,
+                    "initialize",
+                    json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "claude-code", "version": "2.1.351"}}),
+                ),
+                legacy(2, "tools/list", json!({})),
+                stateless(3, "server/discover", json!({})),
+                stateless(4, "tools/list", json!({})),
+                legacy(
+                    5,
+                    "tools/call",
+                    json!({"name": "no_such_tool", "arguments": {}}),
+                ),
+            ]
+        };
+
+        // Without any gate: the server of before the setting existed.
+        let mut before = Vec::new();
+        for request in requests() {
+            before.push(runtime.answer(request).await);
+        }
+        assert!(before[1].contains("\"name\":\"init\""), "the full list");
+
+        // Nothing set on the machine, and the setting written as `everywhere`.
+        for setting in [None, Some(ActiveSetting::Everywhere)] {
+            if setting.is_some() {
+                machine.write(setting, Vec::new());
+            }
+            let after = run_with_gate(machine.started_in(&on), || async {
+                let mut after = Vec::new();
+                for request in requests() {
+                    after.push(runtime.answer(request).await);
+                }
+                after
+            })
+            .await;
+            assert_eq!(after, before, "{setting:?}: byte for byte");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_names_an_off_folder_is_refused_and_one_that_names_an_on_folder_runs() {
+        let (api_url, requests) = recording_api().await;
+        let machine = Machine::new();
+        let on = machine.folder("project");
+        let off = machine.folder("client-work");
+        machine.write(None, vec![ActiveEntry::path(text(&off), ActiveState::Off)]);
+        let runtime = runtime(&api_url);
+
+        run_with_gate(machine.started_in(&on), || async {
+            let refused = runtime
+                .value(legacy(
+                    1,
+                    "tools/call",
+                    json!({"name": "init", "arguments": init_arguments(&off)}),
+                ))
+                .await;
+            assert_refused(&refused);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(
+                requests.lock().unwrap().is_empty(),
+                "{:?}",
+                requests.lock().unwrap()
+            );
+
+            // The same call for the on folder reaches the API, with the
+            // request of before: the setting is unset, so nothing is stated.
+            let answered = runtime
+                .value(legacy(
+                    2,
+                    "tools/call",
+                    json!({"name": "init", "arguments": init_arguments(&on)}),
+                ))
+                .await;
+            assert!(
+                !answered.to_string().contains(OFF_FOLDER_REFUSAL),
+                "{answered}"
+            );
+        })
+        .await;
+        let bodies = init_bodies(&requests);
+        assert_eq!(bodies.len(), 1, "{:?}", requests.lock().unwrap());
+        assert_eq!(bodies[0]["folder_path"], text(&on));
+        assert!(
+            bodies[0].get("skip_project_creation").is_none(),
+            "{}",
+            bodies[0]
+        );
+    }
+
+    /// A client that starts the server from the home folder (no folder of
+    /// its own). The folders here are on through entries of their own: an
+    /// init of a linked folder resolves a project and records the link under
+    /// the process's home folder, which no test may touch. A linked folder is
+    /// covered where nothing is written
+    /// (`active_gate::tests::started_in_the_home_folder_under_projects_each_init_is_judged_by_its_folder`).
+    #[tokio::test]
+    async fn started_in_the_home_folder_under_projects_it_lists_tools_and_follows_the_sessions_init(
+    ) {
+        let (api_url, requests) = recording_api().await;
+        let machine = Machine::new();
+        let on = machine.folder("project");
+        let also_on = machine.folder("site");
+        let off = machine.folder("notes");
+        machine.write(
+            Some(ActiveSetting::Projects),
+            vec![
+                ActiveEntry::path(text(&on), ActiveState::On),
+                ActiveEntry::path(text(&also_on), ActiveState::On),
+            ],
+        );
+        let runtime = runtime(&api_url);
+        // A call that names no folder and needs nothing from the API.
+        let folderless = |id: i64| {
+            legacy(
+                id,
+                "tools/call",
+                json!({"name": "no_such_tool", "arguments": {}}),
+            )
+        };
+        let init = |id: i64, folder: &Path| {
+            legacy(
+                id,
+                "tools/call",
+                json!({"name": "init", "arguments": init_arguments(folder)}),
+            )
+        };
+        let refused = |answer: &Value| answer.to_string().contains(OFF_FOLDER_REFUSAL);
+
+        // What a server answers with no gate at all. Its own runtime: a call
+        // before any init makes the server run one for the folder of the
+        // process, which here is not the folder the gate was told.
+        let (ungated_api, _ungated_requests) = recording_api().await;
+        let ungated = self::runtime(&ungated_api);
+        let mut before = Vec::new();
+        for request in [
+            legacy(
+                1,
+                "initialize",
+                json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+            ),
+            legacy(2, "tools/list", json!({})),
+            stateless(3, "server/discover", json!({})),
+            stateless(4, "tools/list", json!({})),
+            folderless(5),
+        ] {
+            before.push(ungated.answer(request).await);
+        }
+
+        run_with_gate(machine.started_in(&machine.home), || async {
+            // The folder is unknown: the handshake, the listing and a call
+            // that names no folder are those of before.
+            let mut after = Vec::new();
+            for request in [
+                legacy(
+                    1,
+                    "initialize",
+                    json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+                ),
+                legacy(2, "tools/list", json!({})),
+                stateless(3, "server/discover", json!({})),
+                stateless(4, "tools/list", json!({})),
+                folderless(5),
+            ] {
+                after.push(runtime.answer(request).await);
+            }
+            assert_eq!(after, before, "byte for byte");
+
+            // An init that names a folder that is on is served.
+            assert!(!refused(&runtime.value(init(10, &on)).await));
+            assert!(!refused(&runtime.value(folderless(11)).await));
+
+            // An init that names an off folder is refused, and then a call
+            // that names no folder is refused too. Neither sends anything.
+            // (Counted as what a call sends; the handshake's own read-ahead
+            // of listings is the server's, as before.)
+            let posted = || {
+                requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(line, _)| line.starts_with("POST "))
+                    .count()
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let sent = posted();
+            assert_refused(&runtime.value(init(12, &off)).await);
+            assert_refused(&runtime.value(folderless(13)).await);
+            assert_refused(
+                &runtime
+                    .value(stateless(
+                        14,
+                        "tools/call",
+                        json!({"name": "search", "arguments": {"query": "x"}}),
+                    ))
+                    .await,
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(posted(), sent);
+
+            // An init for a folder that is on succeeds: calls that name no
+            // folder are served again.
+            assert!(!refused(&runtime.value(init(15, &also_on)).await));
+            assert!(!refused(&runtime.value(folderless(16)).await));
+        })
+        .await;
+        // The two inits that were served reached the API; the refused one
+        // did not.
+        let folders: Vec<Value> = init_bodies(&requests)
+            .iter()
+            .map(|body| body["folder_path"].clone())
+            .collect();
+        assert!(folders.contains(&json!(text(&on))), "{folders:?}");
+        assert!(folders.contains(&json!(text(&also_on))), "{folders:?}");
+        assert!(!folders.contains(&json!(text(&off))), "{folders:?}");
+    }
+
+    #[tokio::test]
+    async fn under_projects_init_says_creating_is_allowed_for_a_folder_turned_on_by_its_own_entry()
+    {
+        let (api_url, requests) = recording_api().await;
+        let machine = Machine::new();
+        let asked = machine.folder("new-idea");
+        machine.write(
+            Some(ActiveSetting::Projects),
+            vec![ActiveEntry::path(text(&asked), ActiveState::On)],
+        );
+        let runtime = runtime(&api_url);
+
+        run_with_gate(machine.started_in(&asked), || async {
+            let listed = runtime.value(legacy(1, "tools/list", json!({}))).await;
+            assert!(
+                listed["result"]["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "init")),
+                "an on folder lists the tools"
+            );
+            runtime
+                .value(legacy(
+                    2,
+                    "tools/call",
+                    json!({"name": "init", "arguments": init_arguments(&asked)}),
+                ))
+                .await;
+        })
+        .await;
+        let bodies = init_bodies(&requests);
+        assert_eq!(bodies.len(), 1, "{:?}", requests.lock().unwrap());
+        assert_eq!(bodies[0]["skip_project_creation"], false, "{}", bodies[0]);
     }
 }

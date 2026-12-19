@@ -3,6 +3,7 @@
 //! This crate provides session tracking, auto-initialization,
 //! and context pressure detection.
 
+pub mod active;
 pub mod auto_init;
 pub mod checkout_identity;
 pub mod git_exclude;

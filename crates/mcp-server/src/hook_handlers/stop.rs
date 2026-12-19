@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::answer::{self, Answer};
 use super::common::{
-    extract_cwd, host_session_key, load_transcript_hook_config, post_memory_event, ApiConfig,
+    extract_cwd, host_session_key, post_memory_event, session_transcript_hook_config, ApiConfig,
 };
 use super::transcript_capture::{append_assistant_reply, prepare_transcript_message};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
@@ -77,21 +77,10 @@ pub async fn handle() -> Result<()> {
     }
     let cwd = extract_cwd(&input);
     let host_session = host_session_key(&input);
-    let mut transcript_config =
-        load_transcript_hook_config(&cwd, "CONTEXTSTREAM_STOP_SAVE_TRANSCRIPT", true);
-    if transcript_config.workspace_id.is_none() || transcript_config.project_id.is_none() {
-        if let Some((ws_id, proj_id)) = host_session
-            .as_deref()
-            .and_then(super::durable_capture::session_primary_scope)
-        {
-            if transcript_config.workspace_id.is_none() {
-                transcript_config.workspace_id = Some(ws_id.to_string());
-            }
-            if transcript_config.project_id.is_none() {
-                transcript_config.project_id = Some(proj_id.to_string());
-            }
-        }
-    }
+    // The reply and the checkpoint are saved where the session's context
+    // comes from: the scope and key the prompt hook asks for it with.
+    let transcript_config =
+        session_transcript_hook_config(&input, &cwd, "CONTEXTSTREAM_STOP_SAVE_TRANSCRIPT", true);
     let config = ApiConfig {
         api_key: transcript_config.api_key.clone(),
         api_url: transcript_config.api_url.clone(),

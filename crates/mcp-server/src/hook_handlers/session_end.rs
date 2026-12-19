@@ -71,7 +71,7 @@ pub async fn handle() -> Result<()> {
     // The session's last edits reach the index before it is gone.
     super::dirty_drain::flush_best_effort(&cwd, std::time::Duration::from_secs(3)).await;
 
-    let config = load_config(&cwd);
+    let config = load_config(&input, &cwd);
 
     if config.api_key.is_empty() {
         write_stdout_json(&HookOutput::empty())?;
@@ -129,8 +129,11 @@ struct ApiConfig {
     save_transcript_default: bool,
 }
 
-fn load_config(cwd: &str) -> ApiConfig {
-    let resolved = super::common::load_transcript_hook_config(
+/// The session's transcript and summary are saved where its context comes
+/// from: the scope and key the prompt hook asks for it with.
+fn load_config(input: &Value, cwd: &str) -> ApiConfig {
+    let resolved = super::common::session_transcript_hook_config(
+        input,
         cwd,
         "CONTEXTSTREAM_SESSION_END_SAVE_TRANSCRIPT",
         true,

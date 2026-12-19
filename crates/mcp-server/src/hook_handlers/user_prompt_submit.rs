@@ -19,7 +19,7 @@
 use anyhow::Result;
 use mcp_types::{build_harness_teaching, HarnessId, HarnessTeachingDelivery};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -801,19 +801,15 @@ pub async fn handle() -> Result<()> {
     super::mid_run_notices::observe_session_context(&input, &cwd);
     let resolved_scope = super::mid_run_notices::resolve_hook_scope(&input, &cwd);
     let mut config = load_config(&cwd);
-    if config.workspace_id.is_none() {
-        config.workspace_id = resolved_scope.config.workspace_id.clone();
-    }
-    // A scratch-folder session takes the repository scope its prompt, brief,
-    // or tool calls point at.
-    if (config.project_id.is_none() || super::mid_run_notices::is_scratch_or_temp_path(&cwd))
-        && resolved_scope.config.project_id.is_some()
-    {
-        config.project_id = resolved_scope.config.project_id.clone();
-        if resolved_scope.config.workspace_id.is_some() {
-            config.workspace_id = resolved_scope.config.workspace_id.clone();
-        }
-    }
+    // The folder's scope, with what was resolved for the session (a
+    // scratch-folder session takes the repository scope its prompt, brief,
+    // or tool calls point at): `mid_run_notices::context_scope`, which the
+    // other hooks that save the session's transcript read.
+    (config.workspace_id, config.project_id) = super::mid_run_notices::with_resolved_scope(
+        (config.workspace_id.take(), config.project_id.take()),
+        &resolved_scope.config,
+        &cwd,
+    );
     let effective_folder = resolved_scope.effective_folder_path;
     config.session_id = extract_session_id(&input);
     if coordination_checkin_enabled() {
@@ -1092,34 +1088,19 @@ pub async fn handle() -> Result<()> {
             return;
         }
         let has_deadline = deadline.is_some();
-        let workspace_id = config.workspace_id.clone();
-        let project_id = config.project_id.clone();
-        let host_session = super::common::host_session_key(&input);
+        // The session's transcript is saved where its context comes from:
+        // with the workspace and project the context request is made with,
+        // and nothing else that names one.
+        let scope = (config.workspace_id.clone(), config.project_id.clone());
+        let cwd = cwd.clone();
         super::dirty_drain::off_runtime(budget, move || async move {
             let waited = Instant::now();
             // Its thread began with the hook: as a rule, done long since.
             let Ok((mut transcript_config, prompt)) = queued_prompt.recv_timeout(budget) else {
                 return;
             };
-            if transcript_config.workspace_id.is_none() {
-                transcript_config.workspace_id = workspace_id;
-            }
-            if transcript_config.project_id.is_none() {
-                transcript_config.project_id = project_id;
-            }
-            if transcript_config.workspace_id.is_none() || transcript_config.project_id.is_none() {
-                if let Some((ws_id, proj_id)) = host_session
-                    .as_deref()
-                    .and_then(super::durable_capture::session_primary_scope)
-                {
-                    if transcript_config.workspace_id.is_none() {
-                        transcript_config.workspace_id = Some(ws_id.to_string());
-                    }
-                    if transcript_config.project_id.is_none() {
-                        transcript_config.project_id = Some(proj_id.to_string());
-                    }
-                }
-            }
+            super::common::note_transcript_scope(&cwd, &scope);
+            (transcript_config.workspace_id, transcript_config.project_id) = scope;
             super::transcript_capture::send_user_prompt(
                 &transcript_config,
                 prompt,
@@ -1268,7 +1249,9 @@ pub async fn handle() -> Result<()> {
 }
 
 /// A prompt the transcript keeps, in the session's transcript queue, and the
-/// transcript settings it was queued with.
+/// transcript settings it was queued with: the key the context is asked with,
+/// and whether transcripts are saved. It is sent with the scope the context
+/// request is made with (`transcript_fut`).
 type QueuedPrompt = (
     super::common::TranscriptHookConfig,
     super::transcript_capture::Recorded,
@@ -1452,57 +1435,11 @@ async fn fetch_hook_context(
 // ============================================================================
 
 fn load_config(cwd: &str) -> ApiConfig {
-    let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
-    let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
-        .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
+    // The key and address the context is asked with, which the session's
+    // transcripts go with too (`common::prompt_hook_credentials`).
+    let (api_key, api_url) = super::common::prompt_hook_credentials(cwd);
     // The session's scope as every hook reads it (`common::hook_scope`).
     let (workspace_id, project_id) = super::common::hook_scope(cwd);
-
-    let mut search_dir = PathBuf::from(cwd);
-    for _ in 0..5 {
-        if api_key.is_empty() {
-            let mcp_path = search_dir.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&mcp_path) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-        if !search_dir.pop() {
-            break;
-        }
-    }
-
-    // Check ~/.contextstream/credentials.json for saved API key
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let creds_path = home.join(".contextstream").join("credentials.json");
-            if let Ok(content) = std::fs::read_to_string(&creds_path) {
-                if let Ok(creds) = serde_json::from_str::<Value>(&content) {
-                    if let Some(key) = creds.get("api_key").and_then(|k| k.as_str()) {
-                        api_key = key.to_string();
-                    }
-                    if let Some(url) = creds.get("api_url").and_then(|u| u.as_str()) {
-                        api_url = url.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    // Check home .mcp.json
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let home_mcp = home.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&home_mcp) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-    }
 
     ApiConfig {
         api_key,
@@ -1514,30 +1451,6 @@ fn load_config(cwd: &str) -> ApiConfig {
         coordination_session_id: None,
         agent_name: None,
     }
-}
-
-fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let config: Value = serde_json::from_str(&content).ok()?;
-    let env = config.get("mcpServers")?.get("contextstream")?.get("env")?;
-    let key = env
-        .get("CONTEXTSTREAM_API_KEY")
-        .and_then(|k| k.as_str())?
-        .to_string();
-    let url = env
-        .get("CONTEXTSTREAM_API_URL")
-        .and_then(|u| u.as_str())
-        .map(String::from);
-    if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
-        return None;
-    }
-    Some((key, url))
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]

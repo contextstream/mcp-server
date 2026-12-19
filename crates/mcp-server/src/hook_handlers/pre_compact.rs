@@ -52,9 +52,9 @@ pub async fn handle() -> Result<()> {
         })
         .unwrap_or_default();
 
-    // Load config (API key, API URL, workspace/project IDs, transcript policy)
-    // from env, remote/local editor MCP configs, and credentials.json.
-    let config = load_config(&cwd);
+    // The key, address, workspace and project the session's context is asked
+    // with, and the transcript policy of the env and the editors' MCP configs.
+    let config = load_config(&input, &cwd);
 
     // Auto-save if enabled and we have an API key (enabled by default).
     // Priority:
@@ -125,9 +125,15 @@ struct ApiConfig {
     auto_save_default: bool,
 }
 
-fn load_config(cwd: &str) -> ApiConfig {
-    let resolved =
-        super::common::load_transcript_hook_config(cwd, "CONTEXTSTREAM_PRECOMPACT_AUTO_SAVE", true);
+/// The snapshot and transcript are saved where the session's context comes
+/// from: the scope and key the prompt hook asks for it with.
+fn load_config(input: &Value, cwd: &str) -> ApiConfig {
+    let resolved = super::common::session_transcript_hook_config(
+        input,
+        cwd,
+        "CONTEXTSTREAM_PRECOMPACT_AUTO_SAVE",
+        true,
+    );
     ApiConfig {
         api_key: resolved.api_key,
         api_url: resolved.api_url,

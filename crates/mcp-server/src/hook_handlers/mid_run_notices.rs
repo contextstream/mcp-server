@@ -1140,6 +1140,44 @@ pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope 
     }
 }
 
+/// The workspace and project the prompt hook asks for the session's context
+/// with, for the session `input` names in `cwd`: the folder's scope as every
+/// hook reads it (`common::hook_scope`), with what [`resolve_hook_scope`]
+/// resolved for the session ([`with_resolved_scope`]). The hooks that save
+/// the session's transcript save it with the same ids, so it is kept where
+/// the session's context comes from.
+pub(crate) fn context_scope(input: &Value, cwd: &str) -> (Option<String>, Option<String>) {
+    with_resolved_scope(
+        common::hook_scope(cwd),
+        &resolve_hook_scope(input, cwd).config,
+        cwd,
+    )
+}
+
+/// `own`, the folder's scope (`common::hook_scope`), with what
+/// [`resolve_hook_scope`] resolved for the session (`resolved`): its
+/// workspace where `own` names none, and its project, with its own
+/// workspace, where `own` names no project or `cwd` is a scratch folder (a
+/// scratch-folder session takes the repository scope its prompt, brief, or
+/// tool calls point at).
+pub(crate) fn with_resolved_scope(
+    own: (Option<String>, Option<String>),
+    resolved: &ApiConfig,
+    cwd: &str,
+) -> (Option<String>, Option<String>) {
+    let (mut workspace_id, mut project_id) = own;
+    if workspace_id.is_none() {
+        workspace_id = resolved.workspace_id.clone();
+    }
+    if (project_id.is_none() || is_scratch_or_temp_path(cwd)) && resolved.project_id.is_some() {
+        project_id = resolved.project_id.clone();
+        if resolved.workspace_id.is_some() {
+            workspace_id = resolved.workspace_id.clone();
+        }
+    }
+    (workspace_id, project_id)
+}
+
 fn single_mapped_workspace_id() -> Option<String> {
     let dir = state_dir()?;
     let raw = std::fs::read_to_string(dir.join("mappings.json")).ok()?;

@@ -46,7 +46,7 @@ Non-interactive shortcuts (CI, scripts, refresh after login):
 On or off by folder (this machine only; nothing is deleted):
   contextstream-mcp where [path]            is it on here, and why (--json)
   contextstream-mcp off [path-or-pattern]   off in a folder and under it
-  contextstream-mcp on [path]               on again; links the folder if needed
+  contextstream-mcp on [path]               on again; links it, or makes its project
   contextstream-mcp configure --active everywhere|projects|account
   CONTEXTSTREAM_ACTIVE=on|off               for one session; comes first
 
@@ -742,7 +742,7 @@ enum Commands {
 
     /// Turn ContextStream on in a folder on this machine
     #[command(
-        long_about = "Turn ContextStream on in a folder on this machine, and print what is on and how to undo it.\n\nThe folder's off entry is removed from this machine's list (~/.contextstream/active.json). When a wider entry still turns it off (a parent folder or a pattern), an on entry is added for this folder alone. A folder that is not linked to a project is linked: without asking when its Git repository names one of your projects, after a question (or with --yes) when only names match, and to an exact project with --project-id. A project given with --project-id is kept: the background link check and `link --fix` leave the link as you chose it, and `on --project-id` with another project changes it. When no project fits, the command prints the one to run to create it. Given a pattern that `off` added, it removes that pattern.\n\nA folder too broad to be a project (the home folder and the folders that hold it, the filesystem root, a temporary folder itself, and Downloads, Desktop and Documents themselves) is never linked or turned on: there `on` only takes out the off entry `off` wrote for it, and otherwise says that ContextStream is on there already or to open a project folder.\n\nThe answer is always for the whole checkout. `CONTEXTSTREAM_ACTIVE=off` and a checkout whose own .contextstream/config.json says \"active\": false come first and are not overridden. Exit status: 1 when `on` refuses, as with --project-id in a folder too broad to be a project, or for a pattern that is not in the list. Otherwise 0 when ContextStream is on in the folder afterwards or `on` took out the entry `off` wrote for a folder too broad to be a project, and 1 when the folder is still off."
+        long_about = "Turn ContextStream on in a folder on this machine, and print what is on and how to undo it.\n\nThe folder's off entry is removed from this machine's list (~/.contextstream/active.json). When a wider entry still turns it off (a parent folder or a pattern), an on entry is added for this folder alone. A folder that is not linked to a project is linked: without asking when its Git repository names one of your projects, after a question (or with --yes) when only names match, and to an exact project with --project-id. A project given with --project-id is kept: the background link check and `link --fix` leave the link as you chose it, and `on --project-id` with another project changes it. When several projects fit, it prints the command that links each. When none fits, it makes a project for the folder, named after it and with its Git repository as `setup --project-path` makes one, and links the folder to it: in a terminal after a question, with --yes without one. The project goes in the workspace given with --workspace-id, else the one this machine's setup chose, else your only workspace; when you have several and none is chosen, it asks which in a terminal, and otherwise prints the command for each. Without a terminal or --yes, or when you answer no, it prints the commands that make or link a project. Given a pattern that `off` added, it removes that pattern.\n\nA folder too broad to be a project (the home folder and the folders that hold it, the filesystem root, a temporary folder itself, and Downloads, Desktop and Documents themselves) is never linked or turned on: there `on` only takes out the off entry `off` wrote for it, and otherwise says that ContextStream is on there already or to open a project folder.\n\nThe answer is always for the whole checkout. `CONTEXTSTREAM_ACTIVE=off` and a checkout whose own .contextstream/config.json says \"active\": false come first and are not overridden. Exit status: 1 when `on` refuses, as with --project-id in a folder too broad to be a project, or for a pattern that is not in the list. Otherwise 0 when ContextStream is on in the folder afterwards or `on` took out the entry `off` wrote for a folder too broad to be a project, and 1 when the folder is still off."
     )]
     On {
         /// Folder (defaults to the current directory), or a pattern given to `off`
@@ -752,11 +752,11 @@ enum Commands {
         #[arg(long, value_name = "UUID")]
         project_id: Option<uuid::Uuid>,
 
-        /// Only consider projects in this workspace
+        /// Only consider projects in this workspace, and make a new project there
         #[arg(long, value_name = "UUID")]
         workspace_id: Option<uuid::Uuid>,
 
-        /// Link to the best match without asking
+        /// Link to the best match, or make a project when none fits, without asking
         #[arg(long, short = 'y')]
         yes: bool,
     },

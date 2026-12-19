@@ -241,7 +241,7 @@ fn the_setting_decides_for_a_folder_that_is_not_linked() {
 
     // on, without an account to link the folder with (and no terminal to
     // ask on): it ends on through an entry of its own, and the command says
-    // it is not linked yet.
+    // it is not linked yet and what to do first. It promises no project.
     let output = machine.run(&tool, &["on"], &[]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let said = text(&output.stdout);
@@ -252,9 +252,16 @@ fn the_setting_decides_for_a_folder_that_is_not_linked() {
         "{said}"
     );
     assert!(
-        said.contains("It is not linked to a project yet. A project is created for it at the first session there, unless you link one now:"),
+        said.contains(
+            "It is not linked to a project yet.\n  There are no ContextStream credentials to link it with ("
+        ),
         "{said}"
     );
+    assert!(
+        said.contains("\n  Run `contextstream-mcp setup` first.\n"),
+        "{said}"
+    );
+    assert!(!said.contains("first session"), "{said}");
     assert!(
         said.contains(&format!("Undo: contextstream-mcp off {tool_text}")),
         "{said}"
@@ -805,4 +812,388 @@ fn on_is_refused_where_a_folder_is_too_broad_to_be_a_project() {
         text(&output.stdout)
     );
     assert_eq!(machine.list()["folders"], serde_json::json!([]));
+}
+
+// ============================================================================
+// `on` in a folder none of the account's projects fits: it makes the
+// project, against a stand-in for the API on this machine.
+// ============================================================================
+
+const PERSONAL: &str = "66666666-6666-4666-8666-666666666666";
+const TEAM: &str = "77777777-7777-4777-8777-777777777777";
+const BILLING: &str = "88888888-8888-4888-8888-888888888888";
+
+/// A stand-in for the API on this machine: the account's workspaces and
+/// projects, and the projects `on` makes (`POST /api/v1/projects`), each
+/// with the next id of [`StubApi::made_id`].
+struct StubApi {
+    url: String,
+    made: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl StubApi {
+    fn start(workspaces: &[(&str, &str)], projects: Vec<serde_json::Value>) -> Self {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let workspaces: Vec<Value> = workspaces
+            .iter()
+            .map(|(id, name)| {
+                json!({
+                    "id": id,
+                    "name": name,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                })
+            })
+            .collect();
+        let projects = Arc::new(Mutex::new(projects));
+        let made: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let (listed, stored, made_here) = (
+            Arc::clone(&projects),
+            Arc::clone(&projects),
+            Arc::clone(&made),
+        );
+        let app = Router::new()
+            .route(
+                "/api/v1/workspaces",
+                get(move || {
+                    let workspaces = workspaces.clone();
+                    async move { Json(json!({ "data": { "items": workspaces } })) }
+                }),
+            )
+            .route(
+                "/api/v1/projects",
+                get(move |Query(query): Query<HashMap<String, String>>| {
+                    let listed = Arc::clone(&listed);
+                    async move {
+                        let page: u32 = query
+                            .get("page")
+                            .and_then(|page| page.parse().ok())
+                            .unwrap_or(1);
+                        let items: Vec<Value> = if page == 1 {
+                            listed
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|project| {
+                                    query.get("workspace_id").is_none_or(|workspace| {
+                                        project["workspace_id"] == workspace.as_str()
+                                    })
+                                })
+                                .cloned()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let total = items.len();
+                        Json(json!({ "data": {
+                            "items": items, "total": total, "page": page, "total_pages": 1
+                        } }))
+                    }
+                })
+                .post(move |Json(body): Json<Value>| {
+                    let (stored, made) = (Arc::clone(&stored), Arc::clone(&made_here));
+                    async move {
+                        let mut made = made.lock().unwrap();
+                        let project = json!({
+                            "id": StubApi::made_id(made.len()),
+                            "name": body["name"],
+                            "workspace_id": body["workspace_id"],
+                            "repository_url": body["repository_url"],
+                        });
+                        made.push(body);
+                        stored.lock().unwrap().push(project.clone());
+                        Json(json!({ "data": project }))
+                    }
+                }),
+            );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        runtime.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            url,
+            made,
+            _runtime: runtime,
+        }
+    }
+
+    /// The id of the `index`th project made.
+    fn made_id(index: usize) -> String {
+        format!("44444444-4444-4444-8444-{:012}", index + 1)
+    }
+
+    /// The request bodies of the projects made, in order.
+    fn made(&self) -> Vec<serde_json::Value> {
+        self.made.lock().unwrap().clone()
+    }
+
+    /// The environment of a run against this API, with `PATH` for Git.
+    fn env(&self) -> Vec<(&str, &str)> {
+        vec![
+            ("CONTEXTSTREAM_API_URL", self.url.as_str()),
+            ("CONTEXTSTREAM_API_KEY", "stub-api-key"),
+            PATH,
+        ]
+    }
+}
+
+fn billing_project() -> serde_json::Value {
+    serde_json::json!({
+        "id": BILLING,
+        "name": "billing",
+        "workspace_id": PERSONAL,
+        "repository_url": "https://github.com/acme/billing.git",
+    })
+}
+
+impl Machine {
+    /// A plain folder at `path`, with a file and no Git.
+    fn plain_folder(&self, path: &str) -> PathBuf {
+        self.write(&format!("{path}/notes.md"), "# notes\n");
+        self.base.join(path)
+    }
+
+    fn linked_project(&self, folder: &Path) -> Option<String> {
+        let raw = std::fs::read_to_string(folder.join(".contextstream/config.json")).ok()?;
+        serde_json::from_str::<serde_json::Value>(&raw).ok()?["project_id"]
+            .as_str()
+            .map(str::to_string)
+    }
+}
+
+/// `on --yes` with no terminal: none of the account's projects fits, so it
+/// makes one named after the folder, with the repository's credential-free
+/// address, in the only workspace, and links the folder to it as it links a
+/// project it found: not pinned, recorded in the link audit.
+#[test]
+fn on_with_yes_makes_the_project_none_fits_and_links_the_folder() {
+    let machine = Machine::new();
+    let api = StubApi::start(&[(PERSONAL, "Personal")], vec![billing_project()]);
+    let tool = machine.committed_checkout("work/tool");
+    git(
+        &tool,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://someone:secret@github.com/acme/tool.git",
+        ],
+    );
+    let tool_text = tool.to_str().unwrap();
+    let id = StubApi::made_id(0);
+
+    let output = machine.run(&tool, &["on", "--yes"], &api.env());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    let made = api.made();
+    assert_eq!(made.len(), 1, "{said}");
+    assert_eq!(made[0]["name"], "tool");
+    assert_eq!(made[0]["workspace_id"], PERSONAL);
+    assert_eq!(
+        made[0]["repository_url"],
+        "https://github.com/acme/tool.git"
+    );
+    for line in [
+        format!("Created the project tool in Personal ({id})."),
+        format!("Linked {tool_text} to the project tool in Personal ({id}). The link is recorded in ~/.contextstream/link-audit.json."),
+        format!("Undo: contextstream-mcp off {tool_text}"),
+    ] {
+        assert!(said.lines().any(|said| said == line), "{line}\n{said}");
+    }
+    assert!(!said.contains("not linked"), "{said}");
+    assert!(!said.contains("first session"), "{said}");
+    assert!(!said.contains("secret"), "{said}");
+    assert_eq!(machine.linked_project(&tool), Some(id.clone()));
+    let json = machine.where_json(&tool, &[]);
+    assert_eq!(
+        (json["state"].as_str(), json["reason"].as_str()),
+        (Some("on"), Some("linked_project"))
+    );
+    assert!(!machine
+        .base
+        .join("home/.contextstream/link-pins.json")
+        .exists());
+    let audit =
+        std::fs::read_to_string(machine.base.join("home/.contextstream/link-audit.json")).unwrap();
+    assert!(audit.contains(&id), "{audit}");
+
+    // Linked now: `on` again makes nothing.
+    let output = machine.run(&tool, &["on", "--yes"], &api.env());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(api.made().len(), 1);
+}
+
+/// `on` with no terminal and no `--yes` makes nothing. It says the folder
+/// is not linked yet and prints the commands that make or link a project;
+/// the one that makes it works.
+#[test]
+fn on_without_a_terminal_or_yes_prints_the_command_that_makes_the_project() {
+    let machine = Machine::new();
+    let api = StubApi::start(&[(PERSONAL, "Personal")], vec![billing_project()]);
+    let notes = machine.plain_folder("work/notes");
+    let notes_text = notes.to_str().unwrap();
+
+    let output = machine.run(&notes, &["on"], &api.env());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    assert!(
+        said.contains(&format!(
+            "It is not linked to a project yet.\n  None of your projects matches this folder.\n  Create a project for it in Personal: contextstream-mcp on {notes_text} --yes\n  Or link it to an existing one: contextstream-mcp on {notes_text} --project-id <UUID>\nUndo: contextstream-mcp off {notes_text}\n"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("first session"), "{said}");
+    assert!(api.made().is_empty());
+    assert_eq!(machine.linked_project(&notes), None);
+    assert_eq!(machine.where_json(&notes, &[])["state"], "on");
+
+    // The command it printed.
+    let output = machine.run(&notes, &["on", notes_text, "--yes"], &api.env());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let made = api.made();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["name"], "notes");
+    assert!(made[0].get("repository_url").is_none(), "{}", made[0]);
+    assert_eq!(machine.linked_project(&notes), Some(StubApi::made_id(0)));
+}
+
+/// Several workspaces and none chosen on this machine: with no terminal to
+/// ask in, `on --yes` makes nothing and prints the command for each. The
+/// workspace this machine's setup chose, or --workspace-id, decides.
+#[test]
+fn with_several_workspaces_and_none_chosen_on_prints_the_command_for_each() {
+    let machine = Machine::new();
+    let api = StubApi::start(
+        &[(PERSONAL, "Personal"), (TEAM, "Team")],
+        vec![billing_project()],
+    );
+    let notes = machine.plain_folder("work/notes");
+    let notes_text = notes.to_str().unwrap();
+
+    let output = machine.run(&notes, &["on", "--yes"], &api.env());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    assert!(
+        said.contains(&format!(
+            "It is not linked to a project yet.\n  None of your projects matches this folder.\n  Create a project for it in one of your workspaces:\n    contextstream-mcp on {notes_text} --yes --workspace-id {PERSONAL}   # Personal\n    contextstream-mcp on {notes_text} --yes --workspace-id {TEAM}   # Team\n  Or link it to an existing one: contextstream-mcp on {notes_text} --project-id <UUID>\n"
+        )),
+        "{said}"
+    );
+    assert!(api.made().is_empty());
+
+    // --workspace-id: in that workspace, which has no project yet.
+    let output = machine.run(
+        &notes,
+        &["on", notes_text, "--yes", "--workspace-id", TEAM],
+        &api.env(),
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(api.made()[0]["workspace_id"], TEAM);
+    assert!(
+        text(&output.stdout).contains(&format!(
+            "Created the project notes in Team ({}).",
+            StubApi::made_id(0)
+        )),
+        "{}",
+        text(&output.stdout)
+    );
+
+    // The workspace this machine's setup chose: saved by setup, or (by a
+    // setup before it was saved) carried by the editors' entries.
+    for (index, (file, content)) in [
+        (
+            "home/.contextstream/installation.json",
+            serde_json::json!({
+                "schema_version": 1,
+                "installation_id": "55555555-5555-4555-8555-555555555555",
+                "created_at": "2026-11-03T00:00:00Z",
+                "workspace_id": TEAM,
+            }),
+        ),
+        (
+            "home/.claude.json",
+            serde_json::json!({ "mcpServers": { "contextstream": {
+                "type": "http",
+                "url": "https://mcp.contextstream.io/mcp",
+                "headers": { "X-ContextStream-Workspace-Id": TEAM },
+            } } }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = std::fs::remove_file(machine.base.join("home/.contextstream/installation.json"));
+        machine.write(file, &content.to_string());
+        let folder = machine.plain_folder(&format!("work/notes-{index}"));
+        let output = machine.run(&folder, &["on", "--yes"], &api.env());
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let made = api.made();
+        assert_eq!(made.len(), index + 2, "{file}: {}", text(&output.stdout));
+        assert_eq!(made[index + 1]["workspace_id"], TEAM, "{file}");
+        assert_eq!(
+            machine.linked_project(&folder),
+            Some(StubApi::made_id(index + 1)),
+            "{file}"
+        );
+    }
+}
+
+/// A project named like the folder in the workspace, which nothing shows to
+/// be this folder's, is not made a second time.
+#[test]
+fn on_does_not_make_a_second_project_of_the_same_name() {
+    let machine = Machine::new();
+    let api = StubApi::start(
+        &[(PERSONAL, "Personal")],
+        vec![serde_json::json!({ "id": BILLING, "name": "Notes", "workspace_id": PERSONAL })],
+    );
+    let notes = machine.plain_folder("work/notes");
+    let notes_text = notes.to_str().unwrap();
+
+    let output = machine.run(&notes, &["on", "--yes"], &api.env());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    assert!(
+        said.contains(&format!(
+            "It is not linked to a project yet.\n  The workspace Personal has a project named Notes already ({BILLING}), and nothing shows that it is this folder's, so no other is made.\n  Link the folder to it: contextstream-mcp on {notes_text} --project-id {BILLING}\n"
+        )),
+        "{said}"
+    );
+    assert!(api.made().is_empty());
+}
+
+/// `on` for a pattern only takes the pattern out: it promises no project
+/// and makes none.
+#[test]
+fn on_for_a_pattern_makes_and_promises_no_project() {
+    let machine = Machine::new();
+    let api = StubApi::start(&[(PERSONAL, "Personal")], Vec::new());
+    let own = machine.plain_folder("home/dev/own");
+    assert!(machine
+        .run(&own, &["off", "~/clients/**"], &api.env())
+        .status
+        .success());
+    let output = machine.run(&own, &["on", "~/clients/**"], &api.env());
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    assert!(
+        said.starts_with("Removed the pattern ~/clients/** from this machine's list.\n"),
+        "{said}"
+    );
+    assert!(!said.contains("first session"), "{said}");
+    assert!(!said.contains("not linked"), "{said}");
+    assert!(api.made().is_empty());
 }

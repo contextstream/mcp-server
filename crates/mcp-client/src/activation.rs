@@ -39,6 +39,11 @@ struct InstallationState {
     /// before setup asked ([`SetupRecord`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_question_at: Option<DateTime<Utc>>,
+    /// The workspace setup configured this machine's editors with: what
+    /// their ContextStream entries carry, kept here for what reads no
+    /// editor config (`contextstream-mcp on`, the hooks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<Uuid>,
     /// Preserve fields written by newer installers so an older runtime
     /// updating only the configured-client selection never erases them.
     #[serde(flatten)]
@@ -250,6 +255,7 @@ fn new_installation_state() -> InstallationState {
         keep_claude_auto_memory: false,
         last_install_completed_at: None,
         active_question_at: None,
+        workspace_id: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -505,6 +511,17 @@ pub fn keep_claude_auto_memory_preference() -> std::io::Result<bool> {
 
 fn keep_claude_auto_memory_preference_at(path: &Path) -> std::io::Result<bool> {
     Ok(read_state(path)?.is_some_and(|state| state.keep_claude_auto_memory))
+}
+
+/// The workspace setup configured this machine's editors with, as it saved
+/// it in the installation state. Read straight from disk with no side
+/// effects, like [`keep_claude_auto_memory_preference`].
+pub fn machine_workspace() -> std::io::Result<Option<Uuid>> {
+    machine_workspace_at(&installation_path())
+}
+
+fn machine_workspace_at(path: &Path) -> std::io::Result<Option<Uuid>> {
+    Ok(read_state(path)?.and_then(|state| state.workspace_id))
 }
 
 /// Record whether setup opted in to keeping Claude Code auto memory enabled.

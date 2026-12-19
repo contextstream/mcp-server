@@ -6661,7 +6661,7 @@ fn project_repository_identity(
     }
 }
 
-fn checkout_repository_identity(
+pub(crate) fn checkout_repository_identity(
     checkout: &Path,
 ) -> Result<Option<mcp_session::RepositoryRemoteIdentity>> {
     match mcp_session::current_repository_remote_identity(checkout) {

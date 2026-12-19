@@ -17,6 +17,7 @@ use mcp_session::active::{
     SettingSource, ACTIVE_ENV,
 };
 use mcp_session::project_link::{load_candidates, ProjectCandidate, ScoredProject, Verdict};
+use mcp_types::api::Workspace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::IsTerminal;
@@ -1374,8 +1375,11 @@ enum LinkPlan {
     Link(ScoredProject),
     /// A confident match on names alone: ask first (or `--yes`).
     Ask(ScoredProject),
-    /// Nothing to link to without the person's choice: say what to run.
-    Manual(Vec<String>),
+    /// Several projects fit: the person chooses one. What to run.
+    Choose(Vec<String>),
+    /// None of the person's projects fits: make one for the folder
+    /// ([`create_and_link`]).
+    Create,
 }
 
 fn project_words(project: &ScoredProject) -> String {
@@ -1385,11 +1389,11 @@ fn project_words(project: &ScoredProject) -> String {
     )
 }
 
+/// The command that makes a project for `root` and links the folder to it:
+/// `on --yes`, in the workspace given (`--workspace-id`), else in the one
+/// `on` finds itself ([`new_project_workspace`]).
 fn create_command(root: &Path, workspace_id: Option<Uuid>) -> String {
-    let mut command = format!(
-        "contextstream-mcp setup --project-path {}",
-        shell_word(&root.to_string_lossy())
-    );
+    let mut command = format!("{} --yes", on_command(root));
     if let Some(workspace_id) = workspace_id {
         command.push_str(&format!(" --workspace-id {workspace_id}"));
     }
@@ -1398,9 +1402,9 @@ fn create_command(root: &Path, workspace_id: Option<Uuid>) -> String {
 
 /// Choose from the link check's outcome for an unlinked folder. A project
 /// the Git repository itself names (or another linked checkout of it) links
-/// without asking; a match on names asks; anything else is the person's
-/// choice.
-fn link_plan(outcome: &LinkOutcome, root: &Path, workspace_id: Option<Uuid>) -> LinkPlan {
+/// without asking; a match on names asks; when several fit, the person
+/// chooses; when none fits, a project is made for the folder.
+fn link_plan(outcome: &LinkOutcome, root: &Path) -> LinkPlan {
     let assessment = &outcome.assessment;
     match &assessment.verdict {
         Verdict::Confident { best } if best.strong_evidence && !best.isolated_workspace => {
@@ -1418,11 +1422,13 @@ fn link_plan(outcome: &LinkOutcome, root: &Path, workspace_id: Option<Uuid>) -> 
                     candidate.workspace_name
                 )
             }));
+            // Another project beside several that fit is rarely the right
+            // one, so `on` never makes it: setup asks for its name.
             lines.push(format!(
-                "Or create a new project for it: {}",
-                create_command(root, workspace_id)
+                "Or create a new project for it: contextstream-mcp setup --project-path {}",
+                shell_word(&root.to_string_lossy())
             ));
-            LinkPlan::Manual(lines)
+            LinkPlan::Choose(lines)
         }
         Verdict::NoMatch => {
             // A link that only lost its verification: establish it again.
@@ -1435,24 +1441,19 @@ fn link_plan(outcome: &LinkOutcome, root: &Path, workspace_id: Option<Uuid>) -> 
             });
             match current {
                 Some(project) => LinkPlan::Link(project),
-                None => LinkPlan::Manual(vec![
-                    "None of your projects matches this folder.".to_string(),
-                    format!(
-                        "Create a project for it: {}",
-                        create_command(root, workspace_id)
-                    ),
-                    format!(
-                        "Or link it to an existing one: {} --project-id <UUID>",
-                        on_command(root)
-                    ),
-                ]),
+                None => LinkPlan::Create,
             }
         }
     }
 }
 
+/// Whether `on` may put a question: stdin and stdout are a terminal.
+fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 fn confirm_link(project: &ScoredProject, root: &Path) -> bool {
-    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+    if !can_ask() {
         return false;
     }
     dialoguer::Confirm::new()
@@ -1466,15 +1467,237 @@ fn confirm_link(project: &ScoredProject, root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Link `root` to a project. `Ok(lines)` to print when it is linked;
-/// `Err(lines)` when it is not, with the next command.
+fn confirm_create(root: &Path) -> bool {
+    if !can_ask() {
+        return false;
+    }
+    dialoguer::Confirm::new()
+        .with_prompt(format!("Create a project for {}?", root.display()))
+        .default(true)
+        .interact()
+        .unwrap_or(false)
+}
+
+/// Where a project `on` makes goes.
+#[derive(Clone, Debug)]
+enum NewProjectWorkspace {
+    /// The workspace given with `--workspace-id`, else the one this
+    /// machine's setup chose, else the account's only workspace.
+    Known(Workspace),
+    /// Several workspaces, and none of them known: the person chooses.
+    Choose(Vec<Workspace>),
+    /// No workspace to make it in, and why.
+    Missing(String),
+}
+
+/// The workspace for a project `on` makes, among the account's
+/// `workspaces`: `named` (`--workspace-id`), else `saved` (the one this
+/// machine's setup chose, [`machine_workspace`]) when the account can open
+/// it, else the only one.
+fn new_project_workspace(
+    named: Option<Uuid>,
+    saved: Option<Uuid>,
+    workspaces: Vec<Workspace>,
+) -> NewProjectWorkspace {
+    if let Some(named) = named {
+        return match workspaces
+            .into_iter()
+            .find(|workspace| workspace.id == named)
+        {
+            Some(workspace) => NewProjectWorkspace::Known(workspace),
+            None => NewProjectWorkspace::Missing(format!(
+                "The workspace {named} is not one this account can open."
+            )),
+        };
+    }
+    if let Some(workspace) = saved.and_then(|saved| {
+        workspaces
+            .iter()
+            .find(|workspace| workspace.id == saved)
+            .cloned()
+    }) {
+        return NewProjectWorkspace::Known(workspace);
+    }
+    match <[Workspace; 1]>::try_from(workspaces) {
+        Ok([only]) => NewProjectWorkspace::Known(only),
+        Err(workspaces) if workspaces.is_empty() => NewProjectWorkspace::Missing(
+            "This account has no workspace yet: `contextstream-mcp setup` makes one.".to_string(),
+        ),
+        Err(workspaces) => NewProjectWorkspace::Choose(workspaces),
+    }
+}
+
+/// The workspace this machine's setup chose: the one it saved in
+/// `~/.contextstream/installation.json`, else the one the ContextStream
+/// entries of Claude Code, Codex and Antigravity carry when they agree (a
+/// setup before that file held it kept it only there).
+fn machine_workspace() -> Option<Uuid> {
+    if let Ok(Some(saved)) = mcp_client::activation::machine_workspace() {
+        return Some(saved);
+    }
+    let mut carried = crate::hook_handlers::mid_run_notices::configured_mcp_workspaces();
+    carried.sort();
+    carried.dedup();
+    match carried.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// What to run instead when `on` makes no project for `root`: one command
+/// per workspace when the workspace is the person's choice, and the command
+/// that links an existing project.
+fn create_lines(root: &Path, workspace: &NewProjectWorkspace, named: Option<Uuid>) -> Vec<String> {
+    let mut lines = vec!["None of your projects matches this folder.".to_string()];
+    match workspace {
+        NewProjectWorkspace::Known(known) => lines.push(format!(
+            "Create a project for it in {}: {}",
+            known.name,
+            create_command(root, named)
+        )),
+        NewProjectWorkspace::Choose(workspaces) => {
+            lines.push("Create a project for it in one of your workspaces:".to_string());
+            lines.extend(workspaces.iter().map(|workspace| {
+                format!(
+                    "  {}   # {}",
+                    create_command(root, Some(workspace.id)),
+                    workspace.name
+                )
+            }));
+        }
+        NewProjectWorkspace::Missing(why) => lines.push(why.clone()),
+    }
+    lines.push(format!(
+        "Or link it to an existing one: {} --project-id <UUID>",
+        on_command(root)
+    ));
+    lines
+}
+
+/// Ask which of `workspaces` a project for `root` goes in. `None` without a
+/// terminal, or when the person does not choose.
+fn choose_workspace(root: &Path, workspaces: &[Workspace]) -> Option<Workspace> {
+    if !can_ask() {
+        return None;
+    }
+    let names: Vec<String> = workspaces
+        .iter()
+        .map(|workspace| format!("{} ({})", workspace.name, workspace.id))
+        .collect();
+    dialoguer::Select::new()
+        .with_prompt(format!(
+            "Which workspace should the project for {} be in?",
+            root.display()
+        ))
+        .items(&names)
+        .default(0)
+        .interact_opt()
+        .ok()
+        .flatten()
+        .and_then(|index| workspaces.get(index).cloned())
+}
+
+/// Make the project for `root` in `workspace` as `setup --project-path`
+/// makes one (`crate::setup::gather_project_candidates`): named after the
+/// folder, with its Git repository's credential-free address. A project of
+/// that name in the workspace, which the link check did not find to be this
+/// folder's, is not made a second time: the person links it, or makes one
+/// with another name.
+async fn create_project_for(
+    client: &mcp_client::ContextStreamClient,
+    candidates: &[ProjectCandidate],
+    root: &Path,
+    workspace: &Workspace,
+) -> std::result::Result<mcp_types::api::Project, Vec<String>> {
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("project");
+    if let Some(same) = candidates.iter().find(|candidate| {
+        candidate.workspace.id == workspace.id && candidate.project.name.eq_ignore_ascii_case(name)
+    }) {
+        return Err(vec![
+            format!(
+                "The workspace {} has a project named {} already ({}), and nothing shows that it is this folder's, so no other is made.",
+                workspace.name, same.project.name, same.project.id
+            ),
+            format!(
+                "Link the folder to it: {} --project-id {}",
+                on_command(root),
+                same.project.id
+            ),
+            format!(
+                "Or create one with another name: contextstream-mcp setup --yes --project-path {} --workspace-id {} --project-name <NAME>",
+                shell_word(&root.to_string_lossy()),
+                workspace.id
+            ),
+        ]);
+    }
+    let repository = crate::setup::checkout_repository_identity(root)
+        .map_err(|error| vec![format!("No project was created: {error:#}.")])?
+        .map(|identity| identity.canonical_https_url());
+    client
+        .create_project_with_repository(name, None, Some(workspace.id), repository.as_deref())
+        .await
+        .map_err(|error| vec![format!("The project could not be created: {error}.")])
+}
+
+/// Make a project for `root`, which none of the person's projects fits, and
+/// link the folder to it as `on` links one it found. In a terminal `on`
+/// asks first, and which workspace when that is the person's choice; with
+/// `--yes` it asks nothing. Otherwise, and when the person says no, it says
+/// what to run. `Ok(lines)` once linked, as [`link_to_project`].
+async fn create_and_link(
+    command: &OnCommand,
+    client: &mcp_client::ContextStreamClient,
+    api_url: &str,
+    mut candidates: Vec<ProjectCandidate>,
+    root: &Path,
+) -> std::result::Result<Vec<String>, Vec<String>> {
+    let workspaces = client
+        .list_all_workspaces()
+        .await
+        .map_err(|error| vec![error.reach_message(api_url)])?;
+    let choice = new_project_workspace(command.workspace_id, machine_workspace(), workspaces);
+    if matches!(choice, NewProjectWorkspace::Missing(_)) || !command.yes && !confirm_create(root) {
+        return Err(create_lines(root, &choice, command.workspace_id));
+    }
+    let workspace = match &choice {
+        NewProjectWorkspace::Known(workspace) => workspace.clone(),
+        NewProjectWorkspace::Choose(workspaces) if !command.yes => {
+            match choose_workspace(root, workspaces) {
+                Some(workspace) => workspace,
+                None => return Err(create_lines(root, &choice, command.workspace_id)),
+            }
+        }
+        _ => return Err(create_lines(root, &choice, command.workspace_id)),
+    };
+    let project = create_project_for(client, &candidates, root, &workspace).await?;
+    let project_id = project.id;
+    let mut lines = vec![format!(
+        "Created the project {} in {} ({project_id}).",
+        project.name, workspace.name
+    )];
+    candidates.push(ProjectCandidate { project, workspace });
+    // Linked as a project `on` found, not pinned as one the person named:
+    // the background link check moves a link only to a project the folder's
+    // Git repository names, and none did when this one was made.
+    lines.extend(link_to_project(&candidates, root, project_id, false).await?);
+    Ok(lines)
+}
+
+/// Link `root` to a project, and when none of the person's projects fits,
+/// make one for it ([`create_and_link`]): only when `may_create`, as when
+/// ContextStream is on in the folder afterwards. `Ok(lines)` to print when it
+/// is linked; `Err(lines)` when it is not, with the next command.
 async fn link_folder(
     command: &OnCommand,
     root: &Path,
+    may_create: bool,
 ) -> std::result::Result<Vec<String>, Vec<String>> {
     let config = crate::config::load_config().map_err(|error| {
         vec![
-            format!("It is not linked to a project, and there are no ContextStream credentials to link it with ({error})."),
+            format!("There are no ContextStream credentials to link it with ({error})."),
             "Run `contextstream-mcp setup` first.".to_string(),
         ]
     })?;
@@ -1485,14 +1708,12 @@ async fn link_folder(
         .map_err(|error| vec![error.reach_message(&api_url)])?;
     if let Some(workspace_id) = command.workspace_id {
         candidates.retain(|candidate| candidate.workspace.id == workspace_id);
-        if candidates.is_empty() {
-            return Err(vec![
-                format!("The workspace {workspace_id} has no project this account can open."),
-                format!(
-                    "Create a project for it: {}",
-                    create_command(root, Some(workspace_id))
-                ),
-            ]);
+        // Without --project-id, a workspace with no project yet is where
+        // the folder's project is made.
+        if candidates.is_empty() && command.project_id.is_some() {
+            return Err(vec![format!(
+                "The workspace {workspace_id} has no project this account can open."
+            )]);
         }
     }
     let folders = [root.to_path_buf()];
@@ -1505,7 +1726,7 @@ async fn link_folder(
             let Some(outcome) = checked.first() else {
                 return Err(vec!["The folder could not be checked.".to_string()]);
             };
-            match link_plan(outcome, root, command.workspace_id) {
+            match link_plan(outcome, root) {
                 LinkPlan::Link(project) => project.project_id,
                 LinkPlan::Ask(project) if command.yes || confirm_link(&project, root) => {
                     project.project_id
@@ -1524,7 +1745,12 @@ async fn link_folder(
                         ),
                     ]);
                 }
-                LinkPlan::Manual(lines) => return Err(lines),
+                LinkPlan::Choose(lines) => return Err(lines),
+                LinkPlan::Create if may_create => {
+                    return create_and_link(command, &client, &api_url, candidates, root).await;
+                }
+                // The folder stays off: what keeps it off is what to fix.
+                LinkPlan::Create => return Err(Vec::new()),
             }
         }
     };
@@ -1696,7 +1922,11 @@ pub async fn run_on(command: OnCommand) -> Result<bool> {
 
     let mut next = Vec::new();
     if decision.link.is_none() || command.project_id.is_some() {
-        match link_folder(&command, &root).await {
+        // A project is made only for a folder `on` leaves on: one that a rule
+        // above this machine's list keeps off (the environment, the
+        // checkout's own file) gets none.
+        let may_create = decision.is_on() || decision.reason == ActiveReason::SettingProjects;
+        match link_folder(&command, &root, may_create).await {
             Ok(linked) => lines.extend(linked),
             Err(why) => next = why,
         }
@@ -1731,10 +1961,11 @@ pub async fn run_on(command: OnCommand) -> Result<bool> {
         for line in &lines {
             println!("{line}");
         }
+        // A session there cannot be relied on to make its project (the
+        // hosted gateway and the relay cannot read the folder), so `on`
+        // promises none: what to run is said now.
         if decision.link.is_none() {
-            println!(
-                "It is not linked to a project yet. A project is created for it at the first session there, unless you link one now:"
-            );
+            println!("It is not linked to a project yet.");
             for line in &next {
                 println!("  {line}");
             }
@@ -2818,7 +3049,6 @@ mod tests {
                     vec![strong.clone()]
                 ),
                 root,
-                None
             ),
             LinkPlan::Link(strong.clone())
         );
@@ -2832,14 +3062,14 @@ mod tests {
                         vec![best.clone()]
                     ),
                     root,
-                    None
                 ),
                 LinkPlan::Ask(best)
             );
         }
-        // Several fit: the exact command for each, and the one that creates.
+        // Several fit: the exact command for each, and setup, which asks
+        // for the name of a new one. `on` makes none beside them.
         let (first, second) = (scored("app", false, false), scored("app-old", false, false));
-        let LinkPlan::Manual(lines) = link_plan(
+        let LinkPlan::Choose(lines) = link_plan(
             &outcome(
                 Verdict::Ambiguous {
                     candidates: vec![first.clone(), second.clone()],
@@ -2848,7 +3078,6 @@ mod tests {
                 vec![first.clone(), second],
             ),
             root,
-            None,
         ) else {
             panic!("expected the choice to be left to the person");
         };
@@ -2856,29 +3085,249 @@ mod tests {
             "contextstream-mcp on /work/app --project-id {}",
             first.project_id
         ))));
-        assert!(lines
-            .iter()
-            .any(|line| line.contains("contextstream-mcp setup --project-path /work/app")));
-        // None fits: the command that creates a project, with the workspace.
-        let workspace = Uuid::new_v4();
-        let LinkPlan::Manual(lines) = link_plan(
-            &outcome(Verdict::NoMatch, None, Vec::new()),
-            root,
-            Some(workspace),
-        ) else {
-            panic!("expected the choice to be left to the person");
-        };
-        assert!(lines.iter().any(|line| line.contains(&format!(
-            "contextstream-mcp setup --project-path /work/app --workspace-id {workspace}"
-        ))));
+        assert_eq!(
+            lines.last().unwrap(),
+            "Or create a new project for it: contextstream-mcp setup --project-path /work/app"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("--yes")),
+            "{lines:?}"
+        );
+        // None fits: a project is made for the folder.
+        assert_eq!(
+            link_plan(&outcome(Verdict::NoMatch, None, Vec::new()), root),
+            LinkPlan::Create
+        );
         // A link that lost its verification is established again.
         assert_eq!(
             link_plan(
                 &outcome(Verdict::NoMatch, Some(&strong), vec![strong.clone()]),
                 root,
-                None
             ),
             LinkPlan::Link(strong)
         );
+    }
+
+    fn workspace(name: &str) -> Workspace {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": name,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    /// The workspace of a project `on` makes: the one named, else the one
+    /// this machine's setup chose, else the only one; with several and none
+    /// known, the person's choice.
+    #[test]
+    fn a_new_project_goes_in_the_named_then_the_saved_then_the_only_workspace() {
+        let (personal, team) = (workspace("Personal"), workspace("Team"));
+        let both = || vec![personal.clone(), team.clone()];
+        let known = |choice: NewProjectWorkspace| match choice {
+            NewProjectWorkspace::Known(workspace) => Some(workspace.id),
+            _ => None,
+        };
+        assert_eq!(
+            known(new_project_workspace(
+                Some(team.id),
+                Some(personal.id),
+                both()
+            )),
+            Some(team.id)
+        );
+        assert_eq!(
+            known(new_project_workspace(None, Some(team.id), both())),
+            Some(team.id)
+        );
+        assert_eq!(
+            known(new_project_workspace(None, None, vec![personal.clone()])),
+            Some(personal.id)
+        );
+        // A saved workspace the account cannot open is no choice.
+        let NewProjectWorkspace::Choose(listed) =
+            new_project_workspace(None, Some(Uuid::new_v4()), both())
+        else {
+            panic!("expected the person to choose");
+        };
+        assert_eq!(listed.len(), 2);
+        let NewProjectWorkspace::Missing(why) =
+            new_project_workspace(Some(Uuid::new_v4()), Some(personal.id), both())
+        else {
+            panic!("expected no workspace");
+        };
+        assert!(why.contains("is not one this account can open"), "{why}");
+        assert!(matches!(
+            new_project_workspace(None, None, Vec::new()),
+            NewProjectWorkspace::Missing(_)
+        ));
+    }
+
+    /// What `on` prints when it makes no project: the commands that make
+    /// one (with `--yes`, which makes it) and the one that links one.
+    #[test]
+    fn without_a_question_on_says_how_to_make_the_project() {
+        let root = Path::new("/work/my app");
+        let (personal, team) = (workspace("Personal"), workspace("Team"));
+        assert_eq!(
+            create_lines(root, &NewProjectWorkspace::Known(personal.clone()), None),
+            [
+                "None of your projects matches this folder.".to_string(),
+                "Create a project for it in Personal: contextstream-mcp on '/work/my app' --yes"
+                    .to_string(),
+                "Or link it to an existing one: contextstream-mcp on '/work/my app' --project-id <UUID>"
+                    .to_string(),
+            ]
+        );
+        assert!(create_lines(
+            root,
+            &NewProjectWorkspace::Known(team.clone()),
+            Some(team.id)
+        )[1]
+        .ends_with(&format!("--yes --workspace-id {}", team.id)));
+        let lines = create_lines(
+            root,
+            &NewProjectWorkspace::Choose(vec![personal.clone(), team.clone()]),
+            None,
+        );
+        assert_eq!(
+            lines[1],
+            "Create a project for it in one of your workspaces:"
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "  contextstream-mcp on '/work/my app' --yes --workspace-id {}   # Personal",
+                personal.id
+            )
+        );
+        assert_eq!(
+            lines[3],
+            format!(
+                "  contextstream-mcp on '/work/my app' --yes --workspace-id {}   # Team",
+                team.id
+            )
+        );
+        for lines in [
+            create_lines(root, &NewProjectWorkspace::Known(personal), None),
+            lines,
+        ] {
+            assert!(
+                !lines.iter().any(|line| line.contains("first session")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    /// A project `on` made is linked as a project it found, not as one the
+    /// person named: no pin. The background link check (and `link --fix`)
+    /// keep the link, with the new project in the list of projects they read
+    /// or not yet in it (a list read just before the project was made).
+    #[test]
+    fn the_background_check_keeps_the_link_to_a_project_on_made() {
+        struct Home(Option<std::ffi::OsString>);
+        impl Drop for Home {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _env = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _home = Home(std::env::var_os("HOME"));
+        std::env::set_var("HOME", &home);
+
+        // A Git checkout with a remote, and a plain folder.
+        let checkout = base.join("code").join("notes");
+        std::fs::create_dir_all(&checkout).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", "git@github.com:ada/notes.git"][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&checkout)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let plain = base.join("code").join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        let workspace: Workspace = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": "Ada",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        let candidate = |name: &str, repository: Option<&str>| ProjectCandidate {
+            project: serde_json::from_value(serde_json::json!({
+                "id": Uuid::new_v4(),
+                "name": name,
+                "repository_url": repository,
+                "workspace_id": workspace.id,
+            }))
+            .unwrap(),
+            workspace: workspace.clone(),
+        };
+        let other = candidate("billing", Some("https://github.com/ada/billing.git"));
+        let linked_to = |root: &Path| {
+            let raw = std::fs::read_to_string(root.join(".contextstream/config.json")).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["project_id"]
+                .as_str()
+                .map(str::to_string)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for (folder, repository) in [
+            (&checkout, Some("https://github.com/ada/notes.git")),
+            (&plain, None),
+        ] {
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            let made = candidate(name, repository);
+            let made_id = made.project.id;
+            let before = vec![other.clone()];
+            let after = vec![other.clone(), made];
+            let lines = runtime
+                .block_on(link_to_project(&after, folder, made_id, false))
+                .unwrap();
+            assert_eq!(
+                lines,
+                [format!(
+                    "Linked {} to the project {name} in Ada ({made_id}). The link is recorded in ~/.contextstream/link-audit.json.",
+                    folder.display()
+                )]
+            );
+            assert!(!home.join(".contextstream/link-pins.json").exists());
+            for candidates in [&after, &before] {
+                for mode in [RepairMode::Automatic, RepairMode::Confident] {
+                    let outcomes = runtime.block_on(audit_folders(
+                        candidates,
+                        std::slice::from_ref(folder),
+                        mode,
+                        None,
+                        "sync_bridge",
+                    ));
+                    assert!(
+                        outcomes[0].relinked_to.is_none(),
+                        "{name} {mode:?} {}",
+                        candidates.len()
+                    );
+                    assert_eq!(linked_to(folder), Some(made_id.to_string()), "{mode:?}");
+                }
+            }
+        }
     }
 }

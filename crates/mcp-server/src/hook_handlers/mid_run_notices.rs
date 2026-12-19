@@ -2608,14 +2608,35 @@ fn configured_mcp_workspace(editor: &str) -> Option<String> {
         "codex" => [codex, claude, antigravity],
         _ => [claude, codex, antigravity],
     };
-    order.into_iter().find_map(|path| {
-        let text = std::fs::read_to_string(&path).ok()?;
-        if path.extension().is_some_and(|ext| ext == "toml") {
-            workspace_from_codex_toml(&text)
-        } else {
-            workspace_from_mcp_json(&text)
-        }
-    })
+    order
+        .into_iter()
+        .find_map(|path| configured_workspace_in(&path))
+}
+
+/// The workspace of each of Claude Code's, Codex's and Antigravity's
+/// ContextStream entries that names one: what setup chose for this machine.
+pub(crate) fn configured_mcp_workspaces() -> Vec<Uuid> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    [
+        home.join(".claude.json"),
+        home.join(".codex").join("config.toml"),
+        home.join(".gemini").join("config").join("mcp_config.json"),
+    ]
+    .iter()
+    .filter_map(|path| configured_workspace_in(path))
+    .filter_map(|id| Uuid::parse_str(&id).ok())
+    .collect()
+}
+
+fn configured_workspace_in(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if path.extension().is_some_and(|ext| ext == "toml") {
+        workspace_from_codex_toml(&text)
+    } else {
+        workspace_from_mcp_json(&text)
+    }
 }
 
 fn workspace_from_mcp_json(text: &str) -> Option<String> {

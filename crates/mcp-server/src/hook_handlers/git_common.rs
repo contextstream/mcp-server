@@ -766,57 +766,114 @@ mod tests {
         assert_eq!(branch_at("   "), None);
     }
 
-    /// Cost: the prompt hook calls `branch_at` on every prompt, on its own
-    /// thread inside its 3 s deadline (the tool-call poll calls it in its
-    /// detached process, off the hook's path). It stats at most two paths a
-    /// folder and reads one or two small files: no git process, no state
-    /// file, no write, no fsync.
-    #[test]
-    fn finding_the_branch_costs_well_under_a_millisecond() {
-        let root = repo_with_head(b"ref: refs/heads/main\n");
-        let mut deep = root.path().to_path_buf();
+    /// A folder 60 levels below `root`, made.
+    fn sixty_below(root: &std::path::Path) -> String {
+        let mut deep = root.to_path_buf();
         for level in 0..60 {
             deep.push(format!("d{level}"));
         }
         std::fs::create_dir_all(&deep).unwrap();
-        let deep = deep.to_str().unwrap().to_string();
+        deep.to_str().unwrap().to_string()
+    }
 
-        let cold = std::time::Instant::now();
-        assert_eq!(branch_at(&deep).as_deref(), Some("main"));
-        let cold = cold.elapsed();
-        let runs = 200;
-        let warm = std::time::Instant::now();
+    /// How long `call` takes, timed `runs` times: the fastest, and the mean.
+    /// The fastest is what a call costs when nothing else had the processor
+    /// meanwhile: a busy machine stretches the mean (as much as its load),
+    /// and leaves the fastest of many all but alone. A slower way of finding
+    /// the branch (a git process, a walk with no bound) is in every call, the
+    /// fastest too.
+    fn fastest_and_mean(runs: u32, mut call: impl FnMut()) -> (Duration, Duration) {
+        assert!(runs > 0);
+        let mut fastest = Duration::MAX;
+        let mut total = Duration::ZERO;
         for _ in 0..runs {
-            assert_eq!(branch_at(&deep).as_deref(), Some("main"));
+            let started = std::time::Instant::now();
+            call();
+            let took = started.elapsed();
+            fastest = fastest.min(took);
+            total += took;
         }
-        let warm = warm.elapsed() / runs;
+        (fastest, total / runs)
+    }
+
+    /// Less than a process costs to start. At the top of a checkout a call
+    /// makes a few file system calls and reads one small file: 2.5 to 5 µs
+    /// on a 32-core Linux test machine, quiet or with 64 busy loops beside
+    /// it (the fastest of 200 calls). One that ran `git rev-parse` for the
+    /// branch took 0.4 ms at the least there, and 0.7 ms or more 60 folders
+    /// down, which the 5 ms bounds below let pass. Not checked on Windows,
+    /// whose file calls cost more and whose tests CI does not run.
+    const LESS_THAN_A_PROCESS: Duration = Duration::from_micros(100);
+
+    /// Cost: the prompt hook calls `branch_at` on every prompt, on its own
+    /// thread inside its 3 s deadline (the tool-call poll calls it in its
+    /// detached process, off the hook's path). It stats at most two paths a
+    /// folder and reads one or two small files: no git process, no state
+    /// file, no write, no fsync. Each figure is the fastest of several calls
+    /// ([`fastest_and_mean`]): a mean of 200 once went past its bound on a
+    /// busy machine, with nothing slower in the code.
+    #[test]
+    fn finding_the_branch_costs_well_under_a_millisecond() {
+        // The first call in a checkout: the fastest of five, each in a
+        // checkout of its own.
+        let checkouts: Vec<_> = (0..5)
+            .map(|_| {
+                let root = repo_with_head(b"ref: refs/heads/main\n");
+                let deep = sixty_below(root.path());
+                (root, deep)
+            })
+            .collect();
+        let cold = checkouts
+            .iter()
+            .map(|(_, deep)| {
+                let started = std::time::Instant::now();
+                let branch = branch_at(deep);
+                let took = started.elapsed();
+                assert_eq!(branch.as_deref(), Some("main"));
+                took
+            })
+            .min()
+            .unwrap();
+        let (root, deep) = &checkouts[0];
+        let runs = 200;
+        let (warm, warm_mean) = fastest_and_mean(runs, || {
+            assert_eq!(branch_at(deep).as_deref(), Some("main"));
+        });
+
+        // At the top of the checkout: no walk, what every call costs.
+        let top = root.path().to_str().unwrap();
+        let (at_top, at_top_mean) = fastest_and_mean(runs, || {
+            assert_eq!(branch_at(top).as_deref(), Some("main"));
+        });
 
         // Outside any repository: the walk goes to the root.
         let outside = tempfile::tempdir().expect("a folder");
-        let mut nowhere = outside.path().to_path_buf();
-        for level in 0..60 {
-            nowhere.push(format!("d{level}"));
-        }
-        std::fs::create_dir_all(&nowhere).unwrap();
-        let nowhere = nowhere.to_str().unwrap().to_string();
-        let started = std::time::Instant::now();
-        for _ in 0..runs {
+        let nowhere = sixty_below(outside.path());
+        let (outside, outside_mean) = fastest_and_mean(runs, || {
             assert_eq!(branch_at(&nowhere), None);
-        }
-        let outside = started.elapsed() / runs;
+        });
         eprintln!(
-            "branch_at, 60 folders below the checkout: first call {cold:?}, then {warm:?} a call; \
-             outside any repository, {} folders deep: {outside:?} a call",
+            "branch_at, 60 folders below the checkout: first call {cold:?} (fastest of 5), \
+             then {warm:?} a call (fastest of {runs}; mean {warm_mean:?}); \
+             at the top of the checkout: {at_top:?} a call (mean {at_top_mean:?}); \
+             outside any repository, {} folders deep: {outside:?} a call (mean {outside_mean:?})",
             nowhere.matches('/').count()
         );
         assert!(cold < Duration::from_millis(100), "first call {cold:?}");
         assert!(warm < Duration::from_millis(5), "{warm:?} a call");
         assert!(outside < Duration::from_millis(5), "{outside:?} a call");
+        if cfg!(unix) {
+            assert!(
+                at_top < LESS_THAN_A_PROCESS,
+                "{at_top:?} a call at the top of the checkout: as much as a process costs"
+            );
+        }
     }
 
     /// What the hooks call: [`branch_to_send`] adds the Git capture switch,
     /// read from the environment and from each `.contextstream/config.json`
-    /// up the tree, and only when there is a branch to send.
+    /// up the tree, and only when there is a branch to send. The fastest of
+    /// 200 calls, as above.
     #[test]
     fn the_branch_with_its_switch_costs_well_under_a_millisecond() {
         let _guard = crate::env_test_mutex()
@@ -825,28 +882,36 @@ mod tests {
         let previous = std::env::var("CONTEXTSTREAM_GIT_CAPTURE").ok();
         std::env::remove_var("CONTEXTSTREAM_GIT_CAPTURE");
         let root = repo_with_head(b"ref: refs/heads/main\n");
-        let mut deep = root.path().to_path_buf();
-        for level in 0..60 {
-            deep.push(format!("d{level}"));
-        }
-        std::fs::create_dir_all(&deep).unwrap();
-        let deep = deep.to_str().unwrap().to_string();
+        let deep = sixty_below(root.path());
+        let top = root.path().to_str().unwrap();
         let runs = 200;
-        let started = std::time::Instant::now();
-        let mut sent = None;
-        for _ in 0..runs {
+        let (mut sent, mut sent_at_top) = (None, None);
+        let (per_call, mean) = fastest_and_mean(runs, || {
             sent = branch_to_send(&deep);
-        }
-        let per_call = started.elapsed() / runs;
+        });
+        let (at_top, at_top_mean) = fastest_and_mean(runs, || {
+            sent_at_top = branch_to_send(top);
+        });
         match previous {
             Some(value) => std::env::set_var("CONTEXTSTREAM_GIT_CAPTURE", value),
             None => std::env::remove_var("CONTEXTSTREAM_GIT_CAPTURE"),
         }
-        eprintln!("branch_to_send, 60 folders below the checkout: {per_call:?} a call");
+        eprintln!(
+            "branch_to_send, 60 folders below the checkout: {per_call:?} a call \
+             (fastest of {runs}; mean {mean:?}); at its top: {at_top:?} a call \
+             (mean {at_top_mean:?})"
+        );
         if crate::config::git_capture_default_enabled() {
             assert_eq!(sent.as_deref(), Some("main"));
+            assert_eq!(sent_at_top.as_deref(), Some("main"));
         }
         assert!(per_call < Duration::from_millis(5), "{per_call:?} a call");
+        if cfg!(unix) {
+            assert!(
+                at_top < LESS_THAN_A_PROCESS,
+                "{at_top:?} a call at the top of the checkout: as much as a process costs"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use mcp_types::{build_harness_teaching, HarnessId, HarnessTeachingDelivery};
 use serde_json::Value;
 use std::path::Path;
 
+use super::common::{load_config, ApiConfig};
 use super::prompt_state;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
@@ -177,8 +178,7 @@ pub async fn handle() -> Result<()> {
         !super::input_is_cursor(&input) && named.is_none_or(|host| host.shows_system_message()),
     );
 
-    // Load config from env + .mcp.json + .contextstream/config.json
-    let config = load_config(&cwd);
+    let config = super::mid_run_notices::resolve_hook_scope(&input, &cwd).config;
 
     // Check index status for the current project
     let index_info = match check_index_status(&cwd) {
@@ -815,98 +815,6 @@ fn cursor_remote_checks_hint_from_cache(
     cache: &mcp_client::command_hints::Cache,
 ) -> Option<&'static str> {
     remote_checks_hint_from_cache(cache, true)
-}
-
-// ============================================================================
-// Config Loading
-// ============================================================================
-
-struct ApiConfig {
-    api_key: String,
-    api_url: String,
-    workspace_id: Option<String>,
-    project_id: Option<String>,
-}
-
-fn load_config(cwd: &str) -> ApiConfig {
-    let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
-    let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
-        .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    // The session's scope as every hook reads it (`common::hook_scope`).
-    let (workspace_id, project_id) = super::common::hook_scope(cwd);
-
-    // Walk up directories to find config files
-    let mut search_dir = std::path::PathBuf::from(cwd);
-    for _ in 0..5 {
-        if api_key.is_empty() {
-            let mcp_path = search_dir.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&mcp_path) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-        if !search_dir.pop() {
-            break;
-        }
-    }
-
-    // Also check home .mcp.json
-    if api_key.is_empty() {
-        if let Some(home) = dirs::home_dir() {
-            let home_mcp = home.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&home_mcp) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-    }
-
-    // Also check saved credentials. The key goes to the address saved with
-    // it and to no other: it is that API's key.
-    if api_key.is_empty() {
-        if let Some(home) = dirs::home_dir() {
-            let creds_path = home.join(".contextstream").join("credentials.json");
-            if let Ok(content) = std::fs::read_to_string(&creds_path) {
-                if let Ok(creds) = serde_json::from_str::<Value>(&content) {
-                    if let Some(key) = creds.get("api_key").and_then(|k| k.as_str()) {
-                        api_key = key.to_string();
-                        if let Some(url) = creds.get("api_url").and_then(|u| u.as_str()) {
-                            api_url = url.to_string();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    ApiConfig {
-        api_key,
-        api_url,
-        workspace_id,
-        project_id,
-    }
-}
-
-fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let config: Value = serde_json::from_str(&content).ok()?;
-    let env = config.get("mcpServers")?.get("contextstream")?.get("env")?;
-    let key = env
-        .get("CONTEXTSTREAM_API_KEY")
-        .and_then(|k| k.as_str())?
-        .to_string();
-    let url = env
-        .get("CONTEXTSTREAM_API_URL")
-        .and_then(|u| u.as_str())
-        .map(String::from);
-    if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
-        return None;
-    }
-    Some((key, url))
 }
 
 // ============================================================================

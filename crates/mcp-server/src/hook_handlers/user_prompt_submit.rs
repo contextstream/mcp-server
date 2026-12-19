@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::answer::{self, Answer, Record, RECORD_LOCK_WAIT};
+use super::common::extract_cwd;
 use super::prompt_state;
 use super::save_intent;
 use super::HookOutput;
@@ -240,35 +241,6 @@ fn detect_editor(input: &Value) -> EditorFormat {
     }
 
     EditorFormat::Claude
-}
-
-fn extract_cwd(input: &Value) -> String {
-    input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| {
-            input
-                .get("workspace_roots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        })
-        .or_else(|| {
-            input
-                .get("workspaceRoots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        })
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-        })
-        .unwrap_or_else(|| ".".to_string())
 }
 
 fn extract_session_id(input: &Value) -> Option<String> {
@@ -1092,14 +1064,12 @@ pub async fn handle() -> Result<()> {
         // with the workspace and project the context request is made with,
         // and nothing else that names one.
         let scope = (config.workspace_id.clone(), config.project_id.clone());
-        let cwd = cwd.clone();
         super::dirty_drain::off_runtime(budget, move || async move {
             let waited = Instant::now();
             // Its thread began with the hook: as a rule, done long since.
             let Ok((mut transcript_config, prompt)) = queued_prompt.recv_timeout(budget) else {
                 return;
             };
-            super::common::note_transcript_scope(&cwd, &scope);
             (transcript_config.workspace_id, transcript_config.project_id) = scope;
             super::transcript_capture::send_user_prompt(
                 &transcript_config,
@@ -1280,7 +1250,8 @@ fn queue_the_prompt(
         .name("contextstream-transcript-queue".to_string())
         .spawn(move || {
             let _hold = hold;
-            let config = super::common::load_transcript_hook_config(
+            let config = super::common::session_transcript_hook_config(
+                &input,
                 &extract_cwd(&input),
                 "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT",
                 true,

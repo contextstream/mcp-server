@@ -10,7 +10,6 @@
 
 use anyhow::Result;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 
 use super::common::truncate_with_ellipsis;
 use super::{write_stdout_json, HookOutput};
@@ -83,13 +82,12 @@ pub async fn handle() -> Result<()> {
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
     let agent_id = input.get("agent_id").and_then(|v| v.as_str());
-    let cwd = input.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+    let cwd = super::common::extract_cwd(&input);
 
     // Track active subagent for PreToolUse coordination
-    super::subagent_state::write_active_subagent(cwd, agent_type, agent_id);
+    super::subagent_state::write_active_subagent(&cwd, agent_type, agent_id);
 
-    let mut config = load_config(cwd);
-    config.session_id = extract_session_id(&input);
+    let config = load_config(&input, &cwd);
 
     if config.api_key.is_empty() {
         write_stdout_json(&HookOutput::context(FALLBACK_CONTEXT.to_string()))?;
@@ -401,90 +399,15 @@ fn decision_content_preview(content: &str) -> String {
 // Config Loading (same pattern as user_prompt_submit.rs)
 // ============================================================================
 
-fn load_config(cwd: &str) -> ApiConfig {
-    let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
-    let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
-        .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    // The session's scope as every hook reads it (`common::hook_scope`).
-    let (workspace_id, project_id) = super::common::hook_scope(cwd);
-
-    let mut search_dir = PathBuf::from(cwd);
-    for _ in 0..5 {
-        if api_key.is_empty() {
-            let mcp_path = search_dir.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&mcp_path) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-        if !search_dir.pop() {
-            break;
-        }
-    }
-
-    // Check ~/.contextstream/credentials.json
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let creds_path = home.join(".contextstream").join("credentials.json");
-            if let Ok(content) = std::fs::read_to_string(&creds_path) {
-                if let Ok(creds) = serde_json::from_str::<Value>(&content) {
-                    if let Some(key) = creds.get("api_key").and_then(|k| k.as_str()) {
-                        api_key = key.to_string();
-                    }
-                    if let Some(url) = creds.get("api_url").and_then(|u| u.as_str()) {
-                        api_url = url.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    // Check home .mcp.json
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let home_mcp = home.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&home_mcp) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-    }
-
+fn load_config(input: &Value, cwd: &str) -> ApiConfig {
+    let config = super::mid_run_notices::resolve_hook_scope(input, cwd).config;
     ApiConfig {
-        api_key,
-        api_url,
-        workspace_id,
-        project_id,
-        session_id: None,
+        api_key: config.api_key,
+        api_url: config.api_url,
+        workspace_id: config.workspace_id,
+        project_id: config.project_id,
+        session_id: extract_session_id(input),
     }
-}
-
-fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let config: Value = serde_json::from_str(&content).ok()?;
-    let env = config.get("mcpServers")?.get("contextstream")?.get("env")?;
-    let key = env
-        .get("CONTEXTSTREAM_API_KEY")
-        .and_then(|k| k.as_str())?
-        .to_string();
-    let url = env
-        .get("CONTEXTSTREAM_API_URL")
-        .and_then(|u| u.as_str())
-        .map(String::from);
-    if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
-        return None;
-    }
-    Some((key, url))
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
 }
 
 // ============================================================================
@@ -569,7 +492,7 @@ mod tests {
         std::env::set_var("CONTEXTSTREAM_API_URL", "https://test.api.com");
         std::env::set_var("CONTEXTSTREAM_WORKSPACE_ID", "ws-123");
 
-        let config = load_config("/tmp");
+        let config = load_config(&Value::Null, "/tmp");
 
         assert_eq!(config.api_key, "test-key-123");
         assert_eq!(config.api_url, "https://test.api.com");

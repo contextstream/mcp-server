@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use uuid::Uuid;
 
+use super::common::extract_cwd;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 /// Stale local index threshold used by hosted-remote init bridging.
@@ -941,43 +942,6 @@ fn extract_file_path(input: &Value) -> Option<String> {
         return Some(fp.to_string());
     }
     None
-}
-
-/// Extract working directory from hook input.
-fn extract_cwd(input: &Value) -> String {
-    input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            input
-                .get("tool_info")
-                .and_then(|v| v.get("cwd"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .or_else(|| {
-            input
-                .get("workspace_roots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .or_else(|| {
-            input
-                .get("workspaceRoots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(|s| s.to_string()))
-        })
-        .unwrap_or_default()
 }
 
 fn project_root_from_path_hint(path_hint: &str) -> PathBuf {
@@ -1982,11 +1946,9 @@ pub(crate) async fn hook_project_scope_is_current(
 }
 
 /// Find project config by walking up from a file path.
-/// Checks .contextstream/config.json and .mcp.json for credentials.
+/// File uploads require a verified checkout binding even when the session
+/// already names a project. The account is the one used for the prompt.
 pub(crate) fn find_project_config(file_path: &str, cwd: &str) -> Option<ProjectConfig> {
-    let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
-    let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
-        .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
     let env_project_id = std::env::var("CONTEXTSTREAM_PROJECT_ID")
         .ok()
         .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
@@ -2029,37 +1991,7 @@ pub(crate) fn find_project_config(file_path: &str, cwd: &str) -> Option<ProjectC
         return None;
     }
 
-    // If no API key from env, walk up looking for .mcp.json
-    if api_key.is_empty() {
-        let mut search_dir = std::path::PathBuf::from(cwd);
-        for _ in 0..10 {
-            let mcp_path = search_dir.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&mcp_path) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-                break;
-            }
-            if !search_dir.pop() {
-                break;
-            }
-        }
-    }
-
-    // Also check home directory
-    if api_key.is_empty() {
-        if let Some(home) = dirs::home_dir() {
-            let home_mcp = home.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&home_mcp) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-    }
-
+    let (api_key, api_url) = super::common::prompt_hook_credentials(cwd);
     if api_key.is_empty() {
         return None;
     }
@@ -2071,25 +2003,6 @@ pub(crate) fn find_project_config(file_path: &str, cwd: &str) -> Option<ProjectC
         workspace_id,
         project_root: Some(project_root),
     })
-}
-
-/// Read API credentials from a .mcp.json file.
-fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let config: Value = serde_json::from_str(&content).ok()?;
-    let env = config.get("mcpServers")?.get("contextstream")?.get("env")?;
-    let key = env
-        .get("CONTEXTSTREAM_API_KEY")
-        .and_then(|k| k.as_str())?
-        .to_string();
-    let url = env
-        .get("CONTEXTSTREAM_API_URL")
-        .and_then(|u| u.as_str())
-        .map(String::from);
-    if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
-        return None;
-    }
-    Some((key, url))
 }
 
 #[cfg(test)]
@@ -2627,6 +2540,56 @@ mod tests {
         assert!(message.contains("HANDOFF.md"));
         assert!(message.contains("portable bundle"));
         assert!(message.contains("both the handoff and capsule"));
+    }
+
+    #[test]
+    fn a_file_hook_uses_the_saved_account_before_the_machine_wide_server() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let repo = home.path().join("work");
+        let project = Uuid::new_v4();
+        let workspace = write_repo_config(&repo, project);
+        std::fs::rename(repo.join(".mcp.json"), home.path().join(".mcp.json")).unwrap();
+        let state = home.path().join(".contextstream");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("credentials.json"),
+            serde_json::json!({
+                "api_key":"saved-account", "api_url":"http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let vars = [
+            "HOME",
+            "CONTEXTSTREAM_API_KEY",
+            "CONTEXTSTREAM_API_URL",
+            "CONTEXTSTREAM_PROJECT_ID",
+            "CONTEXTSTREAM_WORKSPACE_ID",
+        ];
+        let saved = vars.map(std::env::var_os);
+        for key in vars {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("HOME", home.path());
+        let cwd = repo.to_str().unwrap();
+        let result = find_project_config(cwd, cwd);
+        for (key, value) in vars.into_iter().zip(saved) {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+        let config = result.expect("verified local project");
+        assert!(config.api_key == "saved-account");
+        assert_eq!(config.api_url, "http://127.0.0.1:1");
+        assert_eq!(
+            (config.project_id, config.workspace_id),
+            (project, workspace)
+        );
     }
 
     #[test]

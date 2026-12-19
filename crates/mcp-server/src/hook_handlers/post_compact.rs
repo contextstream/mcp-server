@@ -3,9 +3,9 @@
 //! Runs AFTER conversation context is compacted. Fetches a compact restored session
 //! payload from ContextStream and injects the essential recent state.
 
+use super::common::ApiConfig;
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
 
 use super::{input_is_codex, read_stdin_json, write_stdout_json, HookOutput};
 
@@ -47,18 +47,9 @@ pub async fn handle() -> Result<()> {
         .get("trigger")
         .and_then(|v| v.as_str())
         .unwrap_or("compact");
-    let cwd = input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-        })
-        .unwrap_or_default();
+    let cwd = super::common::extract_cwd(&input);
 
-    let config = load_config(&cwd);
+    let config = super::mid_run_notices::resolve_hook_scope(&input, &cwd).config;
 
     let restored = if !session_id.is_empty() && !config.api_key.is_empty() {
         fetch_restore_payload(&config, session_id, trigger).await
@@ -80,78 +71,6 @@ pub async fn handle() -> Result<()> {
     write_stdout_json(&HookOutput::context(context))?;
 
     Ok(())
-}
-
-// ============================================================================
-// Config Loading
-// ============================================================================
-
-struct ApiConfig {
-    api_key: String,
-    api_url: String,
-    workspace_id: Option<String>,
-    project_id: Option<String>,
-}
-
-fn load_config(cwd: &str) -> ApiConfig {
-    let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
-    let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
-        .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    // The session's scope as every hook reads it (`common::hook_scope`).
-    let (workspace_id, project_id) = super::common::hook_scope(cwd);
-
-    let mut search_dir = std::path::PathBuf::from(cwd);
-    for _ in 0..5 {
-        if api_key.is_empty() {
-            let mcp_path = search_dir.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&mcp_path) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-        if !search_dir.pop() {
-            break;
-        }
-    }
-
-    if api_key.is_empty() {
-        if let Some(home) = dirs::home_dir() {
-            let home_mcp = home.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&home_mcp) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-    }
-
-    ApiConfig {
-        api_key,
-        api_url,
-        workspace_id,
-        project_id,
-    }
-}
-
-fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let config: Value = serde_json::from_str(&content).ok()?;
-    let env = config.get("mcpServers")?.get("contextstream")?.get("env")?;
-    let key = env
-        .get("CONTEXTSTREAM_API_KEY")
-        .and_then(|k| k.as_str())?
-        .to_string();
-    let url = env
-        .get("CONTEXTSTREAM_API_URL")
-        .and_then(|u| u.as_str())
-        .map(String::from);
-    if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
-        return None;
-    }
-    Some((key, url))
 }
 
 // ============================================================================

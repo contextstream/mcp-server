@@ -142,7 +142,7 @@ fn take_stdin() -> Option<String> {
 
 /// The folder a hook's input names: `cwd` (for a directory change the new
 /// one), else where the editor says its workspace is.
-fn folder_in(input: &Value) -> Option<PathBuf> {
+pub(super) fn folder_in(input: &Value) -> Option<PathBuf> {
     let text = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
@@ -229,7 +229,29 @@ impl HookFolder {
 }
 
 /// The folder this hook was decided for, for the jobs it starts.
-static DECIDED_FOR: OnceLock<PathBuf> = OnceLock::new();
+static DECIDED_FOR: OnceLock<HookIdentity> = OnceLock::new();
+
+struct HookIdentity {
+    folder: PathBuf,
+    session: Option<String>,
+    mapping: Option<(String, String)>,
+}
+
+fn identity_for(cwd: &str) -> Option<&'static HookIdentity> {
+    DECIDED_FOR
+        .get()
+        .filter(|identity| identity.folder == Path::new(cwd))
+}
+
+pub(super) fn session_for(cwd: &str) -> Option<&'static str> {
+    identity_for(cwd)?.session.as_deref()
+}
+
+/// Only the mapping verified against this checkout by the folder decision.
+pub(super) fn mapped_scope(cwd: &str) -> Option<(Option<String>, Option<String>)> {
+    let (workspace, project) = identity_for(cwd)?.mapping.as_ref()?;
+    Some((Some(workspace.clone()), Some(project.clone())))
+}
 
 /// Tells a detached job the folder of the hook that started it, where the
 /// job's own input does not carry one.
@@ -240,7 +262,7 @@ const JOB_FOLDER_ENV: &str = "CONTEXTSTREAM_HOOK_JOB_FOLDER";
 /// process happens to run.
 pub(crate) fn hand_on(command: &mut std::process::Command) {
     match DECIDED_FOR.get() {
-        Some(folder) => command.env(JOB_FOLDER_ENV, folder),
+        Some(identity) => command.env(JOB_FOLDER_ENV, &identity.folder),
         None => command.env_remove(JOB_FOLDER_ENV),
     };
 }
@@ -267,11 +289,20 @@ pub(crate) fn of_hook(reads_input: bool, job_folder: Option<PathBuf>) -> HookFol
         .or_else(|| input.as_ref().and_then(folder_in))
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let _ = DECIDED_FOR.set(folder.clone());
-    HookFolder {
-        input,
-        decision: decide_in_time(&folder),
-    }
+    let decision = decide_in_time(&folder);
+    let mapping = decision.as_ref().and_then(|decision| {
+        let link = decision.link.as_ref()?;
+        if link.source != mcp_session::active::LinkSource::Mapping {
+            return None;
+        }
+        Some((link.workspace_id?.to_string(), link.project_id.to_string()))
+    });
+    let _ = DECIDED_FOR.set(HookIdentity {
+        folder,
+        session: input.as_ref().and_then(super::common::host_session_key),
+        mapping,
+    });
+    HookFolder { input, decision }
 }
 
 /// One line for the model when it calls a ContextStream tool from a folder

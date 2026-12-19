@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::answer::{self, Answer, Record};
+use super::common::extract_cwd;
 use super::compliance::{self, CheckResult, CheckType, ComplianceEvent, RuleClass};
 use super::durable_paths::DurableWrite;
 use super::prompt_state;
@@ -716,43 +717,6 @@ fn extract_tool_input(input: &Value) -> Value {
         .or_else(|| input.get("tool").and_then(|v| v.get("parameters")))
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}))
-}
-
-/// Extract working directory from any editor format.
-fn extract_cwd(input: &Value) -> String {
-    input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            input
-                .get("tool_info")
-                .and_then(|v| v.get("cwd"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .or_else(|| {
-            input
-                .get("workspace_roots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .or_else(|| {
-            input
-                .get("workspaceRoots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(|s| s.to_string()))
-        })
-        .unwrap_or_default()
 }
 
 /// Decision returned by PreToolUse.

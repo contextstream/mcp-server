@@ -799,3 +799,352 @@ fn without_a_key_of_the_contexts_no_transcript_goes_with_an_entrys_key() {
         assert!(sent.is_empty(), "{label}: {sent:#?}");
     }
 }
+
+// Each startup and restore hook must use the same account and resolved
+// project as the prompt, including when a machine has several editors.
+fn check_session_request(hook: &str, path: &str) {
+    let machine = Machine::new(Some(MACHINE));
+    let folder = machine.folder("notes", None);
+    let session = session_id(Editor::ClaudeCode, hook);
+    machine.init(
+        Editor::ClaudeCode,
+        &session,
+        &folder,
+        SESSION_WORKSPACE,
+        SESSION_PROJECT,
+    );
+    std::fs::write(
+        machine.home.path().join(".mcp.json"),
+        json!({"mcpServers":{"contextstream":{"env":{
+            "CONTEXTSTREAM_API_KEY": OTHER_KEY, "CONTEXTSTREAM_API_URL": machine.url
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    machine.seen.lock().unwrap().clear();
+    let input = json!({
+        "session_id": session, "cwd": folder, "source": "startup",
+        "agent_type": "Explore", "trigger": "compact",
+        "hook_event_name": match hook {
+            "session-start" => "SessionStart",
+            "post-compact" => "PostCompact",
+            "subagent-start" => "SubagentStart",
+            _ => "UserPromptSubmit",
+        }
+    });
+    let input = if hook == "mid-run-poll" {
+        json!({"state_key":"0123456789abcdef", "cwd":folder, "editor":"claude", "input":input})
+    } else {
+        input
+    };
+    machine.hook(hook, &folder, &input, &[]);
+    let requests = machine.seen.lock().unwrap().clone();
+    let selected: Vec<_> = requests.iter().filter(|r| r.path() == path).collect();
+    assert!(
+        !selected.is_empty(),
+        "{hook} did not ask {path}. Paths: {:?}",
+        requests.iter().map(Request::path).collect::<Vec<_>>()
+    );
+    for r in selected {
+        assert!(
+            r.key.as_deref() == Some(KEY),
+            "{hook} used the wrong account"
+        );
+        assert_eq!(
+            r.scope(),
+            scope(Some(SESSION_WORKSPACE), Some(SESSION_PROJECT)),
+            "{hook}"
+        );
+    }
+}
+
+#[test]
+fn session_start_uses_the_prompts_account_and_resolved_project() {
+    check_session_request("session-start", "/api/v1/context");
+}
+
+#[test]
+fn restore_uses_the_prompts_account_and_resolved_project() {
+    check_session_request("post-compact", "/api/v1/session/restore");
+}
+
+#[test]
+fn subagent_start_uses_the_prompts_account_and_resolved_project() {
+    check_session_request("subagent-start", "/api/v1/context/hook");
+}
+
+#[test]
+fn a_poll_uses_the_prompts_account_and_resolved_project() {
+    check_session_request("mid-run-poll", "/api/v1/context/hook");
+}
+
+#[test]
+fn a_poll_cannot_choose_between_conflicting_editor_workspaces() {
+    let machine = Machine::new(None);
+    machine.entries(Some(CLAUDE_ENTRY), Some(CODEX_ENTRY));
+    let folder = machine.folder("notes", None);
+    machine.hook(
+        "mid-run-poll",
+        &folder,
+        &json!({
+            "state_key":"0123456789abcdef", "cwd":folder, "editor":"claude",
+            "input":{"session_id":"local-poll","cwd":folder}
+        }),
+        &[],
+    );
+    let seen = machine.seen.lock().unwrap().clone();
+    let poll = seen
+        .iter()
+        .find(|r| r.body["hook_type"] == "mid_run_poll")
+        .expect("poll");
+    assert_eq!(poll.scope(), scope(None, None));
+}
+
+#[test]
+fn no_editor_in_the_home_folder_supplies_a_project_key_to_a_poll() {
+    let machine = Machine::with_saved_key(None, false);
+    machine.entries(None, None);
+    std::fs::write(
+        machine.home.path().join(".codex").join("config.toml"),
+        format!("[mcp_servers.contextstream]\ncommand = \"contextstream-mcp\"\n[mcp_servers.contextstream.env]\nCONTEXTSTREAM_API_KEY = \"{OTHER_KEY}\"\n")
+    ).unwrap();
+    let folder = machine.folder("repo", None);
+    machine.hook(
+        "mid-run-poll",
+        &folder,
+        &json!({
+            "state_key":"0123456789abcdef", "cwd":folder, "editor":"claude",
+            "input":{"session_id":"no-key-poll","cwd":folder}
+        }),
+        &[("CONTEXTSTREAM_API_URL", &machine.url)],
+    );
+    assert!(machine.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cursor_compaction_and_session_end_use_the_first_root_from_a_different_process_folder() {
+    let machine = Machine::new(Some(MACHINE));
+    let folder = machine.folder(
+        "project",
+        Some(json!({
+            "workspace_id":FOLDER_WORKSPACE, "project_id": FOLDER_PROJECT
+        })),
+    );
+    let elsewhere = machine.folder("unrelated", None);
+    let session = session_id(Editor::Cursor, "remote-root");
+    let transcript = machine.home.path().join("turn.jsonl");
+    std::fs::write(&transcript, concat!(
+        r#"{"type":"user","content":"Where is the file?","timestamp":"2026-12-19T09:00:00Z"}"#, "\n",
+        r#"{"type":"assistant","content":"In the project.","timestamp":"2026-12-19T09:00:05Z"}"#, "\n"
+    )).unwrap();
+    for (name, input) in Editor::Cursor.turn(&session, &folder, &transcript) {
+        if matches!(name, "pre-compact" | "session-end") {
+            machine.seen.lock().unwrap().clear();
+            machine.hook(name, &elsewhere, &input, &[]);
+            let requests = machine.seen.lock().unwrap().clone();
+            let upload = requests
+                .iter()
+                .find(|r| r.is_transcript())
+                .unwrap_or_else(|| panic!("missing {name} upload"));
+            assert_eq!(
+                upload.scope(),
+                scope(Some(FOLDER_WORKSPACE), Some(FOLDER_PROJECT)),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_verified_machine_mapping_selects_the_project_for_prompt_and_transcript() {
+    let machine = Machine::new(Some(MACHINE));
+    let folder = machine.folder("mapped", None);
+    let id_file = folder.join(".git/contextstream/repository-id");
+    std::fs::create_dir_all(id_file.parent().unwrap()).unwrap();
+    let fingerprint = "git-common-dir-v1:11111111-1111-4111-8111-111111111111";
+    std::fs::write(id_file, fingerprint).unwrap();
+    std::fs::write(
+        machine.home.path().join(".contextstream/mappings.json"),
+        json!({"mappings":[{
+            "path":folder.canonicalize().unwrap(),
+            "workspace_id": FOLDER_WORKSPACE, "project_id":FOLDER_PROJECT,
+            "repository_fingerprint":fingerprint
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    for editor in EDITORS {
+        let requests = machine.session(editor, &session_id(editor, "mapped"), &folder, &[]);
+        assert_saved_where_the_context_is(
+            &requests,
+            &scope(Some(FOLDER_WORKSPACE), Some(FOLDER_PROJECT)),
+            "machine mapping",
+        );
+    }
+}
+
+fn prompt_requests(
+    machine: &Machine,
+    folder: &Path,
+    session: &str,
+    prompt: &str,
+    env: &[(&str, &str)],
+) -> Vec<Request> {
+    machine.seen.lock().unwrap().clear();
+    machine.hook(
+        "user-prompt-submit",
+        folder,
+        &json!({
+            "session_id":session, "cwd":folder, "hook_event_name":"UserPromptSubmit",
+            "permission_mode":"default", "prompt":prompt
+        }),
+        env,
+    );
+    machine.seen.lock().unwrap().clone()
+}
+
+#[test]
+fn a_legacy_cached_id_never_receives_a_new_message_before_a_scoped_lookup() {
+    use sha2::{Digest, Sha256};
+    let machine = Machine::new(Some(MACHINE));
+    let folder = machine.folder("notes", None);
+    let session = "cached-before-upgrade";
+    let dir = machine
+        .home
+        .path()
+        .join(".contextstream/transcript-hook-state");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old_id = "22222222-2222-4222-8222-222222222222";
+    let state = dir.join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(session.as_bytes()))
+    ));
+    std::fs::write(
+        state,
+        json!({"transcript_id":old_id, "transcript_session_id":session}).to_string(),
+    )
+    .unwrap();
+    let requests = prompt_requests(
+        &machine,
+        &folder,
+        session,
+        "Explain the changes to the parser.",
+        &[],
+    );
+    assert!(!requests.iter().any(|r| r.path().contains(old_id)));
+    assert!(requests.iter().any(|r| r.method == "GET"
+        && r.is_transcript()
+        && r.scope() == scope(Some(MACHINE), None)));
+}
+
+#[test]
+fn a_cached_id_belongs_only_to_its_original_account_and_project() {
+    let machine = Machine::new(Some(MACHINE));
+    let folder = machine.folder("notes", None);
+    let session = "project-change";
+    let first = prompt_requests(
+        &machine,
+        &folder,
+        session,
+        "Where is the format specified?",
+        &[],
+    );
+    assert!(first
+        .iter()
+        .any(|r| r.method == "POST" && r.is_transcript()));
+    for (prompt, account) in [
+        ("Explain the format in this project.", KEY),
+        ("What fields does it accept?", OTHER_KEY),
+    ] {
+        let requests = prompt_requests(
+            &machine,
+            &folder,
+            session,
+            prompt,
+            &[
+                ("CONTEXTSTREAM_API_URL", &machine.url),
+                ("CONTEXTSTREAM_API_KEY", account),
+                ("CONTEXTSTREAM_WORKSPACE_ID", ENV_WORKSPACE),
+                ("CONTEXTSTREAM_PROJECT_ID", ENV_PROJECT),
+            ],
+        );
+        let first_transcript = requests
+            .iter()
+            .find(|r| r.path().starts_with("/api/v1/transcripts"))
+            .expect("a transcript request");
+        assert!(first_transcript.is_transcript() && first_transcript.method == "GET");
+        assert_eq!(
+            first_transcript.scope(),
+            scope(Some(ENV_WORKSPACE), Some(ENV_PROJECT))
+        );
+        assert!(first_transcript.key.as_deref() == Some(account));
+    }
+}
+
+#[test]
+fn a_new_account_cannot_drain_a_previous_accounts_pending_prompt() {
+    let machine = Machine::new(Some(MACHINE));
+    let folder = machine.folder("notes", None);
+    let session = "pending-at-switch";
+    let original = "Explain the old project settings.";
+    prompt_requests(
+        &machine,
+        &folder,
+        session,
+        original,
+        &[
+            ("CONTEXTSTREAM_API_URL", &machine.refused),
+            ("CONTEXTSTREAM_API_KEY", OTHER_KEY),
+        ],
+    );
+    let queue = machine
+        .home
+        .path()
+        .join(".contextstream/transcript-hook-state");
+    let still_queued = || {
+        std::fs::read_dir(&queue).unwrap().flatten().any(|entry| {
+            std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(original))
+        })
+    };
+    assert!(still_queued());
+    let requests = prompt_requests(
+        &machine,
+        &folder,
+        session,
+        "Review the new project's build.",
+        &[],
+    );
+    assert!(requests
+        .iter()
+        .any(|r| r.is_transcript() && r.method == "POST"));
+    assert!(requests
+        .iter()
+        .all(|r| !r.body.to_string().contains(original)));
+    assert!(still_queued());
+}
+
+#[test]
+fn an_address_with_no_saved_key_does_not_receive_the_fallback_accounts_request() {
+    let machine = Machine::with_saved_key(Some(MACHINE), false);
+    let folder = machine.folder("notes", None);
+    std::fs::write(
+        machine.home.path().join(".contextstream/credentials.json"),
+        json!({"api_url":machine.refused}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        machine.home.path().join(".mcp.json"),
+        json!({"mcpServers":{"contextstream":{"env":{"CONTEXTSTREAM_API_KEY":KEY}}}}).to_string(),
+    )
+    .unwrap();
+    let requests = prompt_requests(
+        &machine,
+        &folder,
+        "address-test",
+        "Describe this project.",
+        &[("CONTEXTSTREAM_API_URL", &machine.url)],
+    );
+    assert!(requests
+        .iter()
+        .any(|r| r.is_context() && r.key.as_deref() == Some(KEY)));
+}

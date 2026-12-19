@@ -64,6 +64,8 @@ const SESSION_STATE_MAX_AGE_HOURS: i64 = 24;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionTranscriptState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript_destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript_session_id: Option<String>,
@@ -81,6 +83,8 @@ struct SessionTranscriptState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingTranscriptMessage {
+    #[serde(default)]
+    destination: String,
     seq: u64,
     idempotency_key: String,
     role: String,
@@ -247,6 +251,20 @@ fn message_idempotency_key(input: &Value, role: &str, content: &str) -> String {
     }
 }
 
+/// An append names only a transcript id. Keep cached ids and pending
+/// messages local to the API, account and scope that produced them. Never
+/// persist the key or include the local digest in an API request.
+fn destination(config: &TranscriptHookConfig) -> String {
+    let bytes = serde_json::to_vec(&(
+        &config.api_url,
+        &config.api_key,
+        &config.workspace_id,
+        &config.project_id,
+    ))
+    .expect("strings serialize as JSON");
+    sha256_hex(&bytes)
+}
+
 fn session_state_path(host_session: &str) -> Option<PathBuf> {
     let dir = state_dir()?.join("transcript-hook-state");
     Some(dir.join(format!("{}.json", sha256_hex(host_session.as_bytes()))))
@@ -303,6 +321,7 @@ fn prune_session_state(state: &mut SessionTranscriptState, now: DateTime<Utc>) {
 #[allow(clippy::too_many_arguments)]
 fn enqueue_message(
     state_path: &Path,
+    destination: String,
     role: &str,
     content: String,
     idempotency_key: String,
@@ -337,6 +356,7 @@ fn enqueue_message(
             let seq = state.next_seq;
             state.next_seq = state.next_seq.saturating_add(1);
             state.pending.push(PendingTranscriptMessage {
+                destination,
                 seq,
                 idempotency_key,
                 role: role.to_string(),
@@ -588,6 +608,7 @@ fn record(
         return Some(Recorded {
             candidates,
             place: Place::Unqueued(PendingTranscriptMessage {
+                destination: destination(config),
                 seq: 0,
                 idempotency_key,
                 role: role.to_string(),
@@ -603,6 +624,7 @@ fn record(
 
     enqueue_message(
         &path,
+        destination(config),
         role,
         content,
         idempotency_key,
@@ -660,11 +682,12 @@ fn read_state_snapshot(state_path: &Path) -> SessionTranscriptState {
 fn mark_delivered(
     state_path: &Path,
     idempotency_key: &str,
-    resolved_transcript: Option<(String, String)>,
+    resolved_transcript: Option<(String, String, String)>,
 ) {
     let now = Utc::now();
     let _ = with_locked_json(state_path, |state: &mut SessionTranscriptState| {
-        if let Some((tid, sid)) = resolved_transcript {
+        if let Some((tid, sid, destination)) = resolved_transcript {
+            state.transcript_destination = Some(destination);
             state.transcript_id = Some(tid);
             state.transcript_session_id = Some(sid);
         }
@@ -683,9 +706,15 @@ fn mark_delivered(
     });
 }
 
-fn cache_transcript_id(state_path: &Path, transcript_id: String, session_id: String) {
+fn cache_transcript_id(
+    state_path: &Path,
+    transcript_id: String,
+    session_id: String,
+    destination: String,
+) {
     let now = Utc::now();
     let _ = with_locked_json(state_path, |state: &mut SessionTranscriptState| {
+        state.transcript_destination = Some(destination);
         state.transcript_id = Some(transcript_id);
         state.transcript_session_id = Some(session_id);
         state.updated_at = now.to_rfc3339();
@@ -695,6 +724,7 @@ fn cache_transcript_id(state_path: &Path, transcript_id: String, session_id: Str
 fn invalidate_cached_transcript_id(state_path: &Path) {
     let now = Utc::now();
     let _ = with_locked_json(state_path, |state: &mut SessionTranscriptState| {
+        state.transcript_destination = None;
         state.transcript_id = None;
         state.transcript_session_id = None;
         state.updated_at = now.to_rfc3339();
@@ -741,6 +771,7 @@ async fn drain_pending_messages(
     deadline_is_the_hooks: bool,
 ) {
     let mut refreshed_after_404 = false;
+    let destination = destination(config);
     // A try that ran into the prompt hook's own deadline was cut by the
     // hook, not refused by the API: it is not counted against the message
     // (dropped after MAX_PERSISTENT_ATTEMPTS) nor reported, and the message
@@ -762,17 +793,29 @@ async fn drain_pending_messages(
             break;
         }
 
-        let snapshot = read_state_snapshot(state_path);
+        let mut snapshot = read_state_snapshot(state_path);
+        // Filter the in-memory copy only. Switching accounts must never
+        // forward a queued prompt to the new account. A legacy queue has
+        // no proof of its destination, so its old messages stay local.
+        snapshot
+            .pending
+            .retain(|item| item.destination == destination);
         if snapshot.pending.is_empty() {
             break;
         }
 
-        let mut transcript_id = snapshot.transcript_id.clone();
+        let mut transcript_id = snapshot.transcript_id.filter(|_| {
+            snapshot.transcript_destination.as_deref() == Some(destination.as_str())
+                && snapshot
+                    .transcript_session_id
+                    .as_ref()
+                    .is_some_and(|id| candidates.contains(id))
+        });
 
         if transcript_id.is_none() {
             match lookup_existing_transcript(config, candidates, deadline).await {
                 Ok(Some((tid, sid))) => {
-                    cache_transcript_id(state_path, tid.clone(), sid);
+                    cache_transcript_id(state_path, tid.clone(), sid, destination.clone());
                     transcript_id = Some(tid);
                 }
                 Ok(None) => {
@@ -803,7 +846,8 @@ async fn drain_pending_messages(
                     .await
                     {
                         Ok(created_id) => {
-                            let resolved = created_id.map(|id| (id, create_session.to_string()));
+                            let resolved = created_id
+                                .map(|id| (id, create_session.to_string(), destination.clone()));
                             mark_delivered(state_path, &user_msg.idempotency_key, resolved);
                             refreshed_after_404 = false;
                             continue;
@@ -1170,6 +1214,7 @@ mod tests {
 
         assert!(enqueue_message(
             &path,
+            "local".into(),
             "user",
             "Prompt 1".to_string(),
             "k1".to_string(),
@@ -1180,6 +1225,7 @@ mod tests {
         ));
         assert!(!enqueue_message(
             &path,
+            "local".into(),
             "user",
             "Prompt 1".to_string(),
             "k1".to_string(),
@@ -1190,6 +1236,7 @@ mod tests {
         ));
         assert!(enqueue_message(
             &path,
+            "local".into(),
             "assistant",
             "Reply 1".to_string(),
             "k2".to_string(),
@@ -1207,13 +1254,18 @@ mod tests {
         assert_eq!(state.pending[0].last_error.as_deref(), Some("HTTP 503"));
         assert_eq!(state.failures.len(), 1);
 
-        mark_delivered(&path, "k1", Some(("tid-1".into(), "sid-1".into())));
+        mark_delivered(
+            &path,
+            "k1",
+            Some(("tid-1".into(), "sid-1".into(), "local".into())),
+        );
         let state = read_state_snapshot(&path);
         assert_eq!(state.transcript_id.as_deref(), Some("tid-1"));
         assert_eq!(state.pending.len(), 1);
         assert_eq!(state.pending[0].idempotency_key, "k2");
         assert!(!enqueue_message(
             &path,
+            "local".into(),
             "user",
             "Prompt 1".to_string(),
             "k1".to_string(),
@@ -1244,6 +1296,7 @@ mod tests {
             std::thread::spawn(move || {
                 enqueue_message(
                     &path,
+                    "local".into(),
                     role,
                     format!("{role} words"),
                     key.to_string(),
@@ -1275,6 +1328,7 @@ mod tests {
         let edits = serde_json::json!([{"name": "Edit"}, {"name": "Write"}]);
         assert!(enqueue_message(
             &path,
+            "local".into(),
             "assistant",
             "Done.".to_string(),
             "k-edit".to_string(),

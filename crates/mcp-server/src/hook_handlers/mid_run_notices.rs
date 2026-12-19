@@ -1057,7 +1057,8 @@ pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope 
     let key = session_state_key(input, cwd);
     let cached = read_session_entry_fast(&key);
 
-    let mut config = common::load_config(cwd);
+    let mut config = common::folder_config(cwd);
+    let own = (config.workspace_id.clone(), config.project_id.clone());
     let mut effective_folder = cwd.to_string();
 
     // 1. If the session initialized via MCP (`init`/`context`), trust that scope.
@@ -1127,6 +1128,7 @@ pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope 
         }
     }
 
+    (config.workspace_id, config.project_id) = with_resolved_scope(own, &config, cwd);
     let agent_name = cached
         .and_then(|e| e.agent_name)
         .or_else(|| derive_agent_name(input, cwd));
@@ -2638,24 +2640,6 @@ fn start_background_poll(input: &Value, cwd: &str, key: &str, editor: &str, firs
     spawn_poll_process(&job);
 }
 
-/// The workspace setup chose for an editor's ContextStream MCP server (its
-/// `X-ContextStream-Workspace-Id` header, or `CONTEXTSTREAM_WORKSPACE_ID` in
-/// its env), for a session with no linked folder that has not called `init`.
-fn configured_mcp_workspace(editor: &str) -> Option<String> {
-    let home = dirs::home_dir()?;
-    let claude = home.join(".claude.json");
-    let antigravity = home.join(".gemini").join("config").join("mcp_config.json");
-    let codex = home.join(".codex").join("config.toml");
-    let order: [PathBuf; 3] = match editor {
-        "antigravity" => [antigravity, claude, codex],
-        "codex" => [codex, claude, antigravity],
-        _ => [claude, codex, antigravity],
-    };
-    order
-        .into_iter()
-        .find_map(|path| configured_workspace_in(&path))
-}
-
 /// The workspace of each of Claude Code's, Codex's and Antigravity's
 /// ContextStream entries that names one: what setup chose for this machine.
 pub(crate) fn configured_mcp_workspaces() -> Vec<Uuid> {
@@ -2785,10 +2769,7 @@ pub async fn run_background_poll() -> anyhow::Result<()> {
         .get("input")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    let mut resolved = resolve_hook_scope(&input, cwd);
-    if resolved.config.workspace_id.is_none() {
-        resolved.config.workspace_id = configured_mcp_workspace(editor);
-    }
+    let resolved = resolve_hook_scope(&input, cwd);
     let config = resolved.config.clone();
     if config.is_configured() {
         let body = poll_request_body(&input, cwd, key, editor, &resolved, first_poll);

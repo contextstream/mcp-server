@@ -41,16 +41,7 @@ pub async fn handle() -> Result<()> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let cwd = input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-        })
-        .unwrap_or_default();
+    let cwd = super::common::extract_cwd(&input);
 
     // The key, address, workspace and project the session's context is asked
     // with, and the transcript policy of the env and the editors' MCP configs.

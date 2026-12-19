@@ -51,22 +51,7 @@ pub async fn handle() -> Result<()> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(String::from);
-    let cwd = input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            input
-                .get("tool_info")
-                .and_then(|v| v.get("cwd"))
-                .and_then(|v| v.as_str())
-        })
-        .map(String::from)
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-        })
-        .unwrap_or_default();
+    let cwd = super::common::extract_cwd(&input);
 
     // The session's last edits reach the index before it is gone.
     super::dirty_drain::flush_best_effort(&cwd, std::time::Duration::from_secs(3)).await;

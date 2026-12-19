@@ -92,9 +92,6 @@ pub struct TranscriptHookConfig {
 
 #[derive(Default, Debug)]
 struct McpConfigSnapshot {
-    env_api_key: Option<String>,
-    env_api_url: Option<String>,
-    header_api_key: Option<String>,
     hook_override: Option<bool>,
     hook_transcripts_enabled: Option<bool>,
     transcripts_enabled: Option<bool>,
@@ -294,7 +291,7 @@ fn one_workspace(mut ids: Vec<uuid::Uuid>) -> Option<uuid::Uuid> {
 }
 
 /// [`hook_scope`] without the machine's workspace: what the environment and
-/// the folder's own config name.
+/// the folder's own config or verified machine mapping name.
 pub(crate) fn folder_scope(cwd: &str) -> (Option<String>, Option<String>) {
     let env = |key: &str| {
         std::env::var(key)
@@ -304,22 +301,13 @@ pub(crate) fn folder_scope(cwd: &str) -> (Option<String>, Option<String>) {
     let nearest = if cwd.is_empty() {
         None
     } else {
-        nearest_folder_scope(Path::new(cwd))
+        nearest_folder_scope(Path::new(cwd)).or_else(|| super::folder::mapped_scope(cwd))
     };
     scope_ids(
         env("CONTEXTSTREAM_WORKSPACE_ID"),
         env("CONTEXTSTREAM_PROJECT_ID"),
         nearest,
     )
-}
-
-fn strip_bearer(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-        nonempty_trimmed(&trimmed[7..])
-    } else {
-        None
-    }
 }
 
 fn json_container_value(entry: &Value, containers: &[&str], key_ci: &str) -> Option<String> {
@@ -344,23 +332,7 @@ fn json_container_value(entry: &Value, containers: &[&str], key_ci: &str) -> Opt
 fn snapshot_from_json_entry(entry: &Value, hook_override_env: &str) -> McpConfigSnapshot {
     let env_containers = ["env", "environment"];
     let header_containers = ["headers"];
-    let header_api_key = json_container_value(entry, &header_containers, "X-ContextStream-API-Key")
-        .and_then(|v| nonempty_trimmed(&v))
-        .or_else(|| {
-            json_container_value(entry, &header_containers, "X-API-Key")
-                .and_then(|v| nonempty_trimmed(&v))
-        })
-        .or_else(|| {
-            json_container_value(entry, &header_containers, "Authorization")
-                .and_then(|v| strip_bearer(&v))
-        });
-
     McpConfigSnapshot {
-        env_api_key: json_container_value(entry, &env_containers, "CONTEXTSTREAM_API_KEY")
-            .and_then(|v| nonempty_trimmed(&v)),
-        env_api_url: json_container_value(entry, &env_containers, "CONTEXTSTREAM_API_URL")
-            .and_then(|v| nonempty_trimmed(&v)),
-        header_api_key,
         hook_override: (!hook_override_env.is_empty())
             .then(|| json_container_value(entry, &env_containers, hook_override_env))
             .flatten()
@@ -463,16 +435,7 @@ fn snapshots_from_mcp_file(
         };
         let header_tables = ["http_headers", "headers"];
         let env_tables = ["env"];
-        let header_api_key = toml_val(&header_tables, "X-ContextStream-API-Key")
-            .and_then(|v| nonempty_trimmed(&v))
-            .or_else(|| toml_val(&header_tables, "X-API-Key").and_then(|v| nonempty_trimmed(&v)))
-            .or_else(|| toml_val(&header_tables, "Authorization").and_then(|v| strip_bearer(&v)));
         return vec![McpConfigSnapshot {
-            env_api_key: toml_val(&env_tables, "CONTEXTSTREAM_API_KEY")
-                .and_then(|v| nonempty_trimmed(&v)),
-            env_api_url: toml_val(&env_tables, "CONTEXTSTREAM_API_URL")
-                .and_then(|v| nonempty_trimmed(&v)),
-            header_api_key,
             hook_override: (!hook_override_env.is_empty())
                 .then(|| toml_val(&env_tables, hook_override_env))
                 .flatten()
@@ -541,8 +504,13 @@ fn mcp_config_snapshots(
     let mut seen_paths = std::collections::HashSet::new();
     let mut project_snapshots = Vec::new();
     let mut search_dir = PathBuf::from(cwd);
+    let home = home_dir();
     if !cwd.is_empty() {
         for _ in 0..8 {
+            // Machine-wide files are considered only as global policy.
+            if home.as_deref() == Some(search_dir.as_path()) {
+                break;
+            }
             let mut candidates = vec![
                 search_dir.join(".mcp.json"),
                 search_dir.join(".codex").join("config.toml"),
@@ -569,7 +537,7 @@ fn mcp_config_snapshots(
     }
 
     let mut global_snapshots = Vec::new();
-    if let Some(home) = home_dir() {
+    if let Some(home) = home {
         let mut candidates = vec![home.join(".mcp.json")];
         for editor in crate::setup::editors::Editor::all() {
             if let Some(p) = editor.mcp_config_path() {
@@ -590,25 +558,6 @@ fn mcp_config_snapshots(
     (project_snapshots, global_snapshots)
 }
 
-/// A key an editor's ContextStream entry holds, for the hooks that read
-/// [`load_config`] on a machine where nothing else holds one: a local
-/// server's `CONTEXTSTREAM_API_KEY` (not one known to be old), else a remote
-/// entry's header (`--preauth` configs without credentials.json), the
-/// entries in the folder and its parents first. Which editor's entry that is
-/// depends on where the entries are, not on the editor that runs the hook,
-/// so no transcript goes with it ([`load_transcript_hook_config`]).
-fn editor_entry_api_key(cwd: &str) -> Option<String> {
-    let (project_snapshots, global_snapshots) = mcp_config_snapshots(cwd, "");
-    let snapshots = || project_snapshots.iter().chain(global_snapshots.iter());
-    snapshots()
-        .find_map(|snap| {
-            snap.env_api_key.clone().filter(|key| {
-                !crate::setup::mcp_config::old_keys::known_old(key, snap.env_api_url.as_deref())
-            })
-        })
-        .or_else(|| snapshots().find_map(|snap| snap.header_api_key.clone()))
-}
-
 /// The API key the prompt hook asks for the session's context with, and the
 /// address it asks: `CONTEXTSTREAM_API_KEY`, else a local server's key in the
 /// `.mcp.json` of the folder or one of its four parents, else the key saved
@@ -617,57 +566,58 @@ fn editor_entry_api_key(cwd: &str) -> Option<String> {
 /// API's), unless the file the key comes from names one. The session's
 /// transcripts go with the same key ([`load_transcript_hook_config`]).
 pub(crate) fn prompt_hook_credentials(cwd: &str) -> (String, String) {
-    let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
-    let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
-        .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
+    let api_url = std::env::var("CONTEXTSTREAM_API_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| "https://api.contextstream.io".to_string());
+    if let Some(key) = std::env::var("CONTEXTSTREAM_API_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+    {
+        return (key, api_url);
+    }
 
+    let home = home_dir();
     let mut search_dir = PathBuf::from(cwd);
     for _ in 0..5 {
-        if api_key.is_empty() {
-            let mcp_path = search_dir.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&mcp_path) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
+        // The home file is machine-wide. Check it after the saved account.
+        if cwd.is_empty() || home.as_deref() == Some(search_dir.as_path()) {
+            break;
+        }
+        if let Some((key, url)) = read_mcp_json_credentials(&search_dir.join(".mcp.json")) {
+            return (key, url.unwrap_or(api_url));
         }
         if !search_dir.pop() {
             break;
         }
     }
 
-    // Check ~/.contextstream/credentials.json for saved API key
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let creds_path = home.join(".contextstream").join("credentials.json");
-            if let Ok(content) = std::fs::read_to_string(&creds_path) {
-                if let Ok(creds) = serde_json::from_str::<Value>(&content) {
-                    if let Some(key) = creds.get("api_key").and_then(|k| k.as_str()) {
-                        api_key = key.to_string();
-                    }
-                    if let Some(url) = creds.get("api_url").and_then(|u| u.as_str()) {
-                        api_url = url.to_string();
-                    }
-                }
+    if let Some(home) = home {
+        // Never carry an address from an incomplete account into the next one.
+        let path = home.join(".contextstream").join("credentials.json");
+        if let Some(creds) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+        {
+            if let Some(key) = creds
+                .get("api_key")
+                .and_then(Value::as_str)
+                .filter(|key| !key.trim().is_empty())
+            {
+                let url = creds
+                    .get("api_url")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.trim().is_empty())
+                    .unwrap_or(&api_url);
+                return (key.to_owned(), url.to_owned());
             }
+        }
+        if let Some((key, url)) = read_mcp_json_credentials(&home.join(".mcp.json")) {
+            return (key, url.unwrap_or(api_url));
         }
     }
 
-    // Check home .mcp.json
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let home_mcp = home.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&home_mcp) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-    }
-
-    (api_key, api_url)
+    (String::new(), api_url)
 }
 
 /// The key, address, workspace and project the hooks that save a session's
@@ -706,9 +656,11 @@ pub fn session_transcript_hook_config(
     hook_override_env: &str,
     default_enabled: bool,
 ) -> TranscriptHookConfig {
+    let mut config = load_transcript_hook_config(cwd, hook_override_env, default_enabled);
     let scope = super::mid_run_notices::context_scope(input, cwd);
     note_transcript_scope(cwd, &scope);
-    transcript_hook_config(cwd, scope, hook_override_env, default_enabled)
+    (config.workspace_id, config.project_id) = scope;
+    config
 }
 
 /// [`load_transcript_hook_config`] with the workspace and project given.
@@ -858,107 +810,36 @@ pub fn agent_label(input: &Value) -> &'static str {
 
 /// Extract working directory from a hook payload.
 pub fn extract_cwd(input: &Value) -> String {
-    input
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| {
-            input
-                .get("workspace_roots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        })
-        .or_else(|| {
-            input
-                .get("workspaceRoots")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        })
-        .or_else(|| {
-            input
-                .get("workspacePaths")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        })
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-        })
+    super::folder::folder_in(input)
+        .or_else(|| std::env::current_dir().ok())
+        .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-/// Load API credentials and workspace/project IDs from env and local config files.
-pub fn load_config(cwd: &str) -> ApiConfig {
-    let mut api_key = std::env::var("CONTEXTSTREAM_API_KEY").unwrap_or_default();
-    let mut api_url = std::env::var("CONTEXTSTREAM_API_URL")
-        .unwrap_or_else(|_| "https://api.contextstream.io".to_string());
-    // The session's scope as every hook reads it, whichever file holds the
-    // key below: no editor's ContextStream entry chooses it on its own.
+/// Starting point for the session resolver. Keep the address with its key.
+pub(super) fn folder_config(cwd: &str) -> ApiConfig {
+    let (api_key, api_url) = prompt_hook_credentials(cwd);
     let (workspace_id, project_id) = hook_scope(cwd);
-
-    let mut search_dir = PathBuf::from(cwd);
-    for _ in 0..8 {
-        if api_key.is_empty() {
-            let mcp_path = search_dir.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&mcp_path) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-
-        if !search_dir.pop() {
-            break;
-        }
-    }
-
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let home_mcp = home.join(".mcp.json");
-            if let Some((key, url)) = read_mcp_json_credentials(&home_mcp) {
-                api_key = key;
-                if let Some(u) = url {
-                    api_url = u;
-                }
-            }
-        }
-    }
-
-    if api_key.is_empty() {
-        if let Some(home) = home_dir() {
-            let creds_path = home.join(".contextstream").join("credentials.json");
-            if let Ok(content) = std::fs::read_to_string(&creds_path) {
-                if let Ok(creds) = serde_json::from_str::<Value>(&content) {
-                    if let Some(key) = creds.get("api_key").and_then(|k| k.as_str()) {
-                        api_key = key.to_string();
-                    }
-                    if let Some(url) = creds.get("api_url").and_then(|u| u.as_str()) {
-                        api_url = url.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    if api_key.is_empty() {
-        if let Some(key) = editor_entry_api_key(cwd) {
-            api_key = key;
-        }
-    }
-
     ApiConfig {
         api_key,
         api_url: api_url.trim_end_matches('/').to_string(),
         workspace_id,
         project_id,
+    }
+}
+
+/// A hook with a known session uses the same scope as its prompt. Jobs
+/// without a session and callers outside hooks use the folder's scope.
+pub fn load_config(cwd: &str) -> ApiConfig {
+    match super::folder::session_for(cwd) {
+        Some(session) => {
+            super::mid_run_notices::resolve_hook_scope(
+                &serde_json::json!({ "session_id": session }),
+                cwd,
+            )
+            .config
+        }
+        None => folder_config(cwd),
     }
 }
 
@@ -968,11 +849,13 @@ fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {
     let env = config.get("mcpServers")?.get("contextstream")?.get("env")?;
     let key = env
         .get("CONTEXTSTREAM_API_KEY")
-        .and_then(|k| k.as_str())?
+        .and_then(Value::as_str)
+        .filter(|key| !key.trim().is_empty())?
         .to_string();
     let url = env
         .get("CONTEXTSTREAM_API_URL")
-        .and_then(|u| u.as_str())
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
         .map(String::from);
     if crate::setup::mcp_config::old_keys::known_old(&key, url.as_deref()) {
         return None;

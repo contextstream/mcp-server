@@ -124,6 +124,25 @@ impl std::fmt::Display for UpdateRefused {
 
 impl std::error::Error for UpdateRefused {}
 
+/// `update` left the copy it was asked to update (the one that ran it, or
+/// the one `CONTEXTSTREAM_INSTALL_DIR` names) as it was, while the copy the
+/// editor runs reports the release: this update installed it there, or it
+/// already did. The message says which copy was left, its version, and what
+/// to run ([`left_behind_message`]). `update` exits with
+/// [`mcp_types::config::UPDATE_REFUSED_EXIT_CODE`] for it too, as the person
+/// has to act for that copy, so a server's auto-update does not run it
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftBehind(pub String);
+
+impl std::fmt::Display for LeftBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeftBehind {}
+
 /// Where and how an update installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallPlan {
@@ -296,6 +315,191 @@ fn refusal(env: &UpdateEnvironment, dir: &Path, owner: Owner) -> String {
         }
         None => format!("Or set {INSTALL_DIR_ENV} to a folder you can write to."),
     });
+    lines.join("\n")
+}
+
+/// The file `update` asks to replace with sudo, when it asks: the plan
+/// refused a folder of root's that `--sudo` would have installed into (sudo
+/// is on the PATH), `--sudo` was not given, and `can_ask`: standard input and
+/// standard error are a terminal and this update is the person's, not one a
+/// server started. Without a terminal (an agent, an automatic run) it never
+/// asks, and never uses sudo.
+pub fn sudo_question(
+    env: &UpdateEnvironment,
+    dirs: &impl DirAccess,
+    plan: &InstallPlan,
+    can_ask: bool,
+) -> Option<PathBuf> {
+    if !can_ask || env.allow_sudo || !matches!(plan, InstallPlan::Refuse { .. }) {
+        return None;
+    }
+    let with_sudo = UpdateEnvironment {
+        allow_sudo: true,
+        ..env.clone()
+    };
+    match plan_install(&with_sudo, dirs) {
+        InstallPlan::Sudo { dir, .. } => Some(dir.join(binary_name())),
+        _ => None,
+    }
+}
+
+/// The question [`sudo_question`] asks about `target`.
+pub fn sudo_question_text(target: &Path) -> String {
+    format!("Update {} with sudo? [Y/n] ", target.display())
+}
+
+/// Whether `answer` to a `[Y/n]` question is yes: `y`, `yes`, or nothing
+/// but Enter. Anything else is no.
+pub fn answer_is_yes(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    )
+}
+
+/// Ask `question` on `output` and read the answer, one line, from `input`.
+/// No answer at all (the input ended, or could not be read) is no.
+pub fn ask(
+    question: &str,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> bool {
+    let _ = write!(output, "{question}");
+    let _ = output.flush();
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => answer_is_yes(&line),
+    }
+}
+
+/// The release a version text names, `(1, 0, 63)` of `1.0.63`,
+/// `v1.0.63` or `contextstream-mcp 1.0.63`: its first word that is three
+/// numbers.
+pub fn release_number(text: &str) -> Option<(u64, u64, u64)> {
+    text.split_whitespace().find_map(|word| {
+        let mut parts = word.trim_start_matches('v').split('.');
+        let release = (
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        );
+        parts.next().is_none().then_some(release)
+    })
+}
+
+/// What `update` does with the copy the editor runs,
+/// `~/.contextstream/bin/contextstream-mcp`, besides the copy its plan
+/// installs: every hook and the sync bridge run that one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorCopy {
+    /// There is no such copy, it is the one the plan installs anyway, or the
+    /// release to install is not known.
+    NotSeparate,
+    /// Install the release into it as well, as this user.
+    Install(PathBuf),
+    /// It already reports the release.
+    Current(PathBuf),
+    /// It reports a newer release than the one being installed: kept.
+    Newer { path: PathBuf, reports: String },
+    /// This user cannot write its folder, and sudo is never used for it.
+    NotWritable {
+        path: PathBuf,
+        reports: Option<String>,
+    },
+}
+
+/// [`EditorCopy`] for the copy at `editor_copy`, which reports `reports`
+/// (its `--version` line, `None` when it reports none), next to `plan`,
+/// installing `latest`. A copy that reports no version is installed over: it
+/// cannot run a hook as it is.
+pub fn plan_editor_copy(
+    editor_copy: &Path,
+    reports: Option<&str>,
+    plan: &InstallPlan,
+    latest: &str,
+    dirs: &impl DirAccess,
+) -> EditorCopy {
+    let latest = latest.trim().trim_start_matches('v');
+    if latest.is_empty() || !editor_copy.is_file() {
+        return EditorCopy::NotSeparate;
+    }
+    let planned_target = match plan {
+        InstallPlan::User { dir } | InstallPlan::Sudo { dir, .. } => Some(dir.join(binary_name())),
+        InstallPlan::Refuse { .. } => None,
+    };
+    if planned_target.is_some_and(|target| canonical(&target) == canonical(editor_copy)) {
+        return EditorCopy::NotSeparate;
+    }
+    let path = editor_copy.to_path_buf();
+    if let Some(reported) = reports {
+        if reports_version(reported, latest) {
+            return EditorCopy::Current(path);
+        }
+        if let (Some(have), Some(newest)) = (release_number(reported), release_number(latest)) {
+            if have > newest {
+                return EditorCopy::Newer {
+                    path,
+                    reports: reported.to_string(),
+                };
+            }
+        }
+    }
+    let dir = editor_copy.parent().unwrap_or(editor_copy);
+    if dirs.writable(dir) {
+        EditorCopy::Install(path)
+    } else {
+        EditorCopy::NotWritable {
+            path,
+            reports: reports.map(str::to_string),
+        }
+    }
+}
+
+/// What `update` says when its plan refused (`refusal`, as
+/// [`plan_install`] said it) and the copy the editor runs, `editor_copy`,
+/// reports `latest` now: `updated` when this update installed it there, else
+/// it already did. `left` is the copy the plan would have replaced, when its
+/// folder is known, which reports `left_reports` (`None` when it reports
+/// none, or is not there). The refusal's facts and the commands it names are
+/// kept.
+pub fn left_behind_message(
+    refusal: &str,
+    editor_copy: &Path,
+    updated: bool,
+    latest: &str,
+    left: Option<&Path>,
+    left_reports: Option<&str>,
+) -> String {
+    let latest = latest.trim().trim_start_matches('v');
+    let mut lines = vec![if updated {
+        format!(
+            "Updated {} to v{latest}: it is the copy your editor runs.",
+            editor_copy.display()
+        )
+    } else {
+        format!(
+            "The copy your editor runs, {}, is already v{latest}.",
+            editor_copy.display()
+        )
+    }];
+    let mut refusal_lines = refusal.lines();
+    if let Some(first) = refusal_lines.next() {
+        lines.push(first.replacen("installed nothing", "installed nothing there", 1));
+    }
+    if let Some(left) = left {
+        match left_reports.and_then(|reported| {
+            release_number(reported).map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
+        }) {
+            Some(version) => lines.push(format!("{} is still v{version}.", left.display())),
+            None if left.exists() => lines.push(format!(
+                "{} was left as it is; it reports no version.",
+                left.display()
+            )),
+            None => {}
+        }
+    }
+    lines.extend(refusal_lines.map(str::to_string));
     lines.join("\n")
 }
 

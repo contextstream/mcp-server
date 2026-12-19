@@ -1966,6 +1966,12 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
                     eprintln!("{left}");
                     std::process::exit(mcp_types::config::UPDATE_LEFT_FOR_RESTART_EXIT_CODE);
                 }
+                // The copy the editor runs was updated; the other one waits
+                // for the person, as a refusal does.
+                if let Some(left) = e.downcast_ref::<update_install::LeftBehind>() {
+                    eprintln!("{left}");
+                    std::process::exit(mcp_types::config::UPDATE_REFUSED_EXIT_CODE);
+                }
                 eprintln!("Update failed: {}", e);
                 // A refusal (the person has to act) has its own status, so the
                 // background auto-update does not run it again.
@@ -3801,9 +3807,12 @@ fn unknown_latest_version(check_only: bool) -> &'static str {
     }
 }
 
-/// `contextstream-mcp update`. `allow_sudo` is `--sudo`: the only case in
-/// which the update may use sudo, and then only for a folder that belongs to
-/// root (see `update_install::plan_install`).
+/// `contextstream-mcp update`. It uses sudo only for a folder that belongs to
+/// root (see `update_install::plan_install`), and only with `allow_sudo`
+/// (`--sudo`) or when the person, asked on a terminal, said yes
+/// (`update_install::sudo_question`). It also updates the copy the editor
+/// runs (`~/.contextstream/bin`) when that is another file, as this user
+/// (`update_install::plan_editor_copy`).
 async fn run_update(
     check_only: bool,
     force: bool,
@@ -3971,19 +3980,64 @@ async fn run_update(
     let unchecked = "Could not check the latest version, so nothing was installed: an older \
                      contextstream-mcp server started this update, and it gets no reinstall that \
                      cannot be checked.";
+    // The copy the editor runs (`~/.contextstream/bin`), when it is another
+    // file than the one the plan installs: updated too, as this user. On
+    // Windows `update-hooks` copies the installed binary there, as before.
+    let mut editor_copy = update_install::EditorCopy::NotSeparate;
+    // The plan's refusal, and the copy it left, when the copy the editor runs
+    // was updated (or was already current) all the same.
+    let mut left_behind: Option<(String, Option<std::path::PathBuf>)> = None;
+    // An install the plan made that failed after the copy the editor runs
+    // was updated: said after that copy refreshed the editors.
+    let mut failed_install: Option<anyhow::Error> = None;
     let installed = if cfg!(windows) {
         if older_servers_auto_update && latest.is_empty() {
             anyhow::bail!(unchecked);
         }
         update_detail("Downloading and installing binary");
         download_and_install_binary(&client, &latest).await?;
-        std::path::PathBuf::from(expected_install_path())
+        Some(std::path::PathBuf::from(expected_install_path()))
     } else {
         // Into the folder this binary runs from (or CONTEXTSTREAM_INSTALL_DIR),
-        // as this user; sudo only for a root-owned folder and only with
-        // --sudo. Decided before anything is downloaded.
-        let plan = update_install::plan_install(
-            &update_install::UpdateEnvironment::current(allow_sudo),
+        // as this user; sudo only for a root-owned folder, and only with
+        // --sudo or when the person said yes on a terminal. Decided before
+        // anything is downloaded.
+        let environment = update_install::UpdateEnvironment::current(allow_sudo);
+        let mut plan = update_install::plan_install(&environment, &update_install::RealDirs);
+        // Never without a terminal, and never in an update a server started.
+        let can_ask = !marked_servers_auto_update
+            && !older_servers_auto_update
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal();
+        let mut said_yes = false;
+        if let Some(target) =
+            update_install::sudo_question(&environment, &update_install::RealDirs, &plan, can_ask)
+        {
+            if update_install::ask(
+                &update_install::sudo_question_text(&target),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr(),
+            ) {
+                said_yes = true;
+                plan = update_install::plan_install(
+                    &update_install::UpdateEnvironment {
+                        allow_sudo: true,
+                        ..environment.clone()
+                    },
+                    &update_install::RealDirs,
+                );
+            }
+        }
+        let managed = setup::managed_binary_path();
+        let managed_reports = managed
+            .is_file()
+            .then(|| update_install::query_version(&managed))
+            .flatten();
+        editor_copy = update_install::plan_editor_copy(
+            &managed,
+            managed_reports.as_deref(),
+            &plan,
+            &latest,
             &update_install::RealDirs,
         );
         match &plan {
@@ -3992,27 +4046,73 @@ async fn run_update(
             }
             update_install::InstallPlan::Sudo { dir, .. } => {
                 update_detail(format!(
-                    "Installing into {} through sudo, as --sudo asked",
-                    dir.display()
+                    "Installing into {} through sudo, as {}",
+                    dir.display(),
+                    if said_yes {
+                        "you answered"
+                    } else {
+                        "--sudo asked"
+                    }
                 ));
             }
-            update_install::InstallPlan::Refuse { message, .. } => {
-                return Err(update_install::UpdateRefused(message.clone()).into());
-            }
+            update_install::InstallPlan::Refuse { dir, message } => match &editor_copy {
+                update_install::EditorCopy::Install(_) => {
+                    left_behind = Some((message.clone(), dir.clone()));
+                }
+                update_install::EditorCopy::Current(path) => {
+                    // Nothing to download: the copy the editor runs is the
+                    // release already.
+                    let left = dir
+                        .as_ref()
+                        .map(|dir| dir.join(update_install::binary_name()));
+                    return Err(
+                        update_install::LeftBehind(update_install::left_behind_message(
+                            message,
+                            path,
+                            false,
+                            &latest,
+                            left.as_deref(),
+                            left.as_deref().and_then(left_copy_reports).as_deref(),
+                        ))
+                        .into(),
+                    );
+                }
+                _ => return Err(update_install::UpdateRefused(message.clone()).into()),
+            },
         }
         if older_servers_auto_update && latest.is_empty() {
             anyhow::bail!(unchecked);
         }
         update_detail("Downloading binary");
         let bytes = download_release_binary(&client, &latest).await?;
-        update_install::install_release_checked(&plan, &bytes, &latest)?
+        // The copy the editor runs first: it needs no sudo, and every hook
+        // runs it.
+        if let update_install::EditorCopy::Install(path) = &editor_copy {
+            update_detail(format!(
+                "Installing into {}, the copy your editor runs",
+                path.display()
+            ));
+            setup::install_binary_bytes_checked(path, &bytes, |reported| {
+                update_install::check_reported_version(reported, &latest)
+            })?;
+        }
+        match &plan {
+            update_install::InstallPlan::Refuse { .. } => None,
+            _ => match update_install::install_release_checked(&plan, &bytes, &latest) {
+                Ok(installed) => Some(installed),
+                Err(error) if matches!(editor_copy, update_install::EditorCopy::Install(_)) => {
+                    failed_install = Some(error);
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+        }
     };
 
     // Which copy the PATH runs now. Every other copy is listed and left as it
     // is: the update removes no copy it did not install.
     let environment = update_install::UpdateEnvironment::current(allow_sudo);
-    let check = update_install::check_path_after_install(&installed, &latest, &environment);
-    let removed_by_an_older_server = if older_servers_auto_update {
+    let removed_by_an_older_server = if older_servers_auto_update && installed.is_some() {
         update_install::path_copy_an_older_server_would_remove(
             &environment,
             &update_install::old_servers_expected_path(),
@@ -4020,36 +4120,71 @@ async fn run_update(
     } else {
         None
     };
-    match check.first.as_ref() {
-        Some(first) if check.first_is_installed || check.first_reports_latest => {
-            let version = first
-                .version
-                .clone()
-                .unwrap_or_else(|| format!("{} (no version reported)", first.path.display()));
-            update_ok(format!("Your PATH runs {}", version));
-            if !latest.is_empty() && !update_install::reports_version(&version, &latest) {
-                update_warn(format!(
-                    "Expected version v{} but resolved binary reports: {}",
-                    latest, version
-                ));
+    if let Some(installed) = &installed {
+        let check = update_install::check_path_after_install(installed, &latest, &environment);
+        match check.first.as_ref() {
+            Some(first) if check.first_is_installed || check.first_reports_latest => {
+                let version = first
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| format!("{} (no version reported)", first.path.display()));
+                update_ok(format!("Your PATH runs {}", version));
+                if !latest.is_empty() && !update_install::reports_version(&version, &latest) {
+                    update_warn(format!(
+                        "Expected version v{} but resolved binary reports: {}",
+                        latest, version
+                    ));
+                }
+            }
+            _ => {
+                if installed.exists() {
+                    update_ok(format!("Installed {}", installed.display()));
+                } else {
+                    update_warn(
+                        "Update may have failed. Run `contextstream-mcp --version` to verify",
+                    );
+                }
             }
         }
-        _ => {
-            if installed.exists() {
-                update_ok(format!("Installed {}", installed.display()));
-            } else {
-                update_warn("Update may have failed. Run `contextstream-mcp --version` to verify");
-            }
+        for line in check.report(installed, &latest) {
+            update_warn(line);
         }
     }
-    for line in check.report(&installed, &latest) {
-        update_warn(line);
+    match &editor_copy {
+        update_install::EditorCopy::Install(path) => update_ok(format!(
+            "Updated {} to v{latest}, the copy your editor runs",
+            path.display()
+        )),
+        update_install::EditorCopy::Newer { path, reports } => update_skip(format!(
+            "Kept {} ({reports}), the copy your editor runs: it is newer than v{latest}",
+            path.display()
+        )),
+        update_install::EditorCopy::NotWritable { path, reports } => {
+            let dir = path.parent().unwrap_or(path);
+            let was = reports
+                .as_deref()
+                .and_then(update_install::release_number)
+                .map(|(major, minor, patch)| format!("v{major}.{minor}.{patch}"))
+                .unwrap_or_else(|| "a copy that reports no version".to_string());
+            update_warn(format!(
+                "{} is still {was}: this user cannot write {}, and the update never uses sudo \
+                 there. Your editor runs that copy: make {} writable for this user, then run \
+                 `contextstream-mcp update` again.",
+                path.display(),
+                dir.display(),
+                dir.display()
+            ));
+        }
+        update_install::EditorCopy::NotSeparate | update_install::EditorCopy::Current(_) => {}
     }
 
     // The editor refresh runs the binary just installed. Any other copy (an
     // older install in /usr/local/bin, say) would rewrite the rules and hooks
     // with its own version's logic.
-    let mut candidates = vec![installed.clone()];
+    let mut candidates: Vec<std::path::PathBuf> = installed.iter().cloned().collect();
+    if let update_install::EditorCopy::Install(path) = &editor_copy {
+        candidates.push(path.clone());
+    }
     candidates.extend(which::which(binary_name()).ok());
     match binary_for_post_update(&candidates, &latest, |path| {
         query_binary_version(&path.to_string_lossy())
@@ -4060,7 +4195,7 @@ async fn run_update(
         }
         None => update_warn(post_update_refresh_skipped_note(&latest)),
     }
-    if let Some(copy) = removed_by_an_older_server {
+    if let (Some(installed), Some(copy)) = (&installed, removed_by_an_older_server) {
         return Err(update_install::LeftForRestart(format!(
             "v{latest} is installed in {}: restart your editor to run it. Not reported as a \
              success: the older contextstream-mcp server that started this update would remove {} \
@@ -4070,9 +4205,44 @@ async fn run_update(
         ))
         .into());
     }
+    if let Some(error) = failed_install {
+        return Err(error);
+    }
+    if let (Some((message, dir)), update_install::EditorCopy::Install(path)) =
+        (left_behind, &editor_copy)
+    {
+        let left = dir.map(|dir| dir.join(update_install::binary_name()));
+        return Err(
+            update_install::LeftBehind(update_install::left_behind_message(
+                &message,
+                path,
+                true,
+                &latest,
+                left.as_deref(),
+                left.as_deref().and_then(left_copy_reports).as_deref(),
+            ))
+            .into(),
+        );
+    }
     update_ok("Update complete");
 
     Ok(())
+}
+
+/// The `--version` line of the copy `update` left at `left`: this binary's
+/// own when it is this binary (it may be replaced while it runs, so it is not
+/// run again), else what that copy says.
+fn left_copy_reports(left: &std::path::Path) -> Option<String> {
+    let running = std::env::current_exe()
+        .ok()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe));
+    let left_canonical = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    if running.is_some_and(|running| running == left_canonical) {
+        return Some(format!("contextstream-mcp {}", mcp_types::config::VERSION));
+    }
+    left.is_file()
+        .then(|| update_install::query_version(left))
+        .flatten()
 }
 
 /// The binary `update` refreshes editor rules and hooks with: the first of

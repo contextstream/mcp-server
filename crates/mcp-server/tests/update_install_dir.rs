@@ -10,9 +10,11 @@
 #![cfg(unix)]
 
 use mcp_server::update_install::{
-    check_path_after_install, copies_on_path, find_on_path, install_release,
-    install_release_checked, path_copy_an_older_server_would_remove, plan_install, sudo_flag_note,
-    verify_release, DirAccess, InstallPlan, PathCopy, RealDirs, UpdateEnvironment,
+    answer_is_yes, ask, check_path_after_install, copies_on_path, find_on_path, install_release,
+    install_release_checked, left_behind_message, path_copy_an_older_server_would_remove,
+    plan_editor_copy, plan_install, release_number, sudo_flag_note, sudo_question,
+    sudo_question_text, verify_release, DirAccess, EditorCopy, InstallPlan, PathCopy, RealDirs,
+    UpdateEnvironment,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1043,4 +1045,243 @@ fn a_servers_own_auto_update_that_meets_an_older_latest_does_nothing() {
         before,
         "{stderr}"
     );
+}
+
+#[test]
+fn a_root_owned_folder_is_asked_about_only_on_a_terminal_without_the_flag() {
+    // /usr/local/bin is only described: nothing reads or writes it.
+    let system = PathBuf::from("/usr/local/bin");
+    let dirs = Described::root_owned(&[&system]);
+    let mut env = environment(&system.join(BINARY), Path::new("/home/user"));
+    env.sudo = Some(PathBuf::from("/usr/bin/sudo"));
+    let refused = plan_install(&env, &dirs);
+    assert!(matches!(refused, InstallPlan::Refuse { .. }), "{refused:?}");
+
+    // On a terminal: the copy `--sudo` would replace.
+    assert_eq!(
+        sudo_question(&env, &dirs, &refused, true),
+        Some(system.join(BINARY))
+    );
+    assert_eq!(
+        sudo_question_text(&system.join(BINARY)),
+        "Update /usr/local/bin/contextstream-mcp with sudo? [Y/n] "
+    );
+    // Without one (an agent, an automatic run, a server's auto-update),
+    // never.
+    assert_eq!(sudo_question(&env, &dirs, &refused, false), None);
+    // `--sudo` was given: the plan takes sudo itself, nothing to ask.
+    env.allow_sudo = true;
+    let with_flag = plan_install(&env, &dirs);
+    assert!(
+        matches!(with_flag, InstallPlan::Sudo { .. }),
+        "{with_flag:?}"
+    );
+    assert_eq!(sudo_question(&env, &dirs, &with_flag, true), None);
+    env.allow_sudo = false;
+    // No sudo on the machine: nothing it could do.
+    env.sudo = None;
+    let no_sudo = plan_install(&env, &dirs);
+    assert_eq!(sudo_question(&env, &dirs, &no_sudo, true), None);
+    env.sudo = Some(PathBuf::from("/usr/bin/sudo"));
+
+    // A folder that is not root's is never asked about: sudo is for root's.
+    let root = tempfile::tempdir().expect("root");
+    for described in [
+        Described {
+            other_owned: vec![system.clone()],
+            ..Described::default()
+        },
+        Described {
+            own_read_only: vec![system.clone()],
+            ..Described::default()
+        },
+    ] {
+        let plan = plan_install(&env, &described);
+        assert!(matches!(plan, InstallPlan::Refuse { .. }), "{plan:?}");
+        assert_eq!(sudo_question(&env, &described, &plan, true), None);
+    }
+    // A folder this user can write needs no question either.
+    let running = copy(&root.path().join("bin").join(BINARY), "1.0.0");
+    let env = environment(&running, &root.path().join("home"));
+    let plan = plan_install(&env, &RealDirs);
+    assert!(matches!(plan, InstallPlan::User { .. }), "{plan:?}");
+    assert_eq!(sudo_question(&env, &RealDirs, &plan, true), None);
+}
+
+#[test]
+fn the_sudo_question_is_yes_by_default_and_no_when_unanswered() {
+    for yes in ["", "\n", "y", "Y\n", " yes ", "YES"] {
+        assert!(answer_is_yes(yes), "{yes:?}");
+    }
+    for no in ["n", "no", "N\n", "nope", "q", "sudo"] {
+        assert!(!answer_is_yes(no), "{no:?}");
+    }
+    let question = sudo_question_text(Path::new("/usr/local/bin/contextstream-mcp"));
+    let mut shown = Vec::new();
+    assert!(ask(&question, &mut "\n".as_bytes(), &mut shown));
+    assert_eq!(String::from_utf8(shown).unwrap(), question);
+    assert!(!ask(&question, &mut "n\n".as_bytes(), &mut Vec::new()));
+    // The input ended before an answer (Ctrl-D): no.
+    assert!(!ask(&question, &mut "".as_bytes(), &mut Vec::new()));
+}
+
+#[test]
+fn the_copy_the_editor_runs_is_updated_beside_the_one_the_update_was_run_from() {
+    let root = tempfile::tempdir().expect("root");
+    let home = root.path().join("home");
+    let editor_copy = copy(&home.join(".contextstream/bin").join(BINARY), "1.0.170");
+    let system = PathBuf::from("/usr/local/bin");
+    let dirs = Described::root_owned(&[&system]);
+    let mut env = environment(&system.join(BINARY), &home);
+    env.sudo = Some(PathBuf::from("/usr/bin/sudo"));
+    let refused = plan_install(&env, &dirs);
+    let reports = |version: &str| format!("{BINARY} {version}");
+
+    // Older, or a copy that reports no version: installed, as this user.
+    assert_eq!(
+        plan_editor_copy(
+            &editor_copy,
+            Some(&reports("1.0.170")),
+            &refused,
+            "1.0.178",
+            &dirs
+        ),
+        EditorCopy::Install(editor_copy.clone())
+    );
+    assert_eq!(
+        plan_editor_copy(&editor_copy, None, &refused, "1.0.178", &dirs),
+        EditorCopy::Install(editor_copy.clone())
+    );
+    // The release already, or a newer one: left as it is.
+    assert_eq!(
+        plan_editor_copy(
+            &editor_copy,
+            Some(&reports("1.0.178")),
+            &refused,
+            "1.0.178",
+            &dirs
+        ),
+        EditorCopy::Current(editor_copy.clone())
+    );
+    assert_eq!(
+        plan_editor_copy(
+            &editor_copy,
+            Some(&reports("1.0.180")),
+            &refused,
+            "v1.0.178",
+            &dirs
+        ),
+        EditorCopy::Newer {
+            path: editor_copy.clone(),
+            reports: reports("1.0.180")
+        }
+    );
+    // A folder this user cannot write: never sudo for it.
+    let bin = editor_copy.parent().unwrap().to_path_buf();
+    let locked = Described {
+        root_owned: vec![system.clone(), bin.clone()],
+        ..Described::default()
+    };
+    assert_eq!(
+        plan_editor_copy(
+            &editor_copy,
+            Some(&reports("1.0.170")),
+            &refused,
+            "1.0.178",
+            &locked
+        ),
+        EditorCopy::NotWritable {
+            path: editor_copy.clone(),
+            reports: Some(reports("1.0.170"))
+        }
+    );
+    // No release known (`--force` without the version), no copy there, or the
+    // plan installs that very copy: nothing beside the plan.
+    assert_eq!(
+        plan_editor_copy(&editor_copy, Some(&reports("1.0.170")), &refused, "", &dirs),
+        EditorCopy::NotSeparate
+    );
+    assert_eq!(
+        plan_editor_copy(
+            &home.join("missing").join(BINARY),
+            None,
+            &refused,
+            "1.0.178",
+            &dirs
+        ),
+        EditorCopy::NotSeparate
+    );
+    let into_it = InstallPlan::User { dir: bin };
+    assert_eq!(
+        plan_editor_copy(
+            &editor_copy,
+            Some(&reports("1.0.170")),
+            &into_it,
+            "1.0.178",
+            &dirs
+        ),
+        EditorCopy::NotSeparate
+    );
+}
+
+#[test]
+fn the_update_says_which_copy_it_left_its_version_and_the_one_command_for_it() {
+    let system = PathBuf::from("/usr/local/bin");
+    let dirs = Described::root_owned(&[&system]);
+    let mut env = environment(&system.join(BINARY), Path::new("/home/user"));
+    env.sudo = Some(PathBuf::from("/usr/bin/sudo"));
+    let (_, refusal) = refusal(plan_install(&env, &dirs));
+    let editor_copy = Path::new("/home/user/.contextstream/bin/contextstream-mcp");
+    let left = system.join(BINARY);
+
+    let message = left_behind_message(
+        &refusal,
+        editor_copy,
+        true,
+        "1.0.178",
+        Some(&left),
+        Some("contextstream-mcp 1.0.169"),
+    );
+    let lines: Vec<&str> = message.lines().collect();
+    assert_eq!(
+        lines[0],
+        "Updated /home/user/.contextstream/bin/contextstream-mcp to v1.0.178: it is the copy your \
+         editor runs."
+    );
+    // The refusal's facts, and its commands, are kept.
+    assert!(lines[1].contains("belongs to root"), "{message}");
+    assert!(lines[1].contains("installed nothing there"), "{message}");
+    assert!(lines[1].contains("did not use sudo"), "{message}");
+    assert_eq!(
+        lines[2],
+        "/usr/local/bin/contextstream-mcp is still v1.0.169."
+    );
+    assert!(
+        message.contains("To update the copy there with sudo, run: /usr/local/bin/contextstream-mcp update --sudo"),
+        "{message}"
+    );
+    assert!(message.contains("CONTEXTSTREAM_INSTALL_DIR"), "{message}");
+
+    // When the copy the editor runs was current already.
+    let message = left_behind_message(&refusal, editor_copy, false, "1.0.178", Some(&left), None);
+    assert!(
+        message.starts_with(
+            "The copy your editor runs, /home/user/.contextstream/bin/contextstream-mcp, is \
+             already v1.0.178."
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("is still"), "{message}");
+}
+
+#[test]
+fn a_release_number_is_three_numbers() {
+    assert_eq!(
+        release_number("contextstream-mcp 1.0.177"),
+        Some((1, 0, 177))
+    );
+    assert_eq!(release_number("v1.0.63"), Some((1, 0, 63)));
+    assert_eq!(release_number("1.0"), None);
+    assert_eq!(release_number("1.0.1.2"), None);
+    assert_eq!(release_number("contextstream-mcp"), None);
 }

@@ -17,6 +17,10 @@ use toml_edit::{DocumentMut, Item, Table};
 use super::clients::{ClientDescriptor, ConfigDialect, RemoteShape};
 use super::editors::Editor;
 
+/// A new key replaces an old one in every editor config (its own file).
+#[path = "old_keys.rs"]
+pub(crate) mod old_keys;
+
 const DEFAULT_TOOLSET: &str = "complete";
 const DEFAULT_OUTPUT_FORMAT: &str = "compact";
 const DEFAULT_SEARCH_LIMIT: &str = mcp_types::config::SETUP_SEARCH_LIMIT;
@@ -2163,12 +2167,16 @@ fn headers_helper_line(binary: &str, windows: bool) -> String {
     format!("{program} hook {}", crate::hook_handlers::mcp_headers::HOOK)
 }
 
-/// Whether a `headersHelper` line is the one setup writes, in either form.
+/// Whether a `headersHelper` line is the one setup writes, in either form,
+/// with or without [`old_keys::SEND_SAVED_KEY`] at its end.
 fn is_managed_headers_helper(line: &str) -> bool {
     let mut words = line.split_whitespace();
-    let (Some(program), Some("hook"), Some(name), None) =
-        (words.next(), words.next(), words.next(), words.next())
-    else {
+    let (Some(program), Some("hook"), Some(name), None) = (
+        words.next(),
+        words.next(),
+        words.next(),
+        words.find(|word| *word != old_keys::SEND_SAVED_KEY),
+    ) else {
         return false;
     };
     let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
@@ -3315,6 +3323,8 @@ fn commit_mcp_config(
     removed_top_level_keys: &[&str],
 ) -> Result<bool> {
     if is_claude_user_state_file(editor, path) {
+        let shaped = old_keys::with_helper_sending_saved_key(config);
+        let config = shaped.as_ref().unwrap_or(config);
         safe_edit::commit_private(path, loaded, config, removed_top_level_keys)
     } else {
         safe_edit::commit_with_removals(path, loaded, config, removed_top_level_keys)
@@ -5796,9 +5806,11 @@ pub fn refresh_embedded_api_key_in_existing_configs(
         }
     }
 
+    // A project config Git tracks is never written: its key would go to
+    // everyone with the repository (`old_keys` tells the person instead).
     for project_root in project_roots {
         let codex_project_path = project_root.join(".codex").join("config.toml");
-        if codex_project_path.exists() {
+        if codex_project_path.exists() && !old_keys::tracked_by_git(&codex_project_path) {
             let result = refresh_codex_toml_file_embedded_api_key(
                 &codex_project_path,
                 api_key,
@@ -5811,7 +5823,7 @@ pub fn refresh_embedded_api_key_in_existing_configs(
             let Some(path) = editor.project_mcp_config_path(project_root) else {
                 continue;
             };
-            if !path.exists() {
+            if !path.exists() || old_keys::tracked_by_git(&path) {
                 continue;
             }
             let server_path = project_server_map_path(editor);

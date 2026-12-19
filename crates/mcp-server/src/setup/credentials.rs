@@ -74,7 +74,25 @@ pub fn write_saved_credentials(api_key: &str, api_url: Option<&str>) -> Result<(
 }
 
 fn write_saved_credentials_changed(api_key: &str, api_url: Option<&str>) -> Result<bool> {
-    write_credentials_document(api_key, api_url, GuestChange::KeepIfSameKey)
+    write_credentials_and_replace_old_key(api_key, api_url, GuestChange::KeepIfSameKey)
+}
+
+/// [`write_credentials_document`], and then a new key takes the old one's
+/// place in every editor config that holds exactly the old one
+/// (`mcp_config::old_keys`), whichever flow saved it.
+fn write_credentials_and_replace_old_key(
+    api_key: &str,
+    api_url: Option<&str>,
+    guest: GuestChange<'_>,
+) -> Result<bool> {
+    let old = read_saved_credentials()
+        .ok()
+        .and_then(|saved| saved.api_key);
+    let changed = write_credentials_document(api_key, api_url, guest)?;
+    if let Some(old) = old {
+        super::mcp_config::old_keys::saved_key_replaced(&old, api_key);
+    }
+    Ok(changed)
 }
 
 /// What a credentials write does with the private `guest` object.
@@ -90,7 +108,7 @@ enum GuestChange<'a> {
 /// private `guest` session object. Unknown keys are kept; the file stays
 /// owner-only.
 pub fn write_guest_credentials(api_key: &str, api_url: Option<&str>, guest: &Value) -> Result<()> {
-    write_credentials_document(api_key, api_url, GuestChange::Set(guest)).map(|_| ())
+    write_credentials_and_replace_old_key(api_key, api_url, GuestChange::Set(guest)).map(|_| ())
 }
 
 /// Replace only the `guest` object (refreshed tokens), leaving the key alone.

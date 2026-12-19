@@ -208,7 +208,7 @@ impl HookHost {
     /// Whether the client shows a hook's `systemMessage` to the person next
     /// to delivering its context (Gemini CLI: `ℹ <message>`). The others
     /// drop it, or show it as a hook warning.
-    const fn shows_system_message(self) -> bool {
+    pub(super) const fn shows_system_message(self) -> bool {
         matches!(self, HookHost::Gemini)
     }
 

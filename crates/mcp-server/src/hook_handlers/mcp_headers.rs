@@ -65,11 +65,13 @@ pub fn handle() -> anyhow::Result<()> {
     {
         std::thread::sleep(Duration::from_millis(delay.min(60_000)));
     }
-    let body = headers(
+    let mut body = headers(
         std::env::var(ENABLED_ENV).ok().as_deref(),
         connection_token,
         agent_name(),
     );
+    // The line in Claude Code's user entry also sends the saved key.
+    crate::setup::mcp_config::old_keys::add_saved_key(&mut body);
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{body}");
     let _ = out.flush();

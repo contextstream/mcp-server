@@ -283,6 +283,10 @@ pub struct DoctorReport {
     pub editors: Vec<EditorReport>,
     pub installation: SurfaceCheck,
     pub credentials: SurfaceCheck,
+    /// Old ContextStream keys in the folder's project configs, and keys in
+    /// files Git tracks (`mcp_config::old_keys`): paths, never a key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub old_api_keys: Vec<SurfaceCheck>,
     /// Whether the project folder is linked to the right ContextStream project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_link: Option<SurfaceCheck>,
@@ -2840,6 +2844,19 @@ fn resolve_doctor_targets(options: &DoctorOptions) -> Result<(Vec<Editor>, &'sta
     Ok((targets, source, detection_fallback_allowed))
 }
 
+/// The folder whose project configs `doctor` looks at for old keys: the
+/// project, else the working folder (a folder need not be linked to hold an
+/// old key); none for a check or repair asked for the global scope alone.
+fn old_keys_folder(options: &DoctorOptions) -> Option<PathBuf> {
+    if options.scope_was_explicit && !options.scope.include_project() {
+        return None;
+    }
+    options
+        .project_path
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+}
+
 pub(super) fn is_home_or_root_dir(canonical_dir: &Path) -> bool {
     if canonical_dir.parent().is_none() {
         return true;
@@ -3118,6 +3135,10 @@ async fn run_repairs(options: &DoctorOptions, targets: &[Editor]) -> DoctorRepai
             }
         }
     }
+    if let Some(folder) = old_keys_folder(options) {
+        operations.push("old_api_keys");
+        failures.extend(super::mcp_config::old_keys::repair(&folder));
+    }
     let mut hook_changes = Vec::new();
     if options.scope.include_project() {
         if let Some(outcome) =
@@ -3354,6 +3375,9 @@ async fn build_report_for_targets(
         _ => None,
     };
     let credentials = credential_probe.check;
+    let old_api_keys = old_keys_folder(options)
+        .map(|folder| super::mcp_config::old_keys::doctor_checks(&folder))
+        .unwrap_or_default();
 
     let mut pass = 0;
     let mut warn = 0;
@@ -3364,6 +3388,7 @@ async fn build_report_for_targets(
         .flat_map(|report| report.checks.iter())
         .chain(std::iter::once(&installation))
         .chain(std::iter::once(&credentials))
+        .chain(old_api_keys.iter())
         .chain(project_link.iter())
         .chain(git_hooks.iter())
     {
@@ -3386,6 +3411,7 @@ async fn build_report_for_targets(
         editors: editor_reports,
         installation,
         credentials,
+        old_api_keys,
         project_link,
         git_hooks,
         repair,
@@ -3747,6 +3773,9 @@ pub async fn run_doctor(mut options: DoctorOptions, json: bool, support: bool) -
     println!();
     print_check(&report.installation, "");
     print_check(&report.credentials, "");
+    for check in &report.old_api_keys {
+        print_check(check, "");
+    }
     println!(
         "{}  {}",
         super::ui::GUTTER,
@@ -4662,6 +4691,7 @@ mod tests {
             git_hooks: None,
             credentials: SurfaceCheck::skipped("credentials", "not checked"),
             repair: None,
+            old_api_keys: Vec::new(),
             pass: 2,
             warn: 0,
             fail: 0,
@@ -4755,6 +4785,7 @@ mod tests {
                 Some(private_path),
                 None,
             ),
+            old_api_keys: Vec::new(),
             repair: Some(DoctorRepairReport {
                 mode: "applied",
                 operations: vec!["private-operation"],
@@ -4945,6 +4976,7 @@ mod tests {
             git_hooks: None,
             credentials: SurfaceCheck::pass("credentials", "ok", None),
             repair: None,
+            old_api_keys: Vec::new(),
             pass: 2,
             warn: 0,
             fail: 0,

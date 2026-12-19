@@ -85,6 +85,15 @@ pub async fn handle() -> Result<()> {
         );
     }
 
+    // An old ContextStream key in this folder's editor configs: replaced, or
+    // for Claude Code overridden for this folder, before anything reads one.
+    let old_keys = crate::setup::mcp_config::old_keys::at_session_start(
+        &cwd,
+        trigger,
+        !codex && named.is_none() && !super::input_is_cursor(&input),
+        !super::input_is_cursor(&input) && named.is_none_or(|host| host.shows_system_message()),
+    );
+
     // Load config from env + .mcp.json + .contextstream/config.json
     let config = load_config(&cwd);
 
@@ -385,13 +394,25 @@ pub async fn handle() -> Result<()> {
         String::new()
     };
     super::prewarm::maybe_spawn(&cwd);
+    // For the person only: the credit hold, and once an old key found in
+    // this folder's editor configs.
+    let user_message = [
+        credit_hold.as_ref().map(super::credit_notice::user_message),
+        old_keys.as_ref().and_then(|notice| notice.message()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     super::write_context_and_notice_for_input(
         &input,
         output_text,
-        credit_hold.as_ref().map(super::credit_notice::user_message),
+        (!user_message.is_empty()).then(|| user_message.join("\n")),
     )?;
     if let Some(notice) = credit_notice {
         notice.mark_told(chrono::Utc::now());
+    }
+    if let Some(notice) = old_keys {
+        notice.mark_told();
     }
     // Only after the text is written, and never waiting long on the record:
     // the session's standing window starts over, with what was printed above

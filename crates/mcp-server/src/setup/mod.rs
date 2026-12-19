@@ -1615,6 +1615,10 @@ pub fn refresh_existing_mcp_config_credentials(api_key: &str, replaced_key: Opti
             }
         }
     }
+    // Saving the new key already put it in the configs that held the old one.
+    for path in mcp_config::old_keys::take_rewritten() {
+        updated_paths.insert(path.canonicalize().unwrap_or(path));
+    }
     updated_paths.len()
 }
 

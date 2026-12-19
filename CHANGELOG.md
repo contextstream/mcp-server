@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.173
+
+- **An old ContextStream API key left in an editor config or a project's `.mcp.json` no longer blocks ContextStream.**
+  - Saving a new key replaces the old one in the editor configs setup wrote.
+  - Claude Code's header helper sends the saved key under the same header name, so it wins over a static header; a helper that fails leaves the static header in place.
+  - Only keys the API refuses are replaced. A refused key in a Git-tracked project file gets a personal local-scope override with the current key; the tracked file itself is never edited.
+  - Another account's working key is left alone, and you are told once. New doctor findings: `other_account_api_key`, `unchecked_api_key`, `saved_api_key_refused`.
+
 ## 1.0.172
 
 - The hosted gateway uses a new sign-in's access token when a request also carries an old API key header, so signing in again works even when an editor config still holds a revoked key.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.179
+
+- **The editor helper keeps itself up to date.** Once a day, when a hosted session starts or you send a prompt, the helper checks for a newer release. It updates a copy you installed yourself in the background; for a copy installed for the whole system, the interactive command asks first. Set `CONTEXTSTREAM_DISABLE_SELF_UPDATE=1` to turn this off.
+- **An update that was interrupted finishes at the next check.** If the machine slept or the editor closed while the helper was refreshing the editors after an update, the next daily check completes that refresh before it looks for a newer release.
+
 ## 1.0.178
 
 - **A prompt stays in the session's transcript even when the machine is busy.** On a slow or heavily loaded machine the prompt hook could end before it had saved the prompt, and the prompt was missing from the transcript. The hook now saves the prompt as soon as it starts and does not end before it is saved, within the editor's own time limit for the hook.

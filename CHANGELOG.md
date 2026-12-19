@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.177
+
+- **A project `on` or setup makes for a folder is the folder's own, not a workspace hosted on ContextStream.** The API makes a project created with neither a repository nor a path a scratch workspace hosted on ContextStream, with ContextCode's edit mode on. `on --yes` and setup sent no path, so a plain folder's project became one. They now send the folder's path, and its repository's address when it has one.
+  - Every way of making a project for a folder sends it: `on`, setup (`--yes`, `--project-name`, the picker and the wizard), `index`, and an ingest that makes the folder's project. `project(action="create")`, which names no folder, is unchanged.
+  - A project made before 1.0.177 stays as it was.
+- **A Windows folder's session is given its `init` call.** A linked folder whose path held a backslash, a quote or a newline got no `init` call with its workspace and project ids, so on Windows no session did. The path is now written escaped, as `"C:\\Users\\ada\\notes"`. A path with a backtick still gets no call.
+- **The hosted server no longer says a folder's name matches no project while it lists one named like it.** When it cannot read the folder and finds no project for it, it now says the folder may belong to one of the projects it lists. With none listed, the text is as before.
+- **The data-handling page lists what making a project for a folder sends:** the project's name, its workspace, the folder's absolute path (which can include your username), and the repository's address without credentials when the folder has one.
+
 ## 1.0.176
 
 - **A folder `on` linked to a project it made works in Antigravity, Cursor, Cline and Roo Code.** A plain folder's project has no path and no repository, so a session whose connection cannot read the folder finds it only by its id. Claude Code and Codex were already given the ids.

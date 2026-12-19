@@ -2329,7 +2329,10 @@ fn review_a_prompt_hook_with_its_least_budget_still_leaves_word_when_it_misses_t
 /// gets there: it answers at once. The prompt must still be in the session's
 /// transcript queue when the process has ended, every time (review 2's
 /// should-fix S1: the capture runs on a thread of its own, and the end of the
-/// process used to cut it before it had queued the prompt).
+/// process used to cut it before it had queued the prompt). On a busy machine
+/// the hook got past the lock to its requests only after its deadline, which
+/// ended the process before the capture had begun: the prompt is queued from
+/// the hook's start now, and no end of the process comes before it is.
 #[test]
 fn a_prompt_the_runs_lock_kept_to_its_margin_still_reaches_the_transcript_queue() {
     use sha2::{Digest, Sha256};

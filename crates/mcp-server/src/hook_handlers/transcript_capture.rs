@@ -30,7 +30,7 @@ use super::common::{
     scrub_setup_secrets, transcript_has_account_setup, TranscriptHookConfig,
 };
 use super::durable_capture::{
-    plain_session_id, sha256_hex, state_dir, with_locked_json, with_locked_json_within,
+    plain_session_id, sha256_hex, state_dir, with_locked_json, with_locked_json_then,
 };
 
 /// Maximum UTF-8 byte length kept for a transcript message appended from hooks.
@@ -43,14 +43,13 @@ pub(crate) const PROMPT_CAPTURE_BUDGET: Duration = Duration::from_millis(3_800);
 pub(crate) const STOP_CAPTURE_BUDGET: Duration = Duration::from_millis(8_000);
 
 const PER_REQUEST_TIMEOUT_CAP: Duration = Duration::from_secs(3);
-const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(400);
+/// The least time a request to the transcript API is given: with less left,
+/// a message waits in its queue for the next hook.
+pub(crate) const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_ATTEMPTS_PER_HOOK: u32 = 3;
 const MAX_PERSISTENT_ATTEMPTS: u32 = 12;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(120);
 const STATE_LOCK_WAIT: Duration = Duration::from_millis(1_000);
-/// How long the prompt hook's process waits, once it has answered, for its
-/// prompt to be queued: the queue's lock wait and the write.
-pub(crate) const PROMPT_QUEUE_WAIT: Duration = Duration::from_millis(1_500);
 const DRAIN_LOCK_WAIT_CAP: Duration = Duration::from_millis(3_200);
 /// A try that ends this close to a send's time, when that time is the
 /// prompt hook's own deadline, was cut by the hook: its request's timeout
@@ -297,6 +296,11 @@ fn prune_session_state(state: &mut SessionTranscriptState, now: DateTime<Utc>) {
     }
 }
 
+/// Put a message at the end of the queue at `state_path`, waiting for the
+/// queue's lock at most `lock_wait` (`None`: as long as another process holds
+/// it). Whether it was added: not when it was there already, or the lock was
+/// not had.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_message(
     state_path: &Path,
     role: &str,
@@ -305,11 +309,12 @@ fn enqueue_message(
     timestamp: String,
     client_name: Option<String>,
     tool_calls: Option<Value>,
+    lock_wait: Option<Duration>,
 ) -> bool {
     let now = Utc::now();
-    with_locked_json_within(
+    with_locked_json_then(
         state_path,
-        STATE_LOCK_WAIT,
+        lock_wait,
         |state: &mut SessionTranscriptState| {
             prune_session_state(state, now);
             // Under the queue's lock no writer is between its copy and its
@@ -360,46 +365,57 @@ fn enqueue_message(
             state.updated_at = now.to_rfc3339();
             true
         },
+        |_| {},
     )
     .unwrap_or(false)
 }
 
-/// Append a verbatim user prompt from `UserPromptSubmit` to the session
-/// transcript. Creates the transcript on the first prompt if none exists yet,
-/// retries transient failures, and records any persistent failure. Sending
-/// stops after `budget` ([`PROMPT_CAPTURE_BUDGET`] at most, less when the
-/// prompt hook's own deadline is nearer); what is not sent stays queued.
-/// `queued` is called once the prompt is in the session's queue (or will not
-/// be: nothing to queue, or its lock was held past its wait), before anything
-/// is sent: the hook's process must not end before then. `budget_is_a_deadline`
-/// when `budget` is what the hook's own deadline leaves: a try that runs
-/// into it was cut by the hook, and is neither counted nor reported.
-pub(crate) async fn append_user_prompt(
+/// Put a verbatim user prompt from `UserPromptSubmit` in the session's
+/// transcript queue, for [`send_user_prompt`]. The prompt hook does this on
+/// a thread of its own from its start, and its process does not end before
+/// it is done (`answer::hold_the_end`). The queue's lock is waited for as
+/// long as another hook holds it: each holds it for one read and write of
+/// the file, and lets go of it when it ends. `None` when there is nothing to
+/// send: a blank prompt or a harness notification, no session, no key.
+pub(crate) fn queue_user_prompt(
     config: &TranscriptHookConfig,
     input: &Value,
     client_name: Option<&str>,
-    budget: Duration,
-    budget_is_a_deadline: bool,
-    queued: impl FnOnce(),
-) {
-    let Some(raw_prompt) = extract_verbatim_user_prompt(input) else {
-        return queued();
-    };
-    let Some(prepared) = prepare_transcript_message(&raw_prompt, input) else {
-        return queued();
-    };
-    record_and_drain(
+) -> Option<Recorded> {
+    let raw_prompt = extract_verbatim_user_prompt(input)?;
+    let prepared = prepare_transcript_message(&raw_prompt, input)?;
+    record(
         config,
         input,
         "user",
         prepared,
         client_name.map(str::to_string),
         None,
+        None,
+    )
+}
+
+/// Send the session's transcript queue, with the prompt [`queue_user_prompt`]
+/// put in it. Creates the transcript on the first prompt if none exists yet,
+/// retries transient failures, and records any persistent failure. Sending
+/// stops after `budget` ([`PROMPT_CAPTURE_BUDGET`] at most, less when the
+/// prompt hook's own deadline is nearer); what is not sent stays queued for
+/// the next hook. `budget_is_a_deadline` when `budget` is what the hook's
+/// own deadline leaves: a try that runs into it was cut by the hook, and is
+/// neither counted nor reported.
+pub(crate) async fn send_user_prompt(
+    config: &TranscriptHookConfig,
+    queued: Recorded,
+    budget: Duration,
+    budget_is_a_deadline: bool,
+) {
+    send_recorded(
+        config,
+        queued,
         SendTime {
             budget,
             is_a_deadline: budget_is_a_deadline,
         },
-        queued,
     )
     .await;
 }
@@ -419,18 +435,24 @@ pub(crate) async fn append_assistant_reply(
     input: &Value,
     prepared_reply: &str,
 ) {
-    record_and_drain(
+    let Some(recorded) = record(
         config,
         input,
         "assistant",
         prepared_reply.to_string(),
         None,
         turn_file_edits(input),
+        Some(STATE_LOCK_WAIT),
+    ) else {
+        return;
+    };
+    send_recorded(
+        config,
+        recorded,
         SendTime {
             budget: STOP_CAPTURE_BUDGET,
             is_a_deadline: false,
         },
-        || {},
     )
     .await;
 }
@@ -523,24 +545,38 @@ fn is_typed_prompt(content: Option<&Value>) -> bool {
     }
 }
 
+/// A message [`record`] made ready to send ([`send_recorded`]): in its
+/// session's transcript queue, or, with no home folder to keep a queue in,
+/// to be sent as it is.
+pub(crate) struct Recorded {
+    candidates: Vec<String>,
+    place: Place,
+}
+
+enum Place {
+    /// The session's queue, at this path: what it holds is sent in order.
+    Queue(PathBuf),
+    /// No queue (HOME is unavailable): this message alone, sent once.
+    Unqueued(PendingTranscriptMessage),
+}
+
+/// Put a message in its session's transcript queue, waiting for the queue's
+/// lock at most `lock_wait` (`None`: as long as another process holds it).
+/// `None` when there is nothing to send it with: no session, no key.
 #[allow(clippy::too_many_arguments)]
-async fn record_and_drain(
+fn record(
     config: &TranscriptHookConfig,
     input: &Value,
     role: &str,
     content: String,
     client_name: Option<String>,
     tool_calls: Option<Value>,
-    time: SendTime,
-    queued: impl FnOnce(),
-) {
-    let budget = time.budget;
+    lock_wait: Option<Duration>,
+) -> Option<Recorded> {
     let candidates = candidate_session_ids(input);
-    let Some(host_session) = host_session_key(input) else {
-        return queued();
-    };
+    let host_session = host_session_key(input)?;
     if candidates.is_empty() || config.api_key.is_empty() {
-        return queued();
+        return None;
     }
 
     let idempotency_key = message_idempotency_key(input, role, &content);
@@ -549,21 +585,20 @@ async fn record_and_drain(
     let Some(path) = session_state_path(&host_session) else {
         // Fallback when HOME is unavailable: direct best-effort attempt with
         // retry. There is no queue to wait for.
-        queued();
-        let deadline = Instant::now() + budget;
-        let _ = direct_send_without_state(
-            config,
-            &candidates,
-            role,
-            &content,
-            &timestamp,
-            &idempotency_key,
-            client_name.as_deref(),
-            tool_calls,
-            deadline,
-        )
-        .await;
-        return;
+        return Some(Recorded {
+            candidates,
+            place: Place::Unqueued(PendingTranscriptMessage {
+                seq: 0,
+                idempotency_key,
+                role: role.to_string(),
+                content,
+                timestamp,
+                client_name,
+                tool_calls,
+                attempts: 0,
+                last_error: None,
+            }),
+        });
     };
 
     enqueue_message(
@@ -574,8 +609,27 @@ async fn record_and_drain(
         timestamp,
         client_name,
         tool_calls,
+        lock_wait,
     );
-    queued();
+    Some(Recorded {
+        candidates,
+        place: Place::Queue(path),
+    })
+}
+
+/// Send what [`record`] left within `time`: its session's queue, in order,
+/// or the message it could not queue.
+async fn send_recorded(config: &TranscriptHookConfig, recorded: Recorded, time: SendTime) {
+    let Recorded { candidates, place } = recorded;
+    let budget = time.budget;
+    let path = match place {
+        Place::Queue(path) => path,
+        Place::Unqueued(message) => {
+            let deadline = Instant::now() + budget;
+            let _ = direct_send_without_state(config, &candidates, &message, deadline).await;
+            return;
+        }
+    };
 
     // Too little time for one request (the prompt hook's deadline is near):
     // the message waits in the queue for the next hook, rather than counting
@@ -791,33 +845,16 @@ async fn drain_pending_messages(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn direct_send_without_state(
     config: &TranscriptHookConfig,
     candidates: &[String],
-    role: &str,
-    content: &str,
-    timestamp: &str,
-    idempotency_key: &str,
-    client_name: Option<&str>,
-    tool_calls: Option<Value>,
+    msg: &PendingTranscriptMessage,
     deadline: Instant,
 ) -> Result<(), ApiAttemptError> {
-    let msg = PendingTranscriptMessage {
-        seq: 0,
-        idempotency_key: idempotency_key.to_string(),
-        role: role.to_string(),
-        content: content.to_string(),
-        timestamp: timestamp.to_string(),
-        client_name: client_name.map(str::to_string),
-        tool_calls,
-        attempts: 0,
-        last_error: None,
-    };
     match lookup_existing_transcript(config, candidates, deadline).await? {
-        Some((tid, _)) => append_message_with_retries(config, &tid, &msg, deadline).await,
-        None if role == "user" => {
-            create_transcript_with_retries(config, &candidates[0], &msg, deadline)
+        Some((tid, _)) => append_message_with_retries(config, &tid, msg, deadline).await,
+        None if msg.role == "user" => {
+            create_transcript_with_retries(config, &candidates[0], msg, deadline)
                 .await
                 .map(|_| ())
         }
@@ -1139,6 +1176,7 @@ mod tests {
             "2026-11-27T08:00:00Z".to_string(),
             Some("claude".to_string()),
             None,
+            Some(STATE_LOCK_WAIT),
         ));
         assert!(!enqueue_message(
             &path,
@@ -1148,6 +1186,7 @@ mod tests {
             "2026-11-27T08:00:00Z".to_string(),
             Some("claude".to_string()),
             None,
+            Some(STATE_LOCK_WAIT),
         ));
         assert!(enqueue_message(
             &path,
@@ -1157,6 +1196,7 @@ mod tests {
             "2026-11-27T08:00:01Z".to_string(),
             None,
             None,
+            Some(STATE_LOCK_WAIT),
         ));
 
         record_delivery_failure(&path, "k1", "HTTP 503", false);
@@ -1180,7 +1220,52 @@ mod tests {
             "2026-11-27T08:00:00Z".to_string(),
             Some("claude".to_string()),
             None,
+            Some(STATE_LOCK_WAIT),
         ));
+    }
+
+    /// Another hook holds the queue's lock past a reply's wait. The reply
+    /// gives up at its wait; the prompt (`queue_user_prompt`) waits for the
+    /// lock with no limit, and is queued once the lock is let go of.
+    #[test]
+    fn a_prompt_waits_for_the_queues_lock_as_long_as_another_hook_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&held).unwrap();
+        let queue = |role: &'static str, key: &'static str, wait: Option<Duration>| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                enqueue_message(
+                    &path,
+                    role,
+                    format!("{role} words"),
+                    key.to_string(),
+                    "2026-12-19T08:00:00Z".to_string(),
+                    None,
+                    None,
+                    wait,
+                )
+            })
+        };
+        let reply = queue("assistant", "k-reply", Some(Duration::from_millis(50)));
+        let prompt = queue("user", "k-prompt", None);
+        assert!(
+            !reply.join().unwrap(),
+            "the reply was queued under a held lock"
+        );
+        std::thread::sleep(STATE_LOCK_WAIT + Duration::from_millis(200));
+        drop(held);
+        assert!(prompt.join().unwrap(), "the prompt was not queued");
+        let state = read_state_snapshot(&path);
+        assert_eq!(state.pending.len(), 1, "{:?}", state.pending);
+        assert_eq!(state.pending[0].content, "user words");
     }
 
     #[test]
@@ -1196,6 +1281,7 @@ mod tests {
             "2026-11-30T17:23:54Z".to_string(),
             None,
             Some(edits.clone()),
+            Some(STATE_LOCK_WAIT),
         ));
         record_delivery_failure(&path, "k-edit", "HTTP 503", false);
         let state = read_state_snapshot(&path);

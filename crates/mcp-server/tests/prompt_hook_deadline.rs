@@ -434,6 +434,51 @@ fn a_prompt_hook_stuck_on_the_disk_still_answers_and_ends() {
     }
 }
 
+/// The hook's own thread does not get to its requests before the deadline
+/// (here it is stuck on the disk, as above; on a slow machine, the run's
+/// lock, the folder's scope and the config can take that long). The prompt
+/// must be in the session's transcript queue once the process has ended all
+/// the same: the capture began only when the hook's thread got to its
+/// requests, and the deadline ended the process before then, every time.
+#[test]
+fn a_prompt_hook_stuck_before_its_requests_still_queues_the_prompt() {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join(".contextstream");
+    std::fs::create_dir_all(&state).unwrap();
+    let fifo = std::ffi::CString::new(
+        state
+            .join("prompt-state.json")
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let api_url = silent_api();
+    let (output, took) = prompt(
+        home.path(),
+        &api_url,
+        &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "500")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The deadline answered: the hook's own thread never got to the context.
+    assert_eq!(printed(&output), json!({}));
+    let queue = state.join("transcript-hook-state").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"deadline-session"))
+    ));
+    let queued = std::fs::read_to_string(&queue).unwrap_or_default();
+    assert!(
+        queued.contains("Explain this module."),
+        "the hook ended after {took:?} and its prompt is not in the transcript queue: {queued:?}"
+    );
+}
+
 // ----------------------------------------------------------------------------
 // Second round (2026-12-10): what the deadline prints is what the hook had,
 // and nothing it did not print counts as shown.

@@ -56,11 +56,68 @@ impl Answer {
 }
 
 /// What the process still waits for once its answer is printed and its
-/// records made, whoever printed it: work the answer does not carry that the
-/// end of the process must not cut (a prompt being queued for the
-/// transcript). Each wait has a limit of its own, and the deadline's
-/// `end_by` ends them all.
+/// records made, whoever printed it: work the answer does not carry (state
+/// kept in order, a send to note as unsettled). Each wait has a limit of its
+/// own, and the deadline's `end_by` ends them all. Work the deadline must
+/// not cut holds the end instead ([`hold_the_end`]).
 static BEFORE_END: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+
+/// How many holds on the end of the process are taken and not let go of
+/// ([`hold_the_end`]).
+static HOLDS: Mutex<usize> = Mutex::new(0);
+/// Told whenever a hold is let go of.
+static HOLD_LET_GO: Condvar = Condvar::new();
+
+/// The end of the process, held while this lives ([`hold_the_end`]).
+#[must_use = "the end of the process is held only while this lives"]
+pub(crate) struct EndHold(());
+
+impl Drop for EndHold {
+    fn drop(&mut self) {
+        let mut holds = holds();
+        *holds = holds.saturating_sub(1);
+        HOLD_LET_GO.notify_all();
+    }
+}
+
+fn holds() -> MutexGuard<'static, usize> {
+    HOLDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Hold the end of the process until the hold is dropped: for local file
+/// work that must be done before the process ends, however slow the machine
+/// (a prompt written to the session's transcript queue). Every end waits for
+/// it, whoever ends the process: the hook's own thread ([`hook_done`]) or its
+/// deadline ([`end_now`]), after the answer is printed and the output let go
+/// of. The waits before the end ([`wait_before_ending`]) are cut at the
+/// deadline's `end_by`; a hold is not, only at the latest the process ends
+/// ([`PROCESS_END_LIMIT`] from its start), inside the editor's own limit: a
+/// hold still taken then is stuck on a disk that does not answer. Take it
+/// before the hook's deadline is set ([`answer_by`]): an end that came first
+/// would not know of it.
+pub(crate) fn hold_the_end() -> EndHold {
+    *holds() += 1;
+    EndHold(())
+}
+
+/// Wait until every hold on the end of the process is let go of, or until
+/// the latest the process ends ([`hold_the_end`]).
+fn wait_for_the_holds() {
+    let latest = process_started() + PROCESS_END_LIMIT;
+    let mut holds = holds();
+    while *holds > 0 {
+        let left = latest.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        holds = HOLD_LET_GO
+            .wait_timeout(holds, left)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+    }
+}
 
 /// Make the process wait for `wait` before it ends (see [`BEFORE_END`]).
 pub(crate) fn wait_before_ending(wait: Record) {
@@ -167,14 +224,18 @@ pub(crate) fn give(answer: Answer) -> bool {
 /// deadline that has not taken the answer by now does not take it: the
 /// process would end in the middle of its print. One that took it ends the
 /// process itself, once its answer is printed and recorded: this waits for
-/// that, and never returns.
+/// that, and never returns. Otherwise this returns once the holds on the end
+/// are let go of ([`hold_the_end`]).
 pub(crate) fn hook_done() {
-    let ready = ready();
-    if ANSWERED.swap(true, Ordering::SeqCst) {
-        leave_the_end_to_the_deadline(ready);
-        return;
+    {
+        let ready = ready();
+        if ANSWERED.swap(true, Ordering::SeqCst) {
+            leave_the_end_to_the_deadline(ready);
+        } else {
+            CHANGED.notify_all();
+        }
     }
-    CHANGED.notify_all();
+    wait_for_the_holds();
 }
 
 /// If the deadline took the answer, wait for it to end the process (by its
@@ -219,7 +280,9 @@ fn print(answer: &Answer) -> std::io::Result<()> {
 /// hook's own thread waits for them ([`give`], [`hook_done`]): only this
 /// thread ends a process whose answer it took. A hook that answered itself
 /// is ended at `end_by` too, whatever it is still recording: the editor's
-/// own limit is near.
+/// own limit is near. Either end waits past `end_by` for the holds on it
+/// alone ([`hold_the_end`]), with its output already let go of, and only
+/// until the latest the process ends.
 pub(crate) fn answer_by(deadline: Instant, end_by: Instant) {
     let _ = std::thread::Builder::new()
         .name("contextstream-hook-deadline".to_string())
@@ -318,10 +381,12 @@ fn let_go_of_output() {
 #[cfg(not(unix))]
 fn let_go_of_output() {}
 
-/// End the process at once, with success.
+/// End the process with success, as soon as the holds on its end are let go
+/// of, or at the latest the process ends ([`hold_the_end`]).
 #[cfg(unix)]
 fn end_now() -> ! {
     let_go_of_output();
+    wait_for_the_holds();
     // SAFETY: `_exit` ends the process without running handlers that could
     // wait for a lock the hook's own thread holds.
     unsafe { libc::_exit(0) }
@@ -329,6 +394,7 @@ fn end_now() -> ! {
 
 #[cfg(not(unix))]
 fn end_now() -> ! {
+    wait_for_the_holds();
     std::process::exit(0)
 }
 
@@ -343,7 +409,8 @@ const RECORD_TIME: Duration = Duration::from_millis(500);
 const HELD_RECORD_TIME: Duration = Duration::from_millis(100);
 /// The latest a hook's process ends, counted from its start: 350 ms inside
 /// the client's 5 s, for the shell the client starts the hook in, and for
-/// a busy machine's scheduling.
+/// a busy machine's scheduling. A hold on the end ([`hold_the_end`]) keeps
+/// the process past the deadline's `end_by`, until then at the latest.
 const PROCESS_END_LIMIT: Duration = Duration::from_millis(4_650);
 
 /// Whether this system reads when a hook's process began
@@ -783,6 +850,101 @@ mod tests {
         assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
         assert!(!printed.contains(DEADLINE_ANSWER), "{printed:?}");
         assert!(recorded);
+    }
+
+    /// A hold on the end (a prompt still being written to its queue on a
+    /// slow machine) keeps the deadline from ending the process past its
+    /// `end_by` until the hold is let go of; the deadline's answer is printed
+    /// at the deadline all the same. The end used to cut such work.
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_ends_the_process_once_its_holds_are_let_go_of() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            let record = std::path::PathBuf::from(std::env::var_os(RECORD).unwrap());
+            let hold = hold_the_end();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = std::fs::write(&record, "recorded");
+                drop(hold);
+            });
+            publish(Answer::new(Some(DEADLINE_ANSWER.to_string())));
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(100),
+            );
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(9);
+        }
+        let (exit, printed, recorded) =
+            run_child("the_deadline_ends_the_process_once_its_holds_are_let_go_of");
+        assert_eq!(
+            exit,
+            Some(0),
+            "the deadline did not end the process: {printed:?}"
+        );
+        assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
+        assert!(recorded, "the process ended before its hold was let go of");
+    }
+
+    /// The same when the hook answered itself: its thread, about to end the
+    /// process, waits for the holds on the end before it does.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_answered_itself_ends_once_its_holds_are_let_go_of() {
+        if std::env::var_os(CHILD).is_some() {
+            let record = std::path::PathBuf::from(std::env::var_os(RECORD).unwrap());
+            let hold = hold_the_end();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = std::fs::write(&record, "recorded");
+                drop(hold);
+            });
+            give(Answer::new(Some(HOOK_ANSWER.to_string())));
+            hook_done();
+            std::process::exit(6);
+        }
+        let (exit, printed, recorded) =
+            run_child("a_hook_that_answered_itself_ends_once_its_holds_are_let_go_of");
+        assert_eq!(exit, Some(6), "{printed:?}");
+        assert_eq!(printed.matches(HOOK_ANSWER).count(), 1, "{printed:?}");
+        assert!(
+            recorded,
+            "the hook ended the process before its hold was let go of"
+        );
+    }
+
+    /// A hold never let go of (a prompt's queue on a disk that does not
+    /// answer) keeps the process only until the latest it ends, inside the
+    /// editor's own limit: the deadline ends it then, its answer printed.
+    #[cfg(unix)]
+    #[test]
+    fn a_hold_never_let_go_of_keeps_the_process_only_until_its_latest_end() {
+        if std::env::var_os(CHILD).is_some() {
+            let now = Instant::now();
+            let _hold = hold_the_end();
+            publish(Answer::new(Some(DEADLINE_ANSWER.to_string())));
+            answer_by(
+                now + Duration::from_millis(30),
+                now + Duration::from_millis(100),
+            );
+            std::thread::sleep(Duration::from_secs(8));
+            std::process::exit(9);
+        }
+        let started = Instant::now();
+        let (exit, printed, _) =
+            run_child("a_hold_never_let_go_of_keeps_the_process_only_until_its_latest_end");
+        let took = started.elapsed();
+        assert_eq!(
+            exit,
+            Some(0),
+            "the deadline did not end the process: {printed:?}"
+        );
+        assert_eq!(printed.matches(DEADLINE_ANSWER).count(), 1, "{printed:?}");
+        assert!(
+            took >= Duration::from_secs(4),
+            "the process ended {took:?} after it began, with its hold still taken"
+        );
     }
 
     /// The hook's thread is done before its deadline: the deadline does not

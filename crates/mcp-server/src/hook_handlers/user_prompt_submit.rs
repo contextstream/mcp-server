@@ -735,6 +735,18 @@ pub async fn handle() -> Result<()> {
     } else {
         detect_editor(&input)
     };
+    let reminder_enabled = std::env::var("CONTEXTSTREAM_REMINDER_ENABLED")
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    // The prompt goes to the session's transcript queue first, on a thread
+    // of its own, before the deadline is set (`queue_the_prompt`). Not for
+    // Codex or a named client: no hook of ours hears its replies, so the
+    // transcript would hold a session's prompts alone.
+    let queued_prompt = if reminder_enabled && !codex && named.is_none() {
+        queue_the_prompt(&input, editor)
+    } else {
+        None
+    };
     // Codex and the clients with hook names of their own wait as released
     // (`mid_run_notices::hook_state_wait`), and so do the editors that give
     // the hook no time limit; Claude Code's and Cursor's prompt hooks answer
@@ -769,10 +781,7 @@ pub async fn handle() -> Result<()> {
             .map(|wait| wait_before_answer(deadline, wait)),
     );
 
-    if std::env::var("CONTEXTSTREAM_REMINDER_ENABLED")
-        .map(|v| v == "false")
-        .unwrap_or(false)
-    {
+    if !reminder_enabled {
         answer::give(empty_answer(editor));
         return Ok(());
     }
@@ -1068,75 +1077,54 @@ pub async fn handle() -> Result<()> {
         .await
         .flatten()
     };
-    let mut transcript_config = super::common::load_transcript_hook_config(
-        &cwd,
-        "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT",
-        true,
-    );
-    if transcript_config.workspace_id.is_none() {
-        transcript_config.workspace_id = config.workspace_id.clone();
-    }
-    if transcript_config.project_id.is_none() {
-        transcript_config.project_id = config.project_id.clone();
-    }
-    if transcript_config.workspace_id.is_none() || transcript_config.project_id.is_none() {
-        if let Some((ws_id, proj_id)) = super::common::host_session_key(&input)
-            .as_deref()
-            .and_then(super::durable_capture::session_primary_scope)
-        {
-            if transcript_config.workspace_id.is_none() {
-                transcript_config.workspace_id = Some(ws_id.to_string());
-            }
-            if transcript_config.project_id.is_none() {
-                transcript_config.project_id = Some(proj_id.to_string());
-            }
-        }
-    }
-    // Not for Codex or a named client: no hook of ours hears its replies, so
-    // the transcript would hold a session's prompts alone.
-    let save_transcript = !codex
-        && named.is_none()
-        && input
-            .get("transcripts_enabled")
-            .and_then(Value::as_bool)
-            .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
-            .unwrap_or(transcript_config.save_transcript_default);
-
-    // On a thread of its own: the capture waits for its queue's lock and for
-    // the session's drain lock (another hook of the session may be sending),
-    // and a wait on the hook's one runtime thread would keep the context's
-    // request from being made until its time had run out.
+    // The prompt is sent with the scope read above, on a thread of its own:
+    // the send waits for the session's drain lock (another hook of the
+    // session may be sending), and a wait on the hook's one runtime thread
+    // would keep the context's request from being made until its time had
+    // run out. What is not sent by the time the deadline leaves stays in the
+    // queue for the next hook.
     let transcript_fut = async {
-        if !save_transcript || transcript_config.api_key.is_empty() {
+        let Some(queued_prompt) = queued_prompt else {
+            return;
+        };
+        let budget = wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET);
+        if budget < super::transcript_capture::MIN_REQUEST_TIMEOUT {
             return;
         }
-        let budget = wait_before_answer(deadline, super::transcript_capture::PROMPT_CAPTURE_BUDGET);
         let has_deadline = deadline.is_some();
-        let config = transcript_config.clone();
-        let input = input.clone();
-        let client = editor.as_api_str();
-        // The prompt is queued within the queue's own lock wait, whatever
-        // the deadline leaves for sending it, and the process does not end
-        // before it is: a hook that answers at once (or its deadline) would
-        // otherwise end the capture's thread before the prompt is anywhere.
-        let (queued, is_queued) = std::sync::mpsc::channel::<()>();
-        let is_queued = Mutex::new(is_queued);
-        answer::wait_before_ending(Arc::new(move || {
-            let _ = is_queued
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recv_timeout(super::transcript_capture::PROMPT_QUEUE_WAIT);
-        }));
+        let workspace_id = config.workspace_id.clone();
+        let project_id = config.project_id.clone();
+        let host_session = super::common::host_session_key(&input);
         super::dirty_drain::off_runtime(budget, move || async move {
-            super::transcript_capture::append_user_prompt(
-                &config,
-                &input,
-                Some(client),
-                budget,
+            let waited = Instant::now();
+            // Its thread began with the hook: as a rule, done long since.
+            let Ok((mut transcript_config, prompt)) = queued_prompt.recv_timeout(budget) else {
+                return;
+            };
+            if transcript_config.workspace_id.is_none() {
+                transcript_config.workspace_id = workspace_id;
+            }
+            if transcript_config.project_id.is_none() {
+                transcript_config.project_id = project_id;
+            }
+            if transcript_config.workspace_id.is_none() || transcript_config.project_id.is_none() {
+                if let Some((ws_id, proj_id)) = host_session
+                    .as_deref()
+                    .and_then(super::durable_capture::session_primary_scope)
+                {
+                    if transcript_config.workspace_id.is_none() {
+                        transcript_config.workspace_id = Some(ws_id.to_string());
+                    }
+                    if transcript_config.project_id.is_none() {
+                        transcript_config.project_id = Some(proj_id.to_string());
+                    }
+                }
+            }
+            super::transcript_capture::send_user_prompt(
+                &transcript_config,
+                prompt,
+                budget.saturating_sub(waited.elapsed()),
                 has_deadline,
-                move || {
-                    let _ = queued.send(());
-                },
             )
             .await;
         })
@@ -1277,6 +1265,59 @@ pub async fn handle() -> Result<()> {
     let text = composer.text(message, hold.as_ref(), hint, note);
     answer::give(composer.answer(text, hold.as_ref())?.recording_all(records));
     Ok(())
+}
+
+/// A prompt the transcript keeps, in the session's transcript queue, and the
+/// transcript settings it was queued with.
+type QueuedPrompt = (
+    super::common::TranscriptHookConfig,
+    super::transcript_capture::Recorded,
+);
+
+/// Put the prompt in the session's transcript queue, on a thread of its own
+/// started now, before the hook's deadline is set: the hook sends it later
+/// (`transcript_fut`), and a prompt it does not send waits there for the next
+/// hook. The process does not end before the prompt is queued, whoever ends
+/// it, short of the latest it ends inside the editor's own limit
+/// (`answer::hold_the_end`): it is local file work, and nothing the hook
+/// waits for on its own thread (the run's lock, the folder's scope, the
+/// disk) comes before it. The capture used to begin only when the hook got
+/// to its requests, and on a slow machine the deadline ended the process
+/// before then, and the prompt was lost. What came of it, once queued: `None`
+/// when no thread could be started.
+fn queue_the_prompt(
+    input: &Value,
+    editor: EditorFormat,
+) -> Option<std::sync::mpsc::Receiver<QueuedPrompt>> {
+    let hold = answer::hold_the_end();
+    let (queued, receiver) = std::sync::mpsc::channel::<QueuedPrompt>();
+    let input = input.clone();
+    let client = editor.as_api_str();
+    std::thread::Builder::new()
+        .name("contextstream-transcript-queue".to_string())
+        .spawn(move || {
+            let _hold = hold;
+            let config = super::common::load_transcript_hook_config(
+                &extract_cwd(&input),
+                "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT",
+                true,
+            );
+            let save_transcript = input
+                .get("transcripts_enabled")
+                .and_then(Value::as_bool)
+                .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
+                .unwrap_or(config.save_transcript_default);
+            if !save_transcript || config.api_key.is_empty() {
+                return;
+            }
+            if let Some(prompt) =
+                super::transcript_capture::queue_user_prompt(&config, &input, Some(client))
+            {
+                let _ = queued.send((config, prompt));
+            }
+        })
+        .ok()?;
+    Some(receiver)
 }
 
 /// Body for POST /api/v1/context/hook. The prompt's summary rides along so the

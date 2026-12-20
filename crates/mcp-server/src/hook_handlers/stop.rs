@@ -5,7 +5,12 @@
 //! transcripts are enabled, appends the final assistant reply to the session's
 //! transcript so saved sessions hold both prompts and replies.
 
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -14,12 +19,14 @@ use super::answer::{self, Answer};
 use super::common::{
     extract_cwd, host_session_key, post_memory_event, session_transcript_hook_config, ApiConfig,
 };
+use super::hosted_hook::{stop_call, StopBody};
+use super::journal;
 use super::transcript_capture::{append_assistant_reply, prepare_transcript_message};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 /// How long the Stop hook takes at most in Claude Code, which stops it at
 /// 15 s (the limit setup writes) and shows the person an error, and in
-/// Cursor, which stops it at 10 s. The hook prints nothing for the person;
+/// Cursor, which stops it at 10 s. Without an answer from workspace hook rules,
 /// at its deadline it answers `{}` and ends, and what it had not sent waits
 /// for the next hook (the transcript's queue) or is not sent (the checkpoint).
 /// `CONTEXTSTREAM_STOP_HOOK_BUDGET_MS` changes it, within 1000 to the
@@ -66,12 +73,13 @@ pub async fn handle() -> Result<()> {
 
     let started = answer::process_started();
     let input = read_stdin_json()?;
-    if let Some(budget) = stop_hook_budget(
+    let deadline = stop_hook_budget(
         &input,
         std::env::var(STOP_HOOK_BUDGET_ENV).ok().as_deref(),
         answer::START_IS_READ,
-    ) {
-        let deadline = started + budget;
+    )
+    .map(|budget| started + budget);
+    if let Some(deadline) = deadline {
         answer::publish(empty_answer());
         answer::answer_by(deadline, deadline + STOP_END_AFTER_DEADLINE);
     }
@@ -80,9 +88,15 @@ pub async fn handle() -> Result<()> {
     // The turn's end goes in the session's journal, which is kept on this
     // machine and only where it is turned on (`journal`), once the answer is
     // printed.
-    if let Some(session) = host_session.clone().filter(|_| super::journal::enabled()) {
-        answer::after_the_answer(std::sync::Arc::new(move || {
-            super::journal::record(&session, super::journal::Event::TurnEnded)
+    let blocked = Arc::new(AtomicBool::new(false));
+    if let Some(session) = host_session.clone().filter(|_| journal::enabled()) {
+        let blocked = blocked.clone();
+        answer::after_the_answer(Arc::new(move || {
+            if blocked.load(Ordering::Acquire) {
+                super::hook_rules::send_journal(&session);
+            } else {
+                journal::record(&session, journal::Event::TurnEnded);
+            }
         }));
     }
     // The reply and the checkpoint are saved where the session's context
@@ -109,6 +123,10 @@ pub async fn handle() -> Result<()> {
         if let (Some(session), Some(reply)) = (host_session.as_deref(), reply) {
             super::coaching_turn::remember_reply_within(session, reply, COACHING_LOCK_WAIT);
         }
+    }
+    let response = hosted_answer(&input, &cwd, host_session.as_deref(), deadline, blocked).await;
+    if let Some(ready) = &response {
+        answer::publish(ready.clone());
     }
     // And its last edits reach the index now, not at the next prompt,
     // with what the turn's shell commands changed that no earlier look
@@ -171,12 +189,97 @@ pub async fn handle() -> Result<()> {
         tokio::join!(checkpoint_fut, transcript_fut);
     }
 
-    // Stop hooks are side-effect only.
-    answer::give(empty_answer());
+    answer::give(response.unwrap_or_else(empty_answer));
     Ok(())
 }
 
-/// The Stop hook's one answer: nothing for the person.
+/// Only Claude Code understands this Stop response. The local tree read
+/// and the HTTP call share the configured time, inside the hook deadline.
+async fn hosted_answer(
+    input: &Value,
+    cwd: &str,
+    session: Option<&str>,
+    deadline: Option<Instant>,
+    blocked: Arc<AtomicBool>,
+) -> Option<Answer> {
+    if input.get("hook_event_name").and_then(Value::as_str) != Some("Stop")
+        || super::input_is_codex(input)
+        || super::input_is_cursor(input)
+        || super::host::named_host().is_some()
+    {
+        return None;
+    }
+    let start = Instant::now();
+    let key = session?;
+    let (cache, cfg) = super::hook_rules::load(key)?;
+    let rules = &cache.rules;
+    let wait = Duration::from_millis(rules.calls.stop.as_ref()?.budget_ms.min(2000));
+    let until = deadline?.min(start + wait);
+    let active = input
+        .get("stop_hook_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dir = journal::session_dir(key)?;
+    let current = journal::upload::state(&dir).unwrap_or_default();
+    let turn = current.turn;
+    let entries = if journal::enabled() {
+        journal::upload::turn_entries(&dir, key, cache.after_seq, &current)?
+    } else {
+        Vec::new()
+    };
+    let message = super::common::scrub_credential_tokens(
+        input
+            .get("last_assistant_message")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    if Instant::now() >= until {
+        return None;
+    }
+    let reply = tokio::time::timeout_at(until.into(), async {
+        let tree = tokio::time::timeout(
+            Duration::from_millis(300),
+            mcp_client::checkout_snapshot::compute_target_tree(Path::new(cwd)),
+        )
+        .await
+        .ok()
+        .flatten();
+        let body = StopBody {
+            client: super::hook_rules::client(&cfg),
+            session_key: key,
+            turn,
+            message: &message,
+            stop_hook_active: active,
+            tree,
+            repo_key: cache.repo_key,
+            entries,
+        };
+        stop_call(rules, body, until.saturating_duration_since(Instant::now())).await
+    })
+    .await
+    .ok()??;
+    let mut output = HookOutput::empty();
+    let mut record = None;
+    if reply.decision.as_deref() == Some("block") {
+        if let Some(reason) = reply.reason.filter(|r| !r.trim().is_empty()) {
+            let limit = match rules.budgets.stop_blocks_per_turn {
+                0 => 2,
+                n => n,
+            };
+            if let Some(count) = journal::block_record(&dir, turn, active, limit) {
+                output = HookOutput::block(reason);
+                record = Some(Arc::new(move || {
+                    blocked.store(true, Ordering::Release);
+                    count();
+                }) as answer::Record);
+            }
+        }
+    }
+    output.system_message = reply.system_message;
+    Some(Answer::new(super::stdout_json_line(&output).ok()?).recording_all(record))
+}
+
+/// The default answer.
 fn empty_answer() -> Answer {
     Answer::new(super::stdout_json_line(&HookOutput::empty()).ok().flatten())
 }

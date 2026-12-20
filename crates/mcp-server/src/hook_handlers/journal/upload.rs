@@ -88,6 +88,48 @@ pub(crate) fn entries(dir: &Path, key: &str, after: u64, through: u64) -> Option
     Some(result)
 }
 
+/// Read just the newest entries from this turn, including ones already sent.
+/// Work backwards to avoid decoding earlier turns on the Stop path.
+pub(crate) fn turn_entries(
+    dir: &Path,
+    key: &str,
+    after: u64,
+    current: &JournalState,
+) -> Option<Vec<UploadEntry>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut result = Vec::new();
+    let mut through = current.seq;
+    'files: for name in [ENTRIES_FILE, OLDER_ENTRIES_FILE] {
+        if through <= after {
+            break;
+        }
+        let Some(mut file) = open_entries(&dir.join(name)).ok()? else {
+            continue;
+        };
+        let len = file.metadata().ok()?.len();
+        let start = len.saturating_sub(super::MAX_ENTRIES_BYTES);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(len - start).read_to_end(&mut bytes).ok()?;
+        for line in bytes.rsplit(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let entry: JournalEntry = serde_json::from_slice(line).ok()?;
+            if entry.seq > through {
+                continue;
+            }
+            if entry.turn != current.turn || entry.seq <= after {
+                break 'files;
+            }
+            result.push(UploadEntry::new(key, &entry)?);
+            if result.len() == BATCH {
+                break 'files;
+            }
+            through = entry.seq.saturating_sub(1);
+        }
+    }
+    result.reverse();
+    Some(result)
+}
+
 pub(crate) async fn run() -> anyhow::Result<()> {
     if super::enabled() {
         if let Some(key) = read_stdin_json()

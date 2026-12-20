@@ -35,7 +35,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::durable_capture::{sha256_hex, state_dir, with_locked_json_then};
+use super::durable_capture::{
+    sha256_hex, state_dir, with_locked_json_then, with_locked_json_within,
+};
 
 /// Whether the hooks keep a session journal. This is the one place that
 /// decides the default; `CONTEXTSTREAM_SESSION_JOURNAL` (`on` or `off`)
@@ -90,6 +92,52 @@ pub(crate) struct JournalState {
     pub failures: BTreeMap<String, u32>,
     /// The last entry accepted by the upload endpoint, initially zero.
     pub sent_seq: u64,
+    /// Stop responses printed as blocks during the current turn.
+    #[serde(skip_serializing_if = "no_blocks")]
+    pub stop_blocks: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stop_pending: bool,
+}
+
+fn no_blocks(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Reserve a slot before printing, then count it only if the hook prints.
+/// A busy journal or a previous interrupted attempt lets the user stop.
+/// No journal lock is held while the hook does its other work.
+pub(super) fn block_record(
+    dir: &Path,
+    turn: u32,
+    active: bool,
+    limit: u32,
+) -> Option<super::answer::Record> {
+    let path = dir.join(STATE_FILE);
+    if path.try_exists().ok()? {
+        upload::state(dir)?;
+    }
+    let reserved = with_locked_json_within(&path, Duration::ZERO, |s: &mut JournalState| {
+        if s.turn != turn || (active && (s.stop_pending || s.stop_blocks >= limit)) {
+            return false;
+        }
+        s.stop_pending = true;
+        true
+    })?;
+    if !reserved {
+        return None;
+    }
+    Some(std::sync::Arc::new(move || {
+        with_locked_json_within(&path, LOCK_WAIT, |s: &mut JournalState| {
+            if s.turn == turn && s.stop_pending {
+                s.stop_pending = false;
+                s.stop_blocks = if active {
+                    s.stop_blocks.saturating_add(1)
+                } else {
+                    1
+                };
+            }
+        });
+    }))
 }
 
 /// What the journal knows of a file.
@@ -252,6 +300,8 @@ pub(crate) fn apply(state: &mut JournalState, event: Event) -> JournalEntry {
         }
         Event::TurnEnded => {
             state.turn = state.turn.saturating_add(1);
+            state.stop_blocks = 0;
+            state.stop_pending = false;
             JournalEntry {
                 tool: TURN_ENDED.to_string(),
                 ..JournalEntry::default()

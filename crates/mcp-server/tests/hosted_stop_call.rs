@@ -1,0 +1,321 @@
+use axum::{
+    http::{StatusCode, Uri},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    time::{sleep, timeout},
+};
+
+struct Home {
+    root: tempfile::TempDir,
+    url: String,
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Home {
+    async fn new(answer: Value) -> Self {
+        Self::with_reply(answer, StatusCode::OK, 0, 0).await
+    }
+
+    async fn with_reply(answer: Value, status: StatusCode, delay_ms: u64, limit: u32) -> Self {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let rules = json!({"version":1,"calls":{"stop":{"url":format!("{url}/echo"),
+            "budget_ms":if delay_ms == 0 { 2000 } else { 200 },"detail":"labels"}},
+            "budgets":{"stop_blocks_per_turn":limit}});
+        let app = Router::new().fallback(move |uri: Uri, body: axum::body::Bytes| {
+            let rules = rules.clone();
+            let reply = answer.clone();
+            let seen = seen.clone();
+            async move {
+                if uri.path().ends_with("/mcp/hook-rules") {
+                    (StatusCode::OK, Json(rules))
+                } else if uri.path() == "/echo" {
+                    seen.lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&body).unwrap());
+                    if delay_ms > 0 {
+                        sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    (status, Json(reply))
+                } else {
+                    (StatusCode::OK, Json(json!({"data":{}})))
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let home = Self {
+            root: tempfile::tempdir().unwrap(),
+            url,
+            bodies,
+        };
+        home.hook("hook-rules-fetch", "on", json!({})).await;
+        assert!(home.dir().join("rules.json").exists());
+        home
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.root
+            .path()
+            .join(".contextstream/journal")
+            .join(hex::encode(Sha256::digest(b"session:example")))
+    }
+
+    async fn hook(&self, name: &str, switch: &str, mut input: Value) -> Vec<u8> {
+        input["session_id"] = json!("example");
+        input["cwd"] = json!(self.root.path());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+            .args(["hook", name, "--contextstream-managed-hook=v1"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.root.path())
+            .env("CONTEXTSTREAM_API_URL", &self.url)
+            .env("CONTEXTSTREAM_API_KEY", "example-key")
+            .env("CONTEXTSTREAM_WATCH", "0")
+            .env("CONTEXTSTREAM_SESSION_JOURNAL", "on")
+            .env("CONTEXTSTREAM_HOOK_RULES", switch)
+            .current_dir(self.root.path())
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .await
+            .unwrap();
+        let out = timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    async fn stop(&self, active: bool) -> Value {
+        let bytes = self.hook("stop", "on", stop(active)).await;
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
+fn stop(active: bool) -> Value {
+    json!({"hook_event_name":"Stop","stop_hook_active":active,
+        "last_assistant_message":"Ready.","transcripts_enabled":false})
+}
+
+fn block() -> Value {
+    json!({"decision":"block","reason":"Please wait."})
+}
+
+#[tokio::test]
+async fn an_answer_with_a_message_is_printed_as_the_system_message() {
+    let home = Home::new(json!({"systemMessage":"Received.","extra":"ignored"})).await;
+    assert_eq!(home.stop(false).await, json!({"systemMessage":"Received."}));
+    let bodies = home.bodies.lock().unwrap();
+    assert_eq!(
+        bodies.as_slice(),
+        &[json!({"session_key":"example","turn":0,
+        "message":"Ready.","stop_hook_active":false,"tree":null,"repo_key":null,"entries":[]})]
+    );
+}
+
+#[tokio::test]
+async fn a_block_with_a_reason_is_printed_as_a_block() {
+    let home = Home::new(block()).await;
+    assert_eq!(home.stop(false).await, block());
+}
+
+#[tokio::test]
+async fn a_block_without_a_reason_is_not_printed() {
+    for answer in [
+        json!({"decision":"block"}),
+        json!({"decision":"block","reason":"   "}),
+        json!({"decision":"Block","reason":"Please wait."}),
+    ] {
+        let home = Home::new(answer).await;
+        assert_eq!(home.stop(false).await, json!({}));
+        assert_eq!(home.bodies.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_slow_endpoint_leaves_the_empty_answer_within_the_budget() {
+    let home = Home::with_reply(block(), StatusCode::OK, 3000, 0).await;
+    let start = Instant::now();
+    assert_eq!(home.stop(false).await, json!({}));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(home.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_third_block_in_one_turn_is_not_printed() {
+    let home = Home::new(block()).await;
+    assert_eq!(home.stop(false).await, block());
+    assert_eq!(home.stop(true).await, block());
+    assert_eq!(home.stop(true).await, json!({}));
+    assert_eq!(home.stop(false).await, block());
+    let bodies = home.bodies.lock().unwrap();
+    let turns: Vec<_> = bodies
+        .iter()
+        .map(|body| body["turn"].as_u64().unwrap())
+        .collect();
+    assert_eq!(turns, [0, 0, 0, 1]);
+    assert_eq!(bodies[1]["stop_hook_active"], true);
+}
+
+#[tokio::test]
+async fn with_the_switch_off_the_endpoint_is_never_called() {
+    let home = Home::new(block()).await;
+    let bytes = home.hook("stop", "off", stop(false)).await;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
+    assert!(home.bodies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn other_clients_leave_the_endpoint_alone() {
+    let home = Home::new(block()).await;
+    let mut cursor = stop(false);
+    cursor["hook_event_name"] = json!("stop");
+    let mut codex = stop(false);
+    codex["turn_id"] = json!("example");
+    codex["model"] = json!("example");
+    for input in [cursor, codex, json!({})] {
+        home.hook("stop", "on", input).await;
+    }
+    assert!(home.bodies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_custom_limit_keeps_the_message_on_the_last_reply() {
+    let mut reply = block();
+    reply["systemMessage"] = json!("Received.");
+    let home = Home::with_reply(reply.clone(), StatusCode::OK, 0, 1).await;
+    assert_eq!(home.stop(false).await, reply);
+    assert_eq!(home.stop(true).await, json!({"systemMessage":"Received."}));
+}
+
+#[tokio::test]
+async fn an_error_status_cannot_block() {
+    let home = Home::with_reply(block(), StatusCode::SERVICE_UNAVAILABLE, 0, 0).await;
+    assert_eq!(home.stop(false).await, json!({}));
+    assert_eq!(home.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn only_the_current_turn_is_sent_even_when_already_delivered() {
+    let home = Home::new(json!({})).await;
+    let marked = json!({"seq":215,"turn":1,"sent_seq":215});
+    std::fs::write(home.dir().join("state.json"), marked.to_string()).unwrap();
+    let lines = (1..=215)
+        .map(|seq| {
+            json!({"seq":seq,"turn":if seq>10 {1}else{0},
+        "kind":"edit","path":"private","command":"private","tool":"private"})
+            .to_string()
+                + "\n"
+        })
+        .collect::<String>();
+    std::fs::write(home.dir().join("entries.jsonl"), lines).unwrap();
+    assert_eq!(home.stop(false).await, json!({}));
+    let bodies = home.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let rows = bodies[0]["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(rows[0]["seq"], 16);
+    assert_eq!(rows[199]["seq"], 215);
+    assert!(rows.iter().all(|r| r["turn"] == 1));
+    assert!(!bodies[0].to_string().contains("private"));
+}
+
+#[tokio::test]
+async fn a_busy_journal_cannot_leave_a_block_uncounted() {
+    let mut reply = block();
+    reply["systemMessage"] = json!("Received.");
+    let home = Home::new(reply).await;
+    let lock = std::fs::File::create(home.dir().join("state.lock")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    assert_eq!(home.stop(false).await, json!({"systemMessage":"Received."}));
+    drop(lock);
+    assert_eq!(home.stop(false).await["decision"], "block");
+}
+
+#[tokio::test]
+async fn an_interrupted_attempt_cannot_block_the_retry() {
+    let home = Home::new(block()).await;
+    std::fs::write(
+        home.dir().join("state.json"),
+        json!({"stop_pending":true}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(home.stop(true).await, json!({}));
+    assert_eq!(home.stop(false).await, block());
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(home.dir().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["stop_blocks"], 1);
+    assert!(state.get("stop_pending").is_none());
+}
+
+#[tokio::test]
+async fn a_reply_sent_for_a_hook_call_has_credential_tokens_removed() {
+    let home = Home::new(json!({})).await;
+    let mut input = stop(false);
+    input["last_assistant_message"] =
+        json!("Ready. https://example.invalid/#h=abcdefghijklmnopqrstuvwxy");
+    home.hook("stop", "on", input).await;
+    let bodies = home.bodies.lock().unwrap();
+    assert_eq!(
+        bodies[0]["message"],
+        "Ready. https://example.invalid/#h=[redacted]"
+    );
+}
+
+#[tokio::test]
+async fn a_short_turn_keeps_its_entries_across_rotation() {
+    let home = Home::new(json!({})).await;
+    let dir = home.dir();
+    std::fs::write(
+        dir.join("state.json"),
+        json!({"seq":5,"turn":2}).to_string(),
+    )
+    .unwrap();
+    let row = |seq, turn| {
+        json!({"seq":seq,"turn":turn,"kind":"read","path":"private"}).to_string() + "\n"
+    };
+    std::fs::write(
+        dir.join("entries.1.jsonl"),
+        row(1, 1) + &row(2, 1) + &row(3, 2),
+    )
+    .unwrap();
+    std::fs::write(dir.join("entries.jsonl"), row(4, 2) + &row(5, 2)).unwrap();
+    assert_eq!(home.stop(false).await, json!({}));
+    let bodies = home.bodies.lock().unwrap();
+    let rows = bodies[0]["entries"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 4, 5]
+    );
+    assert!(rows
+        .iter()
+        .all(|r| r["turn"] == 2 && r.get("path").is_none()));
+}

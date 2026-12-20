@@ -31,6 +31,7 @@ pub mod git_pre_push;
 pub(crate) mod hook_init;
 pub(crate) mod hook_rules;
 pub mod host;
+mod hosted_hook;
 pub mod instructions_loaded;
 pub(crate) mod journal;
 pub use journal::show_session_journal;

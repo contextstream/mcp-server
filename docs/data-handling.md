@@ -32,6 +32,7 @@ wizard summarizes its data controls before writing configuration.
 | Session journal | Off | The journal stays local. The optional upload below sends only selected fields | `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on. Delete `~/.contextstream/journal` to clear it |
 | Journal upload | Off | For each tool call: its kind, command class, success, exit status, duration and a hash of the command. Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
 | Workspace hook rules | Off | The session ID and repository key, to fetch the rules for this session | `CONTEXTSTREAM_HOOK_RULES=on` |
+| Hosted hook call at stop | Off | The agent's final reply for the turn, the turn's journal entries without paths or commands, and the checkout's tree ID | Only when workspace hook rules are on and name a stop endpoint |
 
 ## Remote checks and verification
 

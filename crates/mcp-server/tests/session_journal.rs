@@ -352,3 +352,129 @@ fn with_the_switch_on_each_hook_adds_its_line_and_answers_the_same() {
     assert_eq!(state["last_ok"]["shell"], json!({"seq": 3, "write_seq": 1}));
     assert_eq!(state["failures"], json!({ sha256_hex(b"false"): 1 }));
 }
+
+fn show(machine: &Machine, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
+        .args(["journal", "show"])
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &machine.home)
+        .current_dir(&machine.project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+const NO_JOURNAL: &str =
+    "No session journal found. Set CONTEXTSTREAM_SESSION_JOURNAL=on to keep one.\n";
+
+#[test]
+fn show_in_an_empty_home_writes_nothing() {
+    let machine = Machine::new();
+    assert_eq!(show(&machine, &[]), NO_JOURNAL);
+    assert_eq!(
+        show(&machine, &["--session", "missing", "--json"]),
+        NO_JOURNAL
+    );
+    assert_eq!(std::fs::read_dir(&machine.home).unwrap().count(), 0);
+}
+
+#[test]
+fn show_reads_the_last_entries_across_rotation_and_preserves_their_json() {
+    let machine = Machine::new();
+    let dir = machine.session_journal();
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = r#"{"seq":1,"kind":"read","path":"src/first"}"#;
+    let edit = r#"{"seq":2,"kind":"edit","path":"src/lib.rs","extra":1}"#;
+    let shell = r#"{"seq":3,"at_ms":1000,"turn":2,"kind":"shell","command":"test\nproject","ok":false,"exit_code":7}"#;
+    std::fs::write(dir.join("entries.1.jsonl"), format!("{old}\n{edit}\n")).unwrap();
+    let active = dir.join("entries.jsonl");
+    std::fs::write(&active, format!("{shell}\n{{\"seq\":")).unwrap();
+    let before = std::fs::read(&active).unwrap();
+    assert_eq!(
+        show(&machine, &["--session", SESSION, "--json", "--last", "2"]),
+        format!("{edit}\n{shell}\n")
+    );
+    let rendered = show(&machine, &["--last", "1"]);
+    assert_eq!(rendered.lines().count(), 1);
+    assert!(rendered.contains("00:00:01"));
+    assert!(rendered.contains("turn 2"));
+    assert!(rendered.contains("test project"));
+    assert!(rendered.contains("exit 7"));
+    assert_eq!(show(&machine, &["--last", "0"]), "");
+    assert_eq!(show(&machine, &["--session", "other"]), NO_JOURNAL);
+    assert_eq!(std::fs::read(&active).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[test]
+fn show_selects_the_most_recent_entry_file_and_ignores_other_folders() {
+    use std::time::{Duration, SystemTime};
+    let machine = Machine::new();
+    for (name, path, seconds) in [
+        (machine.session_journal(), "older.rs", 120),
+        (
+            machine.journal().join(sha256_hex(b"session:b")),
+            "newer.rs",
+            60,
+        ),
+        (machine.journal().join("unrelated"), "ignored.rs", 0),
+    ] {
+        std::fs::create_dir_all(&name).unwrap();
+        let mut file = std::fs::File::create(name.join("entries.jsonl")).unwrap();
+        writeln!(file, "{}", json!({"kind":"edit","path":path})).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
+            .unwrap();
+    }
+    assert!(show(&machine, &[]).contains("newer.rs"));
+    assert!(show(&machine, &["--session", SESSION]).contains("older.rs"));
+}
+
+#[test]
+fn show_does_not_follow_links_to_files_or_folders() {
+    use std::os::unix::fs::symlink;
+    let machine = Machine::new();
+    let outside = machine.project.join("entries.jsonl");
+    std::fs::write(&outside, "{\"kind\":\"edit\",\"path\":\"outside.rs\"}\n").unwrap();
+    std::fs::create_dir_all(machine.journal()).unwrap();
+    let dir = machine.session_journal();
+    symlink(&machine.project, &dir).unwrap();
+    assert_eq!(show(&machine, &[]), NO_JOURNAL);
+    assert_eq!(show(&machine, &["--session", SESSION]), NO_JOURNAL);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&outside, dir.join("entries.jsonl")).unwrap();
+    symlink(&outside, dir.join("entries.1.jsonl")).unwrap();
+    assert_eq!(show(&machine, &[]), NO_JOURNAL);
+    assert_eq!(
+        show(&machine, &["--session", SESSION, "--json"]),
+        NO_JOURNAL
+    );
+}
+
+#[test]
+fn show_rejects_links_above_the_session_directory() {
+    use std::os::unix::fs::symlink;
+    let machine = Machine::new();
+    let root = machine.home.join(".contextstream");
+    let dir = machine
+        .project
+        .join("journal")
+        .join(sha256_hex(format!("session:{SESSION}").as_bytes()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("entries.jsonl"),
+        "{\"kind\":\"read\",\"path\":\"outside.rs\"}\n",
+    )
+    .unwrap();
+    symlink(&machine.project, &root).unwrap();
+    assert_eq!(show(&machine, &[]), NO_JOURNAL);
+    assert_eq!(show(&machine, &["--session", SESSION]), NO_JOURNAL);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    symlink(machine.project.join("journal"), machine.journal()).unwrap();
+    assert_eq!(show(&machine, &[]), NO_JOURNAL);
+    assert_eq!(show(&machine, &["--session", SESSION]), NO_JOURNAL);
+}

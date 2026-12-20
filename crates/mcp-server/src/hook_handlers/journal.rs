@@ -23,6 +23,9 @@
 //! when another hook holds it longer. It never fails a hook, and it changes
 //! nothing a hook prints.
 
+mod show;
+pub use show::show_session_journal;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

@@ -118,6 +118,24 @@ impl From<AccountModeCli> for AccountModePreference {
 }
 
 #[derive(Subcommand)]
+enum JournalCommand {
+    /// Print local entries in the order they were recorded
+    Show {
+        /// Session key (defaults to the most recently updated session)
+        #[arg(long, value_name = "KEY")]
+        session: Option<String>,
+
+        /// Print each stored JSON line unchanged
+        #[arg(long)]
+        json: bool,
+
+        /// Only show the last N entries
+        #[arg(long, value_name = "N")]
+        last: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Guided account, editor, workspace, project, and indexing setup
     #[command(
@@ -306,6 +324,12 @@ enum Commands {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Inspect a local session journal
+    Journal {
+        #[command(subcommand)]
+        command: JournalCommand,
     },
 
     /// Run a hook
@@ -1126,6 +1150,21 @@ fn main() -> Result<()> {
     mcp_server::hook_handlers::note_process_start();
     let cli = Cli::parse();
 
+    // Viewing the journal needs no setup, logging, network, or state writes.
+    if let Some(Commands::Journal {
+        command:
+            JournalCommand::Show {
+                session,
+                json,
+                last,
+            },
+    }) = &cli.command
+    {
+        restore_default_sigpipe(&cli.command);
+        return mcp_server::hook_handlers::show_session_journal(session.as_deref(), *json, *last)
+            .map_err(Into::into);
+    }
+
     // Process-environment writes happen here, before any runtime (and so any
     // other thread) exists.
     if let Some(mode) = cli.account_mode {
@@ -1631,6 +1670,10 @@ async fn run_command(command: Option<Commands>) -> Result<()> {
             // Checking a key writes no installation state (#341).
             mcp_client::activation::set_installation_state_persistence_enabled(false);
             run_verify_key(json).await?;
+        }
+
+        Some(Commands::Journal { .. }) => {
+            unreachable!("`main` reads the journal before starting a runtime")
         }
 
         Some(Commands::Hook { .. }) => {

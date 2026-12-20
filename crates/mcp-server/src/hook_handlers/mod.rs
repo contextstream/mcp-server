@@ -32,6 +32,7 @@ pub(crate) mod hook_init;
 pub mod host;
 pub mod instructions_loaded;
 pub(crate) mod journal;
+pub use journal::show_session_journal;
 pub(crate) mod mcp_headers;
 pub mod mid_run_notices;
 pub mod notification;

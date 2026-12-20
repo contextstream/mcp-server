@@ -779,6 +779,7 @@ pub const HOOKS: &[(&str, OffAnswer)] = &[
     ("git-post-merge", OffAnswer::GitHook),
     ("codex-notify", OffAnswer::Silent),
     (hook_rules::FETCH_HOOK, OffAnswer::Silent),
+    (journal::upload::SEND_HOOK, OffAnswer::Silent),
     (mid_run_notices::BACKGROUND_POLL_HOOK, OffAnswer::Silent),
     (prewarm::PREPARE_HOOK, OffAnswer::Silent),
     (post_tool_use::LIVE_INDEX_PUSH_HOOK, OffAnswer::Silent),
@@ -1159,6 +1160,7 @@ async fn run_handler(name: &str) -> Result<()> {
         "mid-run-notices" => mid_run_notices::handle_notice_hook().await,
         // Detached mid-run notice poll started by a tool-call hook.
         hook_rules::FETCH_HOOK => hook_rules::run_fetch().await,
+        journal::upload::SEND_HOOK => journal::upload::run().await,
         mid_run_notices::BACKGROUND_POLL_HOOK => mid_run_notices::run_background_poll().await,
         // Detached keep-alive of a session's runs, started by a hook.
         run_progress::BEAT_HOOK => run_progress::run_beater().await,
@@ -1457,11 +1459,12 @@ mod tests {
     /// patterns of its arms.
     fn names_run_handler_matches() -> Vec<String> {
         use super::{
-            compliance, hook_rules, mid_run_notices, post_tool_use, prewarm, run_progress,
+            compliance, hook_rules, journal, mid_run_notices, post_tool_use, prewarm, run_progress,
             speculative,
         };
         let named = [
             ("hook_rules::FETCH_HOOK", hook_rules::FETCH_HOOK),
+            ("journal::upload::SEND_HOOK", journal::upload::SEND_HOOK),
             (
                 "mid_run_notices::BACKGROUND_POLL_HOOK",
                 mid_run_notices::BACKGROUND_POLL_HOOK,

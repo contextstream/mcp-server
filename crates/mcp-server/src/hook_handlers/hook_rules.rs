@@ -23,12 +23,14 @@ fn enabled() -> bool {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-struct Cache {
+pub(super) struct Cache {
     cwd: String,
     scope: String,
-    repo_key: Option<String>,
+    pub(super) repo_key: Option<String>,
+    #[serde(default)]
+    pub(super) after_seq: u64,
     written: u64,
-    rules: HookRules,
+    pub(super) rules: HookRules,
 }
 
 impl Cache {
@@ -60,15 +62,23 @@ fn path(key: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn cached(session_key: &str) -> Option<HookRules> {
-    if !enabled() {
-        return None;
-    }
+    load(session_key).map(|(cache, _)| cache.rules)
+}
+
+fn read(session_key: &str) -> Option<Cache> {
     let file = path(session_key)?;
     let meta = fs::symlink_metadata(&file).ok()?;
     if !meta.is_file() || meta.len() > hook_rules::MAX_BYTES as u64 {
         return None;
     }
-    let entry: Cache = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    serde_json::from_slice(&fs::read(file).ok()?).ok()
+}
+
+pub(super) fn load(session_key: &str) -> Option<(Cache, common::ApiConfig)> {
+    if !enabled() {
+        return None;
+    }
+    let mut entry = read(session_key)?;
     if !entry.fresh(journal::now_unix_ms() / 1000)
         || folder::session_for(&entry.cwd)? != session_key
     {
@@ -78,7 +88,16 @@ pub(crate) fn cached(session_key: &str) -> Option<HookRules> {
     if entry.scope != scope(session_key, &cfg) {
         return None;
     }
-    entry.rules.checked(&cfg.api_url)
+    entry.rules = entry.rules.checked(&cfg.api_url)?;
+    Some((entry, cfg))
+}
+
+pub(super) fn send_journal(key: &str) {
+    if let Some((cache, _)) = load(key) {
+        if cache.rules.calls.upload.is_some() {
+            spawn(journal::upload::SEND_HOOK, key, &cache.cwd);
+        }
+    }
 }
 
 pub(super) fn on_prompt(input: &Value, cwd: &str) {
@@ -122,7 +141,7 @@ fn spawn(name: &str, key: &str, cwd: &str) {
     }
 }
 
-fn client(cfg: &common::ApiConfig) -> Client<'_> {
+pub(super) fn client(cfg: &common::ApiConfig) -> Client<'_> {
     Client {
         api_url: &cfg.api_url,
         api_key: &cfg.api_key,
@@ -155,9 +174,20 @@ async fn refresh(input: Value) -> Option<()> {
     let rules = hook_rules::fetch(&client(&cfg), &key, repo_key.as_deref())
         .await
         .ok()??;
+    let scope = scope(&key, &cfg);
+    // A new caller or checkout must not inherit the previous one's backlog.
+    let after_seq = read(&key)
+        .filter(|prev| prev.scope == scope && prev.cwd == cwd && prev.repo_key == repo_key)
+        .map(|prev| prev.after_seq)
+        .unwrap_or_else(|| {
+            journal::session_dir(&key)
+                .and_then(|dir| journal::upload::state(&dir))
+                .map_or(0, |s| s.seq)
+        });
     let entry = Cache {
         cwd,
-        scope: scope(&key, &cfg),
+        after_seq,
+        scope,
         repo_key,
         written: journal::now_unix_ms() / 1000,
         rules,

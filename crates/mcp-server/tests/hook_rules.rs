@@ -19,19 +19,33 @@ struct Home {
     root: tempfile::TempDir,
     url: String,
     requests: Arc<Mutex<Vec<Uri>>>,
+    bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Home {
     async fn new() -> Self {
+        Self::with_upload(false).await
+    }
+
+    async fn with_upload(upload: bool) -> Self {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(vec![]));
         let seen = requests.clone();
-        let app = Router::new().fallback(move |uri: Uri| {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let received = bodies.clone();
+        let calls = if upload {
+            json!({"upload":{"url":format!("{url}/echo")}})
+        } else {
+            json!({})
+        };
+        let app = Router::new().fallback(move |uri: Uri, body:axum::body::Bytes| {
+            if uri.path()=="/echo" { received.lock().unwrap().push(serde_json::from_slice(&body).unwrap()); }
+            let calls = calls.clone();
             seen.lock().unwrap().push(uri.clone());
             async move {
                 if uri.path().ends_with("/mcp/hook-rules") {
-                    Json(json!({"version":1,"classes":[{"id":"t","patterns":["^echo "]}]}))
+                    Json(json!({"version":1,"calls":calls,"classes":[{"id":"t","patterns":["^echo "]}]}))
                 } else {
                     Json(json!({"data":{}}))
                 }
@@ -42,6 +56,7 @@ impl Home {
             root: tempfile::tempdir().unwrap(),
             url,
             requests,
+            bodies,
         }
     }
 
@@ -133,6 +148,10 @@ async fn a_prompt_fetches_rules_for_later_commands_in_this_session_only() {
         home.hook("git-bash-observed", switch, key, input.clone())
             .await;
     }
+    let mut unmatched = input;
+    unmatched["tool_input"]["command"] = json!("echo");
+    home.hook("git-bash-observed", "on", "example-key", unmatched)
+        .await;
     let entries: Vec<Value> = std::fs::read_to_string(home.dir().join("entries.jsonl"))
         .unwrap()
         .lines()
@@ -141,9 +160,37 @@ async fn a_prompt_fetches_rules_for_later_commands_in_this_session_only() {
     assert_eq!(entries[0]["class"], "t");
     assert_eq!(entries[1]["class"], "shell");
     assert_eq!(entries[2]["class"], "shell");
+    assert!(entries[3].get("class").is_none());
     let state: Value =
         serde_json::from_slice(&std::fs::read(home.dir().join("state.json")).unwrap()).unwrap();
     assert_eq!(state["last_ok"]["t"]["seq"], 1);
-    assert_eq!(state["last_ok"]["shell"]["seq"], 3);
+    assert_eq!(state["last_ok"]["shell"]["seq"], 4);
     assert_eq!(home.count(), 1);
+}
+
+#[tokio::test]
+async fn only_unsent_entries_go_to_the_named_endpoint() {
+    for with_url in [false, true] {
+        let home = Home::with_upload(with_url).await;
+        home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+            .await;
+        let path = home.dir().join("state.json");
+        std::fs::write(&path, json!({"seq":25}).to_string()).unwrap();
+        let lines = (1..=25).map(|seq| json!({"seq":seq,"kind":"edit","path":"private","tool":"private","sha256":"private"}).to_string()+"\n").collect::<String>();
+        std::fs::write(home.dir().join("entries.jsonl"), lines).unwrap();
+        for _ in 0..2 {
+            home.hook("journal-send", "on", "example-key", json!({}))
+                .await;
+        }
+        let bodies = home.bodies.lock().unwrap();
+        if !with_url {
+            assert!(bodies.is_empty());
+            continue;
+        }
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["entries"].as_array().unwrap().len(), 25);
+        assert!(!bodies[0].to_string().contains("private"));
+        let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state["sent_seq"], 25);
+    }
 }

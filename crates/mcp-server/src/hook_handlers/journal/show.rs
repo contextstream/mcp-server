@@ -107,7 +107,7 @@ fn select_session(root: &Path, session: Option<&str>) -> Option<PathBuf> {
         .map(|(_, dir)| dir)
 }
 
-fn open_entries(path: &Path) -> io::Result<Option<File>> {
+pub(super) fn open_entries(path: &Path) -> io::Result<Option<File>> {
     if !plain_metadata(path).is_some_and(|meta| meta.is_file()) {
         return Ok(None);
     }

@@ -134,6 +134,16 @@ pub struct Client<'a> {
 }
 
 impl Client<'_> {
+    pub async fn post(&self, url: &str, body: &impl Serialize) -> Option<reqwest::Response> {
+        let response = self
+            .request(reqwest::Method::POST, url)?
+            .json(body)
+            .send()
+            .await
+            .ok()?;
+        response.status().is_success().then_some(response)
+    }
+
     fn request(
         &self,
         method: reqwest::Method,

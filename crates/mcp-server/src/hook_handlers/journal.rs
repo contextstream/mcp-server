@@ -1,5 +1,5 @@
 //! The session journal: a record of what a session's tool calls did, kept on
-//! this machine and sent nowhere. Off as shipped ([`SESSION_JOURNAL_DEFAULT`]);
+//! this machine. Only the optional upload sends selected fields. Off as shipped ([`SESSION_JOURNAL_DEFAULT`]);
 //! `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on.
 //!
 //! Each session has a folder of its own, `~/.contextstream/journal/<digest>/`,
@@ -24,6 +24,7 @@
 //! nothing a hook prints.
 
 mod show;
+pub(crate) mod upload;
 pub use show::show_session_journal;
 
 use serde::{Deserialize, Serialize};
@@ -87,7 +88,7 @@ pub(crate) struct JournalState {
     /// How many times each command failed since it last succeeded, by the
     /// SHA-256 of the command.
     pub failures: BTreeMap<String, u32>,
-    /// The last `seq` sent anywhere: 0, as nothing sends the journal.
+    /// The last entry accepted by the upload endpoint, initially zero.
     pub sent_seq: u64,
 }
 
@@ -318,11 +319,21 @@ fn record_where(
     }
     let class = match &event {
         Event::Shell { command, .. } => super::hook_rules::cached(session_key)
-            .and_then(|rules| rules.class_of(command).map(str::to_owned)),
+            .filter(|rules| !rules.classes.is_empty())
+            .map(|rules| rules.class_of(command).map(str::to_owned)),
         _ => None,
     };
-    root()
-        .is_some_and(|root| record_in(&session_dir_in(&root, session_key), event, LOCK_WAIT, class))
+    let stopped = matches!(event, Event::TurnEnded);
+    let post_tool = matches!(event, Event::Shell { .. } | Event::Edit { .. });
+    let Some(unsent) = root()
+        .and_then(|root| record_in(&session_dir_in(&root, session_key), event, LOCK_WAIT, class))
+    else {
+        return false;
+    };
+    if stopped || (post_tool && unsent >= 20) {
+        super::hook_rules::send_journal(session_key);
+    }
+    true
 }
 
 pub(super) fn session_dir(session_key: &str) -> Option<PathBuf> {
@@ -338,9 +349,14 @@ fn session_dir_in(root: &Path, session_key: &str) -> PathBuf {
 /// Apply `event` to the state in `dir` and add its entry, waiting at most
 /// `wait` for the state's lock. The entry is added once the new state is in
 /// place and while the lock is still held, so entries keep their order and
-/// only one hook at a time sets the file aside. Whether the state was
-/// written.
-fn record_in(dir: &Path, event: Event, wait: Duration, class: Option<String>) -> bool {
+/// only one hook at a time sets the file aside. Return the number of
+/// entries since the last successful delivery.
+fn record_in(
+    dir: &Path,
+    event: Event,
+    wait: Duration,
+    class: Option<Option<String>>,
+) -> Option<u64> {
     let entries = dir.join(ENTRIES_FILE);
     with_locked_json_then(
         &dir.join(STATE_FILE),
@@ -348,19 +364,19 @@ fn record_in(dir: &Path, event: Event, wait: Duration, class: Option<String>) ->
         |state: &mut JournalState| {
             let mut entry = apply(state, event);
             entry.at_ms = now_unix_ms();
+            // No workspace classes leaves local behavior unchanged. A known
+            // set with no match leaves the entry's class unset.
             if let Some(class) = class {
-                if entry.ok == Some(true) {
-                    state
-                        .last_ok
-                        .insert(class.clone(), state.last_ok[SHELL_CLASS]);
+                if let Some(id) = class.as_ref().filter(|_| entry.ok == Some(true)) {
+                    state.last_ok.insert(id.clone(), state.last_ok[SHELL_CLASS]);
                 }
-                entry.class = Some(class);
+                entry.class = class;
             }
-            entry
+            (entry, state.seq.saturating_sub(state.sent_seq))
         },
-        |entry| append(&entries, entry),
+        |(entry, _)| append(&entries, entry),
     )
-    .is_some()
+    .map(|(_, unsent)| unsent)
 }
 
 /// Add `entry` to the entries file at `path`, first setting the file aside
@@ -665,7 +681,7 @@ mod tests {
         fs2::FileExt::lock_exclusive(&held).expect("hold the lock");
 
         let started = Instant::now();
-        assert!(!record_in(&dir, read(LIB), LOCK_WAIT, None));
+        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None).is_none());
         // The lock is held until after the call, so its returning at all
         // shows it did not wait for the release. The bound catches a call
         // that waited many times its wait, not a busy machine.
@@ -674,7 +690,7 @@ mod tests {
         assert!(!dir.join(ENTRIES_FILE).exists(), "an entry was written");
 
         fs2::FileExt::unlock(&held).expect("let go of the lock");
-        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None));
+        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None).is_some());
         let written = entries(&dir);
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].seq, 1, "the skipped entry took no number");
@@ -691,7 +707,7 @@ mod tests {
         std::fs::write(dir.join(ENTRIES_FILE), vec![b'x'; full]).expect("entries");
 
         // At 2 MiB the file has not passed it: the entry is added to it.
-        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None));
+        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None).is_some());
         let grown = std::fs::read(dir.join(ENTRIES_FILE)).expect("entries");
         assert!(grown.len() > full);
         assert!(grown.ends_with(b"\n"));
@@ -701,7 +717,7 @@ mod tests {
         );
 
         // Past it: set aside, replacing the older file, and a new one begun.
-        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None));
+        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None).is_some());
         assert_eq!(
             std::fs::read(dir.join(OLDER_ENTRIES_FILE)).expect("older entries"),
             grown

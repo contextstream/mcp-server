@@ -73,7 +73,17 @@ impl Home {
             .join(hex::encode(Sha256::digest(b"session:example")))
     }
 
-    async fn hook(&self, name: &str, switch: &str, mut input: Value) -> Vec<u8> {
+    async fn hook(&self, name: &str, switch: &str, input: Value) -> Vec<u8> {
+        self.hook_after(name, switch, input, Duration::ZERO).await
+    }
+
+    async fn hook_after(
+        &self,
+        name: &str,
+        switch: &str,
+        mut input: Value,
+        delay: Duration,
+    ) -> Vec<u8> {
         input["session_id"] = json!("example");
         input["cwd"] = json!(self.root.path());
         let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
@@ -93,6 +103,9 @@ impl Home {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
         child
             .stdin
             .take()
@@ -318,4 +331,15 @@ async fn a_short_turn_keeps_its_entries_across_rotation() {
     assert!(rows
         .iter()
         .all(|r| r["turn"] == 2 && r.get("path").is_none()));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_late_input_leaves_no_time_for_a_hosted_call() {
+    let home = Home::with_reply(block(), StatusCode::OK, 1, 0).await;
+    let bytes = home
+        .hook_after("stop", "on", stop(false), Duration::from_millis(350))
+        .await;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
+    assert!(home.bodies.lock().unwrap().is_empty());
 }

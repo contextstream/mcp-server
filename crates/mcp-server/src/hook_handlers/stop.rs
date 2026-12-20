@@ -209,12 +209,16 @@ async fn hosted_answer(
     {
         return None;
     }
-    let start = Instant::now();
     let key = session?;
     let (cache, cfg) = super::hook_rules::load(key)?;
     let rules = &cache.rules;
     let wait = Duration::from_millis(rules.calls.stop.as_ref()?.budget_ms.min(2000));
-    let until = deadline?.min(start + wait);
+    // Use the hook's clock throughout. A late input or a slow startup
+    // must not restart the optional budget before the tree and HTTP call.
+    let until = deadline?.min(answer::process_started() + wait);
+    if Instant::now() >= until {
+        return None;
+    }
     let active = input
         .get("stop_hook_active")
         .and_then(Value::as_bool)

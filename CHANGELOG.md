@@ -3,6 +3,7 @@
 ## 1.0.180
 
 - **Optional local session journal.** Set `CONTEXTSTREAM_SESSION_JOURNAL=on` to keep a record of tool use on this computer. It is off by default.
+- **Read your local session history.** `contextstream-mcp journal show` prints the journal, with options for one session, the last N entries, and JSON lines.
 
 ## 1.0.179
 

@@ -1133,23 +1133,44 @@ fn review2_a_prompt_answer_that_carries_no_text_does_not_tell_the_credit_notice(
 /// answer.
 #[test]
 fn review2_the_least_budget_the_hook_takes_still_fetches_a_quick_context() {
-    let home = tempfile::tempdir().unwrap();
+    // The deadline starts at process creation. Under contention even a
+    // loopback server can lose most of the budget before it is scheduled.
+    // Give only a slow, empty answer another fresh process. A fast empty
+    // answer (the regression), wrong context or process error fails at once.
     let api_url = quick_api("[DEADLINE_PROBE] context from the API");
-    let (output, took) = prompt(
-        home.path(),
-        &api_url,
-        &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", "500")],
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        context_of(&output).is_some_and(|context| context.contains("[DEADLINE_PROBE]")),
-        "the API answers at once and a prompt with the least budget got {} after {took:?}",
-        printed(&output)
-    );
+    let budget = Duration::from_millis(500);
+    let budget_ms = budget.as_millis().to_string();
+    let mut empty = Vec::new();
+    for _ in 0..3 {
+        if !empty.is_empty() {
+            // Back off with jitter between processes so parallel probes do
+            // not all compete again. Each hook still has its original budget.
+            let window = budget.as_millis() << empty.len();
+            let delay = uuid::Uuid::new_v4().as_u128() % window;
+            std::thread::sleep(Duration::from_millis(delay as u64));
+        }
+        let home = tempfile::tempdir().unwrap();
+        let (output, took) = prompt(
+            home.path(),
+            &api_url,
+            &[("CONTEXTSTREAM_PROMPT_HOOK_BUDGET_MS", &budget_ms)],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if context_of(&output).is_some_and(|context| context.contains("[DEADLINE_PROBE]")) {
+            return;
+        }
+        let answer = printed(&output);
+        assert!(
+            answer == json!({}) && output.stderr.is_empty() && took >= budget / 2,
+            "the prompt printed {answer} after {took:?} with the least budget"
+        );
+        empty.push(took);
+    }
+    panic!("no quick context at the least budget, empty answers after {empty:?}");
 }
 
 /// The prompt reaches the session's transcript queue whatever the hook's

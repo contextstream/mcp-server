@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.182
+
+- **Workspace-scoped hooks.** Hook project and checkout selection stay within the configured workspace, so a folder that does not match it no longer picks another workspace's project.
+
 ## 1.0.181
 
 - **Optional workspace hook rules.** Workspace hook rules can classify commands locally, send selected journal fields and relay a hosted answer at stop. They are off by default.

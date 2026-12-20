@@ -1069,11 +1069,15 @@ pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope 
             // comes with its own workspace.
             let machine_workspace_only =
                 config.project_id.is_none() && common::folder_scope(cwd) == (None, None);
-            if config.workspace_id.is_none() || machine_workspace_only {
-                config.workspace_id = Some(ws.to_string());
-            }
-            if config.project_id.is_none() {
-                config.project_id = Some(proj.to_string());
+            let (ws, proj) = (ws.to_string(), proj.to_string());
+            if machine_workspace_only {
+                config.workspace_id = Some(ws);
+                config.project_id = Some(proj);
+            } else if common::scope_id_matches(config.workspace_id.as_deref(), &ws)
+                && common::scope_id_matches(config.project_id.as_deref(), &proj)
+            {
+                config.workspace_id.get_or_insert(ws);
+                config.project_id.get_or_insert(proj);
             }
         }
     }
@@ -1109,14 +1113,17 @@ pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope 
         }
 
         if let Some((ws_id, proj_id, repo_root)) = repo_match {
-            if std::env::var("CONTEXTSTREAM_WORKSPACE_ID").is_err() {
-                config.workspace_id = Some(ws_id);
-            }
-            if std::env::var("CONTEXTSTREAM_PROJECT_ID").is_err() {
-                config.project_id = Some(proj_id);
-            }
-            if !repo_root.is_empty() {
-                effective_folder = repo_root;
+            // An observed checkout supplies a single binding. Its path and
+            // project cannot follow an override to another workspace.
+            let (workspace, project) = common::env_scope();
+            if common::scope_id_matches(workspace.as_deref(), &ws_id)
+                && common::scope_id_matches(project.as_deref(), &proj_id)
+            {
+                config.workspace_id = Some(workspace.unwrap_or(ws_id));
+                config.project_id = Some(project.unwrap_or(proj_id));
+                if !repo_root.is_empty() {
+                    effective_folder = repo_root;
+                }
             }
         } else if config.workspace_id.is_none() {
             // Even when only a single workspace is mapped on this machine, pick
@@ -3663,16 +3670,46 @@ mod tests {
             .unwrap();
             let cwd = shared.to_str().unwrap();
             let input = serde_json::json!({"session_id": "machine-scope-session", "cwd": cwd});
-            assert_eq!(
-                resolve_hook_scope(&input, cwd).config.workspace_id,
-                Some(named.to_string())
+            let named_scope = resolve_hook_scope(&input, cwd).config;
+
+            // Changing workspaces must not import the last checkout's project or path.
+            let scratch = shared.join("scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let cwd = scratch.to_str().unwrap();
+            let input = serde_json::json!({"session_id": "observed-scope-session", "cwd": cwd});
+            update_session_entry(&session_state_key(&input, cwd), |entry| {
+                entry.observed_workspace_id = Some(other.to_string());
+                entry.observed_project_id = Some(project.to_string());
+                entry.observed_repo_root = Some("/example/repo".to_string());
+            })
+            .unwrap();
+            std::env::set_var("CONTEXTSTREAM_WORKSPACE_ID", named.to_string());
+            let mismatched = resolve_hook_scope(&input, cwd);
+            std::env::set_var(
+                "CONTEXTSTREAM_WORKSPACE_ID",
+                other.to_string().to_uppercase(),
             );
+            let matched = resolve_hook_scope(&input, cwd);
+            let explicit = Uuid::new_v4().to_string();
+            std::env::set_var("CONTEXTSTREAM_PROJECT_ID", &explicit);
+            let pinned = resolve_hook_scope(&input, cwd);
+            std::env::remove_var("CONTEXTSTREAM_PROJECT_ID");
+            std::env::remove_var("CONTEXTSTREAM_WORKSPACE_ID");
 
             for (key, value) in saved {
                 if let Some(value) = value {
                     std::env::set_var(key, value);
                 }
             }
+            assert_eq!(named_scope.workspace_id, Some(named.to_string()));
+            assert_eq!(named_scope.project_id, None);
+            assert_eq!(mismatched.config.workspace_id, Some(named.to_string()));
+            assert_eq!(mismatched.config.project_id, None);
+            assert_eq!(mismatched.effective_folder_path, cwd);
+            assert_eq!(matched.config.project_id, Some(project.to_string()));
+            assert_eq!(matched.effective_folder_path, "/example/repo");
+            assert_eq!(pinned.config.project_id, Some(explicit));
+            assert_eq!(pinned.effective_folder_path, cwd);
         });
     }
 

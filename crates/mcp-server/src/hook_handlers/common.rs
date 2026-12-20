@@ -147,6 +147,16 @@ pub(crate) fn nearest_folder_scope(cwd: &Path) -> Option<(Option<String>, Option
         })
 }
 
+/// A configured id must agree with a proposed one, including when the
+/// same UUID is written in a different case.
+pub(super) fn scope_id_matches(configured: Option<&str>, proposed: &str) -> bool {
+    let Some(id) = configured else { return true };
+    let (id, proposed) = (id.trim(), proposed.trim());
+    id == proposed
+        || matches!((uuid::Uuid::parse_str(id), uuid::Uuid::parse_str(proposed)),
+            (Ok(a), Ok(b)) if a == b)
+}
+
 /// The session's workspace and project, as one scope: each id from the
 /// environment when it is set there, else from the folder's config (the
 /// nearest that names either). The folder's project goes with its workspace
@@ -159,17 +169,9 @@ pub(crate) fn scope_ids(
     folder_scope: Option<(Option<String>, Option<String>)>,
 ) -> (Option<String>, Option<String>) {
     let (folder_workspace_id, folder_project_id) = folder_scope.unwrap_or_default();
-    // The same workspace however its id is written (a UUID in either case).
-    let same_workspace = match (&env_workspace_id, &folder_workspace_id) {
-        (Some(env), Some(folder)) => match (
-            uuid::Uuid::parse_str(env.trim()),
-            uuid::Uuid::parse_str(folder.trim()),
-        ) {
-            (Ok(env), Ok(folder)) => env == folder,
-            _ => env.trim() == folder.trim(),
-        },
-        _ => true,
-    };
+    let same_workspace = folder_workspace_id
+        .as_deref()
+        .is_none_or(|id| scope_id_matches(env_workspace_id.as_deref(), id));
     let workspace_id = env_workspace_id.or(folder_workspace_id);
     let project_id = env_project_id.or(folder_project_id.filter(|_| same_workspace));
     (workspace_id, project_id)
@@ -290,24 +292,28 @@ fn one_workspace(mut ids: Vec<uuid::Uuid>) -> Option<uuid::Uuid> {
     }
 }
 
-/// [`hook_scope`] without the machine's workspace: what the environment and
-/// the folder's own config or verified machine mapping name.
-pub(crate) fn folder_scope(cwd: &str) -> (Option<String>, Option<String>) {
+pub(super) fn env_scope() -> (Option<String>, Option<String>) {
     let env = |key: &str| {
         std::env::var(key)
             .ok()
             .and_then(|value| nonempty_trimmed(&value))
     };
+    (
+        env("CONTEXTSTREAM_WORKSPACE_ID"),
+        env("CONTEXTSTREAM_PROJECT_ID"),
+    )
+}
+
+/// [`hook_scope`] without the machine's workspace: what the environment and
+/// the folder's own config or verified machine mapping name.
+pub(crate) fn folder_scope(cwd: &str) -> (Option<String>, Option<String>) {
+    let (workspace, project) = env_scope();
     let nearest = if cwd.is_empty() {
         None
     } else {
         nearest_folder_scope(Path::new(cwd)).or_else(|| super::folder::mapped_scope(cwd))
     };
-    scope_ids(
-        env("CONTEXTSTREAM_WORKSPACE_ID"),
-        env("CONTEXTSTREAM_PROJECT_ID"),
-        nearest,
-    )
+    scope_ids(workspace, project, nearest)
 }
 
 fn json_container_value(entry: &Value, containers: &[&str], key_ci: &str) -> Option<String> {

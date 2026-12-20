@@ -279,7 +279,15 @@ fn spawn(managed: &Path, paths: &Paths, home: &Path) -> bool {
 
 /// The update's lock, held while it lives.
 pub struct Lock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing the file alone can leave the lock held until a child
+        // spawned on another thread has closed its inherited descriptor.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
 }
 
 /// The update's lock, when no other process holds it.
@@ -292,7 +300,7 @@ pub fn try_lock(paths: &Paths) -> std::io::Result<Option<Lock>> {
         .open(paths.lock())?;
     Ok(fs2::FileExt::try_lock_exclusive(&file)
         .ok()
-        .map(|()| Lock { _file: file }))
+        .map(|()| Lock { file }))
 }
 
 /// The update's lock, waiting up to `wait` for another process to let it go:
@@ -1088,6 +1096,26 @@ mod tests {
         assert!(!serde_json::to_string(&State::default())
             .unwrap()
             .contains("refresh_pending"));
+    }
+
+    // A concurrent process launch can keep a copy of the open file until
+    // exec. Reproduce that overlap without racing a real child process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_update_releases_its_lock_while_a_duplicate_file_is_open() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(temp.path());
+        let first = try_lock(&paths).unwrap().expect("free");
+        let inherited = first.file.try_clone().unwrap();
+        assert!(try_lock(&paths).unwrap().is_none());
+        drop(first);
+        let second = try_lock(&paths)
+            .unwrap()
+            .expect("released by the first update");
+        drop(inherited);
+        assert!(try_lock(&paths).unwrap().is_none());
+        drop(second);
+        assert!(try_lock(&paths).unwrap().is_some());
     }
 
     #[test]

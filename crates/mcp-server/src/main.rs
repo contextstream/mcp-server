@@ -4149,20 +4149,18 @@ async fn run_update(
         let writes_editor_copy = matches!(editor_copy, update_install::EditorCopy::Install(_))
             || matches!(&plan, update_install::InstallPlan::User { dir }
                 if managed.parent().is_some_and(|managed_dir| same_folder(dir, managed_dir)));
-        if let (true, Some(paths)) = (
-            writes_editor_copy,
-            mcp_server::helper_update::Paths::current(),
-        ) {
-            _editor_copy_lock = match mcp_server::helper_update::try_lock(&paths) {
-                Ok(Some(lock)) => Some(lock),
-                _ => {
-                    update_detail(format!(
-                        "Waiting for the background update of {} to finish",
-                        managed.display()
-                    ));
-                    mcp_server::helper_update::lock_waiting(&paths, EDITOR_COPY_LOCK_WAIT)
-                }
-            };
+        if writes_editor_copy {
+            let paths = mcp_server::helper_update::Paths::current().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot locate the lock for {} without a home folder. Nothing was installed.",
+                    managed.display()
+                )
+            })?;
+            _editor_copy_lock = Some(lock_editor_copy_for_update(
+                &paths,
+                &managed,
+                EDITOR_COPY_LOCK_WAIT,
+            )?);
         }
         // The copy the editor runs first: it needs no sudo, and every hook
         // runs it.
@@ -4464,8 +4462,35 @@ async fn refresh_with_editor_copy(
 }
 
 /// How long `update` waits for the background update of the copy the editor
-/// runs before it writes that copy itself.
+/// runs before it asks the user to try again.
 const EDITOR_COPY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn lock_editor_copy_for_update(
+    paths: &mcp_server::helper_update::Paths,
+    managed: &std::path::Path,
+    wait: std::time::Duration,
+) -> Result<mcp_server::helper_update::Lock> {
+    use mcp_server::helper_update as helper;
+    match helper::try_lock(paths) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => {
+            update_detail(format!(
+                "Waiting for the background update of {} to finish",
+                managed.display()
+            ));
+            helper::lock_waiting(paths, wait).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Could not lock {} after waiting. Nothing was installed. Retry the update later.",
+                    managed.display()
+                )
+            })
+        }
+        Err(error) => anyhow::bail!(
+            "Could not lock {} for the update: {error}. Nothing was installed.",
+            managed.display()
+        ),
+    }
+}
 
 /// Whether `a` and `b` name the same folder.
 fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -5431,6 +5456,27 @@ async fn run_http_server(host: &str, port: u16) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_typed_update_needs_the_editor_lock_even_after_waiting() {
+        use mcp_server::helper_update::{try_lock, Paths};
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let managed = home.path().join("bin/contextstream-mcp");
+        let take_lock = || lock_editor_copy_for_update(&paths, &managed, std::time::Duration::ZERO);
+
+        let running = try_lock(&paths).unwrap().unwrap();
+        let Err(refused) = take_lock() else {
+            panic!("the first update still holds the lock");
+        };
+        assert!(refused.to_string().contains("lock"), "{refused}");
+        assert!(try_lock(&paths).unwrap().is_none());
+        drop(running);
+        let next = take_lock().expect("a later update can proceed");
+        assert!(try_lock(&paths).unwrap().is_none());
+        drop(next);
+        assert!(try_lock(&paths).unwrap().is_some());
+    }
+
     #[test]
     fn only_a_failed_print_is_reported_as_unwritable_output() {
         assert_eq!(

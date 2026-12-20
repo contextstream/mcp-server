@@ -129,3 +129,32 @@ fn a_typed_update_into_a_folder_of_roots_asks_before_using_sudo_on_a_terminal() 
         }
     }
 }
+
+#[test]
+fn a_typed_update_leaves_the_editor_copy_alone_when_it_cannot_open_the_lock() {
+    let machine = Machine::new();
+    let release = machine.release("99.0.0", Checksums::Right);
+    let before = version(&machine.managed);
+    // A directory in place of the file prevents even root from opening it for writing.
+    std::fs::create_dir_all(machine.state_dir().join("lock")).unwrap();
+
+    let output = output_of(
+        machine
+            .command(Path::new(env!("CARGO_BIN_EXE_contextstream-mcp")), &release)
+            .arg("update")
+            .env(
+                "CONTEXTSTREAM_INSTALL_DIR",
+                machine.managed.parent().unwrap(),
+            ),
+    );
+    let text = said(&output);
+    assert_eq!(version(&machine.managed), before, "{text}");
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("lock"), "{text}");
+    assert!(
+        text.contains(&machine.managed.display().to_string()),
+        "{text}"
+    );
+    assert!(machine.new_binary_calls().is_empty(), "{text}");
+    assert!(machine.sudo_calls().is_empty(), "{text}");
+}

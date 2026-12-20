@@ -4,6 +4,7 @@
 
 - **Optional local session journal.** Set `CONTEXTSTREAM_SESSION_JOURNAL=on` to keep a record of tool use on this computer. It is off by default.
 - **Read your local session history.** `contextstream-mcp journal show` prints the journal, with options for one session, the last N entries, and JSON lines.
+- **Your project pin stays in place.** If you run `link --pin` while setup is still indexing, the indexer can no longer switch the folder back to the previous project.
 
 ## 1.0.179
 

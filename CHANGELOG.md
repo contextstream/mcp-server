@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.180
+
+- **Optional local session journal.** Set `CONTEXTSTREAM_SESSION_JOURNAL=on` to keep a record of tool use on this computer. It is off by default.
+
 ## 1.0.179
 
 - **The editor helper keeps itself up to date.** Once a day, when a hosted session starts or you send a prompt, the helper checks for a newer release. It updates a copy you installed yourself in the background; for a copy installed for the whole system, the interactive command asks first. Set `CONTEXTSTREAM_DISABLE_SELF_UPDATE=1` to turn this off.

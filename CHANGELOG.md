@@ -4,6 +4,7 @@
 
 - **The editor helper keeps itself up to date.** Once a day, when a hosted session starts or you send a prompt, the helper checks for a newer release. It updates a copy you installed yourself in the background; for a copy installed for the whole system, the interactive command asks first. Set `CONTEXTSTREAM_DISABLE_SELF_UPDATE=1` to turn this off.
 - **An update that was interrupted finishes at the next check.** If the machine slept or the editor closed while the helper was refreshing the editors after an update, the next daily check completes that refresh before it looks for a newer release.
+- **Hooks stay with your session's account and project.** When you change accounts or projects, the hooks no longer reuse an earlier transcript or send messages queued for the previous one to the new destination.
 
 ## 1.0.178
 

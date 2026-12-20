@@ -59,7 +59,7 @@ const MAX_HASHED_BYTES: u64 = 2 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_millis(50);
 /// The format of `state.json`.
 const JOURNAL_VERSION: u32 = 1;
-/// The command class every shell command is in: the only one there is.
+/// The command class every shell command is in: also used alongside a more specific class.
 const SHELL_CLASS: &str = "shell";
 /// The `tool` of the entries that mark a turn's end and a compaction, which
 /// are no tool call of their own.
@@ -284,7 +284,7 @@ fn enabled_by(value: Option<&str>) -> bool {
 }
 
 /// The on and off words live progress reads (`run_progress`).
-fn switch(value: Option<&str>) -> Option<bool> {
+pub(super) fn switch(value: Option<&str>) -> Option<bool> {
     match value?.trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "no" | "off" | "disabled" => Some(false),
         "1" | "true" | "yes" | "on" | "enabled" => Some(true),
@@ -316,7 +316,17 @@ fn record_where(
     if !enabled_by(switch_value) {
         return false;
     }
-    root().is_some_and(|root| record_in(&session_dir_in(&root, session_key), event, LOCK_WAIT))
+    let class = match &event {
+        Event::Shell { command, .. } => super::hook_rules::cached(session_key)
+            .and_then(|rules| rules.class_of(command).map(str::to_owned)),
+        _ => None,
+    };
+    root()
+        .is_some_and(|root| record_in(&session_dir_in(&root, session_key), event, LOCK_WAIT, class))
+}
+
+pub(super) fn session_dir(session_key: &str) -> Option<PathBuf> {
+    Some(session_dir_in(&state_dir()?, session_key))
 }
 
 /// The session's folder under `root`.
@@ -330,14 +340,23 @@ fn session_dir_in(root: &Path, session_key: &str) -> PathBuf {
 /// place and while the lock is still held, so entries keep their order and
 /// only one hook at a time sets the file aside. Whether the state was
 /// written.
-fn record_in(dir: &Path, event: Event, wait: Duration) -> bool {
+fn record_in(dir: &Path, event: Event, wait: Duration, class: Option<String>) -> bool {
     let entries = dir.join(ENTRIES_FILE);
     with_locked_json_then(
         &dir.join(STATE_FILE),
         Some(wait),
-        |state: &mut JournalState| JournalEntry {
-            at_ms: now_unix_ms(),
-            ..apply(state, event)
+        |state: &mut JournalState| {
+            let mut entry = apply(state, event);
+            entry.at_ms = now_unix_ms();
+            if let Some(class) = class {
+                if entry.ok == Some(true) {
+                    state
+                        .last_ok
+                        .insert(class.clone(), state.last_ok[SHELL_CLASS]);
+                }
+                entry.class = Some(class);
+            }
+            entry
         },
         |entry| append(&entries, entry),
     )
@@ -366,7 +385,7 @@ fn append(path: &Path, entry: &JournalEntry) {
     }
 }
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -646,7 +665,7 @@ mod tests {
         fs2::FileExt::lock_exclusive(&held).expect("hold the lock");
 
         let started = Instant::now();
-        assert!(!record_in(&dir, read(LIB), LOCK_WAIT));
+        assert!(!record_in(&dir, read(LIB), LOCK_WAIT, None));
         // The lock is held until after the call, so its returning at all
         // shows it did not wait for the release. The bound catches a call
         // that waited many times its wait, not a busy machine.
@@ -655,7 +674,7 @@ mod tests {
         assert!(!dir.join(ENTRIES_FILE).exists(), "an entry was written");
 
         fs2::FileExt::unlock(&held).expect("let go of the lock");
-        assert!(record_in(&dir, read(LIB), LOCK_WAIT));
+        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None));
         let written = entries(&dir);
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].seq, 1, "the skipped entry took no number");
@@ -672,7 +691,7 @@ mod tests {
         std::fs::write(dir.join(ENTRIES_FILE), vec![b'x'; full]).expect("entries");
 
         // At 2 MiB the file has not passed it: the entry is added to it.
-        assert!(record_in(&dir, read(LIB), LOCK_WAIT));
+        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None));
         let grown = std::fs::read(dir.join(ENTRIES_FILE)).expect("entries");
         assert!(grown.len() > full);
         assert!(grown.ends_with(b"\n"));
@@ -682,7 +701,7 @@ mod tests {
         );
 
         // Past it: set aside, replacing the older file, and a new one begun.
-        assert!(record_in(&dir, read(LIB), LOCK_WAIT));
+        assert!(record_in(&dir, read(LIB), LOCK_WAIT, None));
         assert_eq!(
             std::fs::read(dir.join(OLDER_ENTRIES_FILE)).expect("older entries"),
             grown

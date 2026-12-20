@@ -772,6 +772,7 @@ pub async fn handle() -> Result<()> {
 
     super::mid_run_notices::observe_session_context(&input, &cwd);
     let resolved_scope = super::mid_run_notices::resolve_hook_scope(&input, &cwd);
+    super::hook_rules::on_prompt(&input, &cwd);
     let mut config = load_config(&cwd);
     // The folder's scope, with what was resolved for the session (a
     // scratch-folder session takes the repository scope its prompt, brief,

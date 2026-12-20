@@ -1,0 +1,199 @@
+//! Workspace hook rules fetched after a prompt. Tool hooks only read the local copy.
+use super::{
+    common, durable_capture::sha256_hex, folder, journal, verification_gate::GATE_CHECK_TIMEOUT,
+};
+use mcp_client::hook_rules::{self, Client, HookRules};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+pub(crate) const HOOK_RULES_DEFAULT: bool = false;
+pub(crate) const FETCH_HOOK: &str = "hook-rules-fetch";
+
+fn enabled_by(value: Option<&str>) -> bool {
+    journal::switch(value).unwrap_or(HOOK_RULES_DEFAULT)
+}
+
+fn enabled() -> bool {
+    enabled_by(std::env::var("CONTEXTSTREAM_HOOK_RULES").ok().as_deref())
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Cache {
+    cwd: String,
+    scope: String,
+    repo_key: Option<String>,
+    written: u64,
+    rules: HookRules,
+}
+
+impl Cache {
+    fn fresh(&self, now: u64) -> bool {
+        let ttl = match self.rules.ttl_secs {
+            0 => 300,
+            t => t,
+        };
+        now.checked_sub(self.written).is_some_and(|age| age < ttl)
+    }
+}
+
+fn scope(key: &str, cfg: &common::ApiConfig) -> String {
+    sha256_hex(
+        json!([
+            key,
+            mcp_client::command_hints::local_identity(&cfg.api_key),
+            cfg.api_url,
+            cfg.workspace_id,
+            cfg.project_id
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+}
+
+fn path(key: &str) -> Option<PathBuf> {
+    Some(journal::session_dir(key)?.join("rules.json"))
+}
+
+pub(crate) fn cached(session_key: &str) -> Option<HookRules> {
+    if !enabled() {
+        return None;
+    }
+    let file = path(session_key)?;
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > hook_rules::MAX_BYTES as u64 {
+        return None;
+    }
+    let entry: Cache = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    if !entry.fresh(journal::now_unix_ms() / 1000)
+        || folder::session_for(&entry.cwd)? != session_key
+    {
+        return None;
+    }
+    let cfg = common::load_config(&entry.cwd);
+    if entry.scope != scope(session_key, &cfg) {
+        return None;
+    }
+    entry.rules.checked(&cfg.api_url)
+}
+
+pub(super) fn on_prompt(input: &Value, cwd: &str) {
+    if !enabled() {
+        return;
+    }
+    if let Some(key) = common::host_session_key(input) {
+        if cached(&key).is_none() {
+            spawn(FETCH_HOOK, &key, cwd);
+        }
+    }
+}
+
+fn spawn(name: &str, key: &str, cwd: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = Command::new(exe);
+    command
+        .args(["hook", name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0200 | 0x0800_0000);
+    }
+    if let Ok(mut child) = command.spawn() {
+        if let Some(stdin) = child.stdin.take() {
+            let _ = serde_json::to_writer(stdin, &json!({"session_id":key,"cwd":cwd}));
+        }
+    }
+}
+
+fn client(cfg: &common::ApiConfig) -> Client<'_> {
+    Client {
+        api_url: &cfg.api_url,
+        api_key: &cfg.api_key,
+        workspace_id: cfg.workspace_id.as_deref(),
+        project_id: cfg.project_id.as_deref(),
+        timeout: GATE_CHECK_TIMEOUT,
+    }
+}
+
+pub(super) async fn run_fetch() -> anyhow::Result<()> {
+    if enabled() {
+        if let Ok(input) = super::read_stdin_json() {
+            let _ = refresh(input).await;
+        }
+    }
+    Ok(())
+}
+
+async fn refresh(input: Value) -> Option<()> {
+    let key = common::host_session_key(&input)?;
+    if cached(&key).is_some() {
+        return None;
+    }
+    let cwd = common::extract_cwd(&input);
+    let cfg = common::load_config(&cwd);
+    if !cfg.is_configured() {
+        return None;
+    }
+    let repo_key = mcp_client::checkout_snapshot::compute_repo_key(Path::new(&cwd)).await;
+    let rules = hook_rules::fetch(&client(&cfg), &key, repo_key.as_deref())
+        .await
+        .ok()??;
+    let entry = Cache {
+        cwd,
+        scope: scope(&key, &cfg),
+        repo_key,
+        written: journal::now_unix_ms() / 1000,
+        rules,
+    };
+    let file = path(&key)?;
+    let dir = file.parent()?;
+    fs::create_dir_all(dir).ok()?;
+    let temp = tempfile::NamedTempFile::new_in(dir).ok()?;
+    serde_json::to_writer(temp.as_file(), &entry).ok()?;
+    temp.persist(file).ok()?;
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_cache_is_not_used() {
+        let mut entry = Cache {
+            written: 20,
+            ..Default::default()
+        };
+        assert!(!entry.fresh(19));
+        assert!(entry.fresh(319));
+        assert!(!entry.fresh(320));
+        entry.rules.ttl_secs = 1;
+        assert!(entry.fresh(20));
+        assert!(!entry.fresh(21));
+    }
+
+    #[test]
+    fn nothing_is_fetched_when_the_switch_is_off() {
+        for value in [None, Some("off"), Some("false"), Some("unknown")] {
+            assert!(!enabled_by(value));
+        }
+        assert!(enabled_by(Some("on")));
+    }
+}

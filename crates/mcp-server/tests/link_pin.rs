@@ -24,7 +24,16 @@ const WORKSPACE_ID: &str = "11111111-1111-4111-8111-111111111111";
 const PROJECT_C1_ID: &str = "33333333-3333-4333-8333-333333333333";
 const PROJECT_PINNED_ID: &str = "44444444-4444-4444-8444-444444444444";
 
+#[derive(Default)]
+struct WorkerPause {
+    waiting: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    started: std::sync::atomic::AtomicBool,
+    upload: std::sync::Mutex<Option<String>>,
+}
+
 async fn spawn_mock_pin_server(
+    pause: Option<std::sync::Arc<WorkerPause>>,
     expected_api_key: &'static str,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -56,6 +65,7 @@ async fn spawn_mock_pin_server(
     ];
     let list_projects = projects.clone();
     let get_projects = projects.clone();
+    let upload_probe = pause.clone();
 
     let app = Router::new()
         .route(
@@ -176,7 +186,14 @@ async fn spawn_mock_pin_server(
             "/api/v1/projects/{id}",
             get(move |headers: HeaderMap, AxumPath(id): AxumPath<String>| {
                 let get_projects = get_projects.clone();
+                let pause = pause.clone();
                 async move {
+                    if let Some(pause) = pause {
+                        if id == PROJECT_C1_ID && !pause.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            pause.waiting.notify_one();
+                            pause.resume.notified().await;
+                        }
+                    }
                     if !check_auth(&headers) {
                         return (
                             StatusCode::UNAUTHORIZED,
@@ -234,6 +251,17 @@ async fn spawn_mock_pin_server(
             }),
         );
 
+    let app = if let Some(probe) = upload_probe {
+        app.route(
+            "/api/v1/projects/{id}/files/ingest",
+            post(move |AxumPath(id): AxumPath<String>| async move {
+                *probe.upload.lock().unwrap() = Some(id);
+                StatusCode::BAD_REQUEST
+            }),
+        )
+    } else {
+        app
+    };
     let join = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -293,7 +321,7 @@ fn stop_spawned_watch_helper_if_any(home: &Path) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_project_link_passes_link_and_doctor_and_survives_repairs() {
     const SECRET: &str = "cs_test_link_pin_268";
-    let (api_url, server) = spawn_mock_pin_server(SECRET).await;
+    let (api_url, server) = spawn_mock_pin_server(None, SECRET).await;
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let c1 = temp.path().join("c1");
@@ -365,6 +393,39 @@ async fn pinned_project_link_passes_link_and_doctor_and_survives_repairs() {
         );
     }
 
+    // An index worker started by setup may still be checking the old link
+    // when the person pins a different project. Pause it at its own server
+    // after it has read the checkout and before its first project reply.
+    let pause = std::sync::Arc::new(WorkerPause::default());
+    let (worker_url, worker_server) = spawn_mock_pin_server(Some(pause.clone()), SECRET).await;
+    let index_worker = |workspace: &str, project: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+        command
+            .args(["index", "--background-worker", "--path"])
+            .arg(&c2)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("CONTEXTSTREAM_API_URL", &worker_url)
+            .env("CONTEXTSTREAM_WORKSPACE_ID", workspace)
+            .env("CONTEXTSTREAM_PROJECT_ID", project)
+            .env("CONTEXTSTREAM_WATCH", "0")
+            .env("NO_COLOR", "1")
+            .current_dir(&c2)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    };
+    let mut worker = index_worker(WORKSPACE_ID, PROJECT_C1_ID).spawn().unwrap();
+    if tokio::time::timeout(std::time::Duration::from_secs(15), pause.waiting.notified())
+        .await
+        .is_err()
+    {
+        let _ = worker.kill();
+        let _ = worker.wait();
+        panic!("worker did not reach the original project");
+    }
+
     // Pin c2 to `qa-pinned-target` (`PROJECT_PINNED_ID`).
     let pin_home = home.clone();
     let pin_c2 = c2.clone();
@@ -393,6 +454,67 @@ async fn pinned_project_link_passes_link_and_doctor_and_survives_repairs() {
         String::from_utf8_lossy(&pin_out.stderr)
     );
 
+    let linked_to = || {
+        let bytes = std::fs::read(c2.join(".contextstream/config.json")).unwrap();
+        let config: Value = serde_json::from_slice(&bytes).unwrap();
+        config["project_id"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        linked_to(),
+        PROJECT_PINNED_ID,
+        "pin did not select the requested project"
+    );
+    pause.resume.notify_one();
+    let finished = tokio::task::spawn_blocking(move || worker.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        linked_to(),
+        PROJECT_PINNED_ID,
+        "a delayed worker undid the newer pin"
+    );
+    assert!(
+        !finished.status.success(),
+        "stale worker should stop before uploading"
+    );
+    assert!(
+        String::from_utf8_lossy(&finished.stderr).contains("folder link changed during validation")
+    );
+
+    // A worker may also be queued until after the pin. Neither the old
+    // project nor a different workspace can authorize indexing here.
+    for (workspace, project) in [
+        (WORKSPACE_ID, PROJECT_C1_ID),
+        ("22222222-2222-4222-8222-222222222222", PROJECT_PINNED_ID),
+    ] {
+        let mut stale = index_worker(workspace, project);
+        let out = tokio::task::spawn_blocking(move || stale.output().unwrap())
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("folder link changed before indexing")
+        );
+    }
+    assert!(pause.upload.lock().unwrap().is_none());
+
+    // A current worker must still reach the upload endpoint.
+    let mut current = index_worker(WORKSPACE_ID, PROJECT_PINNED_ID);
+    let out = tokio::task::spawn_blocking(move || current.output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        pause.upload.lock().unwrap().as_deref(),
+        Some(PROJECT_PINNED_ID)
+    );
+    assert_eq!(linked_to(), PROJECT_PINNED_ID);
+    worker_server.abort();
+
     // 1. Subsequent `contextstream-mcp link` must exit 0 with `✓` and `pinned`.
     let check_home = home.clone();
     let check_c2 = c2.clone();
@@ -417,7 +539,12 @@ async fn pinned_project_link_passes_link_and_doctor_and_survives_repairs() {
         String::from_utf8_lossy(&link_check.stderr)
     );
     assert!(link_stdout.contains("✓ "), "{link_stdout}");
-    assert!(link_stdout.contains("pinned"), "{link_stdout}");
+    assert!(
+        link_stdout
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("pinned")),
+        "link should report the pin separately from the project name: {link_stdout}"
+    );
     assert!(
         !link_stdout.contains("Run again with --fix"),
         "pinned link must not prompt for --fix:\n{link_stdout}"

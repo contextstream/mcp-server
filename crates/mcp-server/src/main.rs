@@ -4924,6 +4924,25 @@ async fn run_index_or_ingest(
     let mapped_project_id = folder_mapping
         .as_ref()
         .and_then(|mapping| mapping.project_id);
+    let mapped_workspace_id = folder_mapping.as_ref().map(|mapping| mapping.workspace_id);
+    if background_worker {
+        // The parent chose a specific checkout. A queued worker must not
+        // discover a different project, select a new one or repair a link.
+        let parent_id = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+        };
+        if configured_binding.is_none()
+            || mapped_project_id.is_none()
+            || mapped_project_id != parent_id("CONTEXTSTREAM_PROJECT_ID")
+            || mapped_workspace_id != parent_id("CONTEXTSTREAM_WORKSPACE_ID")
+        {
+            anyhow::bail!(
+                "The folder link changed before indexing started. No files were uploaded."
+            );
+        }
+    }
     let local_index_project_id = mcp_client::ContextStreamClient::tracked_project_id_for_folder(
         project_path.to_string_lossy().as_ref(),
     );
@@ -4953,7 +4972,6 @@ async fn run_index_or_ingest(
         None => None,
     };
 
-    let mapped_workspace_id = folder_mapping.as_ref().map(|mapping| mapping.workspace_id);
     if let (Some(expected), Some(project)) = (mapped_workspace_id, validated_project.as_ref()) {
         setup::require_project_workspace_ownership(
             &client,
@@ -5056,20 +5074,32 @@ async fn run_index_or_ingest(
         .await
         .map_err(|error| anyhow::anyhow!("{}. No files were uploaded.", error))?;
 
-        mcp_session::auto_init::establish_folder_binding(
-            project_path.to_string_lossy().as_ref(),
-            resolved_workspace_id,
-            &resolved_workspace.name,
-            Some(resolved_id),
-            Some(&resolved_project.name),
-        )
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "Could not establish the validated folder binding: {}. No files were uploaded.",
-                error
+        if background_worker {
+            // A link or pin may have changed while the API checks were in
+            // flight. A worker can use a current binding but must never write it.
+            if !mcp_session::auto_init::checkout_binding_matches(
+                project_path.to_string_lossy().as_ref(),
+                Some(resolved_workspace_id),
+                resolved_id,
+            ) {
+                anyhow::bail!("The folder link changed during validation. No files were uploaded.");
+            }
+        } else {
+            mcp_session::auto_init::establish_folder_binding(
+                project_path.to_string_lossy().as_ref(),
+                resolved_workspace_id,
+                &resolved_workspace.name,
+                Some(resolved_id),
+                Some(&resolved_project.name),
             )
-        })?;
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Could not establish the validated folder binding: {}. No files were uploaded.",
+                    error
+                )
+            })?;
+        }
     }
 
     if background || background_worker {

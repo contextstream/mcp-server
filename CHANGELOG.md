@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.181
+
+- **Optional workspace hook rules.** Workspace hook rules can classify commands locally, send selected journal fields and relay a hosted answer at stop. They are off by default.
+
 ## 1.0.180
 
 - **Optional local session journal.** Set `CONTEXTSTREAM_SESSION_JOURNAL=on` to keep a record of tool use on this computer. It is off by default.

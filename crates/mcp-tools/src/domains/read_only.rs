@@ -142,8 +142,8 @@ pub const READ_ONLY_TWINS: &[ReadOnlyTwin] = &[
                       without changing anything: dependencies, impact, usages, call_path, related, \
                       path, decisions, contradictions, cached code_drift, quality metrics, \
                       lineage, meeting_brief, universal_impact, entity_search, cross_project, \
-                      health_digest, pr_brief and hotspots. Same arguments as \
-                      graph(action=...) for these actions. Use this for every read; use `graph` \
+                      health_digest, pr_brief and hotspots. For impact, pass file_path for a file \
+                      or target_id for a file or symbol. Use this for every read; use `graph` \
                       only for writes (ingest, quality_snapshot, resolve_contradiction, resolve_drift, entity_upsert, relation_upsert, \
                       event_ingest, install_domain_pack, outbox ops or code_drift refresh=true).",
         actions: &[
@@ -712,6 +712,21 @@ mod tests {
                 },
                 "required": ["action"]
             })
+        }
+    }
+
+    #[test]
+    fn graph_read_lists_both_impact_targets() {
+        let twin = READ_ONLY_TWINS
+            .iter()
+            .find(|t| t.name == "graph_read")
+            .unwrap();
+        let client =
+            mcp_client::ContextStreamClient::new(crate::testing::TestFixtures::test_config());
+        let graph = crate::domains::graph::GraphTool::new(client);
+        let schema = twin_schema(twin, &graph.input_schema());
+        for field in ["target_id", "file_path"] {
+            assert_eq!(schema["properties"][field]["type"], "string");
         }
     }
 

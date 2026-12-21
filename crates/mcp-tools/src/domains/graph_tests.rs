@@ -407,18 +407,20 @@ mod validation_tests {
     }
 
     #[tokio::test]
-    async fn test_graph_tool_impact_requires_target_id() {
+    async fn test_graph_tool_impact_requires_a_nonblank_target() {
         let client = create_mock_client();
         let tool = GraphTool::new(client);
 
-        let result = tool
-            .execute(json!({
-                "action": "impact"
-            }))
-            .await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("target_id"));
+        for input in [
+            json!({"action": "impact"}),
+            json!({"action": "impact", "target_id": " ", "file_path": "\t"}),
+        ] {
+            let error = tool.execute(input).await.unwrap_err().to_string();
+            assert!(
+                error.contains("target_id") && error.contains("file_path"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -711,6 +713,38 @@ mod input_struct_tests {
         assert_eq!(input.target_id, "types/index.ts");
         assert_eq!(input.element_name, Some("UserType".to_string()));
         assert_eq!(input.change_type, Some("modify_signature".to_string()));
+    }
+
+    #[test]
+    fn impact_accepts_file_path_as_a_module_even_when_capitalized() {
+        let path = "Sources/mail/access.ts";
+        let input: GraphInput = serde_json::from_value(json!({
+            "action": "impact", "file_path": path, "change_type": "delete",
+            "workspace_id": "workspace", "project_id": "project"
+        }))
+        .unwrap();
+        let impact = input.into_impact().unwrap();
+        assert_eq!(impact.target_id, path);
+        assert_eq!(impact.target_type.as_deref(), Some("module"));
+        assert_eq!(impact.element_name.as_deref(), Some(path));
+        assert_eq!(impact.workspace_id.as_deref(), Some("workspace"));
+        assert_eq!(impact.project_id.as_deref(), Some("project"));
+        assert_eq!(impact.change_type.as_deref(), Some("delete"));
+    }
+
+    #[test]
+    fn impact_prefers_nonblank_target_id_and_preserves_explicit_fields() {
+        for (id, expected) in [("validate", "validate"), (" ", "src/access.ts")] {
+            let input: GraphInput = serde_json::from_value(json!({
+                "action": "impact", "target_id": id, "file_path": "src/access.ts",
+                "target_type": "function", "element_name": "validate"
+            }))
+            .unwrap();
+            let impact = input.into_impact().unwrap();
+            assert_eq!(impact.target_id, expected);
+            assert_eq!(impact.target_type.as_deref(), Some("function"));
+            assert_eq!(impact.element_name.as_deref(), Some("validate"));
+        }
     }
 
     #[test]

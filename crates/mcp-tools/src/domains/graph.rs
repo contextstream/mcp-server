@@ -833,6 +833,7 @@ pub struct GraphInput {
     pub target_type: Option<String>,
     pub target_id: Option<String>,
     // Impact specific
+    pub file_path: Option<String>,
     pub element_name: Option<String>,
     pub change_type: Option<String>,
     // Related fields
@@ -886,6 +887,35 @@ pub struct GraphInput {
     pub reason: Option<String>,
     pub trigger_drift_scan: Option<bool>,
     pub finding_id: Option<String>,
+}
+
+impl GraphInput {
+    fn into_impact(self) -> Result<GraphImpactInput> {
+        // A path can start with a capital letter, which would otherwise infer a type.
+        let (target_id, target_type) = match self.target_id.filter(|id| !id.trim().is_empty()) {
+            Some(id) => (id, self.target_type),
+            None => {
+                let path = self
+                    .file_path
+                    .filter(|path| !path.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::Validation("impact requires target_id or file_path".to_string())
+                    })?;
+                (
+                    path,
+                    self.target_type.or_else(|| Some("module".to_string())),
+                )
+            }
+        };
+        Ok(GraphImpactInput {
+            element_name: self.element_name.or_else(|| Some(target_id.clone())),
+            target_id,
+            target_type,
+            workspace_id: self.workspace_id,
+            project_id: self.project_id,
+            change_type: self.change_type,
+        })
+    }
 }
 
 /// Unified graph tool handler.
@@ -2057,15 +2087,7 @@ impl GraphTool {
                 tool.execute(serde_json::to_value(&deps_input).unwrap()).await
             }
             "impact" => {
-                let target_id = input.target_id.ok_or_else(|| Error::Validation("target_id is required for impact action".to_string()))?;
-                let impact_input = GraphImpactInput {
-                    target_id: target_id.clone(),
-                    target_type: input.target_type,
-                    element_name: input.element_name.or(Some(target_id)),
-                    workspace_id: input.workspace_id.clone(),
-                    project_id: input.project_id.clone(),
-                    change_type: input.change_type,
-                };
+                let impact_input = input.into_impact()?;
                 // A8b: forward our atlas_layer so the delegated
                 // GraphImpactTool sees the same regional warm cache.
                 let tool = GraphImpactTool::with_session_atlas_and_acceleration(
@@ -3944,8 +3966,13 @@ impl ToolHandler for GraphTool {
             )
             // Impact specific
             .string(
+                "file_path",
+                "Repository-relative file path for impact when target_id is omitted. Defaults to target_type=module.",
+                false,
+            )
+            .string(
                 "element_name",
-                "Element name (for impact, defaults to target_id)",
+                "Element name for impact (defaults to target_id or file_path)",
                 false,
             )
             .string(

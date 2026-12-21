@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.197
+
+- **Sync after a project is deleted.** When a project was deleted, or your access to it ended, while files from a folder were still being indexed, the sync client could keep asking about those files every two seconds and never stop. It now waits at most two minutes for indexing work the server no longer has. If the project still exists, the files are sent again. If it doesn't, the folder is tried again only every 10 to 30 minutes.
+
 ## 1.0.196
 
 - **Faster shell commands.** The hook that decides whether a shell command can run remotely now prepares each command pattern once per line, not again for every part of the line. It keeps up to 32 patterns this way. In a test of that step alone, with 30 patterns, a plain command took about 10 ms instead of 40 ms, and a line of four commands about 10 ms instead of 100 ms. Which commands run remotely is unchanged.

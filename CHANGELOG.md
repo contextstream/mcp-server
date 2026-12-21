@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.191
+
+- **Saving messages.** The prompt and Stop hooks now ask the server for a minimal reply when they save transcript messages, so each save sends less data back. Servers that do not support this keep replying as before.
+
 ## 1.0.190
 
 - **Shell results.** An interruption, an explicit failure or a nonzero exit code now prevents a successful command entry even when the host reports the result through a success hook.

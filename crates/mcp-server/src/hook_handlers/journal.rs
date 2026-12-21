@@ -16,12 +16,12 @@
 //!   and a new one is started.
 //!
 //! The hooks record what they see: a file about to be read (`pre_tool_use`),
-//! a successful edit (`post_tool_use`), a shell command that succeeded
-//! (`git_bash_observed`) or failed (`post_tool_use_failure`), a compaction
-//! (`pre_compact`) and the turn's end, once the Stop hook has answered
-//! (`stop`). A record waits at most 50 ms for the state's lock and is skipped
-//! when another hook holds it longer. It never fails a hook, and it changes
-//! nothing a hook prints.
+//! a successful edit (`post_tool_use`), a shell command that succeeded or
+//! still runs in the background (`git_bash_observed`) or failed
+//! (`post_tool_use_failure`), a compaction (`pre_compact`) and the turn's end,
+//! once the Stop hook has answered (`stop`). A record waits at most 50 ms for
+//! the state's lock and is skipped when another hook holds it longer. It
+//! never fails a hook, and it changes nothing a hook prints.
 
 mod show;
 pub(crate) mod upload;
@@ -225,11 +225,12 @@ pub(crate) enum Event {
         path: String,
         sha256: Option<String>,
     },
-    /// A shell command ended.
+    /// A shell command ended, or its call returned while it still ran: then
+    /// `ok`, `exit_code` and `duration_ms` are none, for it has no result yet.
     Shell {
         tool: String,
         command: String,
-        ok: bool,
+        ok: Option<bool>,
         exit_code: Option<i32>,
         duration_ms: Option<u64>,
     },
@@ -279,18 +280,22 @@ pub(crate) fn apply(state: &mut JournalState, event: Event) -> JournalEntry {
             duration_ms,
         } => {
             let command_sha256 = sha256_hex(command.as_bytes());
-            if ok {
-                state.failures.remove(&command_sha256);
-                state.last_ok.insert(
-                    SHELL_CLASS.to_string(),
-                    OkAt {
-                        seq,
-                        write_seq: state.write_seq,
-                    },
-                );
-            } else {
-                let failed = state.failures.entry(command_sha256.clone()).or_default();
-                *failed = failed.saturating_add(1);
+            match ok {
+                Some(true) => {
+                    state.failures.remove(&command_sha256);
+                    state.last_ok.insert(
+                        SHELL_CLASS.to_string(),
+                        OkAt {
+                            seq,
+                            write_seq: state.write_seq,
+                        },
+                    );
+                }
+                Some(false) => {
+                    let failed = state.failures.entry(command_sha256.clone()).or_default();
+                    *failed = failed.saturating_add(1);
+                }
+                None => {}
             }
             JournalEntry {
                 kind: Kind::Shell,
@@ -298,7 +303,7 @@ pub(crate) fn apply(state: &mut JournalState, event: Event) -> JournalEntry {
                 command: Some(command),
                 command_sha256: Some(command_sha256),
                 class: Some(SHELL_CLASS.to_string()),
-                ok: Some(ok),
+                ok,
                 exit_code,
                 duration_ms,
                 ..JournalEntry::default()
@@ -385,7 +390,7 @@ fn record_where(
             .filter(|rules| !rules.classes.is_empty() || rules.numeric_output_class.is_some())
             .map(|rules| {
                 rules
-                    .class_with_stdout(command, if *ok { stdout } else { "" })
+                    .class_with_stdout(command, if *ok == Some(true) { stdout } else { "" })
                     .map(str::to_owned)
             }),
         _ => None,
@@ -587,7 +592,7 @@ mod tests {
         Event::Shell {
             tool: "Bash".to_string(),
             command: command.to_string(),
-            ok,
+            ok: Some(ok),
             exit_code,
             duration_ms: Some(7),
         }

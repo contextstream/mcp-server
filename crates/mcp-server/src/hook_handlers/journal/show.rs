@@ -146,7 +146,8 @@ fn format_entry(entry: &JournalEntry) -> String {
             let status = match (entry.ok, entry.exit_code) {
                 (Some(true), _) | (None, Some(0)) => "ok".to_owned(),
                 (_, Some(code)) => format!("exit {code}"),
-                _ => "exit ?".to_owned(),
+                (Some(false), None) => "exit ?".to_owned(),
+                (None, None) => "no result yet".to_owned(),
             };
             format!("{head} shell {command} {status}")
         }
@@ -186,6 +187,10 @@ mod tests {
             ..JournalEntry::default()
         };
         assert!(format_entry(&entry).ends_with("shell cargo test exit 101"));
+        entry.exit_code = None;
+        assert!(format_entry(&entry).ends_with("shell cargo test exit ?"));
+        entry.ok = None;
+        assert!(format_entry(&entry).ends_with("shell cargo test no result yet"));
         entry.ok = Some(true);
         entry.exit_code = Some(0);
         assert!(format_entry(&entry).ends_with("shell cargo test ok"));

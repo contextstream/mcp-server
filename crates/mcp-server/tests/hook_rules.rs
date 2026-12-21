@@ -297,6 +297,48 @@ async fn explicit_failures_and_interruptions_cannot_record_a_successful_command(
     assert_eq!(state["last_ok"]["shell"]["seq"], 1);
 }
 
+/// What a command that still runs is sent as: that it ran, of which class, and
+/// no result. A class that needs a quantity in the output waits for the end too.
+#[tokio::test]
+async fn a_command_that_still_runs_is_sent_without_a_result() {
+    let home = Home::with_upload(true).await;
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    let path = home.dir().join("rules.json");
+    let mut cache: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cache["rules"]["numeric_output_class"] = json!({"id":"quantity","patterns":["^show "]});
+    std::fs::write(&path, cache.to_string()).unwrap();
+    for command in ["echo one", "show sample"] {
+        home.hook(
+            "git-bash-observed",
+            "on",
+            "example-key",
+            json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+                "tool_input":{"command":command,"run_in_background":true},
+                "tool_response":{"stdout":"private 10 ms","stderr":"","interrupted":false,
+                    "isImage":false,"noOutputExpected":false,"backgroundTaskId":"b0a1c2d3e",
+                    "backgroundOutputPath":"/private/b0a1c2d3e.output"},"duration_ms":41}),
+        )
+        .await;
+    }
+    home.hook("journal-send", "on", "example-key", json!({}))
+        .await;
+    let bodies = home.bodies.lock().unwrap();
+    let sent = bodies[0]["entries"].as_array().unwrap();
+    assert_eq!(sent.len(), 2);
+    for (entry, class) in sent.iter().zip([json!("t"), Value::Null]) {
+        assert_eq!(entry["kind"], "command");
+        assert_eq!(entry["class"], class);
+        for unknown in ["ok", "exit_code", "duration_ms"] {
+            assert!(entry[unknown].is_null(), "{unknown}: {entry}");
+        }
+    }
+    assert!(!bodies[0].to_string().contains("private"));
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(home.dir().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["last_ok"], json!({}));
+}
+
 #[tokio::test]
 async fn only_the_class_of_a_numeric_result_is_kept_and_sent() {
     let home = Home::with_upload(true).await;

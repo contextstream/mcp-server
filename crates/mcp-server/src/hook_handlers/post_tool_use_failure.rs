@@ -64,7 +64,7 @@ pub async fn handle() -> Result<()> {
             super::journal::Event::Shell {
                 tool: tool_name.to_string(),
                 command: command.to_string(),
-                ok: false,
+                ok: Some(false),
                 exit_code: extract_exit_code(&error_text.to_lowercase()),
                 duration_ms: super::journal::duration_ms(&input),
             },

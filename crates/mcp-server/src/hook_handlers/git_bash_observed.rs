@@ -212,9 +212,23 @@ fn extract_agent(input: &Value) -> Option<String> {
 /// the hook at 5 s; the session tagging runs alongside.
 const LIVE_INDEX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
 
+/// Whether the call returned while its command still ran: the agent sent it to
+/// the background, or Claude Code moved it there (the person asked, or it ran
+/// past the call's time limit), which names the task it goes on as.
+fn still_running(input: &Value) -> bool {
+    input["tool_input"]["run_in_background"] == true
+        || input["tool_response"]["backgroundTaskId"]
+            .as_str()
+            .is_some_and(|task| !task.is_empty())
+}
+
+/// How the command ended: whether it succeeded, and its exit status.
 /// A successful PostToolUse may omit the exit status. An explicit failure
 /// or an interruption takes precedence over that default, even with code 0.
-fn shell_outcome(response: &Value) -> (bool, Option<i32>) {
+/// Neither is known of a command that still runs: that its call came back says
+/// only that it was started.
+fn shell_outcome(input: &Value) -> (Option<bool>, Option<i32>) {
+    let response = &input["tool_response"];
     let failed = response["interrupted"] == true
         || response["success"] == false
         || response["is_error"] == true;
@@ -227,13 +241,15 @@ fn shell_outcome(response: &Value) -> (bool, Option<i32>) {
             .and_then(|n| i32::try_from(n).ok())
             .or_else(|| value.as_str()?.trim().parse().ok());
         if code != Some(0) {
-            return (false, code);
+            return (Some(false), code);
         }
     }
     if failed {
-        (false, None)
+        (Some(false), None)
+    } else if still_running(input) {
+        (None, None)
     } else {
-        (true, Some(0))
+        (Some(true), Some(0))
     }
 }
 
@@ -244,13 +260,14 @@ pub async fn handle() -> Result<()> {
     super::check_timing::settle(&input);
     let command = extract_command(&input);
 
-    let response = &input["tool_response"];
-    let (ok, exit_code) = shell_outcome(response);
+    let (ok, exit_code) = shell_outcome(&input);
     // Keep the existing host boundary. Cursor runs this hook for every
     // shell command and does not supply a reliable success signal here.
     if !super::input_is_cursor(&input) && !command.trim().is_empty() {
         if let Some(session) = common::host_session_key(&input) {
-            let stdout = response["stdout"].as_str().unwrap_or_default();
+            let stdout = input["tool_response"]["stdout"]
+                .as_str()
+                .unwrap_or_default();
             super::journal::record_with_stdout(
                 &session,
                 super::journal::Event::Shell {
@@ -262,7 +279,9 @@ pub async fn handle() -> Result<()> {
                     command: command.clone(),
                     ok,
                     exit_code,
-                    duration_ms: super::journal::duration_ms(&input),
+                    // How long the call took, which is the command's own
+                    // time only once it has ended.
+                    duration_ms: ok.and(super::journal::duration_ms(&input)),
                 },
                 stdout,
             );
@@ -271,7 +290,7 @@ pub async fn handle() -> Result<()> {
 
     let cwd = common::extract_cwd(&input);
     let tag_session = async {
-        if !ok || command.trim().is_empty() {
+        if ok == Some(false) || command.trim().is_empty() {
             return;
         }
         let verbs = classify(&command);

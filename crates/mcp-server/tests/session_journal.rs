@@ -353,6 +353,85 @@ fn with_the_switch_on_each_hook_adds_its_line_and_answers_the_same() {
     assert_eq!(state["failures"], json!({ sha256_hex(b"false"): 1 }));
 }
 
+/// A command that still runs when its call returns has no result yet: that it
+/// ran is recorded, and neither a success, an exit status nor a duration. The
+/// answers are the ones Claude Code gives: for a command the agent sent to the
+/// background, and for one it moved there because it ran past its time limit
+/// (whose call names no background, and whose output so far comes with it).
+#[test]
+fn a_command_that_still_runs_is_recorded_without_a_result() {
+    let machine = Machine::new();
+    let api_url = quick_api();
+    let bash = |command: &str, input: Value, response: Value| {
+        let mut call = json!({
+            "session_id": SESSION,
+            "cwd": machine.project,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command, "description": "Run the tests"},
+            "tool_response": {"stdout": "", "stderr": "", "interrupted": false,
+                "isImage": false, "noOutputExpected": false},
+            "tool_use_id": "toolu_check",
+            "duration_ms": 41,
+        });
+        for (part, fields) in [("tool_input", input), ("tool_response", response)] {
+            for (name, value) in fields.as_object().unwrap() {
+                call[part][name] = value.clone();
+            }
+        }
+        call
+    };
+    let task = json!({"backgroundTaskId": "b0a1c2d3e", "backgroundOutputPath": "/work/tasks/b0a1c2d3e.output"});
+    let mut timed_out = task.clone();
+    timed_out["stdout"] = json!("running 3 tests\n");
+    timed_out["timedOutAfterMs"] = json!(120_000);
+    for call in [
+        // It failed once, in the foreground.
+        bash("cargo test", json!({}), json!({"exit_code": 101})),
+        bash("cargo test", json!({"run_in_background": true}), task),
+        bash("cargo test", json!({}), timed_out),
+        // Asked for the background, and the answer names no task.
+        bash("cargo test", json!({"run_in_background": true}), json!({})),
+        // A background call that could not start has failed, and is no success.
+        bash(
+            "cargo test",
+            json!({"run_in_background": true}),
+            json!({"interrupted": true}),
+        ),
+    ] {
+        let (printed, success) = machine.hook(&api_url, Some("on"), "git-bash-observed", &call);
+        assert!(success, "the hook failed: {printed:?}");
+        assert_eq!(printed.trim(), "{}");
+    }
+
+    let entries = machine.entries();
+    assert_eq!(entries.len(), 5, "{entries:?}");
+    for entry in &entries[1..4] {
+        assert_eq!(entry["kind"], "shell");
+        assert_eq!(entry["command"], "cargo test");
+        assert_eq!(entry["command_sha256"], sha256_hex(b"cargo test"));
+        assert_eq!(entry["class"], "shell");
+        for unknown in ["ok", "exit_code", "duration_ms"] {
+            assert!(entry.get(unknown).is_none(), "{unknown}: {entry}");
+        }
+    }
+    assert_eq!(entries[4]["ok"], false);
+    // No success of a command that has not ended, and the failure before it
+    // still counts.
+    let state = machine.state();
+    assert_eq!(state["last_ok"], json!({}));
+    assert_eq!(state["failures"], json!({ sha256_hex(b"cargo test"): 2 }));
+    let shown = show(&machine, &["--session", SESSION]);
+    assert!(
+        shown
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("shell cargo test no result yet"),
+        "{shown}"
+    );
+}
+
 fn show(machine: &Machine, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
         .args(["journal", "show"])

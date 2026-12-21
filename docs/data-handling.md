@@ -30,7 +30,7 @@ wizard summarizes its data controls before writing configuration.
 | Local Git capture | on | Event type; commit SHA/time; branch/ref names; aggregate additions, deletions and files changed; first-line commit subject bounded to 256 characters and redacted; opaque `checkout-v1:<uuid>`; canonical credential-free repository remote; optional session/agent label | `CONTEXTSTREAM_GIT_CAPTURE=off`, or set `.contextstream/config.json` `git_capture.enabled=false`; restrict `git_capture.events`. Either also keeps the branch name out of the prompt hook's and the mid-run poll's requests |
 | On or off by folder | `everywhere` on a machine set up before (unless the account chose); the first setup on a machine asks, offering the account's choice, else `projects` | In a folder where ContextStream is off, nothing from the hooks, the sync bridge, Git capture, the local server or the relay. Claude Code's connect command and the relay send `x-contextstream-active` (`on` or `off`, never a path). The account's choice (`GET /api/v1/users/me/active`) and, under `projects`, the project listing are read with no folder. See [Folders where ContextStream is off](#folders-where-contextstream-is-off) | `contextstream-mcp configure --active everywhere` or `projects`; `contextstream-mcp off` and `on`; `CONTEXTSTREAM_ACTIVE`; `"active": false` in a checkout's `.contextstream/config.json`; `contextstream-mcp configure --offers off`. `CONTEXTSTREAM_ACTIVE_ACCOUNT_REFRESH=off` stops the two reads |
 | Session journal | Off | The journal stays local. The optional upload below sends only selected fields | `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on. Delete `~/.contextstream/journal` to clear it |
-| Journal upload | Off | For each tool call: its kind, command class, success, exit status, duration and a hash of the command. Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
+| Journal upload | Off | For each tool call: its kind, command class, success, exit status, duration and a hash of the command. A command that still runs in the background when its call returns is sent without the success, the status and the duration. Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
 | Workspace hook rules | Off | The session ID and repository key, to fetch the rules for this session | `CONTEXTSTREAM_HOOK_RULES=on` |
 | Hosted hook call at stop | Off | The agent's final reply for the turn, the turn's journal entries without paths or commands, and the checkout's tree ID | Only when workspace hook rules are on and name a stop endpoint |
 
@@ -708,7 +708,8 @@ kept for on or off by folder are listed under
   compactions and edits), for each file read or edited when it was last read and the SHA-256 of its last edit, and for
   each failing command, by a digest, how many times it failed since it last succeeded. `entries.jsonl` holds one line,
   with its time and the tool's name, for each file read (the file's path), edit (its path and SHA-256), shell command
-  (the command, whether it succeeded, its exit status and how long the editor says it took), compaction and turn's
+  (the command, whether it succeeded, its exit status and how long the editor says it took; none of the three for a
+  command that still runs in the background when its call returns), compaction and turn's
   end. Once it passes 2 MiB it is renamed `entries.1.jsonl`, replacing the one before. When both switches are on, `stop-results.jsonl` records
   the time, turn number, result (including skips, timeouts and whether a block was printed), time spent preparing
   the answer and elapsed time to printing. For calls it also separates checkout time, whether that read timed

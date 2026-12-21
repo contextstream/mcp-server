@@ -15737,6 +15737,55 @@ impl ToolHandler for SessionRestoreContextTool {
 // Capture Plan Tool
 // ============================================================================
 
+/// Match the scalar conversions for top-level arguments inside new plan steps.
+/// Before serde loses the item path, name the exact field without quoting its value.
+fn prepare_capture_steps(input: &mut Value) -> Result<()> {
+    let Some(steps) = input.get_mut("steps").and_then(Value::as_array_mut) else {
+        // The registry unpacks encoded arrays. Direct callers may also rely on
+        // deserialize_string_or_vec. Missing steps have a dedicated error below.
+        return Ok(());
+    };
+    for (i, step) in steps.iter_mut().enumerate() {
+        let mismatch = |field: &str, expected: &str| {
+            Error::Validation(format!(
+                "capture_plan: the arguments do not match the tool's input schema. `steps[{i}]{field}` must be {expected}. Nothing was saved."
+            ))
+        };
+        let step = step
+            .as_object_mut()
+            .ok_or_else(|| mismatch("", "an object with id, title, order and description"))?;
+        if let Some(id) = step.get_mut("id") {
+            if id.is_i64() || id.is_u64() {
+                *id = Value::String(id.to_string());
+            }
+        }
+        if !step.get("id").is_some_and(Value::is_string) {
+            return Err(mismatch(".id", "a stable string such as plan-step-1"));
+        }
+        if !step.get("title").is_some_and(Value::is_string) {
+            return Err(mismatch(".title", "a string describing the action"));
+        }
+        let order = step
+            .get_mut("order")
+            .ok_or_else(|| mismatch(".order", "an integer"))?;
+        if let Some(n) = order.as_str().and_then(|s| s.trim().parse::<i32>().ok()) {
+            *order = Value::from(n);
+        }
+        if order.as_i64().and_then(|n| i32::try_from(n).ok()).is_none() {
+            return Err(mismatch(".order", "a 32-bit integer"));
+        }
+        for field in ["description", "estimated_effort"] {
+            if step
+                .get(field)
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            {
+                return Err(mismatch(&format!(".{field}"), "a string"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Input for capturing a plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturePlanInput {
@@ -15875,11 +15924,11 @@ fn validate_capture_plan_input(input: &CapturePlanInput) -> Result<()> {
             )
         })?;
 
-    for step in steps {
+    for (i, step) in steps.iter().enumerate() {
         if step.id.trim().is_empty() {
-            return Err(Error::Validation(
-                "each plan step requires a non-empty id".to_string(),
-            ));
+            return Err(Error::Validation(format!(
+                "`steps[{i}].id` must be a non-empty string"
+            )));
         }
         if let Some(reason) = degenerate_title_reason(&step.title) {
             return Err(Error::Validation(format!(
@@ -15895,8 +15944,7 @@ fn validate_capture_plan_input(input: &CapturePlanInput) -> Result<()> {
             .is_none()
         {
             return Err(Error::Validation(format!(
-                "plan step '{}' requires a description that captures scope, concrete work, and verification",
-                step.id
+                "`steps[{i}]` requires a description that captures scope, concrete work, and verification"
             )));
         }
     }
@@ -16307,7 +16355,8 @@ fn enrich_plan_linked_items_from_request(
 
 #[async_trait]
 impl ToolHandler for CapturePlanTool {
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
+    async fn execute(&self, mut input: Value) -> Result<ToolResult> {
+        prepare_capture_steps(&mut input)?;
         let input: CapturePlanInput =
             serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
 
@@ -18595,7 +18644,13 @@ const SESSION_TOOL_REFERENCE: &str = "Session and memory management — NOT for 
 #[async_trait]
 impl ToolHandler for SessionTool {
     async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let input = super::plan_loops::normalize_loop_input(input);
+        let mut input = super::plan_loops::normalize_loop_input(input);
+        if input["action"]
+            .as_str()
+            .is_some_and(|a| a.eq_ignore_ascii_case("capture_plan"))
+        {
+            prepare_capture_steps(&mut input)?;
+        }
         let mut input: SessionInput =
             serde_json::from_value(input.clone()).map_err(|e| Error::Validation(e.to_string()))?;
 

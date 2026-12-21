@@ -5842,6 +5842,81 @@ mod validation_tests {
         );
     }
 
+    #[test]
+    fn capture_plan_normalizes_numeric_step_fields_before_linking_tasks() {
+        let mut input = json!({
+            "title":"Check sorting",
+            "steps":[
+                {"id":7, "order":" 10 ", "title":"Check first", "description":"Verify display."},
+                {"id":"009", "order":11, "title":"Check next", "description":"Verify against the list."}
+            ]
+        });
+        super::prepare_capture_steps(&mut input).unwrap();
+        let once = input.clone();
+        super::prepare_capture_steps(&mut input).unwrap();
+        assert_eq!(input, once);
+        let plan = capture_plan_input(input);
+        validate_capture_plan_input(&plan).unwrap();
+        let tasks = super::build_plan_task_blueprints(&plan);
+        assert_eq!(tasks[0].plan_step_id.as_deref(), Some("7"));
+        assert_eq!(tasks[0].order, Some(10));
+        assert_eq!(tasks[1].plan_step_id.as_deref(), Some("009"));
+        assert_eq!(tasks[1].order, Some(11));
+    }
+
+    #[tokio::test]
+    async fn capture_plan_reports_the_invalid_step_without_echoing_values() {
+        let client = create_mock_client();
+        let session = create_mock_session();
+        let combined = SessionTool::new(
+            client.clone(),
+            session.clone(),
+            mcp_types::atlas_layer::noop_layer(),
+        );
+        let direct = CapturePlanTool::new(client, session);
+        for tool in [&combined as &dyn ToolHandler, &direct] {
+            for (bad_step, hint) in [
+                (json!("private input"), "object"),
+                (
+                    json!({"id": "b", "title": "Second", "order": "private input"}),
+                    "order",
+                ),
+                (json!({"id": "b", "title": "Second", "order": 1.5}), "order"),
+                (
+                    json!({"id": "b", "title": "Second", "order": 2147483648_i64}),
+                    "order",
+                ),
+                (
+                    json!({"id":"b","title":"Second","order":2,"description":{}}),
+                    "description",
+                ),
+                (json!({"title":"Second","order":2}), "id"),
+                (json!({"id": "b", "order": 2}), "title"),
+            ] {
+                let message = tool
+                    .execute(json!({
+                        "action": "capture_plan", "title": "Plan",
+                        "steps": [
+                            {"id":"a", "title":"First", "order":1, "description":"Check results."},
+                            bad_step
+                        ]
+                    }))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    message.contains("steps[1]") && message.contains(hint),
+                    "{message}"
+                );
+                assert!(!message.contains("private input"));
+                assert_eq!(
+                    crate::registry::refused_argument(&tool.input_schema(), &message).as_deref(),
+                    Some("steps")
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_capture_plan_requires_structured_steps() {
         let client = create_mock_client();

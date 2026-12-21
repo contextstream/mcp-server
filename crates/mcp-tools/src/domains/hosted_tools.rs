@@ -219,6 +219,14 @@ pub fn parse_speculative_checks(data: &Value) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+/// Whether a catalog answer names tools the caller may turn on for itself (`available`). The API
+/// says so for an account that has not turned a tool on, whatever workspace the read named.
+fn offers_tools(data: &Value) -> bool {
+    data.get("available")
+        .and_then(Value::as_array)
+        .is_some_and(|names| !names.is_empty())
+}
+
 /// What one read of the catalog said.
 #[derive(Debug, Clone)]
 enum Read {
@@ -226,6 +234,11 @@ enum Read {
     Known {
         tools: Arc<Vec<HostedTool>>,
         speculative_checks: Option<bool>,
+        /// Whether an answer that lists no tool is the caller's own, whatever workspace the read
+        /// named: it names a tool the caller may turn on for itself (`available`, the account's own
+        /// switch), or the API has no catalog at all (404). Otherwise an empty list for a named
+        /// workspace may be that workspace's alone ([`read_to_keep`]).
+        account_wide: bool,
     },
     /// The API could not be reached.
     Unreachable,
@@ -253,11 +266,13 @@ impl Read {
             200..=299 => Self::Known {
                 tools: Arc::new(parse_catalog(&answer.data)),
                 speculative_checks: parse_speculative_checks(&answer.data),
+                account_wide: offers_tools(&answer.data),
             },
             401 | 403 => Self::Refused,
             404 => Self::Known {
                 tools: Arc::new(Vec::new()),
                 speculative_checks: None,
+                account_wide: true,
             },
             _ => Self::Unreachable,
         }
@@ -344,6 +359,7 @@ impl HostedToolsGate {
                 read: Read::Known {
                     tools: Arc::new(Vec::new()),
                     speculative_checks: None,
+                    account_wide: false,
                 },
                 read_at: now,
                 refresh_at: now + KNOWN_TTL,
@@ -461,6 +477,7 @@ impl HostedToolsGate {
                 Read::Known {
                     tools: Arc::new(Vec::new()),
                     speculative_checks: None,
+                    account_wide: false,
                 },
                 changed,
             );
@@ -470,25 +487,28 @@ impl HostedToolsGate {
         } else {
             deadline.saturating_duration_since(tokio::time::Instant::now())
         };
+        let read_deadline = tokio::time::Instant::now() + remaining;
         let read = tokio::time::timeout(remaining, Read::fetch(client, workspace, remaining))
             .await
             .unwrap_or(Read::Unreachable);
-        if let (
-            true,
-            Read::Known {
+        // This caller's listing goes by the answer for its own workspace; the hints file, which
+        // every folder of the caller reads, keeps what holds in all of them (`read_to_keep`).
+        if local {
+            if let Some(Read::Known {
                 tools,
                 speculative_checks,
-            },
-        ) = (local, &read)
-        {
-            remember_hints(
-                identity,
-                &config.api_url,
-                tools,
-                *speculative_checks,
-                changed,
-            )
-            .await;
+                ..
+            }) = read_to_keep(client, workspace, &read, read_deadline).await
+            {
+                remember_hints(
+                    identity,
+                    &config.api_url,
+                    &tools,
+                    speculative_checks,
+                    changed,
+                )
+                .await;
+            }
         }
         self.record(identity, read, changed)
     }
@@ -545,19 +565,34 @@ pub async fn command_hints_for_run(
         return last_good();
     }
 
-    let read = tokio::time::timeout(budget, async {
+    let deadline = tokio::time::Instant::now() + budget;
+    let (workspace, read) = tokio::time::timeout_at(deadline, async {
         let workspace = workspace_of(client, session).await;
-        Read::fetch(client, workspace.as_deref(), budget).await
+        let read = Read::fetch(client, workspace.as_deref(), budget).await;
+        (workspace, read)
     })
     .await
-    .unwrap_or(Read::Unreachable);
-    match read {
+    .unwrap_or((None, Read::Unreachable));
+    match &read {
         Read::Known {
             tools,
             speculative_checks,
-        } => remember_hints(identity, api_url, &tools, speculative_checks, changed)
-            .await
-            .filter(|cache| cache.settings_changed == settings_changed()),
+            ..
+        } => {
+            // This run goes by the answer for its own workspace; the hints file, which every
+            // folder of the caller reads, keeps what holds in all of them (`read_to_keep`).
+            let this_run = hints_cache(identity, api_url, tools, *speculative_checks, changed);
+            let kept = read_to_keep(client, workspace.as_deref(), &read, deadline).await;
+            if let Some(Read::Known {
+                tools,
+                speculative_checks,
+                ..
+            }) = kept
+            {
+                remember_hints(identity, api_url, &tools, speculative_checks, changed).await;
+            }
+            Some(this_run).filter(|cache| cache.settings_changed == settings_changed())
+        }
         Read::Unreachable | Read::Refused => {
             if changed == settings_changed() {
                 CheckMarker::CatalogUnreachable.mark(identity, api_url);
@@ -576,6 +611,38 @@ fn last_good_hints(
     cache.filter(|cache| cache.settings_changed == changed && !cache.tools.is_empty())
 }
 
+/// What a catalog read keeps in the caller's hints file. The editor hook and the run command keep
+/// one file per caller, whatever folder it was read for (`command_hints::cache_path`), so it keeps
+/// `read` itself unless `read` named a workspace and listed no tool for a reason that may be that
+/// workspace's alone. The caller's answer with no workspace named is read then, within `deadline`,
+/// and kept instead: one folder's workspace never empties every folder's list. 2026-12-21: on one
+/// host a folder bound to a workspace the host's key could not read listed nothing, and every
+/// remote check on the host ran locally until the file was read again. A list that names tools is
+/// kept as it is: in a workspace that does not have them, a call is refused and runs where it is.
+/// `None`: nothing to keep (the read failed, or the read without a workspace could not be made).
+async fn read_to_keep(
+    client: &ContextStreamClient,
+    workspace: Option<&str>,
+    read: &Read,
+    deadline: tokio::time::Instant,
+) -> Option<Read> {
+    match read {
+        Read::Known {
+            tools,
+            account_wide,
+            ..
+        } if tools.is_empty() && !account_wide && workspace.is_some() => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, Read::fetch(client, None, remaining)).await {
+                Ok(read @ Read::Known { .. }) => Some(read),
+                _ => None,
+            }
+        }
+        Read::Known { .. } => Some(read.clone()),
+        Read::Unreachable | Read::Refused => None,
+    }
+}
+
 /// Keep a local caller's command hints where the editor hook can read them,
 /// including an empty catalog when a tool was taken away.
 async fn remember_hints(
@@ -584,7 +651,20 @@ async fn remember_hints(
     tools: &[HostedTool],
     speculative_checks: Option<bool>,
     changed: Option<SystemTime>,
-) -> Option<command_hints::Cache> {
+) {
+    let cache = hints_cache(identity, api_url, tools, speculative_checks, changed);
+    // Best effort, and off the executor.
+    let _ = tokio::task::spawn_blocking(move || command_hints::write(&cache)).await;
+}
+
+/// A local caller's command hints for `tools`, as one catalog read gave them.
+fn hints_cache(
+    identity: &str,
+    api_url: &str,
+    tools: &[HostedTool],
+    speculative_checks: Option<bool>,
+    changed: Option<SystemTime>,
+) -> command_hints::Cache {
     let cached: Vec<CachedTool> = tools
         .iter()
         .filter_map(|tool| {
@@ -609,13 +689,7 @@ async fn remember_hints(
     let mut cache = command_hints::Cache::new(identity, api_url, cached)
         .with_speculative_checks(speculative_checks);
     cache.settings_changed = changed;
-    // Best effort, and off the executor. The current run can still use the hints.
-    tokio::task::spawn_blocking(move || {
-        let _ = command_hints::write(&cache);
-        cache
-    })
-    .await
-    .ok()
+    cache
 }
 
 /// The `tools/list` entries for `tools`, leaving out names `taken` says another

@@ -212,6 +212,7 @@ fn a_blip_keeps_the_tools_known_before() {
     let known = Read::Known {
         tools: Arc::new(parse_catalog(&json!({"tools": [echo_definition("api")]}))),
         speculative_checks: None,
+        account_wide: false,
     };
     assert_eq!(gate.record("me", known, None).len(), 1);
     assert_eq!(gate.record("me", Read::Unreachable, None).len(), 1);
@@ -223,6 +224,7 @@ fn a_blip_keeps_the_tools_known_before() {
             Read::Known {
                 tools: Arc::new(Vec::new()),
                 speculative_checks: None,
+                account_wide: false,
             },
             None,
         )
@@ -264,12 +266,133 @@ fn a_catalog_answer_is_read_as_it_means() {
     }
 }
 
+/// An empty list is the caller's own, whatever workspace the read named, when it names a tool the
+/// caller may turn on for itself or the API has no catalog. Otherwise it may be one workspace's.
+#[test]
+fn an_answer_says_whether_an_empty_list_is_the_accounts_own() {
+    let answer = |status: u16, data: Value| HostedToolsAnswer {
+        status,
+        data: data.clone(),
+        body: data,
+    };
+    let account_wide = |read: Read| match read {
+        Read::Known { account_wide, .. } => account_wide,
+        other => panic!("{other:?}"),
+    };
+    let offered = json!({"tools": [], "available": ["check"]});
+    assert!(account_wide(Read::from_answer(&answer(200, offered))));
+    assert!(account_wide(Read::from_answer(&answer(404, json!({})))));
+    let nothing = json!({"tools": []});
+    assert!(!account_wide(Read::from_answer(&answer(200, nothing))));
+    let none_offered = json!({"tools": [], "available": []});
+    assert!(!account_wide(Read::from_answer(&answer(200, none_offered))));
+}
+
+fn check_with_hints() -> Value {
+    json!({"name": "check", "description": "Remote checks", "input_schema": {"type": "object"},
+        "command_hints": {"argument": "command", "patterns": ["^cargo check$"]}})
+}
+
+/// A stand-in catalog whose first read lists nothing and whose later reads list `check`.
+async fn empty_then_check() -> (String, Arc<StdMutex<Vec<Seen>>>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = AtomicUsize::new(0);
+    stub(Arc::new(move |method, path, _| match (method, path) {
+        ("GET", "/mcp/hosted-tools") if reads.fetch_add(1, Ordering::SeqCst) == 0 => {
+            (200, json!({"tools": []}).to_string())
+        }
+        ("GET", "/mcp/hosted-tools") => (200, json!({"tools": [check_with_hints()]}).to_string()),
+        _ => (404, "{}".into()),
+    }))
+    .await
+}
+
+/// A caller of its own (a fresh key, so a hints file of its own) that works in `WORKSPACE`.
+async fn caller_in_workspace(url: &str) -> (ContextStreamClient, SessionManager, String) {
+    let config = mcp_types::Config {
+        api_url: url.to_string(),
+        api_key: Some(uuid::Uuid::new_v4().to_string()),
+        default_workspace_id: Some(WORKSPACE.parse().unwrap()),
+        ..TestFixtures::test_config()
+    };
+    let client = ContextStreamClient::new(config.clone());
+    let session = SessionManager::new(client.clone(), config);
+    let identity = crate::domains::slipstream::caller_identity(&client)
+        .await
+        .unwrap();
+    (client, session, identity)
+}
+
+/// The catalog reads `seen` holds: whether each named the caller's workspace.
+fn named_workspace(seen: &StdMutex<Vec<Seen>>) -> Vec<bool> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.method == "GET" && request.path == "/mcp/hosted-tools")
+        .map(|request| request.query.contains(WORKSPACE))
+        .collect()
+}
+
+/// 2026-12-21: on one host a folder bound to a workspace the host's key could not read listed no
+/// tools, and the one hints file every folder of the caller reads held none, so every remote check
+/// on the host ran locally until it was read again. The run goes by the answer for its own
+/// workspace; the file keeps the caller's answer with no workspace named.
+#[tokio::test]
+async fn an_empty_list_for_one_workspace_never_empties_the_hints_of_every_folder() {
+    let (url, seen) = empty_then_check().await;
+    let (client, session, identity) = caller_in_workspace(&url).await;
+    let this_run = command_hints_for_run(&client, &session, &identity, LISTING_WAIT)
+        .await
+        .unwrap();
+    assert!(this_run.tool_for("cargo check").is_none());
+    let kept = command_hints::read(&identity, &url).unwrap();
+    assert!(kept.tool_for("cargo check").is_some());
+    assert_eq!(named_workspace(&seen), [true, false]);
+}
+
+/// The same for a listing: the caller's tools/list goes by its workspace's answer, and the hints
+/// file keeps the answer with no workspace named.
+#[tokio::test]
+async fn a_listing_keeps_the_callers_own_list_in_the_hints_file() {
+    let (url, seen) = empty_then_check().await;
+    let (client, session, identity) = caller_in_workspace(&url).await;
+    let gate = HostedToolsGate::new();
+    let listing = listing_entries(&gate, &client, &session, LISTING_WAIT, |_| false).await;
+    assert!(listing.is_empty(), "{listing:?}");
+    let kept = command_hints::read(&identity, &url).unwrap();
+    assert!(kept.tool_for("cargo check").is_some());
+    assert_eq!(named_workspace(&seen), [true, false]);
+}
+
+/// An empty list that is the account's own (it names a tool to turn on) is kept as it is, with no
+/// second read: a check the account has not turned on is never offered in any folder.
+#[tokio::test]
+async fn an_accounts_own_empty_list_is_kept_without_a_second_read() {
+    let (url, seen) = stub(Arc::new(|method, path, _| match (method, path) {
+        ("GET", "/mcp/hosted-tools") => (
+            200,
+            json!({"tools": [], "available": ["check"]}).to_string(),
+        ),
+        _ => (404, "{}".into()),
+    }))
+    .await;
+    let (client, session, identity) = caller_in_workspace(&url).await;
+    let this_run = command_hints_for_run(&client, &session, &identity, LISTING_WAIT)
+        .await
+        .unwrap();
+    assert!(this_run.tools.is_empty());
+    let kept = command_hints::read(&identity, &url).unwrap();
+    assert!(kept.tools.is_empty());
+    assert_eq!(named_workspace(&seen), [true]);
+}
+
 #[test]
 fn a_refusal_keeps_the_tools_known_before() {
     let gate = HostedToolsGate::new();
     let known = Read::Known {
         tools: Arc::new(parse_catalog(&json!({"tools": [echo_definition("api")]}))),
         speculative_checks: None,
+        account_wide: false,
     };
     assert_eq!(gate.record("me", known, None).len(), 1);
     assert_eq!(gate.record("me", Read::Refused, None).len(), 1);
@@ -443,6 +566,7 @@ async fn a_new_definition_after_a_listing_is_a_change() {
         Read::Known {
             tools: Arc::new(parse_catalog(&json!({"tools": [echo_definition("api")]}))),
             speculative_checks: None,
+            account_wide: false,
         },
         None,
     );

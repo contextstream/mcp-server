@@ -255,7 +255,10 @@ fn a_catalog_answer_is_read_as_it_means() {
     ));
     for status in [500, 502, 503] {
         assert!(
-            matches!(Read::from_answer(&answer(status, json!({}))), Read::Unreachable),
+            matches!(
+                Read::from_answer(&answer(status, json!({}))),
+                Read::Unreachable
+            ),
             "{status}"
         );
     }

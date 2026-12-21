@@ -2,6 +2,9 @@
 //! transcript from the Stop hook.
 #![cfg(unix)]
 
+#[path = "support/transcript_queue.rs"]
+mod queue;
+
 use axum::{
     body::Bytes,
     http::{Method, StatusCode, Uri},
@@ -300,6 +303,7 @@ async fn stop_hook_appends_assistant_reply_to_session_transcript_when_enabled() 
         &[],
     );
     assert_empty_hook_output(&out, "stop enabled");
+    queue::drained(&sandbox.home, "sess-direct-1").await;
 
     assert!(
         has_stop_checkpoint(&captured),
@@ -400,6 +404,7 @@ async fn stop_hook_uses_init_api_session_id_for_transcript_lookup() {
         &[],
     );
     assert_empty_hook_output(&stop_out, "stop with init api session_id");
+    queue::drained(&sandbox.home, "host-claude-42").await;
 
     let appended = transcript_append_bodies(&captured);
     assert_eq!(
@@ -498,6 +503,7 @@ async fn stop_hook_skips_transcript_when_disabled() {
         assert!(has_stop_checkpoint(&captured));
     }
 
+    assert!(!queue::path(&sandbox.home, "sess-disabled-1").exists());
     server_handle.abort();
 }
 
@@ -524,6 +530,7 @@ async fn stop_hook_caps_long_assistant_reply_on_utf8_boundary() {
         &[],
     );
     assert_empty_hook_output(&out, "stop long reply");
+    queue::drained(&sandbox.home, "sess-cap-1").await;
 
     let appended = transcript_append_bodies(&captured);
     assert_eq!(appended.len(), 1, "expected capped assistant append");
@@ -565,6 +572,7 @@ async fn stop_hook_scrubs_credentials_and_setup_secrets() {
         &[],
     );
     assert_empty_hook_output(&out, "stop normal scrub");
+    queue::drained(&sandbox.home, "sess-scrub-1").await;
     let appended = transcript_append_bodies(&captured);
     assert_eq!(appended.len(), 1);
     let content = appended[0]["content"].as_str().unwrap();
@@ -598,6 +606,7 @@ async fn stop_hook_scrubs_credentials_and_setup_secrets() {
         &[],
     );
     assert_empty_hook_output(&out, "stop account-setup scrub");
+    queue::drained(&sandbox.home, "sess-scrub-1").await;
     let appended = transcript_append_bodies(&captured);
     assert_eq!(appended.len(), 1);
     let content = appended[0]["content"].as_str().unwrap();
@@ -634,6 +643,12 @@ async fn stop_hook_ignores_failed_or_missing_transcript_and_keeps_checkpoint() {
     );
     assert_empty_hook_output(&out, "stop transcript 500");
     assert!(has_stop_checkpoint(&err_captured));
+    queue::wait_for(&err_sandbox.home, "sess-err-1", |s| {
+        s["pending"][0]["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("500"))
+    })
+    .await;
     err_handle.abort();
 
     // 2. No transcript exists for this session -> no append request, hook still succeeds.
@@ -649,6 +664,19 @@ async fn stop_hook_ignores_failed_or_missing_transcript_and_keeps_checkpoint() {
         &[],
     );
     assert_empty_hook_output(&out, "stop no transcript");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !has_any_transcript_request(&empty_captured) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lookup for the missing transcript");
+    let lock = std::fs::File::open(
+        queue::path(&empty_sandbox.home, "sess-none-1").with_extension("drain.lock"),
+    )
+    .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    drop(lock);
     assert!(transcript_append_bodies(&empty_captured).is_empty());
     assert!(has_stop_checkpoint(&empty_captured));
 
@@ -772,6 +800,7 @@ async fn stop_hook_names_the_turns_file_edits_on_the_reply() {
         &[],
     );
     assert_empty_hook_output(&out, "stop after edits");
+    queue::drained(&sandbox.home, "sess-edit-1").await;
     let appended = transcript_append_bodies(&captured);
     assert_eq!(appended.len(), 1, "{:?}", *captured.lock().unwrap());
     assert_eq!(
@@ -831,6 +860,7 @@ async fn stop_hook_sends_no_tool_calls_for_a_turn_that_only_answered() {
         &[],
     );
     assert_empty_hook_output(&out, "stop after a question");
+    queue::drained(&sandbox.home, "sess-question-1").await;
     let appended = transcript_append_bodies(&captured);
     assert_eq!(appended.len(), 1, "{:?}", *captured.lock().unwrap());
     assert!(

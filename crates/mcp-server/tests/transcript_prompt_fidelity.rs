@@ -7,6 +7,9 @@
 //! 5. Fail-closed privacy controls, 16 KiB UTF-8 cap, and secret scrubbing hold.
 #![cfg(unix)]
 
+#[path = "support/transcript_queue.rs"]
+mod queue;
+
 use axum::{
     body::Bytes,
     http::{Method, StatusCode, Uri},
@@ -420,6 +423,7 @@ async fn three_prompt_session_keeps_three_user_messages_in_order() {
         assert_hook_ok(&out, &format!("stop {}", idx + 1));
     }
 
+    queue::drained(&sandbox.home, host_session).await;
     let transcripts = state.lock().unwrap().transcripts.clone();
     assert_eq!(
         transcripts.len(),
@@ -498,6 +502,8 @@ async fn prompt_and_reply_appends_racing_each_other_keep_both() {
     assert_hook_ok(&prompt_handle.join().unwrap(), "cold race prompt");
     assert_hook_ok(&stop_handle.join().unwrap(), "cold race stop");
 
+    queue::drained(&sandbox.home, host_session).await;
+
     // Turn 2 warm race: transcript already exists; prompt and reply race again.
     let home_c = sandbox.home.clone();
     let repo_c = sandbox.repo.clone();
@@ -534,6 +540,7 @@ async fn prompt_and_reply_appends_racing_each_other_keep_both() {
     assert_hook_ok(&prompt2.join().unwrap(), "warm race prompt");
     assert_hook_ok(&stop2.join().unwrap(), "warm race stop");
 
+    queue::drained(&sandbox.home, host_session).await;
     let transcripts = state.lock().unwrap().transcripts.clone();
     assert_eq!(
         transcripts.len(),
@@ -628,6 +635,7 @@ async fn short_follow_up_prompt_is_stored_verbatim() {
     );
     assert_hook_ok(&out, "short follow-up prompt");
 
+    queue::drained(&sandbox.home, host_session).await;
     let transcripts = state.lock().unwrap().transcripts.clone();
     assert_eq!(transcripts.len(), 1);
     let user_messages: Vec<&str> = transcripts[0]
@@ -669,7 +677,9 @@ async fn failed_prompt_write_retries_and_recovers_in_order_without_silent_drop()
     );
     assert_hook_ok(&out, "prompt 1");
 
-    // Turn 2: first append hits transient 503 -> in-hook retry succeeds.
+    queue::drained(&sandbox.home, host_session).await;
+
+    // Turn 2: first append hits transient 503 -> the sender retries.
     state
         .lock()
         .unwrap()
@@ -686,6 +696,7 @@ async fn failed_prompt_write_retries_and_recovers_in_order_without_silent_drop()
         &[],
     );
     assert_hook_ok(&out, "prompt 2 transient retry");
+    queue::drained(&sandbox.home, host_session).await;
 
     {
         let transcripts = &state.lock().unwrap().transcripts;
@@ -713,10 +724,15 @@ async fn failed_prompt_write_retries_and_recovers_in_order_without_silent_drop()
         &[],
     );
     assert_hook_ok(&out, "prompt 3 during outage");
-    assert!(
-        !String::from_utf8_lossy(&out.stderr).trim().is_empty(),
-        "failed transcript append must record diagnostic rather than dropping silently"
-    );
+    // The sender retains the diagnostic and the undelivered prompt on disk.
+    queue::wait_for(&sandbox.home, host_session, |s| {
+        s["pending"][0]["content"] == "Prompt three (outage then recovery)."
+            && s["pending"][0]["last_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("500"))
+            && s["failures"][0]["idempotency_key"] == s["pending"][0]["idempotency_key"]
+    })
+    .await;
 
     state.lock().unwrap().fail_all_transcripts = false;
     let out = sandbox.run_hook(
@@ -731,6 +747,7 @@ async fn failed_prompt_write_retries_and_recovers_in_order_without_silent_drop()
     );
     assert_hook_ok(&out, "stop 3 recovery drain");
 
+    queue::drained(&sandbox.home, host_session).await;
     let transcripts = state.lock().unwrap().transcripts.clone();
     assert_eq!(transcripts.len(), 1);
     let pairs: Vec<(&str, &str)> = transcripts[0]
@@ -810,6 +827,7 @@ async fn idempotency_dedupes_replayed_event_without_collapsing_distinct_prompts(
     );
     assert_hook_ok(&out, "new event_id same text");
 
+    queue::drained(&sandbox.home, host_session).await;
     let transcripts = state.lock().unwrap().transcripts.clone();
     assert_eq!(transcripts.len(), 1);
     let user_texts: Vec<&str> = transcripts[0]
@@ -902,6 +920,8 @@ async fn prompt_transcript_capture_preserves_fail_closed_cap_and_scrubbing() {
         assert!(!has_transcript_call, "headers ({t}, {ht}) must fail closed");
     }
 
+    assert!(!queue::path(&sandbox.home, "host-opt-out").exists());
+
     // Re-enable for cap + scrubbing checks.
     sandbox.write_hosted_mcp_headers("true", "true");
 
@@ -957,6 +977,7 @@ async fn prompt_transcript_capture_preserves_fail_closed_cap_and_scrubbing() {
         &[],
     );
     assert_hook_ok(&out, "setup scrub prompt");
+    queue::drained(&sandbox.home, "host-cap-and-scrub").await;
 
     let transcripts = state.lock().unwrap().transcripts.clone();
     assert_eq!(transcripts.len(), 1);

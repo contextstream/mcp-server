@@ -23,6 +23,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The workspace setup chose for the machine.
 const MACHINE: &str = "66666666-6666-4666-8666-666666666666";
@@ -117,7 +118,7 @@ impl Request {
 
 /// A stand-in API that keeps every request. It has no transcript for a
 /// session until one is made; every other request is answered 404.
-fn api() -> (String, Arc<Mutex<Vec<Request>>>) {
+fn api(write_delay: Duration) -> (String, Arc<Mutex<Vec<Request>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -165,9 +166,18 @@ fn api() -> (String, Arc<Mutex<Vec<Request>>>) {
                 let answer = match (request.method.as_str(), request.path()) {
                     ("GET", "/api/v1/transcripts") => Some(json!({ "items": [] })),
                     ("POST", "/api/v1/transcripts") => Some(json!({ "id": TRANSCRIPT })),
+                    ("POST", path)
+                        if path == format!("/api/v1/transcripts/{TRANSCRIPT}/messages") =>
+                    {
+                        Some(json!({}))
+                    }
                     _ => None,
                 };
+                let delay = request.method == "POST" && answer.is_some();
                 record.lock().unwrap().push(request);
+                if delay {
+                    std::thread::sleep(write_delay);
+                }
                 let response = match answer {
                     Some(body) => {
                         let body = body.to_string();
@@ -208,7 +218,7 @@ impl Machine {
 
     fn with_saved_key(workspace: Option<&str>, saved_key: bool) -> Self {
         let home = tempfile::tempdir().expect("a home");
-        let (url, seen) = api();
+        let (url, seen) = api(Duration::ZERO);
         let state = home.path().join(".contextstream");
         std::fs::create_dir_all(&state).unwrap();
         if saved_key {
@@ -342,6 +352,38 @@ impl Machine {
         output
     }
 
+    /// Observe completion of this prompt before reading or resetting the
+    /// request log. Another account's pending messages can stay queued.
+    fn wait_for_prompt(&self, session: &str, prompt: &str) {
+        use sha2::{Digest, Sha256};
+        let path = self
+            .home
+            .path()
+            .join(".contextstream/transcript-hook-state")
+            .join(format!(
+                "{}.json",
+                hex::encode(Sha256::digest(session.as_bytes()))
+            ));
+        // A machine without a key never queues a prompt.
+        if !path.exists() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if !state["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|msg| msg["content"] == prompt)
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "prompt still pending");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The scope `init` resolved for `editor`'s session `session`, as the
     /// tool hook records it.
     fn init(&self, editor: Editor, session: &str, folder: &Path, workspace: &str, project: &str) {
@@ -395,6 +437,9 @@ impl Machine {
         self.seen.lock().unwrap().clear();
         for (name, input) in editor.turn(session, folder, &transcript) {
             self.hook(name, folder, &input, env);
+            if let Some(prompt) = input["prompt"].as_str() {
+                self.wait_for_prompt(session, prompt);
+            }
         }
         self.seen.lock().unwrap().clone()
     }
@@ -1000,7 +1045,71 @@ fn prompt_requests(
         }),
         env,
     );
+    if !env
+        .iter()
+        .any(|(k, v)| *k == "CONTEXTSTREAM_API_URL" && *v == machine.refused)
+    {
+        machine.wait_for_prompt(session, prompt);
+    }
     machine.seen.lock().unwrap().clone()
+}
+
+#[test]
+fn slow_transcript_writes_do_not_block_either_hook_or_reorder_the_turn() {
+    use sha2::{Digest, Sha256};
+    let machine = Machine::new(Some(MACHINE));
+    let folder = machine.folder("slow", None);
+    let session = "slow-turn";
+    let (url, seen) = api(Duration::from_secs(2));
+    let env = [
+        ("CONTEXTSTREAM_API_URL", url.as_str()),
+        ("CONTEXTSTREAM_API_KEY", KEY),
+    ];
+    let mut turn = Editor::ClaudeCode.turn(session, &folder, &folder.join("turn.jsonl"));
+    let mut times = Vec::new();
+    for (name, input) in [turn.remove(2), turn.remove(0)] {
+        let start = Instant::now();
+        machine.hook(name, &folder, &input, &env);
+        times.push(start.elapsed());
+    }
+    eprintln!("hook durations with two-second writes: {times:?}");
+    assert!(
+        times.iter().all(|&t| t < Duration::from_millis(1500)),
+        "{times:?}"
+    );
+
+    let queue = machine
+        .home
+        .path()
+        .join(".contextstream/transcript-hook-state")
+        .join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(session.as_bytes()))
+        ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let bytes = std::fs::read(&queue).unwrap();
+        let state: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(KEY));
+        if state["delivered_keys"].as_array().unwrap().len() == 2 {
+            assert_eq!(state["pending"], json!([]));
+            break;
+        }
+        assert!(Instant::now() < deadline, "the turn did not drain");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let requests = seen.lock().unwrap();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path().starts_with("/api/v1/transcripts"))
+        .collect();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].body["messages"][0]["role"], "user");
+    assert_eq!(
+        writes[1].path(),
+        format!("/api/v1/transcripts/{TRANSCRIPT}/messages")
+    );
+    assert_eq!(writes[1].body["role"], "assistant");
 }
 
 #[test]

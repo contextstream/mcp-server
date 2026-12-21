@@ -785,6 +785,7 @@ pub const HOOKS: &[(&str, OffAnswer)] = &[
     (mid_run_notices::BACKGROUND_POLL_HOOK, OffAnswer::Silent),
     (prewarm::PREPARE_HOOK, OffAnswer::Silent),
     (post_tool_use::LIVE_INDEX_PUSH_HOOK, OffAnswer::Silent),
+    (transcript_capture::DRAIN_HOOK, OffAnswer::Silent),
     (speculative::SPECULATIVE_HOOK, OffAnswer::Silent),
     (run_progress::BEAT_HOOK, OffAnswer::Silent),
     (run_progress::EVENT_HOOK, OffAnswer::Silent),
@@ -1012,6 +1013,46 @@ async fn link_at_first_session(
     .await
 }
 
+/// Start a hook in its own process group. Its job travels only on stdin.
+/// A failed spawn or pipe write leaves the caller responsible for the job.
+fn spawn_detached_job(name: &str, job: &Value) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // A unit test's own binary is not the hook binary.
+    if cfg!(test) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut command = Command::new(exe);
+    command
+        .args(["hook", name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return false;
+    };
+    stdin.write_all(job.to_string().as_bytes()).is_ok()
+}
+
 /// The folder a detached job is for, where its input does not name it: the
 /// pre-warming worker is given the folder as its argument, and the sender
 /// of compliance events is told the folder of the hook that started it
@@ -1172,6 +1213,8 @@ async fn run_handler(name: &str) -> Result<()> {
         compliance::SEND_HOOK => compliance::run_detached_send().await,
         // Detached sender of the edits a PostToolUse hook recorded.
         post_tool_use::LIVE_INDEX_PUSH_HOOK => post_tool_use::run_live_index_push().await,
+        // Detached sender of a prompt or Stop hook's transcript queue.
+        transcript_capture::DRAIN_HOOK => transcript_capture::run_drain().await,
         // Detached debounced speculative background checks.
         speculative::SPECULATIVE_HOOK => speculative::run_background_speculative().await,
         // Codex `PostToolUse` and `Stop`: live progress only.
@@ -1462,9 +1505,13 @@ mod tests {
     fn names_run_handler_matches() -> Vec<String> {
         use super::{
             compliance, hook_rules, journal, mid_run_notices, post_tool_use, prewarm, run_progress,
-            speculative,
+            speculative, transcript_capture,
         };
         let named = [
+            (
+                "transcript_capture::DRAIN_HOOK",
+                transcript_capture::DRAIN_HOOK,
+            ),
             ("hook_rules::FETCH_HOOK", hook_rules::FETCH_HOOK),
             ("journal::upload::SEND_HOOK", journal::upload::SEND_HOOK),
             (

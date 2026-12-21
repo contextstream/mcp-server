@@ -1598,40 +1598,7 @@ async fn send_recorded_edits(
 
 /// Start the detached sender for `job`. False when it could not be started.
 fn spawn_live_index_push(job: &Value) -> bool {
-    use std::io::Write;
-
-    // A unit test's own binary is not the hook binary.
-    if cfg!(test) {
-        return false;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let mut command = Command::new(exe);
-    command
-        .args(["hook", LIVE_INDEX_PUSH_HOOK])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    }
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        return false;
-    };
-    stdin.write_all(job.to_string().as_bytes()).is_ok()
+    super::spawn_detached_job(LIVE_INDEX_PUSH_HOOK, job)
 }
 
 /// Start the detached process for the drain a session start owes: what

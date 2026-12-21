@@ -10,9 +10,9 @@
 //! Keeping enqueue and drain separate guarantees:
 //! - Concurrent `UserPromptSubmit` and `Stop` processes never race to create
 //!   duplicate transcripts or drop each other's messages.
-//! - Transient API errors and timeouts retry within the hook's budget, and any
-//!   still-undelivered message stays queued (with its error recorded to local
-//!   state and stderr) so the next hook drains it in order before later turns.
+//! - Transient API errors and timeouts retry within the sender's budget, and any
+//!   still-undelivered message stays queued with its error in local state
+//!   so the next hook drains it in order before later turns.
 //! - Idempotency keys deduplicate replayed events and retries without ever
 //!   collapsing two distinct prompts that happen to share identical text or
 //!   arrive in the same second.
@@ -415,14 +415,8 @@ pub(crate) fn queue_user_prompt(
     )
 }
 
-/// Send the session's transcript queue, with the prompt [`queue_user_prompt`]
-/// put in it. Creates the transcript on the first prompt if none exists yet,
-/// retries transient failures, and records any persistent failure. Sending
-/// stops after `budget` ([`PROMPT_CAPTURE_BUDGET`] at most, less when the
-/// prompt hook's own deadline is nearer); what is not sent stays queued for
-/// the next hook. `budget_is_a_deadline` when `budget` is what the hook's
-/// own deadline leaves: a try that runs into it was cut by the hook, and is
-/// neither counted nor reported.
+/// Hand the queued prompt to a separate sender. The budget and deadline
+/// apply to the inline fallback if the worker could not be started.
 pub(crate) async fn send_user_prompt(
     config: &TranscriptHookConfig,
     queued: Recorded,
@@ -590,7 +584,11 @@ pub(crate) struct Recorded {
 
 enum Place {
     /// The session's queue, at this path: what it holds is sent in order.
-    Queue(PathBuf),
+    Queue {
+        path: PathBuf,
+        host_session: String,
+        cwd: String,
+    },
     /// No queue (HOME is unavailable): this message alone, sent once.
     Unqueued(PendingTranscriptMessage),
 }
@@ -650,24 +648,104 @@ fn record(
     );
     Some(Recorded {
         candidates,
-        place: Place::Queue(path),
+        place: Place::Queue {
+            path,
+            host_session,
+            cwd: super::common::extract_cwd(input),
+        },
     })
 }
 
-/// Send what [`record`] left within `time`: its session's queue, in order,
-/// or the message it could not queue.
+pub(crate) const DRAIN_HOOK: &str = "transcript-drain";
+
+/// The worker reads the queued messages from the session's own state file.
+/// It resolves the account again locally. Neither message content nor the API
+/// key is part of the job, and a changed account cannot redirect the send.
+#[derive(Serialize, Deserialize)]
+struct DrainJob {
+    cwd: String,
+    host_session: String,
+    candidates: Vec<String>,
+    workspace_id: Option<String>,
+    project_id: Option<String>,
+    destination: String,
+}
+
+pub(crate) async fn run_drain() -> anyhow::Result<()> {
+    let Ok(job) = serde_json::from_value::<DrainJob>(super::read_stdin_json()?) else {
+        return Ok(());
+    };
+    if job.candidates.is_empty() || job.host_session.trim().is_empty() {
+        return Ok(());
+    }
+    let Some(path) = session_state_path(&job.host_session) else {
+        return Ok(());
+    };
+    let (api_key, api_url) = super::common::prompt_hook_credentials(&job.cwd);
+    let config = TranscriptHookConfig {
+        api_key,
+        api_url: api_url.trim_end_matches('/').to_owned(),
+        workspace_id: job.workspace_id,
+        project_id: job.project_id,
+        save_transcript_default: true,
+    };
+    if config.api_key.is_empty() || destination(&config) != job.destination {
+        return Ok(());
+    }
+    drain_queue(
+        &config,
+        &path,
+        &job.candidates,
+        SendTime {
+            budget: STOP_CAPTURE_BUDGET,
+            is_a_deadline: false,
+        },
+    )
+    .await;
+    Ok(())
+}
+
+/// Only detach after the local write. Without a queue or a working child
+/// process, retain the hook's existing inline send and its original deadline.
 async fn send_recorded(config: &TranscriptHookConfig, recorded: Recorded, time: SendTime) {
     let Recorded { candidates, place } = recorded;
-    let budget = time.budget;
-    let path = match place {
-        Place::Queue(path) => path,
+    match place {
         Place::Unqueued(message) => {
-            let deadline = Instant::now() + budget;
+            let deadline = Instant::now() + time.budget;
             let _ = direct_send_without_state(config, &candidates, &message, deadline).await;
-            return;
         }
-    };
+        Place::Queue {
+            path,
+            host_session,
+            cwd,
+        } => {
+            let started = Instant::now();
+            let job = DrainJob {
+                cwd,
+                host_session,
+                candidates,
+                workspace_id: config.workspace_id.clone(),
+                project_id: config.project_id.clone(),
+                destination: destination(config),
+            };
+            if !super::spawn_detached_job(DRAIN_HOOK, &serde_json::json!(job)) {
+                let left = SendTime {
+                    budget: time.budget.saturating_sub(started.elapsed()),
+                    ..time
+                };
+                drain_queue(config, &path, &job.candidates, left).await;
+            }
+        }
+    }
+}
 
+async fn drain_queue(
+    config: &TranscriptHookConfig,
+    path: &Path,
+    candidates: &[String],
+    time: SendTime,
+) {
+    let budget = time.budget;
     // Too little time for one request (the prompt hook's deadline is near):
     // the message waits in the queue for the next hook, rather than counting
     // a try that was never made toward the tries after which it is dropped.
@@ -676,7 +754,7 @@ async fn send_recorded(config: &TranscriptHookConfig, recorded: Recorded, time: 
     }
     let deadline = Instant::now() + budget;
     let lock_wait = budget.min(DRAIN_LOCK_WAIT_CAP);
-    let lock_path = drain_lock_path(&path);
+    let lock_path = drain_lock_path(path);
     let Some(_drain_lock) = acquire_drain_lock(&lock_path, lock_wait) else {
         // Another hook process for this session is currently draining; our
         // message is already durably in `state.pending` and will be picked up
@@ -684,7 +762,7 @@ async fn send_recorded(config: &TranscriptHookConfig, recorded: Recorded, time: 
         return;
     };
 
-    drain_pending_messages(config, &path, &candidates, deadline, time.is_a_deadline).await;
+    drain_pending_messages(config, path, candidates, deadline, time.is_a_deadline).await;
 }
 
 fn read_state_snapshot(state_path: &Path) -> SessionTranscriptState {
@@ -1220,6 +1298,48 @@ mod tests {
             message_idempotency_key(&bare, "user", "continue"),
             message_idempotency_key(&bare, "user", "continue")
         );
+    }
+
+    // A unit test binary cannot start another hook. The inline fallback
+    // should attempt delivery and keep a refused message for the next hook.
+    #[tokio::test]
+    async fn failed_spawn_tries_inline_and_keeps_an_unsent_prompt() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let config = TranscriptHookConfig {
+            api_url: format!("http://{}", socket.local_addr().unwrap()),
+            api_key: "loopback-test-key".into(),
+            workspace_id: None,
+            project_id: None,
+            save_transcript_default: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        assert!(enqueue_message(
+            &path,
+            destination(&config),
+            "user",
+            "A queued prompt".into(),
+            "first".into(),
+            Utc::now().to_rfc3339(),
+            None,
+            None,
+            None,
+        ));
+        let recorded = Recorded {
+            candidates: vec!["local-session".into()],
+            place: Place::Queue {
+                path: path.clone(),
+                host_session: "local-session".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+            },
+        };
+        send_user_prompt(&config, recorded, PROMPT_CAPTURE_BUDGET, false).await;
+        let state = read_state_snapshot(&path);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].attempts, 1);
+        assert_eq!(state.pending[0].idempotency_key, "first");
+        assert!(state.delivered_keys.is_empty());
     }
 
     #[test]

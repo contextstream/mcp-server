@@ -1046,12 +1046,9 @@ pub async fn handle() -> Result<()> {
         .await
         .flatten()
     };
-    // The prompt is sent with the scope read above, on a thread of its own:
-    // the send waits for the session's drain lock (another hook of the
-    // session may be sending), and a wait on the hook's one runtime thread
-    // would keep the context's request from being made until its time had
-    // run out. What is not sent by the time the deadline leaves stays in the
-    // queue for the next hook.
+    // Hand the queue to the detached sender with the same scope as context.
+    // Wait for the local write off the runtime thread so neither it nor an
+    // inline fallback on spawn failure can stall the context request.
     let transcript_fut = async {
         let Some(queued_prompt) = queued_prompt else {
             return;

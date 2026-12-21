@@ -74,15 +74,16 @@ pub fn routed_bash_noting(tool_input: &Value, cwd: &str, taken: &dyn Fn()) -> Re
     let path_var = std::env::var_os("PATH");
     // The local queue wrappers the person named: none unless named.
     let wrappers = check_routing::queue_wrappers_in_env();
+    let matcher = cache.matcher();
     rewrite_routed(
         tool_input,
         &binary.to_string_lossy(),
-        &cache,
+        &matcher,
         &|check| {
             taken();
             // A line a tool takes as typed is the check already: its program is no wrapper here.
             let of_check;
-            let wrappers = if cache.tool_for(check).is_some() {
+            let wrappers = if matcher.tool_for(check).is_some() {
                 of_check = check_routing::queue_wrappers_of_check(check, &wrappers);
                 &of_check
             } else {
@@ -110,7 +111,14 @@ fn rewrite_with_cache(
     binary: &str,
     cache: &command_hints::Cache,
 ) -> Option<Value> {
-    rewrite_routed(tool_input, binary, cache, &|_| true, &str::to_string).output
+    rewrite_routed(
+        tool_input,
+        binary,
+        &cache.matcher(),
+        &|_| true,
+        &str::to_string,
+    )
+    .output
 }
 
 /// Hand the checks of the line to `run` that a tool takes and `hosted` says
@@ -123,7 +131,7 @@ fn rewrite_with_cache(
 fn rewrite_routed(
     tool_input: &Value,
     binary: &str,
-    cache: &command_hints::Cache,
+    cache: &command_hints::Matcher<'_>,
     hosted: &dyn Fn(&str) -> bool,
     matched: &dyn Fn(&str) -> String,
 ) -> Rewrite {
@@ -666,7 +674,7 @@ fn scan_braces(bytes: &[u8], mut i: usize) -> Option<usize> {
 fn rewrite_wrapped_command(
     command: &str,
     prefix: &str,
-    cache: &command_hints::Cache,
+    cache: &command_hints::Matcher<'_>,
     hosted: &dyn Fn(&str) -> bool,
     matched: &dyn Fn(&str) -> String,
     kept_here: &mut Vec<String>,
@@ -934,7 +942,7 @@ mod tests {
         let kept = rewrite_routed(
             &input("cargo clippy --workspace"),
             bin,
-            &cache,
+            &cache.matcher(),
             &hosted,
             &as_typed,
         );
@@ -944,7 +952,7 @@ mod tests {
         // A line with both: only the check that goes there is wrapped, and
         // chaining with `&&` or `;` is no obstacle.
         let line = "sed -i s/a/b/ src/lib.rs && cargo clippy --workspace; cargo test -p api 2>&1 | tail -5";
-        let mixed = rewrite_routed(&input(line), bin, &cache, &hosted, &as_typed);
+        let mixed = rewrite_routed(&input(line), bin, &cache.matcher(), &hosted, &as_typed);
         assert_eq!(
             mixed.output.as_ref().unwrap()["hookSpecificOutput"]["updatedInput"]["command"],
             format!(
@@ -960,7 +968,7 @@ mod tests {
         let none = rewrite_routed(
             &input("ls -la && git status"),
             bin,
-            &cache,
+            &cache.matcher(),
             &hosted,
             &as_typed,
         );
@@ -970,7 +978,7 @@ mod tests {
         let off = rewrite_routed(
             &input("CONTEXTSTREAM_HOSTED_TOOLS=off cargo test -p api"),
             bin,
-            &cache,
+            &cache.matcher(),
             &|_| true,
             &as_typed,
         );
@@ -998,7 +1006,7 @@ mod tests {
             rewrite_routed(
                 &json!({"command": command}),
                 bin,
-                &cache,
+                &cache.matcher(),
                 &hosted,
                 &slot_found,
             )
@@ -1073,7 +1081,7 @@ mod tests {
                 rewrite_routed(
                     &json!({"command": line}),
                     bin,
-                    &cache,
+                    &cache.matcher(),
                     &|_| true,
                     &slot_found
                 ),
@@ -1095,7 +1103,7 @@ mod tests {
             rewrite_routed(
                 &json!({"command": line}),
                 bin,
-                &cache,
+                &cache.matcher(),
                 &|_| true,
                 &slot_found,
             )
@@ -1153,7 +1161,7 @@ mod tests {
             rewrite_routed(
                 &json!({"command": command}),
                 bin,
-                &cache,
+                &cache.matcher(),
                 &|_| hosted,
                 &cargo_named,
             )
@@ -1224,8 +1232,15 @@ mod tests {
             asked.borrow_mut().push(check.to_string());
             true
         };
-        let routed =
-            |line: &str| rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &matched);
+        let routed = |line: &str| {
+            rewrite_routed(
+                &json!({"command": line}),
+                bin,
+                &cache.matcher(),
+                &hosted,
+                &matched,
+            )
+        };
         for line in [
             "sudo cargo test -p api",
             "RUSTFLAGS=-Dwarnings sudo cargo test -p api",
@@ -1269,7 +1284,13 @@ mod tests {
             "git status && queue-slot cargo clippy --workspace",
         ] {
             assert_eq!(
-                rewrite_routed(&json!({"command": line}), bin, &cache, &hosted, &as_typed),
+                rewrite_routed(
+                    &json!({"command": line}),
+                    bin,
+                    &cache.matcher(),
+                    &hosted,
+                    &as_typed
+                ),
                 Rewrite::default(),
                 "{line}"
             );
@@ -1280,7 +1301,7 @@ mod tests {
         let rewrite = rewrite_routed(
             &json!({"command": quoted}),
             bin,
-            &cache,
+            &cache.matcher(),
             &|_| true,
             &slot_found,
         );

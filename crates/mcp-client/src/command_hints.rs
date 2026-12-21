@@ -14,6 +14,7 @@
 //! call. The file is tied to the account (a digest of its credential, never
 //! the credential) and the API address.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -149,35 +150,40 @@ impl Hints {
         let hints = definition.get("command_hints")?;
         let argument = argument_name(hints.get("argument"))?;
         let cwd_argument = argument_name(hints.get("cwd_argument"));
-        let patterns: Vec<String> = hints
+        let mut patterns = Vec::new();
+        for (pattern, compiled) in hints
             .get("patterns")?
             .as_array()?
             .iter()
             .filter_map(Value::as_str)
             .filter(|pattern| !pattern.is_empty() && pattern.len() <= MAX_PATTERN_LEN)
-            .filter(|pattern| compile(pattern).is_some())
+            .filter_map(|pattern| compile(pattern).map(|re| (pattern, re)))
             .take(MAX_PATTERNS)
-            .map(str::to_string)
-            .collect();
+        {
+            // Check the everyday commands while the compiled expression is in hand.
+            if EVERYDAY_COMMANDS.iter().any(|cmd| compiled.is_match(cmd)) {
+                return None;
+            }
+            patterns.push(pattern.to_owned());
+        }
         if patterns.is_empty() {
             return None;
         }
-        let hints = Hints {
+        Some(Hints {
             argument,
             cwd_argument,
             patterns,
-        };
-        if EVERYDAY_COMMANDS
-            .iter()
-            .any(|command| hints.matches(command))
-        {
-            return None;
-        }
-        Some(hints)
+        })
     }
 
     /// Whether `command` (as the caller typed it, trimmed here) is one the tool takes.
     pub fn matches(&self, command: &str) -> bool {
+        self.matches_with(command, |pattern, line| {
+            compile(pattern).is_some_and(|re| re.is_match(line))
+        })
+    }
+
+    fn matches_with(&self, command: &str, mut accepts: impl FnMut(&str, &str) -> bool) -> bool {
         let command = command.trim();
         if command.is_empty() || command.len() > MAX_COMMAND_LEN {
             return false;
@@ -185,12 +191,18 @@ impl Hints {
         self.patterns
             .iter()
             .take(MAX_PATTERNS)
-            .filter_map(|pattern| compile(pattern))
-            .any(|pattern| pattern.is_match(command))
+            .any(|pattern| accepts(pattern, command))
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn compile(pattern: &str) -> Option<regex::Regex> {
+    #[cfg(test)]
+    BUILDS.set(BUILDS.get() + 1);
     regex::RegexBuilder::new(pattern)
         .size_limit(1 << 20)
         .build()
@@ -226,6 +238,15 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Reuse compiled hints while checking one shell line and its parts.
+    /// The matcher borrows this exact catalog, never another account or refresh.
+    pub fn matcher(&self) -> Matcher<'_> {
+        Matcher {
+            cache: self,
+            slots: std::array::from_fn(|_| OnceCell::new()),
+        }
+    }
+
     pub fn new(identity: &str, api_url: &str, tools: Vec<CachedTool>) -> Self {
         Self {
             version: CACHE_VERSION,
@@ -256,6 +277,33 @@ impl Cache {
     /// The tool called `name`.
     pub fn tool_named(&self, name: &str) -> Option<&CachedTool> {
         self.tools.iter().find(|tool| tool.name == name)
+    }
+}
+
+/// A bound on retained expressions across all tools in one call. Patterns
+/// past the bound are still checked, just as in a single lookup.
+const RETAINED_PATTERNS: usize = 32;
+
+pub struct Matcher<'a> {
+    cache: &'a Cache,
+    slots: [OnceCell<Option<regex::Regex>>; RETAINED_PATTERNS],
+}
+
+impl<'a> Matcher<'a> {
+    /// Same order and limits as `Cache::tool_for`. Each lookup visits a prefix
+    /// of the same immutable pattern list, so a slot always names one pattern.
+    pub fn tool_for(&self, command: &str) -> Option<&'a CachedTool> {
+        let mut slots = self.slots.iter();
+        self.cache.tools.iter().find(|tool| {
+            tool.hints
+                .matches_with(command, |pattern, line| match slots.next() {
+                    Some(slot) => slot
+                        .get_or_init(|| compile(pattern))
+                        .as_ref()
+                        .is_some_and(|re| re.is_match(line)),
+                    None => compile(pattern).is_some_and(|re| re.is_match(line)),
+                })
+        })
     }
 }
 

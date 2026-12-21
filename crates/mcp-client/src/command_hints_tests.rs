@@ -109,6 +109,60 @@ fn hints_that_take_everyday_commands_are_not_used() {
 }
 
 #[test]
+fn a_catalog_and_a_shell_line_each_compile_every_hint_at_most_once() {
+    BUILDS.set(0);
+    let cache = Cache::new("id", "https://api.example", vec![tool()]);
+    let catalog_builds = BUILDS.get();
+    BUILDS.set(0);
+    let matcher = cache.matcher();
+    let lookup = |line: &str| matcher.tool_for(line);
+    assert!(lookup("git status && pwd && cargo check").is_none());
+    assert!(lookup("git status").is_none());
+    assert!(lookup("pwd").is_none());
+    assert_eq!(lookup("cargo check").unwrap().name, "check");
+    assert_eq!((catalog_builds, BUILDS.get()), (2, 2));
+}
+
+#[test]
+fn the_matcher_keeps_order_and_checks_patterns_beyond_its_storage_limit() {
+    let mut first = tool();
+    first.hints.patterns = vec!["[".into(), "^early$".into(), "^shared$".into()];
+    let mut second = tool();
+    second.name = "second".into();
+    second.hints.patterns = vec!["^shared$".into(), "^other$".into()];
+    second
+        .hints
+        .patterns
+        .resize(RETAINED_PATTERNS, "^no$".into());
+    second.hints.patterns.push("^late$".into());
+    second
+        .hints
+        .patterns
+        .resize(MAX_PATTERNS, "^still-no$".into());
+    second.hints.patterns.push("^past-limit$".into());
+    let a = Cache::new("one", "https://api.example", vec![first, second.clone()]);
+    let b = Cache::new("two", "https://api.example", vec![second]);
+    let matcher = a.matcher();
+    for line in [
+        "early",
+        "other",
+        "  shared ",
+        "late",
+        "none",
+        "past-limit",
+        "shared",
+        "",
+        "Late",
+    ] {
+        assert_eq!(matcher.tool_for(line), a.tool_for(line));
+    }
+    assert_eq!(matcher.tool_for("shared").unwrap().name, "check");
+    assert_eq!(b.matcher().tool_for("shared").unwrap().name, "second");
+    assert_eq!(matcher.tool_for("late").unwrap().name, "second");
+    assert!(matcher.tool_for("past-limit").is_none());
+}
+
+#[test]
 fn a_command_matches_as_typed_and_trimmed_with_case_kept() {
     let hints = Hints::from_definition(&definition()).unwrap();
     for yes in [

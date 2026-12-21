@@ -87,7 +87,7 @@ pub(super) fn load_checked(session_key: &str) -> Result<(Cache, common::ApiConfi
     if !entry.fresh(journal::now_unix_ms() / 1000) {
         return Err("expired");
     }
-    if folder::session_for(&entry.cwd).as_deref() != Some(session_key) {
+    if folder::session_for(&entry.cwd) != Some(session_key) {
         return Err("session_changed");
     }
     let cfg = common::load_config(&entry.cwd);

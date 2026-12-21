@@ -612,6 +612,38 @@ struct Composer<'a> {
     may_be_empty: bool,
 }
 
+/// What this prompt tells the person besides the assistant's text, each once.
+#[derive(Default)]
+struct Notices {
+    /// Indexing paused because the account is out of credits.
+    credit: Option<mcp_client::credit_hold::CreditHold>,
+    /// Messages of this conversation that the API refused to save.
+    unsaved: Option<Arc<super::transcript_capture::Unsaved>>,
+}
+
+impl Notices {
+    /// What the assistant is told of them, before the rest of the text.
+    fn assistant_context(&self) -> Vec<String> {
+        let credit = self
+            .credit
+            .as_ref()
+            .map(super::credit_notice::assistant_context);
+        let unsaved = self
+            .unsaved
+            .as_ref()
+            .map(|unsaved| unsaved.assistant_context());
+        credit.into_iter().chain(unsaved).collect()
+    }
+
+    /// What the person reads, where the editor shows a hook's message.
+    fn user_message(&self) -> Option<String> {
+        let credit = self.credit.as_ref().map(super::credit_notice::user_message);
+        let unsaved = self.unsaved.as_ref().map(|unsaved| unsaved.user_message());
+        let lines: Vec<String> = credit.into_iter().chain(unsaved).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
 impl Composer<'_> {
     /// The workflow, `context` and the lifecycle note (the standing text,
     /// through `standing_filter`), then the guidance chosen from the prompt.
@@ -626,22 +658,18 @@ impl Composer<'_> {
         )
     }
 
-    /// The answer's text: `message` after the credit notice, the
-    /// ContextAgents hint and the hook init's note.
+    /// The answer's text: `message` after the notices, the ContextAgents
+    /// hint and the hook init's note.
     fn text(
         &self,
         message: String,
-        credit: Option<&mcp_client::credit_hold::CreditHold>,
+        notices: &Notices,
         hint: Option<&str>,
         note: Option<&str>,
     ) -> Option<String> {
         let mut combined = message;
-        // Indexing paused because the account is out of credits: told once.
-        if let Some(hold) = credit {
-            combined = format!(
-                "{}\n\n{combined}",
-                super::credit_notice::assistant_context(hold)
-            );
+        for notice in notices.assistant_context().iter().rev() {
+            combined = format!("{notice}\n\n{combined}");
         }
         // The ContextAgents call goes first: it is the one thing to do before the work starts.
         if let Some(hint) = hint {
@@ -664,16 +692,12 @@ impl Composer<'_> {
         Some(combined).filter(|text| !self.may_be_empty || !text.trim().is_empty())
     }
 
-    /// The answer that prints `text`, with the credit notice for the person.
-    fn answer(
-        &self,
-        text: Option<String>,
-        credit: Option<&mcp_client::credit_hold::CreditHold>,
-    ) -> Result<Answer> {
+    /// The answer that prints `text`, with the notices for the person.
+    fn answer(&self, text: Option<String>, notices: &Notices) -> Result<Answer> {
         Ok(Answer::new(editor_line(
             self.editor,
             text,
-            credit.map(super::credit_notice::user_message),
+            notices.user_message(),
         )?))
     }
 }
@@ -842,6 +866,8 @@ pub async fn handle() -> Result<()> {
         may_be_empty: matches!(editor, EditorFormat::Claude) && !codex && named.is_none(),
     };
 
+    let no_notices = Notices::default();
+
     // Try fast API call if we have credentials. Reconcile unflushed local
     // edits (P6 content freshness) concurrently with the context fetch, with a
     // tight deadline so the per-prompt fast path stays fast. The drain's own
@@ -898,7 +924,10 @@ pub async fn handle() -> Result<()> {
             });
             publish(&|| {
                 composer
-                    .answer(composer.text(message.clone(), None, None, None), None)
+                    .answer(
+                        composer.text(message.clone(), &no_notices, None, None),
+                        &no_notices,
+                    )
                     .map(|answer| answer.recording_all(delivered(printed.clone())))
             });
         }
@@ -924,7 +953,10 @@ pub async fn handle() -> Result<()> {
         }
         publish(&|| {
             composer
-                .answer(composer.text(message.clone(), None, None, None), None)
+                .answer(
+                    composer.text(message.clone(), &no_notices, None, None),
+                    &no_notices,
+                )
                 .map(|answer| answer.recording_all(records.clone()))
         });
         Some(ContextPart { message, records })
@@ -1173,7 +1205,10 @@ pub async fn handle() -> Result<()> {
     let note = hook_init_note.as_deref();
     publish(&|| {
         composer
-            .answer(composer.text(message.clone(), None, hint, note), None)
+            .answer(
+                composer.text(message.clone(), &no_notices, hint, note),
+                &no_notices,
+            )
             .map(|answer| answer.recording_all(records.clone()))
     });
 
@@ -1214,8 +1249,21 @@ pub async fn handle() -> Result<()> {
             }),
         );
     }
-    let text = composer.text(message, hold.as_ref(), hint, note);
-    answer::give(composer.answer(text, hold.as_ref())?.recording_all(records));
+    // Messages of this conversation were refused: told by the first prompt
+    // after it, and marked told once printed. Reading it waits for no lock.
+    let unsaved = answer_carries_text(editor)
+        .then(|| super::transcript_capture::unsaved(&input))
+        .flatten()
+        .map(Arc::new);
+    if let Some(unsaved) = unsaved.clone() {
+        records.push(Arc::new(move || unsaved.mark_told()));
+    }
+    let notices = Notices {
+        credit: hold,
+        unsaved,
+    };
+    let text = composer.text(message, &notices, hint, note);
+    answer::give(composer.answer(text, &notices)?.recording_all(records));
     Ok(())
 }
 

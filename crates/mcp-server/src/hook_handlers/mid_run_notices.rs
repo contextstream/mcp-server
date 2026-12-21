@@ -1102,6 +1102,31 @@ pub(crate) fn observe_session_context(input: &Value, cwd: &str) {
     });
 }
 
+/// Forget the checkout this host session was seen in if it is bound to the
+/// workspace `refused`, where the API does not let this account save.
+pub(crate) fn forget_observed_workspace(host_session_id: &str, cwd: &str, refused: &str) {
+    let key = session_state_key(&serde_json::json!({ "session_id": host_session_id }), cwd);
+    let is_refused = |entry: &MidRunSessionState| {
+        entry
+            .observed_workspace_id
+            .as_deref()
+            .is_some_and(|id| common::scope_id_matches(Some(id), refused))
+    };
+    if !read_session_entry_fast(&key)
+        .as_ref()
+        .is_some_and(is_refused)
+    {
+        return;
+    }
+    let _ = update_session_entry(&key, |entry| {
+        if is_refused(entry) {
+            entry.observed_workspace_id = None;
+            entry.observed_project_id = None;
+            entry.observed_repo_root = None;
+        }
+    });
+}
+
 /// Resolve the best `(ApiConfig, effective_folder_path, agent_name)` for hook
 /// calls, substituting a scratch directory with the observed repo checkout when
 /// available.

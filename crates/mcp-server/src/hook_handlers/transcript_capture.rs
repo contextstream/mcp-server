@@ -16,11 +16,14 @@
 //! - Idempotency keys deduplicate replayed events and retries without ever
 //!   collapsing two distinct prompts that happen to share identical text or
 //!   arrive in the same second.
+//! - A conversation the API refuses to save for this account stays in the
+//!   queue, and the person is told ([`Unsaved`]).
 
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -61,6 +64,9 @@ const MAX_PENDING_PER_SESSION: usize = 64;
 const MAX_DELIVERED_KEYS_PER_SESSION: usize = 512;
 const MAX_FAILURES_PER_SESSION: usize = 32;
 const SESSION_STATE_MAX_AGE_HOURS: i64 = 24;
+/// How long the person is not told again, in any session, that messages for
+/// the same place are refused. Some have a workspace they may only read.
+const TELL_AGAIN_AFTER: chrono::Duration = chrono::Duration::days(7);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionTranscriptState {
@@ -78,8 +84,24 @@ struct SessionTranscriptState {
     delivered_keys: Vec<String>,
     #[serde(default)]
     failures: Vec<RecordedFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<RefusedSaves>,
     #[serde(default)]
     updated_at: String,
+}
+
+/// The API refused this account the workspace or project the session's
+/// messages are for ([`ApiAttemptError::Refused`]). The messages for it wait
+/// in the queue: they are sent if the account is let in, and never to
+/// another place. [`Unsaved`] says whether the person has yet to be told.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RefusedSaves {
+    destination: String,
+    /// The last refusal.
+    at: DateTime<Utc>,
+    /// Whether the session's messages go to another place since.
+    #[serde(default)]
+    moved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +137,10 @@ struct RecordedFailure {
 enum ApiAttemptError {
     NotFound,
     Retryable(String),
+    /// The API's own answer that this account may not save here: it is not in
+    /// the workspace, may only read it, or the workspace or project is gone.
+    /// Every message of the session would be answered the same.
+    Refused(String),
     Permanent(String),
 }
 
@@ -122,7 +148,9 @@ impl ApiAttemptError {
     fn message(&self) -> &str {
         match self {
             ApiAttemptError::NotFound => "HTTP 404 Not Found",
-            ApiAttemptError::Retryable(msg) | ApiAttemptError::Permanent(msg) => msg.as_str(),
+            ApiAttemptError::Retryable(msg)
+            | ApiAttemptError::Refused(msg)
+            | ApiAttemptError::Permanent(msg) => msg.as_str(),
         }
     }
 
@@ -352,6 +380,9 @@ fn enqueue_message(
                     .any(|item| item.idempotency_key == idempotency_key)
             {
                 return false;
+            }
+            if let Some(refused) = state.refused.as_mut() {
+                refused.moved = refused.destination != destination;
             }
             let seq = state.next_seq;
             state.next_seq = state.next_seq.saturating_add(1);
@@ -685,14 +716,14 @@ pub(crate) async fn run_drain() -> anyhow::Result<()> {
     let config = TranscriptHookConfig {
         api_key,
         api_url: api_url.trim_end_matches('/').to_owned(),
-        workspace_id: job.workspace_id,
-        project_id: job.project_id,
+        workspace_id: job.workspace_id.clone(),
+        project_id: job.project_id.clone(),
         save_transcript_default: true,
     };
     if config.api_key.is_empty() || destination(&config) != job.destination {
         return Ok(());
     }
-    drain_queue(
+    let refused = drain_queue(
         &config,
         &path,
         &job.candidates,
@@ -702,7 +733,28 @@ pub(crate) async fn run_drain() -> anyhow::Result<()> {
         },
     )
     .await;
+    if refused {
+        forget_refused_scope(&job);
+    }
     Ok(())
+}
+
+/// A workspace the session remembers (from an `init`, or a checkout it was
+/// seen in) that refused the account is not used again: the session's next
+/// hook takes its scope from the folder. One the folder or the environment
+/// names itself stays as the person set it.
+fn forget_refused_scope(job: &DrainJob) {
+    let Some(refused) = job.workspace_id.as_deref() else {
+        return;
+    };
+    let (named, _) = super::common::folder_scope(&job.cwd);
+    if named.is_some() && super::common::scope_id_matches(named.as_deref(), refused) {
+        return;
+    }
+    if super::durable_capture::forget_session_workspace(&job.host_session, refused) {
+        super::working_set::forget_scope(&job.host_session);
+    }
+    super::mid_run_notices::forget_observed_workspace(&job.host_session, &job.cwd, refused);
 }
 
 /// Only detach after the local write. Without a queue or a working child
@@ -733,24 +785,28 @@ async fn send_recorded(config: &TranscriptHookConfig, recorded: Recorded, time: 
                     budget: time.budget.saturating_sub(started.elapsed()),
                     ..time
                 };
-                drain_queue(config, &path, &job.candidates, left).await;
+                if drain_queue(config, &path, &job.candidates, left).await {
+                    forget_refused_scope(&job);
+                }
             }
         }
     }
 }
 
+/// Send what the queue holds, within `time`. Whether the API refused the
+/// account ([`ApiAttemptError::Refused`]).
 async fn drain_queue(
     config: &TranscriptHookConfig,
     path: &Path,
     candidates: &[String],
     time: SendTime,
-) {
+) -> bool {
     let budget = time.budget;
     // Too little time for one request (the prompt hook's deadline is near):
     // the message waits in the queue for the next hook, rather than counting
     // a try that was never made toward the tries after which it is dropped.
     if budget < MIN_REQUEST_TIMEOUT {
-        return;
+        return false;
     }
     let deadline = Instant::now() + budget;
     let lock_wait = budget.min(DRAIN_LOCK_WAIT_CAP);
@@ -759,10 +815,10 @@ async fn drain_queue(
         // Another hook process for this session is currently draining; our
         // message is already durably in `state.pending` and will be picked up
         // before that drainer finishes or by the next hook.
-        return;
+        return false;
     };
 
-    drain_pending_messages(config, path, candidates, deadline, time.is_a_deadline).await;
+    drain_pending_messages(config, path, candidates, deadline, time.is_a_deadline).await
 }
 
 fn read_state_snapshot(state_path: &Path) -> SessionTranscriptState {
@@ -772,21 +828,144 @@ fn read_state_snapshot(state_path: &Path) -> SessionTranscriptState {
         .unwrap_or_default()
 }
 
+/// Messages of a session the API refused to save, for its next prompt to
+/// tell the person.
+pub(crate) struct Unsaved {
+    state_path: PathBuf,
+    refused: RefusedSaves,
+}
+
+/// The last word on refusals on this machine, by destination (a digest, see
+/// [`destination`]).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Refusals {
+    #[serde(default)]
+    last_words: BTreeMap<String, LastWord>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LastWord {
+    at: DateTime<Utc>,
+    /// The account was let in: a session that was refused saved its messages
+    /// then. Else the person was told of the refusal then.
+    #[serde(default)]
+    let_in: bool,
+}
+
+fn refusals_path() -> Option<PathBuf> {
+    Some(state_dir()?.join("transcript-refusals.json"))
+}
+
+fn record_last_word(destination: &str, let_in: bool) {
+    let Some(path) = refusals_path() else {
+        return;
+    };
+    let at = Utc::now();
+    let _ = with_locked_json(&path, |refusals: &mut Refusals| {
+        refusals
+            .last_words
+            .retain(|_, last| at.signed_duration_since(last.at) < TELL_AGAIN_AFTER);
+        refusals
+            .last_words
+            .insert(destination.to_string(), LastWord { at, let_in });
+    });
+}
+
+/// Whether the person has yet to hear of this refusal: not when they were
+/// told of one lately, nor when the account was let in after it (the
+/// session's messages go out with its next prompt).
+fn is_news(refused: &RefusedSaves) -> bool {
+    let refusals: Refusals = refusals_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    refusals
+        .last_words
+        .get(&refused.destination)
+        .is_none_or(|last| {
+            if last.let_in {
+                refused.at > last.at
+            } else {
+                Utc::now().signed_duration_since(last.at) >= TELL_AGAIN_AFTER
+            }
+        })
+}
+
+/// What this session's prompt has to tell the person about messages that
+/// were not saved: `None` as a rule.
+pub(crate) fn unsaved(input: &Value) -> Option<Unsaved> {
+    let state_path = session_state_path(&host_session_key(input)?)?;
+    let refused = read_state_snapshot(&state_path).refused?;
+    (refused.moved || is_news(&refused)).then_some(Unsaved {
+        state_path,
+        refused,
+    })
+}
+
+impl Unsaved {
+    /// What the person reads (a hook's `systemMessage`).
+    pub(crate) fn user_message(&self) -> String {
+        format!("ContextStream: {}", self.text())
+    }
+
+    /// What the assistant is told, so the person hears it in the conversation
+    /// even where an editor shows no hook messages.
+    pub(crate) fn assistant_context(&self) -> String {
+        format!(
+            "[CONTEXTSTREAM_NOTICE] {}\n\
+             Tell the user this in your next reply, once, in plain words.",
+            self.text()
+        )
+    }
+
+    fn text(&self) -> &'static str {
+        if self.refused.moved {
+            "The earlier messages of this conversation were not saved: this account can't save \
+             to the workspace or project they belong to. New messages go to the workspace this \
+             folder uses now."
+        } else {
+            "This conversation is not being saved: this account can't save to the workspace or \
+             project this folder uses. Ask its owner for access, or link the folder to one of \
+             your own projects with `contextstream-mcp on --project-id <project id>`."
+        }
+    }
+
+    /// Once the answer that carries it has been printed.
+    pub(crate) fn mark_told(&self) {
+        if !self.refused.moved {
+            record_last_word(&self.refused.destination, false);
+            return;
+        }
+        let _ = with_locked_json(&self.state_path, |state: &mut SessionTranscriptState| {
+            state
+                .refused
+                .take_if(|refused| refused.destination == self.refused.destination);
+        });
+    }
+}
+
 fn mark_delivered(
     state_path: &Path,
     idempotency_key: &str,
     resolved_transcript: Option<(String, String, String)>,
 ) {
     let now = Utc::now();
-    let _ = with_locked_json(state_path, |state: &mut SessionTranscriptState| {
+    let let_in = with_locked_json(state_path, |state: &mut SessionTranscriptState| {
         if let Some((tid, sid, destination)) = resolved_transcript {
             state.transcript_destination = Some(destination);
             state.transcript_id = Some(tid);
             state.transcript_session_id = Some(sid);
         }
-        state
+        let delivered = state
             .pending
-            .retain(|item| item.idempotency_key != idempotency_key);
+            .iter()
+            .position(|item| item.idempotency_key == idempotency_key)
+            .map(|pos| state.pending.remove(pos));
+        let let_in = delivered.and_then(|delivered| {
+            state
+                .refused
+                .take_if(|refused| refused.destination == delivered.destination)
+        });
         if !state
             .delivered_keys
             .iter()
@@ -796,7 +975,11 @@ fn mark_delivered(
         }
         state.updated_at = now.to_rfc3339();
         prune_session_state(state, now);
+        let_in
     });
+    if let Some(refused) = let_in.flatten() {
+        record_last_word(&refused.destination, true);
+    }
 }
 
 fn cache_transcript_id(
@@ -856,20 +1039,43 @@ fn record_delivery_failure(state_path: &Path, idempotency_key: &str, error: &str
     });
 }
 
+/// Keep word of a refusal for the session's next prompt. The message stays in
+/// the queue and the try is not counted against it.
+fn record_refusal(state_path: &Path, destination: &str, error: &str) {
+    eprintln!("contextstream transcript hook: this conversation is not saved: {error}");
+    let now = Utc::now();
+    let _ = with_locked_json(state_path, |state: &mut SessionTranscriptState| {
+        state.refused = Some(RefusedSaves {
+            destination: destination.to_string(),
+            at: now,
+            moved: false,
+        });
+        state.updated_at = now.to_rfc3339();
+    });
+}
+
+/// Send the messages for `config`'s destination in order until one fails.
+/// Whether the API refused the account.
 async fn drain_pending_messages(
     config: &TranscriptHookConfig,
     state_path: &Path,
     candidates: &[String],
     deadline: Instant,
     deadline_is_the_hooks: bool,
-) {
+) -> bool {
     let mut refreshed_after_404 = false;
+    let mut refused = false;
     let destination = destination(config);
     // A try that ran into the prompt hook's own deadline was cut by the
     // hook, not refused by the API: it is not counted against the message
     // (dropped after MAX_PERSISTENT_ATTEMPTS) nor reported, and the message
     // waits in the queue for the next hook.
-    let failed = |idempotency_key: &str, err: &ApiAttemptError| {
+    let mut failed = |idempotency_key: &str, err: &ApiAttemptError| {
+        if let ApiAttemptError::Refused(msg) = err {
+            refused = true;
+            record_refusal(state_path, &destination, msg);
+            return;
+        }
         if deadline_is_the_hooks && Instant::now() + HOOK_CUT_SLACK >= deadline {
             return;
         }
@@ -980,6 +1186,7 @@ async fn drain_pending_messages(
             }
         }
     }
+    refused
 }
 
 async fn direct_send_without_state(
@@ -1011,6 +1218,24 @@ fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
+}
+
+/// The error for an answer that is not a success. Only the API's own
+/// `FORBIDDEN` refuses the account: a firewall on the way answers 403 to one
+/// message for its text, and that message alone is given up.
+async fn failed_answer(what: &str, response: reqwest::Response) -> ApiAttemptError {
+    let status = response.status();
+    let msg = format!("{what} returned HTTP {}", status.as_u16());
+    if is_retryable_status(status) {
+        return ApiAttemptError::Retryable(msg);
+    }
+    if status == StatusCode::FORBIDDEN {
+        let answer = response.json::<Value>().await.unwrap_or_default();
+        if answer["error"]["code"] == "FORBIDDEN" {
+            return ApiAttemptError::Refused(msg);
+        }
+    }
+    ApiAttemptError::Permanent(msg)
 }
 
 async fn run_with_retries<T, F, Fut>(deadline: Instant, mut op: F) -> Result<T, ApiAttemptError>
@@ -1084,14 +1309,8 @@ async fn find_session_transcript_id(
             .await
             .map_err(|err| ApiAttemptError::Retryable(format!("GET /transcripts failed: {err}")))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let msg = format!("GET /transcripts returned HTTP {}", status.as_u16());
-            return if is_retryable_status(status) {
-                Err(ApiAttemptError::Retryable(msg))
-            } else {
-                Err(ApiAttemptError::Permanent(msg))
-            };
+        if !response.status().is_success() {
+            return Err(failed_answer("GET /transcripts", response).await);
         }
 
         let value: Value = response.json().await.map_err(|err| {
@@ -1150,14 +1369,8 @@ async fn create_transcript_with_retries(
                     ApiAttemptError::Retryable(format!("POST /transcripts failed: {err}"))
                 })?;
 
-            let status = response.status();
-            if !status.is_success() {
-                let msg = format!("POST /transcripts returned HTTP {}", status.as_u16());
-                return if is_retryable_status(status) {
-                    Err(ApiAttemptError::Retryable(msg))
-                } else {
-                    Err(ApiAttemptError::Permanent(msg))
-                };
+            if !response.status().is_success() {
+                return Err(failed_answer("POST /transcripts", response).await);
             }
 
             let created_id = response
@@ -1224,15 +1437,8 @@ async fn append_message_with_retries(
             if status == StatusCode::NOT_FOUND {
                 return Err(ApiAttemptError::NotFound);
             }
-            let msg = format!(
-                "POST /transcripts/{transcript_id}/messages returned HTTP {}",
-                status.as_u16()
-            );
-            if is_retryable_status(status) {
-                Err(ApiAttemptError::Retryable(msg))
-            } else {
-                Err(ApiAttemptError::Permanent(msg))
-            }
+            let what = format!("POST /transcripts/{transcript_id}/messages");
+            Err(failed_answer(&what, response).await)
         }
     })
     .await

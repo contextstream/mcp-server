@@ -576,6 +576,34 @@ pub(crate) fn clear_session_scope(host_session_id: &str, cwd: &str) {
     write_session_scope_at(&path, host_session_id, cwd, None, None, None);
 }
 
+/// Forget the scope recorded for this host session if its workspace is
+/// `refused` (the API does not let this account save there), and keep its
+/// ContextStream session id, as [`clear_session_scope`] does. A scope recorded
+/// since for another workspace stays. Whether it was forgotten.
+pub(crate) fn forget_session_workspace(host_session_id: &str, refused: &str) -> bool {
+    let (Some(path), Ok(refused)) = (session_scopes_path(), Uuid::parse_str(refused.trim())) else {
+        return false;
+    };
+    let key = sha256_hex(host_session_id.as_bytes());
+    with_locked_json(&path, |state: &mut SessionScopes| {
+        let recorded = state.sessions.get(&key).map(|entry| entry.workspace_id);
+        if recorded != Some(refused) {
+            return false;
+        }
+        if let Some(entry) = state.sessions.remove(&key) {
+            state.cleared_sessions.insert(
+                key,
+                ClearedSession {
+                    api_session_id: entry.api_session_id,
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                },
+            );
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
 /// A session id is stored and quoted into prompt text only if it is a plain
 /// token: letters, digits and `-_.:`, at most 128 characters.
 pub(crate) fn plain_session_id(raw: &str) -> Option<String> {

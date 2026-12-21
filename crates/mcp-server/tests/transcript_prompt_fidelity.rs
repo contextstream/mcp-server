@@ -5,6 +5,8 @@
 //! 3. Short follow-up prompts are stored verbatim without parenthetical context.
 //! 4. Transient failures/timeouts retry or record the failure and drain in order.
 //! 5. Fail-closed privacy controls, 16 KiB UTF-8 cap, and secret scrubbing hold.
+//! 6. A conversation the API refuses to save for this account is kept, the
+//!    person is told once, and it is saved when the account is let in.
 #![cfg(unix)]
 
 #[path = "support/transcript_queue.rs"]
@@ -38,7 +40,17 @@ const MAX_TRANSCRIPT_MESSAGE_BYTES: usize = 16 * 1024;
 struct StoredTranscript {
     id: String,
     session_id: String,
+    workspace_id: Value,
     messages: Vec<Value>,
+}
+
+impl StoredTranscript {
+    fn contents(&self) -> Vec<&str> {
+        self.messages
+            .iter()
+            .map(|message| message["content"].as_str().expect("a text"))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +70,11 @@ struct MockState {
     fail_all_transcripts: bool,
     /// Number of upcoming `POST /api/v1/transcripts/*/messages` calls to fail with 503.
     fail_next_appends: AtomicUsize,
+    /// The workspace this account may not save to, as the API answers for it.
+    refused_workspace: Option<&'static str>,
+    /// When true, a firewall in front of the API answers every
+    /// `/api/v1/transcripts*` call with a page of its own.
+    firewalled: bool,
 }
 
 async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::task::JoinHandle<()>) {
@@ -120,6 +137,34 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                         .into_response();
                 }
 
+                if guard.firewalled {
+                    return (StatusCode::FORBIDDEN, "<html><title>Blocked</title></html>")
+                        .into_response();
+                }
+                if let Some(refused) = guard.refused_workspace {
+                    let of_a_saved_one = guard
+                        .transcripts
+                        .iter()
+                        .any(|t| t.workspace_id == refused && path.contains(&t.id));
+                    if of_a_saved_one
+                        || body_str.contains(refused)
+                        || query.as_deref().is_some_and(|q| q.contains(refused))
+                    {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(json!({
+                                "success": false,
+                                "data": null,
+                                "error": {
+                                    "code": "FORBIDDEN",
+                                    "message": "No access to workspace",
+                                },
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+
                 if path == "/api/v1/transcripts" && method == Method::GET {
                     let wanted_session = query.as_deref().and_then(|q| {
                         q.split('&')
@@ -167,6 +212,7 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                     guard.transcripts.push(StoredTranscript {
                         id: id.clone(),
                         session_id: session_id.clone(),
+                        workspace_id: payload["workspace_id"].clone(),
                         messages,
                     });
                     return (
@@ -306,6 +352,34 @@ impl Sandbox {
     fn run_hook(&self, hook_name: &str, payload: &Value, extra_env: &[(&str, &str)]) -> Output {
         run_hook_in(&self.home, &self.repo, hook_name, payload, extra_env)
     }
+
+    /// Run the prompt hook for `text` in `session`: what it printed.
+    fn prompt(&self, session: &str, text: &str) -> Value {
+        let out = self.run_hook(
+            "user-prompt-submit",
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": session,
+                "cwd": self.repo,
+                "prompt": text,
+            }),
+            &[],
+        );
+        assert_hook_ok(&out, text);
+        serde_json::from_slice(&out.stdout).expect("the hook prints one JSON object")
+    }
+}
+
+/// Whether a prompt hook's answer told the person `text`, and the assistant too.
+fn told(answer: &Value, text: &str) -> bool {
+    let has = |value: &Value| value.as_str().is_some_and(|value| value.contains(text));
+    let person = has(&answer["systemMessage"]);
+    let assistant = has(&answer["hookSpecificOutput"]["additionalContext"]);
+    assert_eq!(
+        person, assistant,
+        "one was told and the other not: {answer}"
+    );
+    person
 }
 
 fn run_hook_in(
@@ -1044,6 +1118,141 @@ async fn prompt_transcript_capture_preserves_fail_closed_cap_and_scrubbing() {
     assert!(scrubbed.contains("[phone]"));
     assert!(scrubbed.contains("[device-code]"));
     assert!(scrubbed.contains("[redacted-credential]"));
+
+    server_handle.abort();
+}
+
+const NOT_SAVED: &str = "This conversation is not being saved";
+const EARLIER_NOT_SAVED: &str = "The earlier messages of this conversation were not saved";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_conversation_is_kept_told_once_and_saved_when_let_in() {
+    let (api_url, state, server_handle) = spawn_stateful_mock_api().await;
+    let sandbox = Sandbox::new(&api_url);
+    let refuse = |workspace| state.lock().unwrap().refused_workspace = workspace;
+    let refused = |state: &Value| state["refused"].is_object();
+    refuse(Some(WORKSPACE_ID));
+
+    assert!(!told(&sandbox.prompt("host-refused", "one"), NOT_SAVED));
+    queue::wait_for(&sandbox.home, "host-refused", refused).await;
+    assert!(told(&sandbox.prompt("host-refused", "two"), NOT_SAVED));
+    // Told: not again for this workspace, in this session or another.
+    assert!(!told(&sandbox.prompt("host-refused", "three"), NOT_SAVED));
+    assert!(!told(&sandbox.prompt("host-other", "other"), NOT_SAVED));
+    queue::wait_for(&sandbox.home, "host-other", refused).await;
+    assert!(!told(&sandbox.prompt("host-other", "another"), NOT_SAVED));
+    assert!(state.lock().unwrap().transcripts.is_empty());
+
+    // The account is let in, as the other session's save shows. This one says
+    // nothing while its own messages are on their way, and they all arrive.
+    refuse(None);
+    assert!(!told(&sandbox.prompt("host-other", "last"), NOT_SAVED));
+    queue::drained(&sandbox.home, "host-other").await;
+    state.lock().unwrap().transcript_delay = Duration::from_millis(400);
+    assert!(!told(&sandbox.prompt("host-refused", "four"), NOT_SAVED));
+    queue::drained(&sandbox.home, "host-refused").await;
+    state.lock().unwrap().transcript_delay = Duration::ZERO;
+    let saved = state.lock().unwrap().transcripts.clone();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].contents(), ["other", "another", "last"]);
+    assert_eq!(saved[1].contents(), ["one", "two", "three", "four"]);
+
+    // And put out again: that is news.
+    refuse(Some(WORKSPACE_ID));
+    assert!(!told(&sandbox.prompt("host-refused", "five"), NOT_SAVED));
+    queue::wait_for(&sandbox.home, "host-refused", refused).await;
+    assert!(told(&sandbox.prompt("host-refused", "six"), NOT_SAVED));
+
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_a_firewall_blocks_does_not_hold_up_the_next() {
+    let (api_url, state, server_handle) = spawn_stateful_mock_api().await;
+    let sandbox = Sandbox::new(&api_url);
+    state.lock().unwrap().firewalled = true;
+    sandbox.prompt("host-firewalled", "blocked");
+    queue::drained(&sandbox.home, "host-firewalled").await;
+
+    state.lock().unwrap().firewalled = false;
+    assert!(!told(&sandbox.prompt("host-firewalled", "next"), NOT_SAVED));
+    queue::wait_for(&sandbox.home, "host-firewalled", |state| {
+        state["pending"] == json!([]) && state["refused"].is_null()
+    })
+    .await;
+    let saved = state.lock().unwrap().transcripts.clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].contents(), ["next"]);
+
+    server_handle.abort();
+}
+
+/// `init` resolved a workspace the account has left since. The folder names
+/// none, so the session's next messages go to the one setup chose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remembered_workspace_that_refuses_is_not_used_again() {
+    const LEFT: &str = "99999999-9999-4999-8999-999999999999";
+    let (api_url, state, server_handle) = spawn_stateful_mock_api().await;
+    let sandbox = Sandbox::new(&api_url);
+    let machine = sandbox.home.join(".contextstream");
+    std::fs::remove_dir_all(sandbox.repo.join(".contextstream")).unwrap();
+    std::fs::write(
+        machine.join("installation.json"),
+        json!({
+            "schema_version": 1,
+            "installation_id": "550e8400-e29b-41d4-a716-446655440000",
+            "created_at": "2026-12-01T00:00:00Z",
+            "configured_clients": ["claude"],
+            "last_install_completed_at": "2026-12-01T00:00:00Z",
+            "workspace_id": WORKSPACE_ID,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    state.lock().unwrap().refused_workspace = Some(LEFT);
+    let out = sandbox.run_hook(
+        "post-tool-use",
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "host-left",
+            "cwd": sandbox.repo,
+            "tool_name": "mcp__contextstream__init",
+            "tool_input": { "folder_path": sandbox.repo },
+            "tool_response": {
+                "isError": false,
+                "content": [{ "type": "text", "text": "Session ready" }],
+                "structuredContent": {
+                    "session_id": API_SESSION_ID,
+                    "workspace_id": LEFT,
+                    "project_id": PROJECT_ID,
+                }
+            }
+        }),
+        &[],
+    );
+    assert_hook_ok(&out, "init");
+
+    sandbox.prompt("host-left", "one");
+    queue::wait_for(&sandbox.home, "host-left", |state| {
+        let scopes = std::fs::read(machine.join("session-scopes.json")).unwrap();
+        let scopes: Value = serde_json::from_slice(&scopes).unwrap();
+        state["refused"].is_object() && scopes["sessions"] == json!({})
+    })
+    .await;
+    assert!(told(&sandbox.prompt("host-left", "two"), EARLIER_NOT_SAVED));
+    let third = sandbox.prompt("host-left", "three");
+    assert!(!told(&third, EARLIER_NOT_SAVED) && !told(&third, NOT_SAVED));
+    // The first message is not sent anywhere else.
+    queue::wait_for(&sandbox.home, "host-left", |state| {
+        state["pending"]
+            .as_array()
+            .is_some_and(|waiting| waiting.len() == 1 && waiting[0]["content"] == "one")
+    })
+    .await;
+    let saved = state.lock().unwrap().transcripts.clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].workspace_id, WORKSPACE_ID);
+    assert_eq!(saved[0].contents(), ["two", "three"]);
 
     server_handle.abort();
 }

@@ -855,6 +855,10 @@ fn failing_manifest_reads() -> &'static Mutex<std::collections::HashSet<std::pat
 /// search's preflight) waits no longer than it ([`crate::wait_deadline`]).
 const GIT_READ_WAIT: Duration = Duration::from_secs(5);
 
+/// How long the server may not know a job it accepted before the job counts as
+/// gone: its project was deleted, or this account lost access to it.
+const MISSING_JOB_GRACE: Duration = Duration::from_secs(120);
+
 /// How long a read of what may stay unknown (whether the checkout is dirty,
 /// its commit's time, its default branch) waits for git: 300 ms, as always.
 /// An unanswered read leaves it unknown, so a longer wait buys nothing, and
@@ -3341,6 +3345,14 @@ impl ContextStreamClient {
             }
         }
         Ok(())
+    }
+
+    /// Whether the file at `path` was written less than `window` ago. A time
+    /// ahead of the clock counts as old: nothing may wait on it for good.
+    fn written_within(path: &Path, window: Duration) -> bool {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|written| written.elapsed().is_ok_and(|age| age < window))
     }
 
     fn read_pending_scan_receipt(
@@ -8882,6 +8894,7 @@ impl ContextStreamClient {
 
         let mut pending_jobs = Vec::new();
         let mut job_failed = false;
+        let mut gone_jobs = 0;
         let mut completed_paths = std::collections::HashSet::new();
         let mut refused: Vec<crate::rejected_files::RejectedFile> = Vec::new();
         for job_id in &receipt.job_ids {
@@ -8890,7 +8903,14 @@ impl ContextStreamClient {
                 Err(Error::Http {
                     status: 404 | 410, ..
                 }) if receipt.job_paths.is_some() => {
-                    pending_jobs.push(*job_id);
+                    // Every accepted batch rewrites the receipt, so an older
+                    // receipt names no job the server accepted moments ago.
+                    if Self::written_within(&receipt_path, MISSING_JOB_GRACE) {
+                        pending_jobs.push(*job_id);
+                    } else {
+                        job_failed = true;
+                        gone_jobs += 1;
+                    }
                     continue;
                 }
                 Err(Error::Http {
@@ -8956,6 +8976,23 @@ impl ContextStreamClient {
             }
         }
 
+        if gone_jobs > 0 && gone_jobs == receipt.job_ids.len() {
+            // Nothing is left to settle, and a deleted project has no index
+            // status to ask for. Kept, the receipt held its files back and
+            // polled for its jobs on every pass, for good.
+            tracing::info!(
+                jobs = gone_jobs,
+                "Dropping an ingest receipt whose jobs the server no longer has"
+            );
+            if !Self::remove_pending_scan_receipt(&receipt_path, Some(receipt.receipt_id)) {
+                return Err(Error::Validation(
+                    "Could not remove settled ingest receipt".into(),
+                ));
+            }
+            return Ok(PendingScanReceiptReconcile::Reset {
+                selection_catch_up: catch_up_receipt,
+            });
+        }
         if pending_jobs.len() == receipt.job_ids.len()
             || (!pending_jobs.is_empty() && receipt.job_paths.is_none())
         {
@@ -32788,6 +32825,82 @@ mod tests {
         completed_server.await.expect("completed mock server");
 
         let _ = std::fs::remove_dir_all(temp_home);
+    }
+
+    /// A sync client kept asking for the jobs of a deleted project every two
+    /// seconds, for as long as it ran.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_receipt_whose_jobs_are_gone_is_dropped_after_the_grace() {
+        let _guard = env_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path().join("checkout");
+        std::fs::create_dir_all(&root).expect("checkout");
+        std::env::set_var("HOME", home.path());
+        let project_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let (receipt_path, mut receipt) = pending_scan_receipt_fixture(
+            &root,
+            project_id,
+            workspace_id,
+            &HashManifestData::default(),
+            &HashManifestData::default(),
+            vec!["src/a.rs".to_string()],
+        );
+        let gone = [Uuid::new_v4(), Uuid::new_v4()];
+        receipt.job_ids = gone.to_vec();
+        receipt.job_paths = Some(
+            gone.iter()
+                .map(|job| (*job, vec!["src/a.rs".to_string()]))
+                .collect(),
+        );
+        ContextStreamClient::persist_pending_scan_receipt(&receipt_path, &receipt)
+            .expect("persist receipt");
+        let missing = || {
+            (
+                "404 Not Found",
+                r#"{"error":"Ingest job not found"}"#.into(),
+            )
+        };
+
+        // Accepted a moment ago: the server may not show the jobs yet.
+        let (client, server) = client_with_http_sequence(vec![missing(), missing()]).await;
+        let fresh = client
+            .reconcile_pending_scan_receipt(
+                &receipt.checkout_root,
+                None,
+                &receipt.manifest_scope,
+                true,
+            )
+            .await
+            .expect("poll jobs accepted a moment ago");
+        assert!(matches!(fresh, PendingScanReceiptReconcile::Pending { .. }));
+        assert!(receipt_path.exists());
+        server.await.expect("mock server");
+
+        // Still unknown after the grace. The server answers the two job
+        // requests and nothing else: no index status is asked for.
+        std::fs::File::options()
+            .write(true)
+            .open(&receipt_path)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now() - MISSING_JOB_GRACE))
+            .expect("age the receipt");
+        let (client, server) = client_with_http_sequence(vec![missing(), missing()]).await;
+        let settled = client
+            .reconcile_pending_scan_receipt(
+                &receipt.checkout_root,
+                None,
+                &receipt.manifest_scope,
+                true,
+            )
+            .await
+            .expect("drop a receipt whose jobs are gone");
+        assert!(matches!(settled, PendingScanReceiptReconcile::Reset { .. }));
+        assert!(!receipt_path.exists());
+        server.await.expect("mock server");
     }
 
     #[test]

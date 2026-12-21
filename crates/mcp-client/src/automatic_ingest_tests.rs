@@ -36,8 +36,8 @@ struct FakeIndex {
     /// Jobs the next uploads are accepted with, one per upload, in order
     /// (after `next_job`).
     queued_jobs: Vec<Uuid>,
-    /// What the server reports for a given job: "failed", "completed" or
-    /// "running" (otherwise the answer every job gets).
+    /// What the server reports for a given job: "failed", "completed",
+    /// "running" or "missing", a 404 (otherwise the answer every job gets).
     job_replies: BTreeMap<Uuid, &'static str>,
     reject_deletion: bool,
     lose_ack: bool,
@@ -142,6 +142,10 @@ impl FakeServer {
                             .and_then(|id| Uuid::parse_str(id).ok());
                         match job.and_then(|job| state.job_replies.get(&job).copied()) {
                             Some("failed") => json!({"status": "failed", "files_failed": 1}),
+                            Some("missing") => {
+                                http_status = "404 Not Found";
+                                json!({"error": "Ingest job not found"})
+                            }
                             Some(status) => json!({"status": status, "files_failed": 0}),
                             None if state.job_failed => json!({"status": "failed", "files_failed": 1}),
                             None => json!({"status": if state.job_completed { "completed" } else { "running" }, "files_failed": 0}),
@@ -890,6 +894,68 @@ async fn automatic_ingest_waits_for_a_pending_exact_upload_instead_of_resending_
     std::fs::write(&path, "fn second_edit() {}\n").unwrap();
     server.scan(&root, project_id, workspace_id, "keep_warm_daemon").await;
     assert_eq!(server.uploads()[1]["files"][0]["content"], "fn second_edit() {}\n");
+    }).await;
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn automatic_ingest_sends_a_file_again_when_its_job_is_gone() {
+    with_test_clock(async {
+    let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let project_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let root = initialize_bound_ingest_fixture(home.path(), project_id, workspace_id).unwrap();
+    let path = root.join("lib.rs");
+    std::fs::write(&path, "fn edited() {}\n").unwrap();
+    let job = Uuid::new_v4();
+    let server = FakeServer::start(
+        project_id,
+        workspace_id,
+        FakeIndex {
+            next_job: Some(job),
+            job_replies: BTreeMap::from([(job, "missing")]),
+            ..FakeIndex::default()
+        },
+    )
+    .await;
+    let send = || {
+        let payload = ContextStreamClient::targeted_text_file_payload(
+            root.to_str().unwrap(),
+            path.to_str().unwrap(),
+        )
+        .unwrap();
+        server.client.ingest_files_from_hook(
+            project_id, workspace_id, vec![payload], vec![], true,
+            Some("watch"), root.to_str(), false, false,
+        )
+    };
+    assert_eq!(send().await.unwrap().job_ids, [job]);
+
+    // Accepted a moment ago: the job may not be visible yet, so the file waits.
+    let held = send().await.unwrap();
+    assert!(!held.submitted);
+    assert_eq!(held.stalled_job_paths, ["lib.rs"]);
+    assert_eq!(server.uploads().len(), 1);
+
+    // Still unknown after the grace: the job is gone and the file goes again.
+    let receipt = ContextStreamClient::pending_scan_receipt_path(
+        root.to_str().unwrap(), project_id, workspace_id,
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&receipt)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now() - MISSING_JOB_GRACE))
+        .unwrap();
+    let sent = send().await.unwrap();
+    assert!(sent.submitted);
+    assert!(sent.stalled_job_paths.is_empty());
+    assert_eq!(server.uploads().len(), 2);
+    assert_eq!(server.uploads()[1]["files"][0]["content"], "fn edited() {}\n");
+    assert!(!receipt.exists());
     }).await;
 }
 

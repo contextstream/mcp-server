@@ -1206,6 +1206,7 @@ async fn append_message_with_retries(
                 .header("X-API-Key", &config.api_key)
                 .header("Content-Type", "application/json")
                 .header("X-Idempotency-Key", &idempotency_key)
+                .header("Prefer", "return=minimal")
                 .json(&payload)
                 .timeout(timeout)
                 .send()

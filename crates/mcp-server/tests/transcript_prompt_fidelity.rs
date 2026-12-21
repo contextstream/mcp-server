@@ -12,7 +12,8 @@ mod queue;
 
 use axum::{
     body::Bytes,
-    http::{Method, StatusCode, Uri},
+    http::{request::Parts, Method, StatusCode},
+    response::IntoResponse,
     routing::any,
     Router,
 };
@@ -43,6 +44,7 @@ struct StoredTranscript {
 #[derive(Clone, Debug)]
 struct CapturedRequest {
     path: String,
+    minimal: bool,
 }
 
 #[derive(Default)]
@@ -64,16 +66,26 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
     let state = Arc::new(Mutex::new(MockState::default()));
     let route_state = Arc::clone(&state);
 
-    let app = Router::new().fallback(any(move |method: Method, uri: Uri, body: Bytes| {
+    let app = Router::new().fallback(any(move |parts: Parts, body: Bytes| {
         let state = Arc::clone(&route_state);
         async move {
+            let Parts {
+                method,
+                uri,
+                headers,
+                ..
+            } = parts;
+            let minimal = headers.get("prefer").is_some_and(|v| v == "return=minimal");
             let path = uri.path().to_string();
             let query = uri.query().map(str::to_string);
             let body_str = String::from_utf8_lossy(&body).to_string();
 
             let delay = {
                 let mut guard = state.lock().unwrap();
-                guard.requests.push(CapturedRequest { path: path.clone() });
+                guard.requests.push(CapturedRequest {
+                    path: path.clone(),
+                    minimal,
+                });
                 if path.starts_with("/api/v1/transcripts") {
                     guard.transcript_delay
                 } else {
@@ -94,7 +106,8 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                             "context": "[HOOK CONTEXT] Ready."
                         }
                     })),
-                );
+                )
+                    .into_response();
             }
 
             if path.starts_with("/api/v1/transcripts") {
@@ -103,7 +116,8 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         axum::Json(json!({ "error": "injected transcript outage" })),
-                    );
+                    )
+                        .into_response();
                 }
 
                 if path == "/api/v1/transcripts" && method == Method::GET {
@@ -132,7 +146,8 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                                 "total": items.len(),
                             }
                         })),
-                    );
+                    )
+                        .into_response();
                 }
 
                 if path == "/api/v1/transcripts" && method == Method::POST {
@@ -163,7 +178,8 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                                 "session_id": session_id,
                             }
                         })),
-                    );
+                    )
+                        .into_response();
                 }
 
                 if let Some(rest) = path.strip_prefix("/api/v1/transcripts/") {
@@ -178,7 +194,8 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                                 return (
                                     StatusCode::SERVICE_UNAVAILABLE,
                                     axum::Json(json!({ "error": "transient 503" })),
-                                );
+                                )
+                                    .into_response();
                             }
 
                             let payload: Value =
@@ -187,18 +204,23 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                                 guard.transcripts.iter_mut().find(|t| t.id == tid)
                             {
                                 transcript.messages.push(payload);
+                                if minimal {
+                                    return StatusCode::NO_CONTENT.into_response();
+                                }
                                 return (
                                     StatusCode::OK,
                                     axum::Json(json!({
                                         "success": true,
                                         "data": { "id": tid }
                                     })),
-                                );
+                                )
+                                    .into_response();
                             }
                             return (
                                 StatusCode::NOT_FOUND,
                                 axum::Json(json!({ "error": "transcript not found" })),
-                            );
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -208,6 +230,7 @@ async fn spawn_stateful_mock_api() -> (String, Arc<Mutex<MockState>>, tokio::tas
                 StatusCode::OK,
                 axum::Json(json!({ "data": { "ok": true } })),
             )
+                .into_response()
         }
     }));
 
@@ -699,7 +722,26 @@ async fn failed_prompt_write_retries_and_recovers_in_order_without_silent_drop()
     queue::drained(&sandbox.home, host_session).await;
 
     {
-        let transcripts = &state.lock().unwrap().transcripts;
+        let state = state.lock().unwrap();
+        let appends: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|r| r.path.ends_with("/messages"))
+            .collect();
+        assert!(appends.len() >= 2, "expected an append and its retry");
+        assert!(
+            appends.iter().all(|r| r.minimal),
+            "appends only need status"
+        );
+        assert!(
+            state
+                .requests
+                .iter()
+                .filter(|r| r.path == "/api/v1/transcripts")
+                .all(|r| !r.minimal),
+            "creation and lookup still need transcript IDs"
+        );
+        let transcripts = &state.transcripts;
         assert_eq!(transcripts.len(), 1);
         let contents: Vec<&str> = transcripts[0]
             .messages

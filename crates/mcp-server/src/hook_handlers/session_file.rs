@@ -298,6 +298,16 @@ fn is_harness_text(text: &str) -> bool {
         || HARNESS_TAGS.iter().any(|tag| text.contains(tag))
 }
 
+/// SessionEnd can supply just the final reply. Without a usable transcript we
+/// cannot rule out account setup, so apply the full scrub before truncating.
+pub(crate) fn fallback_reply(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || is_harness_text(text) {
+        return None;
+    }
+    Some(capped(&super::common::scrub_setup_secrets(text)))
+}
+
 /// A message as the live capture bounds it: at most 16 KiB, cut on a character boundary.
 fn capped(text: &str) -> String {
     super::transcript_capture::cap_transcript_message(

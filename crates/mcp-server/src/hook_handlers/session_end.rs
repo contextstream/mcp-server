@@ -45,12 +45,6 @@ pub async fn handle() -> Result<()> {
         .and_then(|v| v.as_str())
         .or_else(|| input.get("agent_action_name").and_then(|v| v.as_str()))
         .unwrap_or("user_exit");
-    let last_assistant_message = input
-        .get("last_assistant_message")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(String::from);
     let cwd = super::common::extract_cwd(&input);
 
     // The session's last edits reach the index before it is gone.
@@ -71,7 +65,11 @@ pub async fn handle() -> Result<()> {
     };
 
     if stats.messages.is_empty() {
-        if let Some(message) = last_assistant_message {
+        if let Some(message) = input
+            .get("last_assistant_message")
+            .and_then(Value::as_str)
+            .and_then(super::session_file::fallback_reply)
+        {
             stats.messages.push(serde_json::json!({
                 "role": "assistant",
                 "content": message,
@@ -153,7 +151,8 @@ async fn save_full_transcript(
     let mut payload = serde_json::json!({
         "session_id": session_id,
         "messages": stats.messages,
-        "started_at": stats.started_at,
+        // A final reply alone gives no session start. An empty string rejects the whole save.
+        "started_at": (!stats.started_at.is_empty()).then_some(&stats.started_at),
         "source_type": "session_end",
         "title": format!("Session transcript ({})", reason),
         "metadata": {

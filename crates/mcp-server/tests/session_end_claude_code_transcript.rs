@@ -72,6 +72,10 @@ impl Sandbox {
     }
 
     fn run_session_end(&self, transcript: &Path) -> Output {
+        self.run_with_input(json!({ "transcript_path": transcript }))
+    }
+
+    fn run_with_input(&self, mut payload: Value) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
             .args(["hook", "session-end"])
             .current_dir(&self.repo)
@@ -90,13 +94,10 @@ impl Sandbox {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn hook");
-        let payload = json!({
-            "session_id": "sess-claude-code-1",
-            "hook_event_name": "SessionEnd",
-            "transcript_path": transcript,
-            "cwd": self.repo,
-            "reason": "prompt_input_exit",
-        });
+        payload["session_id"] = json!("sess-claude-code-1");
+        payload["hook_event_name"] = json!("SessionEnd");
+        payload["cwd"] = json!(self.repo);
+        payload["reason"] = json!("prompt_input_exit");
         child
             .stdin
             .take()
@@ -119,6 +120,53 @@ fn posted(captured: &Captured, route: &str) -> Vec<Value> {
         .filter(|(path, _)| path == route)
         .map(|(_, body)| serde_json::from_str(body).expect("JSON body"))
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_end_without_a_readable_file_has_no_start_time() {
+    let (api_url, captured, server) = spawn_capture_server().await;
+    let sandbox = Sandbox::new(&api_url);
+    for mut input in [json!({}), json!({"transcript_path": sandbox.repo})] {
+        input["last_assistant_message"] = json!("  Tests passed.  ");
+        input["transcripts_enabled"] = json!(true);
+        assert!(sandbox.run_with_input(input).status.success());
+    }
+    let posts = posted(&captured, "POST /api/v1/transcripts");
+    assert_eq!(posts.len(), 2);
+    for body in posts {
+        assert!(body["started_at"].is_null());
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["content"], "Tests passed.");
+        chrono::DateTime::parse_from_rfc3339(messages[0]["timestamp"].as_str().unwrap()).unwrap();
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_end_bounds_the_fallback_and_respects_the_file_and_save_policy() {
+    let (api_url, captured, server) = spawn_capture_server().await;
+    let sandbox = Sandbox::new(&api_url);
+    for input in [
+        json!({"transcripts_enabled": false, "last_assistant_message": "disabled"}),
+        json!({"transcripts_enabled": true, "last_assistant_message": "   "}),
+        json!({"transcripts_enabled": true, "last_assistant_message": "<task-notification>output"}),
+        json!({"transcripts_enabled": true, "last_assistant_message":
+            format!("Test cbiq_example 123456 {}", "界".repeat(6000))}),
+        json!({"transcripts_enabled": true, "last_assistant_message": "extra reply", "transcript_path": fixture()}),
+    ] {
+        assert!(sandbox.run_with_input(input).status.success());
+    }
+    let posts = posted(&captured, "POST /api/v1/transcripts");
+    assert_eq!(posts.len(), 2);
+    let fallback = posts[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(fallback.starts_with("Test [redacted-credential] [code] "));
+    assert!(fallback.len() <= 16 * 1024 && fallback.ends_with("..."));
+    assert_eq!(posts[1]["messages"].as_array().unwrap().len(), 2);
+    assert!(!posts[1].to_string().contains("extra reply"));
+    chrono::DateTime::parse_from_rfc3339(posts[1]["started_at"].as_str().unwrap()).unwrap();
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

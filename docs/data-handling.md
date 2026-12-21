@@ -30,9 +30,9 @@ wizard summarizes its data controls before writing configuration.
 | Local Git capture | on | Event type; commit SHA/time; branch/ref names; aggregate additions, deletions and files changed; first-line commit subject bounded to 256 characters and redacted; opaque `checkout-v1:<uuid>`; canonical credential-free repository remote; optional session/agent label | `CONTEXTSTREAM_GIT_CAPTURE=off`, or set `.contextstream/config.json` `git_capture.enabled=false`; restrict `git_capture.events`. Either also keeps the branch name out of the prompt hook's and the mid-run poll's requests |
 | On or off by folder | `everywhere` on a machine set up before (unless the account chose); the first setup on a machine asks, offering the account's choice, else `projects` | In a folder where ContextStream is off, nothing from the hooks, the sync bridge, Git capture, the local server or the relay. Claude Code's connect command and the relay send `x-contextstream-active` (`on` or `off`, never a path). The account's choice (`GET /api/v1/users/me/active`) and, under `projects`, the project listing are read with no folder. See [Folders where ContextStream is off](#folders-where-contextstream-is-off) | `contextstream-mcp configure --active everywhere` or `projects`; `contextstream-mcp off` and `on`; `CONTEXTSTREAM_ACTIVE`; `"active": false` in a checkout's `.contextstream/config.json`; `contextstream-mcp configure --offers off`. `CONTEXTSTREAM_ACTIVE_ACCOUNT_REFRESH=off` stops the two reads |
 | Session journal | Off | The journal stays local. The optional upload below sends only selected fields | `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on. Delete `~/.contextstream/journal` to clear it |
-| Journal upload | Off | For each tool call: its kind, command class, success, exit status, duration and a hash of the command. A command that still runs in the background when its call returns is sent without the success, the status and the duration. Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
+| Journal upload | Off | The session ID, the repository key, and the workspace and project IDs when known. For each tool call: its time, turn and place in the session, how many edits and compactions came before it, its kind, command class, success, exit status, duration and a hash of the command. A command that still runs in the background when its call returns is sent without the success, the status and the duration. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)). Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
 | Workspace hook rules | Off | The session ID and repository key, to fetch the rules for this session | `CONTEXTSTREAM_HOOK_RULES=on` |
-| Hosted hook call at stop | Off | The agent's final reply for the turn, the turn's journal entries without paths or commands, and the checkout's tree ID | Only when workspace hook rules are on and name a stop endpoint |
+| Hosted hook call at stop | Off | The session ID, the repository key, the workspace and project IDs when known, the turn number, whether an earlier answer kept the turn going, the agent's final reply for the turn, the turn's journal entries without paths or commands, and the checkout's tree ID. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)) | Only when workspace hook rules are on and name a stop endpoint |
 
 ## Remote checks and verification
 
@@ -409,8 +409,9 @@ uses. Workspace members who can read the run's project see it live, on the ticke
 - **The agent** is the one the `progress` tool reports for the session (see the table above), so a run keeps one name.
   A subagent's own run is named after its session and the subagent's type ("Claude Code 3fa9 · Explore"), with an id
   that holds a digest of the subagent's id.
-- **Never sent by the hooks:** prompt text, tool inputs or outputs, file names or contents, commands, a folder, user or
-  host name, or the editor's own session id.
+- **Never sent with these signals:** prompt text, tool inputs or outputs, file names or contents, commands, a folder,
+  user or host name, or the editor's own session id. Two other requests, both off as shipped, can name a session's runs
+  beside that id: see [Runs beside the session](#runs-beside-the-session).
 - **Local state:** `~/.contextstream/run-progress/<digest of the editor's session id>.json` holds the session's open
   runs and the signals not sent yet. Files untouched for a week are removed.
 - **The keep-alive process:** tool-call hooks never touch the network. While a session has an open run, one detached
@@ -471,6 +472,23 @@ Controls, per machine (set them in the environment your editor starts with):
 - An API that answers 401, 403 or 404 to a report ends reporting for that session.
 - There is no workspace-wide or per-person setting yet. It needs a change to the ContextStream API and is tracked
   there; until it exists, the two switches above are the controls.
+
+## Runs beside the session
+
+A live progress report never says which of your editor's sessions made it. With `CONTEXTSTREAM_HOOK_RULES=on`, two other
+requests can. The journal upload and the hosted hook call at stop carry the editor's session id, and where the hook
+rules answer lists `runs` under `takes`, both also carry the ids of the runs that session reported with `progress`: at
+most eight, the ones it reported last, a finished one included.
+
+- **What it tells:** which session a run came from, and so which of the session's journal entries belong to its work.
+  They are ids only. The titles, steps and summaries of a run are in its own reports.
+- **To whom:** the ContextStream API that gave the rules, under your own key, as the rest of those two requests.
+- **When:** with each of the two requests while the rules hold. A server that does not list `runs` is sent none, and
+  its requests are what they were. The request that fetches the rules never names a run.
+- **Only its own:** each session names the runs its own `progress` calls reported, never another session's.
+- **Local state:** where hook rules are on, the ids are kept in the session's folder under `~/.contextstream/journal`
+  (`state.json`), with or without the journal.
+- **Controls:** `CONTEXTSTREAM_HOOK_RULES` unset or `off`, which is the default, sends neither request and keeps no id.
 
 ## What a person sends a run
 
@@ -706,7 +724,8 @@ kept for on or off by folder are listed under
 - **Local state:** with `CONTEXTSTREAM_SESSION_JOURNAL=on`, the hooks keep a journal of each session's tool calls in
   `~/.contextstream/journal/<digest of the editor's session id>/`. `state.json` holds the session's counters (turns,
   compactions and edits), for each file read or edited when it was last read and the SHA-256 of its last edit, and for
-  each failing command, by a digest, how many times it failed since it last succeeded. `entries.jsonl` holds one line,
+  each failing command, by a digest, how many times it failed since it last succeeded. With workspace hook rules on it
+  also holds the ids of the last eight runs the session reported. `entries.jsonl` holds one line,
   with its time and the tool's name, for each file read (the file's path), edit (its path and SHA-256), shell command
   (the command, whether it succeeded, its exit status and how long the editor says it took; none of the three for a
   command that still runs in the background when its call returns), compaction and turn's

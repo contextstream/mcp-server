@@ -19,6 +19,11 @@ pub struct HookRules {
     pub rules: Vec<serde_json::Value>,
     pub calls: Calls,
     pub budgets: Budgets,
+    /// The optional parts of a request's body this server takes. A server
+    /// refuses a body with a field it does not know, so a part that is not
+    /// named here is never sent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<String>,
 }
 
 #[derive(Default, Deserialize, Serialize, Clone)]
@@ -118,6 +123,11 @@ impl HookRules {
             .upload
             .filter(|c| same_api(&base, &c.url).is_some());
         Some(self)
+    }
+
+    /// Whether a request may name the runs its session reported.
+    pub fn takes_runs(&self) -> bool {
+        self.takes.iter().any(|part| part == "runs")
     }
 
     pub fn class_of(&self, command: &str) -> Option<&str> {
@@ -328,6 +338,24 @@ mod tests {
         assert_eq!(r.class_of("echo hi"), Some("t"));
         assert_eq!(r.class_of("hi"), Some("u"));
         assert_eq!(r.class_of("echo"), None);
+    }
+
+    #[test]
+    fn runs_are_taken_only_by_a_server_that_says_so() {
+        for (answer, takes) in [
+            (json!({}), false),
+            (json!({"takes":[]}), false),
+            (json!({"takes":["run","RUNS","entries"]}), false),
+            (json!({"takes":["entries","runs"]}), true),
+        ] {
+            let read = rules(answer.clone());
+            assert_eq!(read.takes_runs(), takes, "{answer}");
+            // The copy kept on this machine says the same.
+            let kept = serde_json::to_vec(&read).unwrap();
+            assert_eq!(HookRules::read(&kept, API).unwrap().takes_runs(), takes);
+        }
+        let kept = serde_json::to_value(rules(json!({}))).unwrap();
+        assert!(kept.get("takes").is_none());
     }
 
     #[test]

@@ -46,6 +46,16 @@ impl Cache {
             .is_some_and(|age| age < self.ttl())
     }
 
+    /// The runs to name in a request of this session: the ones it reported
+    /// (`state`), and none unless the server said that it takes them.
+    pub(super) fn runs(&self, state: &journal::JournalState) -> Vec<uuid::Uuid> {
+        if self.rules.takes_runs() {
+            state.newest_runs().to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn covers_prompt(&self, now: u64) -> bool {
         // Renew active rules in the background at a prompt in the second
         // half of their lifetime. Never extend their actual expiry.

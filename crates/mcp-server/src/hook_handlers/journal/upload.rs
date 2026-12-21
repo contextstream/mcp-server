@@ -154,7 +154,7 @@ async fn send(key: &str) -> Option<()> {
     fs2::FileExt::try_lock_exclusive(&lock).ok()?;
     loop {
         let (cache, cfg) = hook_rules::load(key)?;
-        let call = cache.rules.calls.upload?;
+        let call = cache.rules.calls.upload.as_ref()?;
         let current = state(&dir)?;
         let after = current.sent_seq.max(cache.after_seq);
         if after >= current.seq {
@@ -164,9 +164,13 @@ async fn send(key: &str) -> Option<()> {
         if pending.is_empty() {
             return None;
         }
+        let runs = cache.runs(&current);
         for batch in pending.chunks(BATCH) {
-            let body =
+            let mut body =
                 serde_json::json!({"session_key":key,"repo_key":cache.repo_key,"entries":batch});
+            if !runs.is_empty() {
+                body["runs"] = serde_json::json!(runs);
+            }
             hook_rules::client(&cfg).post(&call.url, &body).await?;
             let seq = batch.last()?.seq;
             with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {

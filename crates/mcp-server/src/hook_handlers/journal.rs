@@ -64,6 +64,8 @@ const LOCK_WAIT: Duration = Duration::from_millis(50);
 const JOURNAL_VERSION: u32 = 1;
 /// The command class every shell command is in: also used alongside a more specific class.
 const SHELL_CLASS: &str = "shell";
+/// The most runs a request names, and the most that are remembered.
+const MAX_RUNS: usize = 8;
 /// The `tool` of the entries that mark a turn's end and a compaction, which
 /// are no tool call of their own.
 const TURN_ENDED: &str = "turn_ended";
@@ -101,10 +103,48 @@ pub(crate) struct JournalState {
     /// checkout read. Never reuse a previous checkout as evidence.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stop_tree_timed_out: bool,
+    /// The runs the session reported with `progress`, by id, the one reported
+    /// last at the end, at most [`MAX_RUNS`]. Kept where workspace hook rules
+    /// are on ([`note_run`]). A run that has ended stays until newer ones take
+    /// its place: the turn's last upload goes out after the report that ends it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<uuid::Uuid>,
+}
+
+impl JournalState {
+    fn remember_run(&mut self, run: uuid::Uuid) {
+        self.runs.retain(|known| *known != run);
+        self.runs.push(run);
+        let excess = self.runs.len().saturating_sub(MAX_RUNS);
+        self.runs.drain(..excess);
+    }
+
+    /// The runs a request may name: the ones reported last.
+    pub(super) fn newest_runs(&self) -> &[uuid::Uuid] {
+        &self.runs[self.runs.len().saturating_sub(MAX_RUNS)..]
+    }
 }
 
 fn no_blocks(n: &u32) -> bool {
     *n == 0
+}
+
+/// Remember that the session reported `run`, for the requests that name its
+/// runs where the server asks for them ([`super::hook_rules::Cache::runs`]).
+/// Those requests need workspace hook rules, so where they are off nothing is
+/// kept. Skipped when another hook holds the session's state longer than
+/// 50 ms: the run's next report is remembered.
+pub(super) fn note_run(session_key: &str, run: uuid::Uuid) {
+    if !super::hook_rules::enabled() {
+        return;
+    }
+    if let Some(dir) = session_dir(session_key) {
+        with_locked_json_within(
+            &dir.join(STATE_FILE),
+            LOCK_WAIT,
+            |state: &mut JournalState| state.remember_run(run),
+        );
+    }
 }
 
 /// Reserve a slot before printing, then count it only if the hook prints.
@@ -747,6 +787,27 @@ mod tests {
         let after = apply(&mut state, read(LIB));
         assert_eq!((after.seq, after.turn, after.epoch), (4, 1, 1));
         assert_eq!(state.write_seq, 0);
+    }
+
+    #[test]
+    fn the_runs_a_session_reported_are_few_and_outlive_its_turns() {
+        let mut state = JournalState::default();
+        let bare = serde_json::to_string(&state).expect("the state");
+        assert!(!bare.contains("runs"), "{bare}");
+
+        let run = |n: usize| uuid::Uuid::from_u128(n as u128 + 1);
+        for n in 0..(MAX_RUNS + 2) {
+            state.remember_run(run(n));
+        }
+        // Reported again: once, and now the last.
+        state.remember_run(run(4));
+        apply(&mut state, Event::TurnEnded);
+        let kept: Vec<_> = [2, 3, 5, 6, 7, 8, 9, 4].into_iter().map(run).collect();
+        assert_eq!(state.runs, kept);
+
+        // A file with more than a request may name still gives a request few.
+        state.runs.insert(0, run(20));
+        assert_eq!(state.newest_runs(), kept);
     }
 
     #[test]

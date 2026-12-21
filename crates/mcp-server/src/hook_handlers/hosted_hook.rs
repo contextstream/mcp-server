@@ -17,6 +17,9 @@ pub(crate) struct StopBody<'a> {
     pub(super) tree: Option<String>,
     pub(super) repo_key: Option<String>,
     pub(super) entries: Vec<UploadEntry>,
+    /// Left out when there is none to name ([`super::hook_rules::Cache::runs`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) runs: Vec<uuid::Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +77,9 @@ mod tests {
             let mut request = [0u8; 4096];
             assert!(socket.read(&mut request).await.unwrap() > 0);
             socket
-                .write_all(b"HTTP/1.1 200 OK\r\nx-request-id: example-1\r\nContent-Length: 100\r\n\r\n{")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nx-request-id: example-1\r\nContent-Length: 100\r\n\r\n{",
+                )
                 .await
                 .unwrap();
             // Open until the call has given up.
@@ -97,6 +102,7 @@ mod tests {
             tree: None,
             repo_key: None,
             entries: Vec::new(),
+            runs: Vec::new(),
         };
         let mut id = None;
         let answer = stop_call(&rules, body, Duration::from_secs(1), &mut id).await;

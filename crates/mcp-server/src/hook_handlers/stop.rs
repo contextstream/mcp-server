@@ -299,6 +299,7 @@ async fn hosted_answer(
     } else {
         Vec::new()
     };
+    let runs = cache.runs(&current);
     let message = super::common::scrub_credential_tokens(
         input
             .get("last_assistant_message")
@@ -331,6 +332,7 @@ async fn hosted_answer(
             tree: snapshot.ok().flatten(),
             repo_key: cache.repo_key,
             entries,
+            runs,
         };
         let left = until.saturating_duration_since(Instant::now());
         stop_call(rules, body, left, &mut request_id).await

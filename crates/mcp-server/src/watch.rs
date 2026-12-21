@@ -115,6 +115,7 @@ const WATCH_RELOAD_REQUEST_FILE: &str = "watch.reload";
 const LINK_AUDIT_REQUEST_FILE: &str = "watch.link-audit";
 const BRIDGE_CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const BRIDGE_CONTROL_CLAIM_INTERVAL: Duration = Duration::from_secs(30);
+const COORDINATION_CATCHUP_INTERVAL: Duration = Duration::from_secs(45);
 const BRIDGE_CONTROL_LEASE_SECONDS: u64 = 180;
 const BRIDGE_CONTROL_RENEW_INTERVAL: Duration = Duration::from_secs(45);
 const WATCH_HEARTBEAT_SCHEMA_VERSION: u16 = 1;
@@ -2364,9 +2365,12 @@ pub async fn run_watch() -> Result<()> {
     bridge_heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut bridge_claim_tick = tokio::time::interval(BRIDGE_CONTROL_CLAIM_INTERVAL);
     bridge_claim_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut coordination_catchup_tick = tokio::time::interval(COORDINATION_CATCHUP_INTERVAL);
+    coordination_catchup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let bridge_control_supported = Arc::new(AtomicBool::new(true));
     let bridge_heartbeat_running = Arc::new(AtomicBool::new(false));
     let bridge_claim_running = Arc::new(AtomicBool::new(false));
+    let coordination_catchup_running = Arc::new(AtomicBool::new(false));
     let bridge_instance_id = lock.owner_id;
 
     loop {
@@ -2568,6 +2572,19 @@ pub async fn run_watch() -> Result<()> {
                             supported,
                         )
                         .await;
+                        running.store(false, Ordering::Release);
+                    });
+                }
+            }
+            _ = coordination_catchup_tick.tick() => {
+                if coordination_catchup_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let running = coordination_catchup_running.clone();
+                    tokio::spawn(async move {
+                        crate::hook_handlers::mid_run_notices::poll_active_sessions_for_watch()
+                            .await;
                         running.store(false, Ordering::Release);
                     });
                 }

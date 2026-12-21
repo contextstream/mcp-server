@@ -3608,6 +3608,10 @@ async fn handle_call_tool_method(
             ) {
                 target.extend(fields);
             }
+            if !review_cred_only {
+                attach_http_mid_run_notices(&mut response, name, &state.client, &state.session)
+                    .await;
+            }
             Ok(response)
         }
         Err(err) => {
@@ -4356,13 +4360,24 @@ pub async fn auth_middleware(
     } else {
         client_session_from_headers(&headers)
     };
-    // A client can name its agent (`mcp_client::agent_handle::HEADER`).
-    // Untrusted input too: a label for the caller's own reports, written only
-    // where the caller's credential may write.
+    // A client can name its agent (`mcp_client::agent_handle::HEADER`),
+    // human title (`HEADER_TITLE`), and device identity (`HEADER_DEVICE_*`).
+    // Untrusted input: labels for the caller's own presence/coordination,
+    // scoped strictly to the caller's authenticated request.
     let agent_handle = if review_cred_only {
         None
     } else {
         agent_handle_from_headers(&headers)
+    };
+    let agent_title = if review_cred_only {
+        None
+    } else {
+        agent_title_from_headers(&headers)
+    };
+    let device_headers = if review_cred_only {
+        None
+    } else {
+        device_headers_from_headers(&headers)
     };
 
     // Wrap handler execution with per-request auth, config, and session-
@@ -4450,15 +4465,32 @@ pub async fn auth_middleware(
             None => exec_with_client_session().await,
         }
     };
+    let exec_with_agent_title = || async move {
+        match agent_title {
+            Some(title) => {
+                mcp_client::agent_handle::run_with_header_title(title, exec_with_agent_handle).await
+            }
+            None => exec_with_agent_handle().await,
+        }
+    };
+    let exec_with_device_headers = || async move {
+        match device_headers {
+            Some(device) => {
+                mcp_client::agent_handle::run_with_device_headers(device, exec_with_agent_title)
+                    .await
+            }
+            None => exec_with_agent_title().await,
+        }
+    };
     // The edge's view of the caller's location rides every API call made for
     // this request, and the tenant home the API names on those calls comes
     // back on this response so the MCP gateway at the edge can remember it.
     let exec_with_edge_geography = || async move {
         match edge_geography {
             Some(geography) => {
-                mcp_client::run_with_edge_geography(geography, exec_with_agent_handle).await
+                mcp_client::run_with_edge_geography(geography, exec_with_device_headers).await
             }
-            None => exec_with_agent_handle().await,
+            None => exec_with_device_headers().await,
         }
     };
     let (mut response, tenant_home) = mcp_client::run_capturing_tenant_home(|| async move {
@@ -4493,6 +4525,308 @@ fn agent_handle_from_headers(headers: &HeaderMap) -> Option<String> {
         .to_str()
         .ok()?;
     mcp_client::agent_handle::normalize_agent_handle(raw)
+}
+
+/// The human-readable agent title a client sent (`mcp_client::agent_handle::HEADER_TITLE`),
+/// spaces allowed (e.g. `"Lead Architect"`).
+fn agent_title_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(mcp_client::agent_handle::HEADER_TITLE_LOWERCASE)?
+        .to_str()
+        .ok()?;
+    mcp_client::agent_handle::normalize_agent_title(raw)
+}
+
+/// Cross-device identity headers sent by a remote client.
+fn device_headers_from_headers(
+    headers: &HeaderMap,
+) -> Option<mcp_client::agent_handle::DeviceHeaders> {
+    let device_id = headers
+        .get(mcp_client::agent_handle::HEADER_DEVICE_ID_LOWERCASE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(mcp_client::agent_handle::normalize_device_id);
+    let device_name = headers
+        .get(mcp_client::agent_handle::HEADER_DEVICE_NAME_LOWERCASE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(mcp_client::agent_handle::normalize_device_name);
+    let device_os = headers
+        .get(mcp_client::agent_handle::HEADER_DEVICE_OS_LOWERCASE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(mcp_client::agent_handle::normalize_device_os);
+    let parsed = mcp_client::agent_handle::DeviceHeaders {
+        device_id,
+        device_name,
+        device_os,
+    };
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+/// Per-caller, per-session mid-run coordination notice bucket on the hosted
+/// HTTP gateway. Strictly keyed by `(caller_cache_identity, session_id)` so
+/// tenants never share state.
+#[derive(Default)]
+struct HttpNoticeBucket {
+    last_poll_ms: u64,
+    last_touch_ms: u64,
+    polling: bool,
+    last_cursor: Option<String>,
+    delivered_notice_ids: Vec<String>,
+    pending: Vec<String>,
+}
+
+const HTTP_NOTICE_MAX_BUCKETS: usize = 2048;
+const HTTP_NOTICE_BUCKET_TTL_MS: u64 = 15 * 60 * 1000;
+const HTTP_NOTICE_MAX_PENDING: usize = 16;
+const HTTP_NOTICE_MAX_DELIVERED: usize = 256;
+
+fn http_notice_buckets() -> &'static std::sync::Mutex<HashMap<String, HttpNoticeBucket>> {
+    static BUCKETS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, HttpNoticeBucket>>> =
+        std::sync::OnceLock::new();
+    BUCKETS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn http_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn http_payload_text(payload: &Value) -> String {
+    payload
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Attach pending mid-run coordination notices for hookless/remote clients on
+/// the hosted HTTP gateway, using two-phase non-destructive polling
+/// (`consume_notices=false`, marking `delivered` only after attaching to the
+/// response). Keyed strictly by `(caller_cache_identity, session_id)`.
+async fn attach_http_mid_run_notices(
+    response: &mut Value,
+    tool_name: &str,
+    client: &ContextStreamClient,
+    session: &SessionManager,
+) {
+    if !crate::hook_handlers::mid_run_notices::mid_run_notices_enabled() {
+        return;
+    }
+    let Some(caller_id) = mcp_client::get_task_caller_cache_identity() else {
+        return;
+    };
+    let session_state = session.state().await;
+    let session_id = session_state
+        .api_session_id
+        .clone()
+        .or(session_state.session_id.clone())
+        .or_else(mcp_client::get_task_mcp_session_id)
+        .or_else(mcp_client::client_session::current);
+    let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let bucket_key = format!("{caller_id}:{session_id}");
+    let buckets = http_notice_buckets();
+    let now_ms = http_now_ms();
+
+    if matches!(tool_name, "context" | "init" | "coordination") {
+        let shown = http_payload_text(response);
+        let ids = mcp_tools::domains::coordination::extract_notice_ids_from_text(&shown);
+        if !ids.is_empty() {
+            let mut map = buckets.lock().unwrap_or_else(|e| e.into_inner());
+            let bucket = map.entry(bucket_key).or_default();
+            bucket.last_touch_ms = now_ms;
+            for id in ids {
+                if !bucket.delivered_notice_ids.contains(&id) {
+                    if bucket.delivered_notice_ids.len() >= HTTP_NOTICE_MAX_DELIVERED {
+                        bucket.delivered_notice_ids.remove(0);
+                    }
+                    bucket.delivered_notice_ids.push(id);
+                }
+            }
+        }
+        return;
+    }
+
+    let workspace_id = session_state
+        .workspace_id
+        .or_else(|| mcp_client::get_task_auth_override().and_then(|a| a.workspace_id))
+        .or(client.config().await.default_workspace_id);
+    let Some(workspace_id) = workspace_id else {
+        return;
+    };
+
+    let poll_interval = crate::hook_handlers::mid_run_notices::poll_interval_ms();
+    let (notices, start_poll, prior_cursor) = {
+        let mut map = buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > HTTP_NOTICE_MAX_BUCKETS {
+            map.retain(|_, b| now_ms.saturating_sub(b.last_touch_ms) <= HTTP_NOTICE_BUCKET_TTL_MS);
+        }
+        let bucket = map.entry(bucket_key.clone()).or_default();
+        bucket.last_touch_ms = now_ms;
+        let due = !bucket.polling && now_ms.saturating_sub(bucket.last_poll_ms) >= poll_interval;
+        if due {
+            bucket.polling = true;
+            bucket.last_poll_ms = now_ms;
+        }
+        (
+            std::mem::take(&mut bucket.pending),
+            due,
+            bucket.last_cursor.clone(),
+        )
+    };
+
+    if start_poll {
+        let identity = mcp_client::agent_handle::resolve_caller_identity(
+            true,
+            session_state.folder_path.as_deref(),
+            None,
+        );
+        let mut body = serde_json::json!({
+            "workspace_id": workspace_id,
+            "session_id": session_id,
+            "coordination_session_id": session_id,
+            "hook_type": "mid_run_poll",
+            "editor": "mcp_http",
+            "harness": "mcp_http",
+            "transport": "http",
+            "consume_notices": false,
+        });
+        if let Some(pid) = session_state.project_id {
+            body["project_id"] = serde_json::json!(pid);
+        }
+        if let Some(ref handle) = identity.handle {
+            body["agent_name"] = serde_json::json!(handle);
+        }
+        if let Some(ref title) = session_state.agent_title.clone().or(identity.title) {
+            body["agent_title"] = serde_json::json!(title);
+            body["title"] = serde_json::json!(title);
+        }
+        if let Some(ref role) = session_state
+            .agent_role
+            .clone()
+            .or_else(|| identity.role.map(str::to_string))
+        {
+            body["agent_role"] = serde_json::json!(role);
+            body["role"] = serde_json::json!(role);
+        }
+        if let Some(ref dev_id) = identity.device_id {
+            body["device_id"] = serde_json::json!(dev_id);
+        }
+        if let Some(ref dev_name) = identity.device_name {
+            body["device_name"] = serde_json::json!(dev_name);
+        }
+        if let Some(ref dev_os) = identity.device_os {
+            body["device_os"] = serde_json::json!(dev_os);
+        }
+        if let Some(after) = prior_cursor {
+            body["after"] = serde_json::json!(after);
+        }
+        let client_bg = client.clone();
+        let key_bg = bucket_key.clone();
+        mcp_client::spawn_with_task_context(async move {
+            let fetched = client_bg.post::<Value, _>("/context/hook", body).await.ok();
+            let mut map = http_notice_buckets()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(bucket) = map.get_mut(&key_bg) {
+                bucket.polling = false;
+                if let Some(payload) = fetched {
+                    let data = payload.get("data").unwrap_or(&payload);
+                    if let Some(cursor) = data
+                        .get("next_after")
+                        .or_else(|| data.get("coordination_cursor"))
+                        .or_else(|| data.get("cursor"))
+                        .and_then(|v| match v {
+                            Value::String(s) => {
+                                let t = s.trim();
+                                (!t.is_empty()).then(|| t.to_string())
+                            }
+                            Value::Number(n) => Some(n.to_string()),
+                            _ => None,
+                        })
+                    {
+                        bucket.last_cursor = Some(cursor);
+                    }
+                    if let Some(ctx) = data.get("context").and_then(Value::as_str) {
+                        let mut new_lines = Vec::new();
+                        for line in ctx.lines().map(str::trim) {
+                            if !line.starts_with("[COORDINATION]") {
+                                continue;
+                            }
+                            let token =
+                                crate::hook_handlers::mid_run_notices::extract_notice_id_from_line(
+                                    line,
+                                )
+                                .unwrap_or_else(|| line.to_string());
+                            if bucket.delivered_notice_ids.contains(&token) {
+                                continue;
+                            }
+                            if bucket.delivered_notice_ids.len() >= HTTP_NOTICE_MAX_DELIVERED {
+                                bucket.delivered_notice_ids.remove(0);
+                            }
+                            bucket.delivered_notice_ids.push(token);
+                            new_lines.push(line.to_string());
+                        }
+                        if !new_lines.is_empty() {
+                            let rendered = format!(
+                                "[CONTEXTSTREAM LIVE NOTICE] New while you were working (delivered — ack via coordination(action=\"ack\", notice_id=\"...\") or reply):\n{}\nRead it now and act on anything above that applies to your current work.",
+                                new_lines.join("\n")
+                            );
+                            bucket.pending.push(rendered);
+                            let excess =
+                                bucket.pending.len().saturating_sub(HTTP_NOTICE_MAX_PENDING);
+                            bucket.pending.drain(0..excess);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    if notices.is_empty() {
+        return;
+    }
+    let joined = notices.join("\n\n");
+    match response.get_mut("content").and_then(Value::as_array_mut) {
+        Some(content) => {
+            content.push(serde_json::json!({
+                "type": "text",
+                "text": joined,
+            }));
+            let notice_ids =
+                mcp_tools::domains::coordination::extract_notice_ids_from_text(&joined);
+            if !notice_ids.is_empty() {
+                let client_bg = client.clone();
+                let dev_id = mcp_client::agent_handle::header_device_id();
+                let sid_bg = session_id;
+                mcp_client::spawn_with_task_context(async move {
+                    let _ = client_bg
+                        .mark_coordination_deliveries(
+                            &notice_ids,
+                            "delivered",
+                            Some(workspace_id),
+                            dev_id.as_deref(),
+                            Some(&sid_bg),
+                        )
+                        .await;
+                });
+            }
+        }
+        None => {
+            let mut map = buckets.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bucket) = map.get_mut(&bucket_key) {
+                bucket.pending.extend(notices);
+            }
+        }
+    }
 }
 
 /// The token a client sent to name its connection, when it has the one shape
@@ -4556,6 +4890,162 @@ mod client_session_header_tests {
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn agent_title_and_device_headers_parse_cleanly_from_http_request() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            mcp_client::agent_handle::HEADER_TITLE_LOWERCASE,
+            "  Lead   Architect  ".parse().unwrap(),
+        );
+        headers.insert(
+            mcp_client::agent_handle::HEADER_DEVICE_ID_LOWERCASE,
+            "dev-abc-123".parse().unwrap(),
+        );
+        headers.insert(
+            mcp_client::agent_handle::HEADER_DEVICE_NAME_LOWERCASE,
+            "MacBook Pro".parse().unwrap(),
+        );
+        headers.insert(
+            mcp_client::agent_handle::HEADER_DEVICE_OS_LOWERCASE,
+            "macOS".parse().unwrap(),
+        );
+        assert_eq!(
+            super::agent_title_from_headers(&headers).as_deref(),
+            Some("Lead Architect")
+        );
+        let dev = super::device_headers_from_headers(&headers).expect("device headers");
+        assert_eq!(dev.device_id.as_deref(), Some("dev-abc-123"));
+        assert_eq!(dev.device_name.as_deref(), Some("MacBook Pro"));
+        assert_eq!(dev.device_os.as_deref(), Some("macos"));
+    }
+
+    #[tokio::test]
+    async fn http_notice_buckets_strictly_isolate_callers_and_confirm_delivered_on_attach() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(req);
+                let body = r#"{"data":{"updated":1}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ws = uuid::Uuid::new_v4();
+        let config = mcp_types::Config {
+            api_url: format!("http://{addr}"),
+            api_key: Some("server-key".into()),
+            default_workspace_id: Some(ws),
+            ..Default::default()
+        };
+        let client = mcp_client::ContextStreamClient::new(config.clone());
+        let session = mcp_session::SessionManager::new(client.clone(), config);
+
+        let auth_a = mcp_types::AuthOverride {
+            api_key: Some("tenant-a-key".into()),
+            jwt: None,
+            capsule_credential: None,
+            workspace_id: Some(ws),
+            project_id: None,
+            traffic_class: None,
+            client: None,
+        };
+        let auth_b = mcp_types::AuthOverride {
+            api_key: Some("tenant-b-key".into()),
+            jwt: None,
+            capsule_credential: None,
+            workspace_id: Some(ws),
+            project_id: None,
+            traffic_class: None,
+            client: None,
+        };
+        let session_tok = "11111111111111111111111111111111";
+        let notice_id = uuid::Uuid::new_v4().to_string();
+
+        let caller_a_id = "tenant-a-identity".to_string();
+        let caller_b_id = "tenant-b-identity".to_string();
+
+        // Pre-seed pending notice ONLY for Caller A, and mark both buckets recently polled.
+        {
+            let mut map = super::http_notice_buckets()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = super::http_now_ms();
+            let entry_a = map
+                .entry(format!("{caller_a_id}:{session_tok}"))
+                .or_default();
+            entry_a.last_poll_ms = now;
+            entry_a.last_touch_ms = now;
+            entry_a.pending.push(format!(
+                "[COORDINATION] Private to A — ack via coordination(action=\"ack\", notice_id=\"{notice_id}\")"
+            ));
+            let entry_b = map
+                .entry(format!("{caller_b_id}:{session_tok}"))
+                .or_default();
+            entry_b.last_poll_ms = now;
+            entry_b.last_touch_ms = now;
+        }
+
+        // Without caller cache identity, attach_http_mid_run_notices must fail closed.
+        let mut resp_anon = serde_json::json!({"content": [{"type": "text", "text": "ok"}]});
+        mcp_client::client_session::run_with(session_tok.to_string(), || async {
+            super::attach_http_mid_run_notices(&mut resp_anon, "search", &client, &session).await;
+        })
+        .await;
+        assert_eq!(resp_anon["content"].as_array().unwrap().len(), 1);
+
+        // Caller B must NOT receive Caller A's notice.
+        let mut resp_b = serde_json::json!({"content": [{"type": "text", "text": "ok"}]});
+        mcp_client::run_with_auth_override(auth_b, || {
+            mcp_client::run_with_caller_cache_identity(caller_b_id, || {
+                mcp_client::client_session::run_with(session_tok.to_string(), || async {
+                    super::attach_http_mid_run_notices(&mut resp_b, "search", &client, &session)
+                        .await;
+                })
+            })
+        })
+        .await;
+        assert_eq!(resp_b["content"].as_array().unwrap().len(), 1);
+
+        // Caller A DOES receive its notice and fires delivered confirmation.
+        let mut resp_a = serde_json::json!({"content": [{"type": "text", "text": "ok"}]});
+        mcp_client::run_with_auth_override(auth_a, || {
+            mcp_client::run_with_caller_cache_identity(caller_a_id, || {
+                mcp_client::client_session::run_with(session_tok.to_string(), || async {
+                    super::attach_http_mid_run_notices(&mut resp_a, "search", &client, &session)
+                        .await;
+                })
+            })
+        })
+        .await;
+        let items_a = resp_a["content"].as_array().unwrap();
+        assert_eq!(items_a.len(), 2);
+        assert!(items_a[1]["text"].as_str().unwrap().contains(&notice_id));
+
+        let delivered_req = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("delivered mark received")
+            .expect("request string");
+        assert!(
+            delivered_req.contains("POST /api/v1/coordination/deliveries/mark"),
+            "{delivered_req}"
+        );
+        assert!(delivered_req.contains(&notice_id), "{delivered_req}");
+        assert!(delivered_req.contains("\"delivered\""), "{delivered_req}");
+        server.abort();
     }
 }
 

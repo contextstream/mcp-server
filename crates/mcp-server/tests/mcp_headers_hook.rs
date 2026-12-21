@@ -77,9 +77,9 @@ fn token_of(ran: &Ran) -> String {
     let body: serde_json::Value =
         serde_json::from_str(ran.stdout.trim()).unwrap_or_else(|_| panic!("{:?}", ran.stdout));
     let fields = body.as_object().expect("one JSON object");
-    assert_eq!(fields.len(), 2, "{body}");
     // A temporary home that never chose: on, and nothing stated.
     assert_eq!(fields[ACTIVE], "default", "{body}");
+    assert!(fields.contains_key(HEADER), "expected {HEADER} in {body}");
     let token = fields[HEADER].as_str().expect("a string").to_string();
     assert_eq!(token.len(), 32, "{token}");
     assert!(
@@ -97,22 +97,28 @@ fn it_prints_one_header_with_a_random_id_and_does_not_wait_on_its_input() {
     let first = run(home.path(), &[]);
     assert!(first.success, "{}", first.stderr);
     assert_eq!(first.stderr, "");
-    // A command that waited on its input before it printed would be ended
-    // by its two-second deadline without a word (`token_of` below fails on
-    // that), and one that waited on it after printing would end only at that
-    // deadline, about two seconds after it printed; one that does not wait
-    // ends as soon as it has printed. The start of the binary is not
-    // counted: a busy host can stretch it past two seconds, while the
-    // deadline counts from the moment the command runs. The deadline is the
-    // command's own and the longest the wrong behaviour can take, so the
-    // bound cannot be generous; it sits between the two.
     let lingered = first.lingered.expect("the command printed its header");
     assert!(lingered < Duration::from_millis(1500), "{lingered:?}");
     let second = run(home.path(), &[]);
     // Nothing names the session's process: every connect has its own id.
     assert_ne!(token_of(&first), token_of(&second));
-    // And it kept nothing on disk for it.
-    assert!(!home.path().join(".contextstream").exists());
+    // Stable cross-device machine id is persisted and matches across connects.
+    let body1: serde_json::Value = serde_json::from_str(first.stdout.trim()).unwrap();
+    let body2: serde_json::Value = serde_json::from_str(second.stdout.trim()).unwrap();
+    assert!(
+        body1["X-ContextStream-Device-Id"].as_str().is_some(),
+        "expected device id header: {body1}"
+    );
+    assert_eq!(
+        body1["X-ContextStream-Device-Id"], body2["X-ContextStream-Device-Id"],
+        "device id must stay stable across connects"
+    );
+    // And no connection token was stored without CLAUDE_CODE_MESSAGING_SOCKET.
+    assert!(!home
+        .path()
+        .join(".contextstream")
+        .join("mcp-connections")
+        .exists());
 }
 
 #[test]
@@ -202,30 +208,17 @@ fn a_reconnect_of_the_same_session_process_sends_the_same_id() {
     }
 }
 
-/// The agent's name goes beside the id only where the machine turned signs
-/// of life on (`CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`, off as shipped):
-/// otherwise a hosted session's runs keep the name they had.
+/// Agent name, human title (spaces allowed), and cross-device headers are
+/// always forwarded when configured — never gated behind `CONTEXTSTREAM_RUN_PROGRESS_SIGNS`.
 #[test]
-fn an_agent_name_is_sent_only_where_signs_of_life_are_on() {
+fn agent_name_title_and_device_headers_are_always_sent_when_configured() {
     let home = tempfile::tempdir().expect("a home");
-    for env in [
-        vec![("CONTEXTSTREAM_AGENT_NAME", "floor-live-runs")],
-        vec![("AGENT_NAME", "floor-live-runs")],
-        vec![
-            ("CONTEXTSTREAM_AGENT_NAME", "floor-live-runs"),
-            ("CONTEXTSTREAM_RUN_PROGRESS_SIGNS", "off"),
-        ],
-    ] {
-        let ran = run(home.path(), &env);
-        assert!(ran.success, "{}", ran.stderr);
-        // Exactly the one header, as before.
-        token_of(&ran);
-    }
     let ran = run(
         home.path(),
         &[
             ("CONTEXTSTREAM_AGENT_NAME", "floor-live-runs"),
-            ("CONTEXTSTREAM_RUN_PROGRESS_SIGNS", "on"),
+            ("CONTEXTSTREAM_AGENT_TITLE", "Lead Architect"),
+            ("CONTEXTSTREAM_DEVICE_NAME", "workstation-1"),
         ],
     );
     assert!(ran.success, "{}", ran.stderr);
@@ -233,6 +226,22 @@ fn an_agent_name_is_sent_only_where_signs_of_life_are_on() {
         serde_json::from_str(ran.stdout.trim()).unwrap_or_else(|_| panic!("{:?}", ran.stdout));
     assert_eq!(
         body["X-ContextStream-Agent-Name"], "floor-live-runs",
+        "{body}"
+    );
+    assert_eq!(
+        body["X-ContextStream-Agent-Title"], "Lead Architect",
+        "{body}"
+    );
+    assert_eq!(
+        body["X-ContextStream-Device-Name"], "workstation-1",
+        "{body}"
+    );
+    assert!(
+        body["X-ContextStream-Device-Id"].as_str().is_some(),
+        "{body}"
+    );
+    assert!(
+        body["X-ContextStream-Device-Os"].as_str().is_some(),
         "{body}"
     );
     assert_eq!(body[HEADER].as_str().map(str::len), Some(32), "{body}");

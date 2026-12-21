@@ -587,6 +587,8 @@ struct ApiConfig {
     coordination_session_id: Option<String>,
     /// Agent handle (e.g. `cc-qa`, `mcp-eng2`) for direct recipient targeting.
     agent_name: Option<String>,
+    /// Human-readable agent title (spaces allowed, e.g. `"Lead Architect"`).
+    agent_title: Option<String>,
 }
 
 /// The hook context as the prompt hook has it.
@@ -792,6 +794,7 @@ pub async fn handle() -> Result<()> {
             .as_deref()
             .and_then(super::durable_capture::session_api_session_id);
         config.agent_name = resolved_scope.agent_name;
+        config.agent_title = resolved_scope.agent_title;
     }
 
     // Standing text goes to a session once per window, not with every prompt.
@@ -1292,6 +1295,10 @@ fn hook_context_body(
     }
     if let Some(ref session_id) = config.session_id {
         body.insert("session_id".to_string(), Value::String(session_id.clone()));
+        body.insert(
+            "host_session_id".to_string(),
+            Value::String(session_id.clone()),
+        );
     }
     body.insert(
         "hook_type".to_string(),
@@ -1299,11 +1306,26 @@ fn hook_context_body(
     );
     if !cwd.trim().is_empty() {
         body.insert("folder_path".to_string(), Value::String(cwd.to_string()));
+        if let Some(repo_name) = Path::new(cwd.trim_end_matches('/'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+        {
+            body.insert(
+                "repo_name".to_string(),
+                Value::String(repo_name.to_string()),
+            );
+        }
     }
     body.insert(
         "editor".to_string(),
         Value::String(editor.as_api_str().to_string()),
     );
+    body.insert(
+        "harness".to_string(),
+        Value::String(editor.as_api_str().to_string()),
+    );
+    body.insert("transport".to_string(), Value::String("hook".to_string()));
     if let Some(ref summary) = config.task_summary {
         body.insert("task_summary".to_string(), Value::String(summary.clone()));
     }
@@ -1323,6 +1345,28 @@ fn hook_context_body(
     if let Some(branch) = super::git_common::branch_to_send(working_dir) {
         body.insert("git_branch".to_string(), Value::String(branch));
     }
+    if let Some(ref agent_title) = config.agent_title {
+        body.insert(
+            "agent_title".to_string(),
+            Value::String(agent_title.clone()),
+        );
+        body.insert("title".to_string(), Value::String(agent_title.clone()));
+        if let Some(role) = mcp_client::agent_handle::infer_role_from_title(agent_title) {
+            body.insert("agent_role".to_string(), Value::String(role.to_string()));
+            body.insert("role".to_string(), Value::String(role.to_string()));
+        }
+    }
+    if let Some(device_id) = mcp_client::ContextStreamClient::local_machine_id() {
+        body.insert("device_id".to_string(), Value::String(device_id));
+    }
+    if let Some(device_name) = mcp_client::agent_handle::local_device_name() {
+        body.insert("device_name".to_string(), Value::String(device_name));
+    }
+    body.insert(
+        "device_os".to_string(),
+        Value::String(mcp_client::agent_handle::local_device_os().to_string()),
+    );
+    body.insert("consume_notices".to_string(), Value::Bool(false));
 
     body
 }
@@ -1419,6 +1463,7 @@ fn load_config(cwd: &str) -> ApiConfig {
         task_summary: None,
         coordination_session_id: None,
         agent_name: None,
+        agent_title: None,
     }
 }
 
@@ -1493,6 +1538,7 @@ mod tests {
             task_summary: None,
             coordination_session_id: None,
             agent_name: None,
+            agent_title: None,
         };
         let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
         assert!(!body.contains_key("task_summary"));
@@ -1530,6 +1576,7 @@ mod tests {
             task_summary: None,
             coordination_session_id: None,
             agent_name: None,
+            agent_title: None,
         };
         let repo = root.path().to_str().unwrap();
         let body = hook_context_body(&config, EditorFormat::Claude, repo, repo);

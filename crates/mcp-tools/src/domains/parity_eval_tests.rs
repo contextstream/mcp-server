@@ -1165,3 +1165,253 @@ async fn resume_actions_say_so_when_the_server_sends_no_text() {
     );
     assert!(card.contains("Nothing to resume for this scope."));
 }
+
+#[tokio::test]
+async fn init_without_explicit_session_id_checks_in_and_delivers_turn_one_notices() {
+    let ws = Uuid::new_v4();
+    let project = Uuid::new_v4();
+    let notice_id = "66666666-6666-4666-8666-666666666666";
+    let mut routes = vec![
+        route(
+            "GET",
+            &format!("/api/v1/workspaces/{ws}"),
+            200,
+            json!({
+                "id": ws,
+                "name": "Eng",
+                "slug": "eng",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }),
+        ),
+        route(
+            "GET",
+            &format!("/api/v1/projects/{project}"),
+            200,
+            json!({
+                "id": project,
+                "workspace_id": ws,
+                "name": "mcp-server",
+                "slug": "mcp-server",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }),
+        ),
+    ];
+    routes.push(route(
+        "POST",
+        "/api/v1/session/init",
+        200,
+        json!({
+            "session_id": "init-resolved-session",
+            "workspace_id": ws,
+            "project_id": project,
+            "workspace": {"id": ws, "name": "Eng"},
+            "project": {"id": project, "name": "mcp-server"},
+            "status": "initialized"
+        }),
+    ));
+    routes.push(route(
+        "POST",
+        "/api/v1/coordination/check-in",
+        200,
+        json!({"ok": true}),
+    ));
+    routes.push(route(
+        "GET",
+        "/api/v1/coordination/inbox",
+        200,
+        json!({
+            "notices": [
+                {
+                    "id": notice_id,
+                    "reason": "Turn 1 schema freeze",
+                    "from_project_id": project,
+                    "urgency": "blocking"
+                }
+            ],
+            "items": []
+        }),
+    ));
+    routes.push(route(
+        "POST",
+        "/api/v1/coordination/deliveries/mark",
+        200,
+        json!({"updated": 1}),
+    ));
+    let api = MockApi::start(routes).await;
+    let (client, session) = client_and_session(&api.base_url, ws, Some(project));
+    let tool = super::session::InitTool::new(client, session);
+
+    let result = tool
+        .execute(json!({
+            "workspace_id": ws,
+            "project_id": project,
+            "context_hint": "start turn 1"
+        }))
+        .await
+        .expect("init");
+    let text = text_of(&result);
+    assert!(text.contains("[COORDINATION]"), "{text}");
+    assert!(text.contains("Turn 1 schema freeze"), "{text}");
+    assert!(api.wait_for("POST /api/v1/coordination/check-in").await);
+    assert!(
+        api.wait_for("POST /api/v1/coordination/deliveries/mark")
+            .await
+    );
+    assert!(
+        !api.saw("/ack"),
+        "init must confirm delivered, never auto-ack"
+    );
+}
+
+#[tokio::test]
+async fn init_inline_string_coordination_notices_render_verbatim_and_confirm_delivered() {
+    let ws = Uuid::new_v4();
+    let project = Uuid::new_v4();
+    let notice_id = "11111111-1111-4111-8111-111111111111";
+    let routes = vec![
+        route(
+            "GET",
+            &format!("/api/v1/workspaces/{ws}"),
+            200,
+            json!({
+                "id": ws,
+                "name": "Eng",
+                "slug": "eng",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }),
+        ),
+        route(
+            "GET",
+            &format!("/api/v1/projects/{project}"),
+            200,
+            json!({
+                "id": project,
+                "workspace_id": ws,
+                "name": "mcp-server",
+                "slug": "mcp-server",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }),
+        ),
+        route(
+            "POST",
+            "/api/v1/session/init",
+            200,
+            json!({
+                "session_id": "init-inline-session",
+                "workspace_id": ws,
+                "project_id": project,
+                "workspace": {"id": ws, "name": "Eng"},
+                "project": {"id": project, "name": "mcp-server"},
+                "coordination_notices": [
+                    format!(
+                        "[COORDINATION] (blocking) Inline Turn 1 freeze — ack via coordination(action=\"ack\", notice_id=\"{notice_id}\")"
+                    )
+                ],
+                "status": "initialized"
+            }),
+        ),
+        route(
+            "POST",
+            "/api/v1/coordination/check-in",
+            200,
+            json!({"ok": true}),
+        ),
+        route(
+            "POST",
+            "/api/v1/coordination/deliveries/mark",
+            200,
+            json!({"updated": 1}),
+        ),
+    ];
+    let api = MockApi::start(routes).await;
+    let (client, session) = client_and_session(&api.base_url, ws, Some(project));
+    let tool = super::session::InitTool::new(client, session);
+
+    let result = tool
+        .execute(json!({
+            "workspace_id": ws,
+            "project_id": project,
+            "context_hint": "start turn 1 inline"
+        }))
+        .await
+        .expect("init inline");
+    let text = text_of(&result);
+    assert!(
+        text.contains("[COORDINATION] (blocking) Inline Turn 1 freeze"),
+        "{text}"
+    );
+    assert!(text.contains(notice_id), "{text}");
+    assert!(!text.contains("shared context"), "{text}");
+    assert!(!api.saw("GET /api/v1/coordination/inbox"));
+    assert!(
+        api.wait_for("POST /api/v1/coordination/deliveries/mark")
+            .await
+    );
+    assert!(!api.saw("/ack"));
+}
+
+#[tokio::test]
+async fn context_fast_route_renders_hook_coordination_and_confirms_delivered() {
+    let ws = Uuid::new_v4();
+    let notice_id = "77777777-7777-4777-8777-777777777777";
+    let mut routes = scope_routes(ws, None);
+    routes.push(route(
+        "POST",
+        "/api/v1/context/hook",
+        200,
+        json!({
+            "context": format!(
+                "[CTX] fast\n[COORDINATION] (blocking) Sync now — ack via coordination(action=\"ack\", notice_id=\"{notice_id}\")"
+            )
+        }),
+    ));
+    routes.push(route(
+        "POST",
+        "/api/v1/coordination/check-in",
+        200,
+        json!({"ok": true}),
+    ));
+    routes.push(route(
+        "POST",
+        "/api/v1/coordination/deliveries/mark",
+        200,
+        json!({"updated": 1}),
+    ));
+    let api = MockApi::start(routes).await;
+    let (client, session) = client_and_session(&api.base_url, ws, None);
+    session.initialize(Some(ws), None, None, None).await;
+    let index_keeper = Arc::new(super::index_keeper::IndexKeeper::new(
+        client.clone(),
+        session.clone(),
+        mcp_types::atlas_layer::noop_layer(),
+        mcp_types::acceleration_layer::noop_acceleration_layer(),
+    ));
+    let tool = ContextTool::new(
+        client,
+        session,
+        index_keeper,
+        mcp_types::atlas_layer::noop_layer(),
+    );
+    let result = tool
+        .execute(json!({
+            "user_message": "quick check",
+            "mode": "fast",
+            "session_id": "fast-session",
+            "workspace_id": ws
+        }))
+        .await
+        .expect("fast context");
+    let text = text_of(&result);
+    assert!(text.contains("[COORDINATION]"), "{text}");
+    assert!(text.contains(notice_id), "{text}");
+    assert!(!api.saw("/api/v1/coordination/inbox"));
+    assert!(
+        api.wait_for("POST /api/v1/coordination/deliveries/mark")
+            .await
+    );
+    assert!(!api.saw("/ack"));
+}

@@ -184,11 +184,13 @@ pub fn handle() -> anyhow::Result<()> {
     {
         std::thread::sleep(Duration::from_millis(delay.min(60_000)));
     }
-    let mut body = headers(
+    let mut body = headers_with_identity(
         state,
         std::env::var(ENABLED_ENV).ok().as_deref(),
         connection_token,
         || agent_name(folder.as_deref()),
+        || agent_title(folder.as_deref()),
+        local_device_headers,
     );
     // The line in Claude Code's user entry also sends the saved key.
     crate::setup::mcp_config::old_keys::add_saved_key(&mut body);
@@ -214,15 +216,26 @@ fn decided(folder: &Path, wait: Duration) -> ActiveHeader {
 /// The session's agent name, by the rule a local server uses: its
 /// `CONTEXTSTREAM_AGENT_NAME` (or `AGENT_NAME`), else the session's folder
 /// (`folder`, as `super::session_folder` found it) where it is named
-/// `agent-<name>` (`mcp_client::agent_handle::agent_handle`). Claude Code
-/// runs this command in the session's own environment. Only where signs of
-/// life are on (`CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`, off as shipped):
-/// otherwise a hosted session's runs keep the name they had.
+/// `agent-<name>` (`mcp_client::agent_handle::agent_handle`). Ungated so
+/// hosted coordination always receives the caller's configured agent identity.
 fn agent_name(folder: Option<&Path>) -> Option<String> {
-    if !super::run_progress::Settings::from_env().signs {
-        return None;
-    }
     mcp_client::agent_handle::agent_handle(folder.and_then(Path::to_str))
+}
+
+/// The session's human-readable agent title (`CONTEXTSTREAM_AGENT_TITLE`,
+/// spaces allowed, e.g. `"Lead Architect"`).
+fn agent_title(folder: Option<&Path>) -> Option<String> {
+    mcp_client::agent_handle::agent_title(folder.and_then(Path::to_str))
+}
+
+/// Stable per-device identity headers for cross-device coordination on the
+/// hosted gateway.
+fn local_device_headers() -> mcp_client::agent_handle::DeviceHeaders {
+    mcp_client::agent_handle::DeviceHeaders {
+        device_id: mcp_client::ContextStreamClient::local_machine_id(),
+        device_name: mcp_client::agent_handle::local_device_name(),
+        device_os: Some(mcp_client::agent_handle::local_device_os().to_string()),
+    }
 }
 
 /// The one header that is always printed, by itself.
@@ -234,11 +247,30 @@ fn active_alone(state: ActiveHeader) -> serde_json::Value {
 /// where it is on, the connection's id (and the agent's name, when it is
 /// given) unless live progress is turned off. In an off folder no id is
 /// made and no name is read.
+#[cfg(test)]
 fn headers(
     state: ActiveHeader,
     enabled: Option<&str>,
     token: impl FnOnce() -> String,
     name: impl FnOnce() -> Option<String>,
+) -> serde_json::Value {
+    headers_with_identity(
+        state,
+        enabled,
+        token,
+        name,
+        || None,
+        mcp_client::agent_handle::DeviceHeaders::default,
+    )
+}
+
+fn headers_with_identity(
+    state: ActiveHeader,
+    enabled: Option<&str>,
+    token: impl FnOnce() -> String,
+    name: impl FnOnce() -> Option<String>,
+    title: impl FnOnce() -> Option<String>,
+    device: impl FnOnce() -> mcp_client::agent_handle::DeviceHeaders,
 ) -> serde_json::Value {
     let progress_off = enabled.is_some_and(|value| {
         matches!(
@@ -254,6 +286,31 @@ fn headers(
     body.insert(client_session::HEADER.to_string(), token().into());
     if let Some(name) = name() {
         body.insert(mcp_client::agent_handle::HEADER.to_string(), name.into());
+    }
+    if let Some(title) = title() {
+        body.insert(
+            mcp_client::agent_handle::HEADER_TITLE.to_string(),
+            title.into(),
+        );
+    }
+    let device = device();
+    if let Some(id) = device.device_id {
+        body.insert(
+            mcp_client::agent_handle::HEADER_DEVICE_ID.to_string(),
+            id.into(),
+        );
+    }
+    if let Some(dev_name) = device.device_name {
+        body.insert(
+            mcp_client::agent_handle::HEADER_DEVICE_NAME.to_string(),
+            dev_name.into(),
+        );
+    }
+    if let Some(dev_os) = device.device_os {
+        body.insert(
+            mcp_client::agent_handle::HEADER_DEVICE_OS.to_string(),
+            dev_os.into(),
+        );
     }
     serde_json::Value::Object(body)
 }
@@ -502,6 +559,58 @@ mod tests {
         assert_eq!(
             headers(ON, None, || "a".repeat(32), || None),
             serde_json::json!({ ACTIVE_HEADER: "on", client_session::HEADER: "a".repeat(32) })
+        );
+    }
+
+    #[test]
+    fn headers_with_identity_includes_title_and_device_headers_when_enabled() {
+        let device = mcp_client::agent_handle::DeviceHeaders {
+            device_id: Some("dev-123".into()),
+            device_name: Some("macbook-pro".into()),
+            device_os: Some("macos".into()),
+        };
+        let device_for_on = device.clone();
+        let out = headers_with_identity(
+            ON,
+            None,
+            || "b".repeat(32),
+            || Some("lead-architect".into()),
+            || Some("Lead Architect".into()),
+            move || device_for_on,
+        );
+        assert_eq!(
+            out,
+            serde_json::json!({
+                ACTIVE_HEADER: "on",
+                client_session::HEADER: "b".repeat(32),
+                mcp_client::agent_handle::HEADER: "lead-architect",
+                mcp_client::agent_handle::HEADER_TITLE: "Lead Architect",
+                mcp_client::agent_handle::HEADER_DEVICE_ID: "dev-123",
+                mcp_client::agent_handle::HEADER_DEVICE_NAME: "macbook-pro",
+                mcp_client::agent_handle::HEADER_DEVICE_OS: "macos",
+            })
+        );
+        assert_eq!(
+            headers_with_identity(
+                ON,
+                Some("off"),
+                || panic!("no token when disabled"),
+                || Some("lead-architect".into()),
+                || Some("Lead Architect".into()),
+                move || device,
+            ),
+            serde_json::json!({ ACTIVE_HEADER: "on" })
+        );
+        assert_eq!(
+            headers_with_identity(
+                OFF,
+                None,
+                || panic!("no token in off folder"),
+                || panic!("no name in off folder"),
+                || panic!("no title in off folder"),
+                || panic!("no device in off folder"),
+            ),
+            serde_json::json!({ ACTIVE_HEADER: "off" })
         );
     }
 

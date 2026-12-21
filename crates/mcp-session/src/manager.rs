@@ -201,6 +201,15 @@ pub struct SessionState {
 
     /// User id from last successful account context refresh (mismatch detection).
     pub last_account_user_id: Option<Uuid>,
+
+    /// Registered coordination agent id for this session (Coordination v3).
+    pub coordination_agent_id: Option<String>,
+
+    /// Explicit human title set for this session (e.g. `"Lead Architect"`).
+    pub agent_title: Option<String>,
+
+    /// Canonical role slug set for this session (e.g. `"architect"`).
+    pub agent_role: Option<String>,
 }
 
 impl Default for SessionState {
@@ -228,6 +237,9 @@ impl Default for SessionState {
             account_context: None,
             team_context_degraded: false,
             last_account_user_id: None,
+            coordination_agent_id: None,
+            agent_title: None,
+            agent_role: None,
         }
     }
 }
@@ -695,6 +707,34 @@ impl SessionManager {
         });
         let handle = self.state_for_current();
         handle.write().await.api_session_id = normalized;
+    }
+
+    /// Record Coordination v3 identity registered for this session so later
+    /// check-ins, sends, and inbox calls keep the same agent_id/title/role.
+    pub async fn set_coordination_identity(
+        &self,
+        agent_id: Option<String>,
+        title: Option<String>,
+        role: Option<String>,
+    ) {
+        let handle = self.state_for_current();
+        let mut state = handle.write().await;
+        if let Some(id) = agent_id.filter(|v| !v.trim().is_empty()) {
+            state.coordination_agent_id = Some(id);
+        }
+        if let Some(t) = title.filter(|v| !v.trim().is_empty()) {
+            state.agent_title = Some(t);
+        }
+        if let Some(r) = role.filter(|v| !v.trim().is_empty()) {
+            state.agent_role = Some(r);
+        }
+    }
+
+    /// Clear cached explicit agent title in session state after `set_title(title="")`
+    /// so subsequent check-ins, sends, and mid-run polls do not re-apply the old title.
+    pub async fn clear_coordination_title(&self) {
+        let handle = self.state_for_current();
+        handle.write().await.agent_title = None;
     }
 
     /// Increment conversation turn count.

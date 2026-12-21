@@ -412,8 +412,9 @@ pub async fn handle_pre_invocation() -> Result<()> {
     }
     let cwd = common::extract_cwd(&input);
     let mut steps = Vec::new();
-    if let Some(notice) = mid_run_notices::notice_for_hook(&input, &cwd, "antigravity") {
-        steps.push(json!({"systemMessage": {"systemMessage": notice}}));
+    let lent_notice = mid_run_notices::notice_to_show(&input, &cwd, "antigravity");
+    if let Some(ref notice) = lent_notice {
+        steps.push(json!({"systemMessage": {"systemMessage": notice.text}}));
     }
     let first_invocation = input.get("invocationNum").and_then(Value::as_u64) == Some(0);
     let request = request_key(&input);
@@ -425,7 +426,11 @@ pub async fn handle_pre_invocation() -> Result<()> {
     if let Some(guidance) = guidance {
         steps.push(json!({ "ephemeralMessage": guidance }));
     }
-    write_agy_steps(steps)
+    write_agy_steps(steps)?;
+    if let Some(notice) = lent_notice {
+        notice.confirm_printed(&input, &cwd, "antigravity");
+    }
+    Ok(())
 }
 
 /// Whether the hook's tool call is a call of a ContextStream tool
@@ -526,6 +531,22 @@ pub async fn handle_post_tool_use() -> Result<()> {
         }
         let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
         let observed = classify(name, &args, || pre_tool_use::folder_is_indexed(&cwd));
+        if let ToolCall::ContextStream(ref cs_tool) = observed {
+            // Link Antigravity's `conversationId` to the API `session_id` and
+            // resolved scope whenever `init` or `context` runs, so hooks and
+            // MCP calls share one coordination identity.
+            if let Some(response) = input
+                .get("toolResponse")
+                .or_else(|| input.get("tool_response"))
+                .or_else(|| call.get("result"))
+                .or_else(|| call.get("response"))
+            {
+                mid_run_notices::record_tool_result_delivery(&input, &cwd, response);
+                if matches!(cs_tool.as_str(), "init" | "context") {
+                    record_antigravity_session_scope(&input, &cwd, cs_tool, response);
+                }
+            }
+        }
         if observed != ToolCall::Other {
             let request = request_key(&input);
             update_conversation(&input, &cwd, |conversation| {
@@ -535,6 +556,70 @@ pub async fn handle_post_tool_use() -> Result<()> {
         }
     }
     write_agy_steps(Vec::new())
+}
+
+/// Extract `(workspace_id, project_id, api_session_id)` from an Antigravity
+/// MCP tool response and persist the link in `durable_capture::record_session_scope`.
+fn record_antigravity_session_scope(input: &Value, cwd: &str, cs_tool: &str, response: &Value) {
+    let Some(host_session) = common::host_session_key(input) else {
+        return;
+    };
+    let parsed_obj: Option<Value> = if response.is_object()
+        && (response.get("workspace_id").is_some()
+            || response.get("session_id").is_some()
+            || response.get("structuredContent").is_some())
+    {
+        Some(
+            response
+                .get("structuredContent")
+                .cloned()
+                .unwrap_or_else(|| response.clone()),
+        )
+    } else {
+        let text = response.as_str().map(str::to_string).or_else(|| {
+            response
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|b| b.get("text").and_then(Value::as_str))
+                })
+                .map(str::to_string)
+        });
+        text.and_then(|t| {
+            serde_json::from_str::<Value>(&t).ok().or_else(|| {
+                if cs_tool == "init" {
+                    mcp_tools::domains::scope_line::ScopeLine::parse(&t).map(|l| l.to_value())
+                } else {
+                    None
+                }
+            })
+        })
+    };
+    let Some(obj) = parsed_obj else {
+        return;
+    };
+    let pick_uuid = |key: &str| {
+        obj.get(key)
+            .or_else(|| obj.get("resolved_scope").and_then(|s| s.get(key)))
+            .and_then(Value::as_str)
+            .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+    };
+    let Some(workspace_id) = pick_uuid("workspace_id") else {
+        return;
+    };
+    let project_id = pick_uuid("project_id");
+    let api_session_id = obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .and_then(super::durable_capture::plain_session_id);
+    super::durable_capture::record_session_scope(
+        &host_session,
+        cwd,
+        workspace_id,
+        project_id,
+        api_session_id.as_deref(),
+    );
 }
 
 #[cfg(test)]
@@ -974,5 +1059,46 @@ mod tests {
             query: String::new(),
         });
         assert!(nudge.contains("<what you are looking for>"), "{nudge}");
+    }
+
+    #[test]
+    fn post_tool_use_records_antigravity_conversation_to_api_session_scope() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().expect("temp home");
+        let previous = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+
+        let conv_id = "conv-agy-1234";
+        let ws = "11111111-1111-4111-8111-111111111111";
+        let proj = "22222222-2222-4222-8222-222222222222";
+        let api_sid = "33333333-3333-4333-8333-333333333333";
+        let input = json!({
+            "conversationId": conv_id,
+            "toolResponse": {
+                "content": [{
+                    "type": "text",
+                    "text": json!({
+                        "workspace_id": ws,
+                        "project_id": proj,
+                        "session_id": api_sid
+                    }).to_string()
+                }]
+            }
+        });
+        record_antigravity_session_scope(&input, "/repo/agy-app", "init", &input["toolResponse"]);
+        let recorded_api_sid = super::super::durable_capture::session_api_session_id(conv_id);
+        assert_eq!(recorded_api_sid.as_deref(), Some(api_sid));
+        let (recorded_ws, recorded_proj) =
+            super::super::durable_capture::session_primary_scope(conv_id)
+                .expect("session scope recorded for Antigravity conversationId");
+        assert_eq!(recorded_ws.to_string(), ws);
+        assert_eq!(recorded_proj.to_string(), proj);
+
+        match previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
     }
 }

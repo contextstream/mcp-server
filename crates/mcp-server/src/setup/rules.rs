@@ -2486,7 +2486,7 @@ const LEAN_WORKING_RULES: &str = r#"## Working Rules
 - **Search modes:** `mode="exhaustive"` finds every line containing a literal, `"refactor"` every usage of a symbol, `"pattern"` a regex or file glob. Local tools are also fine for files you just changed.
 - **Check ContextStream before asking the user a clarifying question.** Reads go through `memory_read` and `session_read`: every read action of `memory` and `session`, with a much smaller schema. `memory_read(action="decisions", query="...")`, `memory_read(action="search", query="...")`, `session_read(action="get_lessons", query="...")`; for an earlier session, down this ladder until answered: `session_read(action="recall", query="...")`, `memory_read(action="search_transcripts", query="...")`, `memory_read(action="get_transcript", transcript_id="...")`. `session(action="resume", session_id="<the session_id init returned>")` picks up the latest session. Treat what you find as current unless something newer contradicts it.
 - **Saving:** plans never go to TodoWrite, a plan.md or `event_type="plan"`; docs go to `memory(action="create_doc", ...)`. Capture a lesson whenever the user corrects you or a mistake is found. Keep records short, and record a decision when you make it, in one call: a closing turn that restates finished work is not needed. Tickets, incidents, releases, reviews and risks are `entity(kind="...")`.
-- **Notices:** `<system-reminder>` text from ContextStream hooks is instruction. `[COORDINATION]`: act on it when it concerns your work; acknowledge a `(blocking)` or `(important)` one with `coordination(action="ack", notice_id="...")`. An `(info)` one needs no call. `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
+- **Notices:** `<system-reminder>` text from ContextStream hooks is instruction. `[COORDINATION]`: act when relevant; ack via `coordination(action="ack", notice_id="...")` or reply. Use `coordination(action="agents"|"set_title"|"settings")` for cross-device/team agents (transcripts stay owner-only). `[RULES_NOTICE]`: run `contextstream-mcp update`. `[VERSION_NOTICE]`: tell the user.
 - **Reference:** `help(action="reference", topic="...")` with `past_sessions`, `knowledge`, `plans`, `handoffs`, `progress`, `scope`, `code_health`, `notices` or `direct_reads`; `search`, `init` and `context` are those tools' manuals, and `help(action="reference", topic="rules")` is the whole guide."#;
 
 /// Generate bootstrap rules: the lean block for hook-enabled editors.
@@ -6784,8 +6784,13 @@ mod lean_rules_budget_tests {
             "{block}"
         );
 
-        // An informational coordination notice needs no follow-up call.
-        assert!(block.contains("An `(info)` one needs no call."), "{block}");
+        // Coordination guidance names ack/reply, agent discovery, title setting, and owner-only transcript privacy.
+        assert!(block.contains("coordination(action=\"ack\""), "{block}");
+        assert!(
+            block.contains("coordination(action=\"agents\"|\"set_title\"|\"settings\")"),
+            "{block}"
+        );
+        assert!(block.contains("owner-only"), "{block}");
 
         // Every editor's rules carry the same search step.
         for editor in Editor::selectable() {

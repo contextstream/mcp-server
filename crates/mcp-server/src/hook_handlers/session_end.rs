@@ -92,12 +92,66 @@ pub async fn handle() -> Result<()> {
         let _ = save_full_transcript(&config, session_id, &stats, reason).await;
     }
 
+    // Mark the coordination agent session offline so dead sessions don't absorb live deliveries.
+    let offline_fut = report_coordination_offline(&config, &input, &cwd, session_id);
     // Save summary event
-    let _ = save_summary_event(&config, session_id, &stats, reason).await;
+    let summary_fut = save_summary_event(&config, session_id, &stats, reason);
+    let (_, _) = tokio::join!(offline_fut, summary_fut);
 
     // Silent exit - no output for Stop hooks
     write_stdout_json(&HookOutput::empty())?;
     Ok(())
+}
+
+/// Best-effort presence transition to `offline` when the session ends.
+async fn report_coordination_offline(
+    config: &ApiConfig,
+    input: &Value,
+    cwd: &str,
+    fallback_session_id: &str,
+) {
+    let host_sid = super::common::host_session_key(input);
+    let api_sid = host_sid
+        .as_deref()
+        .and_then(super::durable_capture::session_api_session_id);
+    let session_id = api_sid.or_else(|| host_sid.clone()).or_else(|| {
+        (!fallback_session_id.is_empty() && fallback_session_id != "unknown")
+            .then(|| fallback_session_id.to_string())
+    });
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let mut body = serde_json::json!({
+        "session_id": session_id,
+        "status": "offline",
+        "transport": "hook",
+    });
+    if let Some(ref ws) = config.workspace_id {
+        body["workspace_id"] = serde_json::json!(ws);
+    }
+    if let Some(ref proj) = config.project_id {
+        body["project_id"] = serde_json::json!(proj);
+    }
+    if let Some(host) = host_sid {
+        body["host_session_id"] = serde_json::json!(host);
+    }
+    if let Some(dev_id) = mcp_client::ContextStreamClient::local_machine_id() {
+        body["device_id"] = serde_json::json!(dev_id);
+    }
+    if let Some(dev_name) = mcp_client::agent_handle::local_device_name() {
+        body["device_name"] = serde_json::json!(dev_name);
+    }
+    if let Some(title) = super::mid_run_notices::derive_agent_title(input, cwd) {
+        body["title"] = serde_json::json!(title);
+    }
+    let _ = super::api_http_client()
+        .post(format!("{}/api/v1/coordination/check-in", config.api_url))
+        .header("X-API-Key", &config.api_key)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_millis(800))
+        .send()
+        .await;
 }
 
 // ============================================================================

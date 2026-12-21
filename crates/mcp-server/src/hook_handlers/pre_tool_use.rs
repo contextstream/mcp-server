@@ -3306,7 +3306,8 @@ pub async fn handle() -> Result<()> {
 
     // Coordination notices that reached this session since its last prompt
     // (headless sessions have no later prompt). `context`, `init`, and
-    // `coordination` calls return notices themselves.
+    // `coordination` calls return notices themselves. Uses two-phase delivery:
+    // notices stay lent until `write_output` prints them to stdout.
     super::mid_run_notices::observe_tool_args(&input, &cwd, &tool_input);
     let mid_run_notice = match editor {
         EditorFormat::Claude | EditorFormat::Cline
@@ -3326,8 +3327,8 @@ pub async fn handle() -> Result<()> {
         _ => None,
     };
     // What every answer from here on records once it is printed
-    // (`deadline.kept`): that the notice it carries was shown, that the
-    // context call was let through.
+    // (`deadline.kept`): that the notice it carries was shown (and queues
+    // server-side `delivered` confirmation), that the context call was let through.
     let mid_run_notice = mid_run_notice.map(|notice| {
         deadline.kept.borrow_mut().push(notice.printed);
         notice.text

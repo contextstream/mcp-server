@@ -206,7 +206,9 @@ pub async fn handle() -> Result<()> {
             append_assistant_reply(&transcript_config, &input, &prepared).await;
         };
 
-        tokio::join!(checkpoint_fut, transcript_fut);
+        let presence_fut = report_coordination_idle(&config, &input, &cwd);
+
+        tokio::join!(checkpoint_fut, transcript_fut, presence_fut);
     };
     // Start the bounded call first. An unrelated slow checkpoint should
     // not consume its budget, nor should these waits add up on a fast call.
@@ -388,6 +390,48 @@ fn checkout_budget(remaining: Duration, active: bool, state: &journal::JournalSt
 /// The default answer.
 fn empty_answer() -> Answer {
     Answer::new(super::stdout_json_line(&HookOutput::empty()).ok().flatten())
+}
+
+/// Best-effort presence transition to `idle` when the turn ends.
+async fn report_coordination_idle(config: &ApiConfig, input: &Value, cwd: &str) {
+    let host_sid = host_session_key(input);
+    let api_sid = host_sid
+        .as_deref()
+        .and_then(super::durable_capture::session_api_session_id);
+    let Some(session_id) = api_sid.or_else(|| host_sid.clone()) else {
+        return;
+    };
+    let mut body = serde_json::json!({
+        "session_id": session_id,
+        "status": "idle",
+        "transport": "hook",
+    });
+    if let Some(ref ws) = config.workspace_id {
+        body["workspace_id"] = serde_json::json!(ws);
+    }
+    if let Some(ref proj) = config.project_id {
+        body["project_id"] = serde_json::json!(proj);
+    }
+    if let Some(host) = host_sid {
+        body["host_session_id"] = serde_json::json!(host);
+    }
+    if let Some(dev_id) = mcp_client::ContextStreamClient::local_machine_id() {
+        body["device_id"] = serde_json::json!(dev_id);
+    }
+    if let Some(dev_name) = mcp_client::agent_handle::local_device_name() {
+        body["device_name"] = serde_json::json!(dev_name);
+    }
+    if let Some(title) = super::mid_run_notices::derive_agent_title(input, cwd) {
+        body["title"] = serde_json::json!(title);
+    }
+    let _ = super::api_http_client()
+        .post(format!("{}/api/v1/coordination/check-in", config.api_url))
+        .header("X-API-Key", &config.api_key)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_millis(800))
+        .send()
+        .await;
 }
 
 /// Scrub secrets and cap an assistant reply before appending it to a transcript.

@@ -4087,8 +4087,11 @@ mod tests {
             // so an invalid kind fails client-side instead of round-tripping.
             // Coordination v2: action=reply with `message`, and `metadata`
             // (git branch/commit) on check_in as judge evidence.
+            // Coordination v3: additive actions (agents, set_title, register,
+            // messages, send, route_preview, read) and cross-device / role /
+            // smart-routing / team-policy / member-preference fields.
             "coordination",
-            "5f7a6c7923d67648079eeb3b5b70f0863b97f533821b66528a30729de4b6cafc",
+            "deb89240753668ea36b1b0d5fa90f20d47a5169f76cf6fa2396e1870885e642e",
         ),
         (
             // The delete surface includes contact, audience, segment and template erasure.

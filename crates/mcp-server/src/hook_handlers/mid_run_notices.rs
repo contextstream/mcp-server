@@ -82,6 +82,8 @@ const POLL_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const ACK_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Hook name of the detached poll process.
 pub(crate) const BACKGROUND_POLL_HOOK: &str = "mid-run-poll";
+/// Hook name of the detached two-phase `delivered` confirmation process.
+pub(crate) const BACKGROUND_CONFIRM_HOOK: &str = "mid-run-confirm";
 /// Runs of a session the poll asks about; the ones reported longest ago
 /// give way.
 const MAX_REPORTED_RUNS: usize = 8;
@@ -120,6 +122,26 @@ pub(crate) struct MidRunSessionState {
     /// process has ended without printing it, or after [`NOTICE_LEND_LIMIT`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lent: Vec<LentNotice>,
+    /// Notice IDs that were emitted to the model and await server-side
+    /// `delivered` confirmation (two-phase delivery — never auto-acked).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_delivered_confirm: Vec<String>,
+    /// Host session id recorded for this state file (used so hooks for
+    /// Session A in `cwd` never suppress stdio delivery for Session B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_session_id: Option<String>,
+    /// API session id linked to this session, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_session_id: Option<String>,
+    /// Human-readable agent title (spaces allowed, e.g. `"Lead Architect"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_title: Option<String>,
+    /// Incremental cursor (`next_after`) returned by the coordination backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cursor: Option<String>,
+    /// Editor/harness name recorded for watch catch-up polling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
     /// When the prompt hook last delivered its standing text in full. Zero:
     /// the next prompt is delivered in full (a new session, or one whose
     /// context was just compacted).
@@ -261,6 +283,7 @@ pub(crate) struct ResolvedHookScope {
     pub config: ApiConfig,
     pub effective_folder_path: String,
     pub agent_name: Option<String>,
+    pub agent_title: Option<String>,
     pub coordination_session_id: Option<String>,
     pub host_session_id: Option<String>,
 }
@@ -608,6 +631,29 @@ fn read_brief_snippet(cwd: &str) -> Option<String> {
     let brief_path = Path::new(cwd).join("brief.md");
     let content = std::fs::read_to_string(brief_path).ok()?;
     (!content.trim().is_empty()).then_some(content)
+}
+
+/// Derive a human-readable agent title (spaces allowed, e.g. `"Lead Architect"`).
+pub(crate) fn derive_agent_title(input: &Value, cwd: &str) -> Option<String> {
+    for env_key in [
+        "CONTEXTSTREAM_AGENT_TITLE",
+        "CONTEXTSTREAM_AGENT_NAME",
+        "AGENT_NAME",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            if let Some(title) = mcp_client::agent_handle::normalize_agent_title(&val) {
+                return Some(title);
+            }
+        }
+    }
+    for field in ["agent_title", "agentTitle", "agent_name", "agentName"] {
+        if let Some(raw) = input.get(field).and_then(Value::as_str) {
+            if let Some(title) = mcp_client::agent_handle::normalize_agent_title(raw) {
+                return Some(title);
+            }
+        }
+    }
+    derive_agent_name(input, cwd)
 }
 
 pub(crate) fn derive_agent_name(input: &Value, cwd: &str) -> Option<String> {
@@ -1032,10 +1078,12 @@ pub(crate) fn observe_session_context(input: &Value, cwd: &str) {
         }
     }
     let derived_agent = derive_agent_name(input, cwd);
-    if discovered.is_none() && derived_agent.is_none() {
+    let derived_title = derive_agent_title(input, cwd);
+    if discovered.is_none() && derived_agent.is_none() && derived_title.is_none() {
         return;
     }
     let key = session_state_key(input, cwd);
+    let host_sid = common::host_session_key(input);
     let _ = update_session_entry_within(&key, hook_state_wait(input), |entry| {
         if let Some((workspace_id, project_id, repo_root)) = discovered {
             entry.observed_workspace_id = Some(workspace_id);
@@ -1044,6 +1092,12 @@ pub(crate) fn observe_session_context(input: &Value, cwd: &str) {
         }
         if derived_agent.is_some() {
             entry.agent_name = derived_agent;
+        }
+        if derived_title.is_some() {
+            entry.agent_title = derived_title;
+        }
+        if entry.host_session_id.is_none() {
+            entry.host_session_id = host_sid;
         }
     });
 }
@@ -1137,13 +1191,19 @@ pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope 
 
     (config.workspace_id, config.project_id) = with_resolved_scope(own, &config, cwd);
     let agent_name = cached
-        .and_then(|e| e.agent_name)
+        .as_ref()
+        .and_then(|e| e.agent_name.clone())
         .or_else(|| derive_agent_name(input, cwd));
+    let agent_title = cached
+        .and_then(|e| e.agent_title)
+        .or_else(|| derive_agent_title(input, cwd))
+        .or_else(|| agent_name.clone());
 
     ResolvedHookScope {
         config,
         effective_folder_path: effective_folder,
         agent_name,
+        agent_title,
         coordination_session_id,
         host_session_id,
     }
@@ -1262,18 +1322,39 @@ pub(crate) fn record_prompt_delivery(
     let key = session_state_key(input, cwd);
     let now_ms = now_unix_ms();
     let agent = derive_agent_name(input, cwd);
+    let title = derive_agent_title(input, cwd);
+    let host_sid = common::host_session_key(input);
+    let api_sid = host_sid.as_deref().and_then(session_api_session_id);
     let cwd = cwd.to_string();
-    let _ = update_session_entry_within(&key, wait, |entry| {
+    let mut delivered_ids_for_confirm = Vec::new();
+    let _ = update_session_entry_within(&key, wait.or_else(|| hook_state_wait(input)), |entry| {
         entry.last_poll_unix_ms = now_ms;
         entry.checked_in_summary = true;
-        entry.cwd = Some(cwd);
+        entry.cwd = Some(cwd.clone());
+        if entry.host_session_id.is_none() {
+            entry.host_session_id = host_sid;
+        }
+        if api_sid.is_some() {
+            entry.api_session_id = api_sid;
+        }
         if entry.agent_name.is_none() {
             entry.agent_name = agent;
         }
+        if entry.agent_title.is_none() {
+            entry.agent_title = title;
+        }
         for block in tagged_blocks(context_text) {
             if block.starts_with("[COORDINATION]") {
-                let id = extract_notice_id_from_line(&block)
-                    .unwrap_or_else(|| sha256_hex(block.as_bytes()));
+                let extracted = extract_notice_id_from_line(&block);
+                if let Some(ref id) = extracted {
+                    delivered_ids_for_confirm.push(id.clone());
+                    push_bounded(
+                        &mut entry.pending_delivered_confirm,
+                        id.clone(),
+                        MAX_DELIVERED_IDS,
+                    );
+                }
+                let id = extracted.unwrap_or_else(|| sha256_hex(block.as_bytes()));
                 push_bounded(&mut entry.delivered_notice_ids, id, MAX_DELIVERED_IDS);
             } else if block.starts_with("[LESSONS_WARNING]") {
                 push_bounded(&mut entry.seen_lesson_lines, block, MAX_SEEN_STATIC_LINES);
@@ -1286,6 +1367,9 @@ pub(crate) fn record_prompt_delivery(
             }
         }
     });
+    if !delivered_ids_for_confirm.is_empty() {
+        start_background_confirm(input, &cwd, &key, "claude");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2039,8 +2123,12 @@ pub async fn handle_notice_hook() -> anyhow::Result<()> {
     if let Some(args) = input.get("tool_input") {
         observe_tool_args(&input, &cwd, args);
     }
-    match notice_for_hook(&input, &cwd, "codex") {
-        Some(notice) => super::write_context_for_input(&input, notice),
+    match notice_to_show(&input, &cwd, "codex") {
+        Some(notice) => {
+            super::write_context_for_input(&input, notice.text.clone())?;
+            notice.confirm_printed(&input, &cwd, "codex");
+            Ok(())
+        }
         None => super::write_stdout_json(&super::HookOutput::empty()),
     }
 }
@@ -2424,15 +2512,15 @@ pub(crate) fn filter_and_record_polled_context(
         return (None, ack_ids);
     }
     let mut rendered = String::from(
-        "[CONTEXTSTREAM LIVE NOTICE] New while you were working (shown once, already acknowledged):\n",
+        "[CONTEXTSTREAM LIVE NOTICE] New while you were working (delivered — ack via coordination(action=\"ack\", notice_id=\"...\") or reply):\n",
     );
     rendered.push_str(&emit_lines.join("\n"));
     rendered.push_str("\nRead it now and act on anything above that applies to your current work.");
     (Some(rendered), ack_ids)
 }
 
-/// What one hook call does with the session state: take the waiting notices
-/// and, when a poll is due, claim it. Returns `(notices, start_poll, first_poll)`.
+/// What one hook call does with the session state: reclaim any notices lent to
+/// dead hook processes, take the waiting notices, and claim a poll when due.
 fn claim_for_hook(
     entry: &mut MidRunSessionState,
     now_ms: u64,
@@ -2455,30 +2543,6 @@ fn poll_is_due(entry: &MidRunSessionState, now_ms: u64, interval_ms: u64) -> boo
     now_ms.saturating_sub(entry.last_poll_unix_ms) >= interval_ms
 }
 
-/// Notices for this hook to show, if a background poll fetched any, and the
-/// start of the next background poll when one is due. Never waits on the
-/// network: the common case is one small file read.
-pub(crate) fn notice_for_hook(input: &Value, cwd: &str, editor: &str) -> Option<String> {
-    if !mid_run_notices_enabled() {
-        return None;
-    }
-    let key = session_state_key(input, cwd);
-    let now_ms = now_unix_ms();
-    let interval_ms = poll_interval_ms();
-    if nothing_for_hook(&key, now_ms, interval_ms) {
-        return None;
-    }
-    // A state another process holds past the hook's wait shows nothing now:
-    // what waits stays for the next hook.
-    let (notices, start_poll, first_poll) = update_session_entry_for_hook(input, &key, |entry| {
-        claim_for_hook(entry, now_ms, interval_ms, cwd)
-    })?;
-    if start_poll {
-        start_background_poll(input, cwd, &key, editor, first_poll);
-    }
-    (!notices.is_empty()).then(|| notices.join("\n\n"))
-}
-
 /// Whether a read of the session's state, without its lock, finds nothing
 /// for a hook to show or start: no notice waits, none comes back from a hook
 /// that ended without printing it, and no poll is due.
@@ -2493,21 +2557,26 @@ fn nothing_for_hook(key: &str, now_ms: u64, interval_ms: u64) -> bool {
     })
 }
 
-/// A notice a hook took to show, lent to it until its answer is printed.
+/// A notice batch lent to a hook until its answer is printed to stdout.
 pub(crate) struct NoticeToShow {
     pub text: String,
-    /// Made once the answer that carries the notice is printed: the notice
-    /// is no longer lent, it was shown. A hook that ends without printing
-    /// it leaves it lent, and a later hook shows it.
+    /// Two-phase confirmation callback run once stdout has been written:
+    /// removes the `lent` reservation and queues server-side `delivered`
+    /// confirmation (never auto-ack).
     pub printed: Record,
 }
 
+impl NoticeToShow {
+    /// Convenience wrapper for hooks that invoke confirmation directly after
+    /// writing stdout rather than passing `self.printed` to `deadline.kept`.
+    pub(crate) fn confirm_printed(self, _input: &Value, _cwd: &str, _editor: &str) {
+        (self.printed)();
+    }
+}
+
 /// [`notice_for_hook`] for a hook that prints its answer later (the
-/// tool-call hook): the notices it takes stay in the session's state, lent
-/// to this process, until the answer that carries them is printed
-/// ([`NoticeToShow::printed`]). Another hook in the meantime does not show
-/// them; once this process has ended without printing them, a later one
-/// does.
+/// tool-call hook, Antigravity pre-invocation, or Codex mid-run-notices):
+/// notices stay lent until [`NoticeToShow::printed`] runs after stdout write.
 pub(crate) fn notice_to_show(input: &Value, cwd: &str, editor: &str) -> Option<NoticeToShow> {
     if !mid_run_notices_enabled() {
         return None;
@@ -2519,7 +2588,16 @@ pub(crate) fn notice_to_show(input: &Value, cwd: &str, editor: &str) -> Option<N
         return None;
     }
     let pid = std::process::id();
+    let host_sid = common::host_session_key(input);
+    let api_sid = host_sid.as_deref().and_then(session_api_session_id);
     let (notices, start_poll, first_poll) = update_session_entry_for_hook(input, &key, |entry| {
+        if entry.host_session_id.is_none() {
+            entry.host_session_id = host_sid;
+        }
+        if api_sid.is_some() {
+            entry.api_session_id = api_sid;
+        }
+        entry.editor = Some(editor.to_string());
         let claimed = claim_for_hook(entry, now_ms, interval_ms, cwd);
         entry.lent.extend(claimed.0.iter().map(|notice| LentNotice {
             notice: notice.clone(),
@@ -2535,14 +2613,47 @@ pub(crate) fn notice_to_show(input: &Value, cwd: &str, editor: &str) -> Option<N
         return None;
     }
     let text = notices.join("\n\n");
+    let input_bg = input.clone();
+    let cwd_bg = cwd.to_string();
+    let editor_bg = editor.to_string();
     let printed: Record = std::sync::Arc::new(move || {
+        let mut emitted_ids = Vec::new();
+        for notice in &notices {
+            for block in tagged_blocks(notice) {
+                if block.starts_with("[COORDINATION]") {
+                    if let Some(id) = extract_notice_id_from_line(&block) {
+                        if !emitted_ids.contains(&id) {
+                            emitted_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        let ids_copy = emitted_ids.clone();
         let _ = update_session_entry_within(&key, Some(RECORD_LOCK_WAIT), |entry| {
             entry.lent.retain(|lent| {
                 !(lent.pid == pid && lent.at_unix_ms == now_ms && notices.contains(&lent.notice))
             });
+            for id in ids_copy {
+                push_bounded(&mut entry.pending_delivered_confirm, id, MAX_DELIVERED_IDS);
+            }
         });
+        if !emitted_ids.is_empty() {
+            start_background_confirm(&input_bg, &cwd_bg, &key, &editor_bg);
+        }
     });
     Some(NoticeToShow { text, printed })
+}
+
+/// Notices for this hook to show, if a background poll fetched any, and the
+/// start of the next background poll when one is due. Never waits on the
+/// network: the common case is one small file read.
+#[allow(dead_code)]
+pub(crate) fn notice_for_hook(input: &Value, cwd: &str, editor: &str) -> Option<String> {
+    let shown = notice_to_show(input, cwd, editor)?;
+    let text = shown.text.clone();
+    (shown.printed)();
+    Some(text)
 }
 
 fn poll_request_body(
@@ -2552,6 +2663,7 @@ fn poll_request_body(
     editor: &str,
     resolved: &ResolvedHookScope,
     first_poll: bool,
+    after_cursor: Option<&str>,
 ) -> Value {
     let mut body = serde_json::Map::new();
     if let Some(ref workspace_id) = resolved.config.workspace_id {
@@ -2564,7 +2676,8 @@ fn poll_request_body(
         .host_session_id
         .clone()
         .unwrap_or_else(|| format!("cwd-{}", &key[..16]));
-    body.insert("session_id".into(), Value::String(session_id));
+    body.insert("session_id".into(), Value::String(session_id.clone()));
+    body.insert("host_session_id".into(), Value::String(session_id));
     if let Some(ref coordination_session_id) = resolved.coordination_session_id {
         body.insert(
             "coordination_session_id".into(),
@@ -2577,10 +2690,40 @@ fn poll_request_body(
             "folder_path".into(),
             Value::String(resolved.effective_folder_path.clone()),
         );
+        if let Some(repo_name) = Path::new(resolved.effective_folder_path.trim_end_matches('/'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+        {
+            body.insert("repo_name".into(), Value::String(repo_name.to_string()));
+        }
     }
     body.insert("editor".into(), Value::String(editor.to_string()));
+    body.insert("harness".into(), Value::String(editor.to_string()));
+    body.insert("transport".into(), Value::String("hook".into()));
     if let Some(ref agent_name) = resolved.agent_name {
         body.insert("agent_name".into(), Value::String(agent_name.clone()));
+    }
+    if let Some(ref agent_title) = resolved.agent_title {
+        body.insert("agent_title".into(), Value::String(agent_title.clone()));
+        body.insert("title".into(), Value::String(agent_title.clone()));
+        if let Some(role) = mcp_client::agent_handle::infer_role_from_title(agent_title) {
+            body.insert("agent_role".into(), Value::String(role.to_string()));
+            body.insert("role".into(), Value::String(role.to_string()));
+        }
+    }
+    if let Some(device_id) = mcp_client::ContextStreamClient::local_machine_id() {
+        body.insert("device_id".into(), Value::String(device_id));
+    }
+    if let Some(device_name) = mcp_client::agent_handle::local_device_name() {
+        body.insert("device_name".into(), Value::String(device_name));
+    }
+    body.insert(
+        "device_os".into(),
+        Value::String(mcp_client::agent_handle::local_device_os().to_string()),
+    );
+    if let Some(after) = after_cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("after".into(), Value::String(after.to_string()));
     }
     if first_poll {
         if let Some(summary) = initial_task_summary(input, cwd) {
@@ -2600,7 +2743,9 @@ fn poll_request_body(
     if let Some(branch) = super::git_common::branch_to_send(cwd) {
         body.insert("git_branch".into(), Value::String(branch));
     }
-    body.insert("consume_notices".into(), Value::Bool(true));
+    // Two-phase delivery: NEVER eagerly consume/ack notices before a hook
+    // actually emits them to the model.
+    body.insert("consume_notices".into(), Value::Bool(false));
     Value::Object(body)
 }
 
@@ -2615,9 +2760,11 @@ const POLL_JOB_INPUT_KEYS: &[&str] = &[
     "lastUserInput",
     "agent_name",
     "agentName",
+    "agent_title",
+    "agentTitle",
+    "tool_name",
     "cwd",
     "workspacePaths",
-    "tool_name",
 ];
 const POLL_JOB_MAX_FIELD_CHARS: usize = 8_000;
 
@@ -2644,7 +2791,30 @@ fn start_background_poll(input: &Value, cwd: &str, key: &str, editor: &str, firs
         "first_poll": first_poll,
         "input": Value::Object(fields),
     });
-    spawn_poll_process(&job);
+    spawn_detached_hook(BACKGROUND_POLL_HOOK, &job);
+}
+
+/// Hand two-phase `delivered` confirmation to a detached process so hook
+/// latency stays <1 ms and server state advances only after stdout emission.
+fn start_background_confirm(input: &Value, cwd: &str, key: &str, editor: &str) {
+    let mut fields = serde_json::Map::new();
+    for name in [
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+    ] {
+        if let Some(value) = input.get(name) {
+            fields.insert(name.to_string(), value.clone());
+        }
+    }
+    let job = serde_json::json!({
+        "cwd": cwd,
+        "state_key": key,
+        "editor": editor,
+        "input": Value::Object(fields),
+    });
+    spawn_detached_hook(BACKGROUND_CONFIRM_HOOK, &job);
 }
 
 /// The workspace of each of Claude Code's, Codex's and Antigravity's
@@ -2662,6 +2832,23 @@ pub(crate) fn configured_mcp_workspaces() -> Vec<Uuid> {
     .filter_map(|path| configured_workspace_in(path))
     .filter_map(|id| Uuid::parse_str(&id).ok())
     .collect()
+}
+
+/// Preferred workspace configured for `editor`'s ContextStream MCP server.
+fn configured_mcp_workspace(editor: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let claude = home.join(".claude.json");
+    let antigravity = home.join(".gemini").join("config").join("mcp_config.json");
+    let codex = home.join(".codex").join("config.toml");
+    let order: [PathBuf; 3] = match editor {
+        "antigravity" => [antigravity, claude, codex],
+        "codex" => [codex, claude, antigravity],
+        _ => [claude, codex, antigravity],
+    };
+    order
+        .into_iter()
+        .find_map(|path| configured_workspace_in(&path))
+        .or_else(|| common::load_transcript_hook_config("", "", false).workspace_id)
 }
 
 fn configured_workspace_in(path: &Path) -> Option<String> {
@@ -2719,10 +2906,10 @@ fn workspace_from_codex_toml(text: &str) -> Option<String> {
     None
 }
 
-/// Start `contextstream-mcp hook mid-run-poll` detached, hand it the job on
+/// Start `contextstream-mcp hook <subcommand>` detached, hand it `job` on
 /// stdin, and return without waiting. Its own process group keeps it alive
 /// when the host reaps the hook's group.
-fn spawn_poll_process(job: &Value) {
+fn spawn_detached_hook(subcommand: &str, job: &Value) {
     if cfg!(test) {
         return;
     }
@@ -2732,7 +2919,7 @@ fn spawn_poll_process(job: &Value) {
     };
     let mut command = Command::new(exe);
     command
-        .args(["hook", BACKGROUND_POLL_HOOK])
+        .args(["hook", subcommand])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -2757,7 +2944,63 @@ fn spawn_poll_process(job: &Value) {
     }
 }
 
-/// The detached poll: fetch, keep what is new for the session, acknowledge.
+/// Detached confirmation worker: flushes `pending_delivered_confirm` notice IDs
+/// to `POST /api/v1/coordination/deliveries/mark` (`state="delivered"`),
+/// keeping notices open/unacked until the agent explicitly acks or replies.
+pub async fn run_background_confirm() -> anyhow::Result<()> {
+    let job = super::read_stdin_json()?;
+    let Some(key) = job.get("state_key").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let cwd = job.get("cwd").and_then(Value::as_str).unwrap_or_default();
+    let editor = job
+        .get("editor")
+        .and_then(Value::as_str)
+        .unwrap_or("claude");
+    let input = job
+        .get("input")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut resolved = resolve_hook_scope(&input, cwd);
+    if resolved.config.workspace_id.is_none() {
+        resolved.config.workspace_id = configured_mcp_workspace(editor);
+    }
+    if resolved.config.is_configured() {
+        flush_pending_delivered_confirms(
+            key,
+            &resolved.config,
+            resolved
+                .coordination_session_id
+                .as_deref()
+                .or(resolved.host_session_id.as_deref()),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Flush any queued `pending_delivered_confirm` notice IDs for session `key`.
+async fn flush_pending_delivered_confirms(key: &str, config: &ApiConfig, session_id: Option<&str>) {
+    let ids = update_session_entry(key, |entry| {
+        std::mem::take(&mut entry.pending_delivered_confirm)
+    })
+    .unwrap_or_default();
+    if ids.is_empty() {
+        return;
+    }
+    let confirmed = mark_notices_delivered(config, &ids, session_id).await;
+    if !confirmed {
+        // Put them back for the next poll so a transient network blip doesn't lose confirmation.
+        let _ = update_session_entry(key, |entry| {
+            for id in ids {
+                push_bounded(&mut entry.pending_delivered_confirm, id, MAX_DELIVERED_IDS);
+            }
+        });
+    }
+}
+
+/// The detached poll: fetch non-destructively (`consume_notices=false`),
+/// queue new notices in `pending`, and flush any already-printed confirmations.
 pub async fn run_background_poll() -> anyhow::Result<()> {
     let job = super::read_stdin_json()?;
     let Some(key) = job.get("state_key").and_then(Value::as_str) else {
@@ -2779,30 +3022,58 @@ pub async fn run_background_poll() -> anyhow::Result<()> {
     let resolved = resolve_hook_scope(&input, cwd);
     let config = resolved.config.clone();
     if config.is_configured() {
-        let body = poll_request_body(&input, cwd, key, editor, &resolved, first_poll);
-        if let Some((raw_context, complete)) = fetch_poll_context(&config, &body).await {
-            let ack_ids = update_session_entry(key, |entry| {
-                let (rendered, ack_ids) =
-                    filter_and_record_polled_context(entry, &raw_context, complete);
+        let prior_cursor = read_session_entry_fast(key).and_then(|e| e.last_cursor);
+        let body = poll_request_body(
+            &input,
+            cwd,
+            key,
+            editor,
+            &resolved,
+            first_poll,
+            prior_cursor.as_deref(),
+        );
+        if let Some((raw_context, complete, next_cursor)) = fetch_poll_context(&config, &body).await
+        {
+            let _ = update_session_entry(key, |entry| {
+                if let Some(cursor) = next_cursor {
+                    entry.last_cursor = Some(cursor);
+                }
+                if entry.host_session_id.is_none() {
+                    entry.host_session_id = resolved.host_session_id.clone();
+                }
+                if resolved.coordination_session_id.is_some() {
+                    entry.api_session_id = resolved.coordination_session_id.clone();
+                }
+                entry.editor = Some(editor.to_string());
+                let (rendered, _) = filter_and_record_polled_context(entry, &raw_context, complete);
                 if let Some(rendered) = rendered {
                     entry.pending.push(rendered);
                     let excess = entry.pending.len().saturating_sub(MAX_PENDING_NOTICES);
                     entry.pending.drain(0..excess);
                 }
-                ack_ids
-            })
-            .unwrap_or_default();
-            ack_notices(&config, &ack_ids).await;
+            });
         }
+        flush_pending_delivered_confirms(
+            key,
+            &config,
+            resolved
+                .coordination_session_id
+                .as_deref()
+                .or(resolved.host_session_id.as_deref()),
+        )
+        .await;
         check_deliveries(key, editor, &config).await;
     }
     prune_stale_sessions();
     Ok(())
 }
 
-/// The hook context text, and whether it is complete (served from the API's
-/// context cache rather than its cache-miss fallback).
-async fn fetch_poll_context(config: &ApiConfig, body: &Value) -> Option<(String, bool)> {
+/// The hook context text, whether it is complete (served from the API's
+/// context cache rather than its cache-miss fallback), and optional cursor.
+async fn fetch_poll_context(
+    config: &ApiConfig,
+    body: &Value,
+) -> Option<(String, bool, Option<String>)> {
     let response = super::api_http_client()
         .post(format!("{}/api/v1/context/hook", config.api_url))
         .header("X-API-Key", &config.api_key)
@@ -2816,7 +3087,27 @@ async fn fetch_poll_context(config: &ApiConfig, body: &Value) -> Option<(String,
         return None;
     }
     let payload: Value = response.json().await.ok()?;
-    hook_context_of(&payload)
+    let (context, complete) = hook_context_of(&payload)?;
+    let next_cursor = payload
+        .get("data")
+        .and_then(|d| {
+            d.get("next_after")
+                .or_else(|| d.get("coordination_cursor"))
+                .or_else(|| d.get("cursor"))
+        })
+        .and_then(json_cursor_string);
+    Some((context, complete, next_cursor))
+}
+
+fn json_cursor_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 fn hook_context_of(payload: &Value) -> Option<(String, bool)> {
@@ -2826,24 +3117,179 @@ fn hook_context_of(payload: &Value) -> Option<(String, bool)> {
     Some((context, complete))
 }
 
-/// The API already acknowledged what a `consume_notices` poll returned; this
-/// covers an API from before that flag.
-async fn ack_notices(config: &ApiConfig, notice_ids: &[String]) {
-    for id in notice_ids {
-        if Uuid::parse_str(id).is_err() {
+/// Two-phase `delivered` confirmation sent ONLY AFTER a hook printed the notice.
+/// Never auto-acks; includes `workspace_id`, `device_id`, and `session_id`
+/// (honoring #309 workspace home-primary routing).
+async fn mark_notices_delivered(
+    config: &ApiConfig,
+    notice_ids: &[String],
+    session_id: Option<&str>,
+) -> bool {
+    let valid: Vec<&String> = notice_ids
+        .iter()
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    if valid.is_empty() {
+        return true;
+    }
+    let mut body = serde_json::json!({
+        "notice_ids": valid,
+        "state": "delivered",
+    });
+    if let Some(ref ws) = config.workspace_id {
+        body["workspace_id"] = serde_json::json!(ws);
+    }
+    if let Some(device_id) = mcp_client::ContextStreamClient::local_machine_id() {
+        body["device_id"] = serde_json::json!(device_id);
+    }
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        body["session_id"] = serde_json::json!(sid);
+    }
+    let resp = super::api_http_client()
+        .post(format!(
+            "{}/api/v1/coordination/deliveries/mark",
+            config.api_url
+        ))
+        .header("X-API-Key", &config.api_key)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .timeout(ACK_HTTP_TIMEOUT)
+        .send()
+        .await;
+    match resp {
+        Ok(r) if r.status().is_success() => true,
+        Ok(r) if r.status().as_u16() == 404 => {
+            // Older backend without batch mark: try per-notice /delivered with workspace_id.
+            let ws_query = config
+                .workspace_id
+                .as_deref()
+                .map(|ws| format!("?workspace_id={ws}"))
+                .unwrap_or_default();
+            for id in valid {
+                let _ = super::api_http_client()
+                    .post(format!(
+                        "{}/api/v1/coordination/notices/{id}/delivered{ws_query}",
+                        config.api_url
+                    ))
+                    .header("X-API-Key", &config.api_key)
+                    .header("Content-Type", "application/json")
+                    .json(&body)
+                    .timeout(ACK_HTTP_TIMEOUT)
+                    .send()
+                    .await;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Periodic coordination catch-up for `contextstream-mcp watch`: refreshes
+/// recently active local sessions on this device so idle/waking sessions find
+/// cross-device notices waiting immediately on their next hook or tool call.
+pub async fn poll_active_sessions_for_watch() {
+    if !mid_run_notices_enabled() {
+        return;
+    }
+    let Some(dir) = sessions_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let now_ms = now_unix_ms();
+    let active_window = Duration::from_secs(15 * 60);
+    let interval_ms = poll_interval_ms();
+
+    let mut polled = 0usize;
+    for entry in entries.flatten() {
+        if polled >= 8 {
+            break;
+        }
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let _ = super::api_http_client()
-            .post(format!(
-                "{}/api/v1/coordination/notices/{id}/ack",
-                config.api_url
-            ))
-            .header("X-API-Key", &config.api_key)
-            .header("Content-Type", "application/json")
-            .json(&serde_json::json!({}))
-            .timeout(ACK_HTTP_TIMEOUT)
-            .send()
-            .await;
+        let recent = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age <= active_window);
+        if !recent {
+            continue;
+        }
+        let Some(key) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(state) = read_session_entry(&path) else {
+            continue;
+        };
+        if !poll_is_due(&state, now_ms, interval_ms) && state.pending_delivered_confirm.is_empty() {
+            continue;
+        }
+        let cwd = state.cwd.as_deref().unwrap_or_default();
+        let editor = state.editor.as_deref().unwrap_or("claude");
+        let mut fake_input = serde_json::json!({ "cwd": cwd });
+        if let Some(ref sid) = state.host_session_id {
+            fake_input["session_id"] = Value::String(sid.clone());
+        }
+        if let Some(ref name) = state.agent_name {
+            fake_input["agent_name"] = Value::String(name.clone());
+        }
+        if let Some(ref title) = state.agent_title {
+            fake_input["agent_title"] = Value::String(title.clone());
+        }
+        let mut resolved = resolve_hook_scope(&fake_input, cwd);
+        if resolved.config.workspace_id.is_none() {
+            resolved.config.workspace_id = configured_mcp_workspace(editor);
+        }
+        if !resolved.config.is_configured() {
+            continue;
+        }
+        polled += 1;
+        if poll_is_due(&state, now_ms, interval_ms) {
+            let body = poll_request_body(
+                &fake_input,
+                cwd,
+                &key,
+                editor,
+                &resolved,
+                false,
+                state.last_cursor.as_deref(),
+            );
+            if let Some((raw_context, complete, next_cursor)) =
+                fetch_poll_context(&resolved.config, &body).await
+            {
+                let _ = update_session_entry(&key, |entry| {
+                    entry.last_poll_unix_ms = now_unix_ms();
+                    if let Some(cursor) = next_cursor {
+                        entry.last_cursor = Some(cursor);
+                    }
+                    let (rendered, _) =
+                        filter_and_record_polled_context(entry, &raw_context, complete);
+                    if let Some(rendered) = rendered {
+                        entry.pending.push(rendered);
+                        let excess = entry.pending.len().saturating_sub(MAX_PENDING_NOTICES);
+                        entry.pending.drain(0..excess);
+                    }
+                });
+            }
+        }
+        flush_pending_delivered_confirms(
+            &key,
+            &resolved.config,
+            resolved
+                .coordination_session_id
+                .as_deref()
+                .or(resolved.host_session_id.as_deref()),
+        )
+        .await;
     }
 }
 
@@ -2890,6 +3336,18 @@ fn prune_stale_sessions() {
 /// True when hooks running in `cwd` handled mid-run notices within `within`,
 /// so an MCP server started there leaves mid-run delivery to them.
 pub fn hooks_deliver_notices_in(cwd: &Path, within: Duration) -> bool {
+    hooks_deliver_notices_for_session(cwd, None, within)
+}
+
+/// True when hooks running in `cwd` for `session_id` (or any session in `cwd`
+/// when `session_id` is `None`) handled mid-run notices within `within`.
+/// Checking `session_id` prevents Session A's hooks in `/repo` from silencing
+/// Session B's stdio MCP fallback in the same `/repo`.
+pub fn hooks_deliver_notices_for_session(
+    cwd: &Path,
+    session_id: Option<&str>,
+    within: Duration,
+) -> bool {
     let Some(dir) = sessions_dir() else {
         return false;
     };
@@ -2898,6 +3356,7 @@ pub fn hooks_deliver_notices_in(cwd: &Path, within: Duration) -> bool {
     };
     let wanted = cwd.to_string_lossy();
     let wanted = wanted.trim_end_matches(['/', '\\']);
+    let wanted_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
     let now = SystemTime::now();
     entries.flatten().any(|entry| {
         let path = entry.path();
@@ -2907,11 +3366,34 @@ pub fn hooks_deliver_notices_in(cwd: &Path, within: Duration) -> bool {
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age <= within);
-        recent
-            && path.extension().is_some_and(|ext| ext == "json")
-            && read_session_entry(&path)
-                .and_then(|state| state.cwd)
-                .is_some_and(|hook_cwd| hook_cwd.trim_end_matches(['/', '\\']) == wanted)
+        if !recent || path.extension().is_none_or(|ext| ext != "json") {
+            return false;
+        }
+        let Some(state) = read_session_entry(&path) else {
+            return false;
+        };
+        let cwd_matches = state
+            .cwd
+            .as_deref()
+            .is_some_and(|hook_cwd| hook_cwd.trim_end_matches(['/', '\\']) == wanted);
+        if !cwd_matches {
+            return false;
+        }
+        match wanted_sid {
+            None => true,
+            Some(sid) => {
+                // Match if the hook state belongs to this session (either host
+                // or linked api session id). A state file explicitly tagged for
+                // a *different* session must NOT silence this session.
+                let has_any_id = state.host_session_id.is_some() || state.api_session_id.is_some();
+                if !has_any_id {
+                    true
+                } else {
+                    state.host_session_id.as_deref() == Some(sid)
+                        || state.api_session_id.as_deref() == Some(sid)
+                }
+            }
+        }
     })
 }
 
@@ -2928,6 +3410,7 @@ const NOTICE_CARRYING_TOOLS: &[&str] = &["context", "init", "coordination"];
 struct ServerFallbackState {
     session: MidRunSessionState,
     polling: bool,
+    loaded_key: Option<String>,
 }
 
 fn server_fallback() -> std::sync::MutexGuard<'static, ServerFallbackState> {
@@ -2954,10 +3437,10 @@ fn payload_text(payload: &Value) -> String {
 }
 
 /// For a client without hooks, the stdio MCP server shows mid-run notices on
-/// the next ContextStream tool result instead: it polls in the background at
-/// most every 35 s and appends what arrived as one more text block. It stands
-/// aside while hooks in this folder deliver notices, and only records what
-/// `context`, `init`, and `coordination` results already showed.
+/// the next ContextStream tool result instead: it polls non-destructively
+/// (`consume_notices=false`) at most every 35 s, persists pending notices to
+/// disk across restarts, appends what arrived as one more text block, and
+/// marks those notices `delivered` only after attaching them.
 pub async fn attach_to_tool_result(
     payload: &mut Value,
     tool_name: &str,
@@ -2970,7 +3453,12 @@ pub async fn attach_to_tool_result(
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
-    if hooks_deliver_notices_in(&cwd, HOOKS_LIVE_WINDOW) {
+    let session_state = session.state().await;
+    let session_id = session_state
+        .api_session_id
+        .clone()
+        .or(session_state.session_id.clone());
+    if hooks_deliver_notices_for_session(&cwd, session_id.as_deref(), HOOKS_LIVE_WINDOW) {
         return;
     }
     if NOTICE_CARRYING_TOOLS.contains(&tool_name) {
@@ -2989,33 +3477,50 @@ pub async fn attach_to_tool_result(
         }
         return;
     }
-    let session_state = session.state().await;
-    let Some(session_id) = session_state
-        .api_session_id
-        .clone()
-        .or(session_state.session_id.clone())
-    else {
+    let Some(session_id) = session_id else {
         return;
     };
+    let disk_key = sha256_hex(format!("stdio-session:{session_id}").as_bytes());
     let now_ms = now_unix_ms();
-    let (notices, start_poll) = {
+    let (notices, start_poll, prior_cursor) = {
         let mut state = server_fallback();
+        if state.loaded_key.as_deref() != Some(disk_key.as_str()) {
+            if let Some(persisted) = read_session_entry_fast(&disk_key) {
+                state.session = persisted;
+            }
+            state.loaded_key = Some(disk_key.clone());
+        }
         let start_poll = !state.polling && poll_is_due(&state.session, now_ms, poll_interval_ms());
         if start_poll {
             state.polling = true;
             state.session.last_poll_unix_ms = now_ms;
         }
-        (std::mem::take(&mut state.session.pending), start_poll)
+        let cursor = state.session.last_cursor.clone();
+        (
+            std::mem::take(&mut state.session.pending),
+            start_poll,
+            cursor,
+        )
     };
     if start_poll {
-        let folder = cwd.to_string_lossy().to_string();
+        let folder = session_state
+            .folder_path
+            .clone()
+            .unwrap_or_else(|| cwd.to_string_lossy().to_string());
+        let identity = mcp_client::agent_handle::resolve_caller_identity(
+            false,
+            Some(&folder),
+            mcp_client::ContextStreamClient::local_machine_id(),
+        );
         let mut body = serde_json::json!({
             "session_id": session_id,
             "coordination_session_id": session_id,
             "hook_type": "mid_run_poll",
             "editor": "mcp",
+            "harness": "mcp",
+            "transport": "stdio",
             "folder_path": folder,
-            "consume_notices": true,
+            "consume_notices": false,
         });
         if let Some(workspace_id) = session_state.workspace_id {
             body["workspace_id"] = Value::String(workspace_id.to_string());
@@ -3023,19 +3528,63 @@ pub async fn attach_to_tool_result(
         if let Some(project_id) = session_state.project_id {
             body["project_id"] = Value::String(project_id.to_string());
         }
-        if let Some(agent_name) = derive_agent_name(&serde_json::json!({}), &folder) {
+        if let Some(agent_name) = identity
+            .handle
+            .or_else(|| derive_agent_name(&serde_json::json!({}), &folder))
+        {
             body["agent_name"] = Value::String(agent_name);
         }
+        if let Some(title) = session_state.agent_title.clone().or(identity.title) {
+            body["agent_title"] = Value::String(title.clone());
+            body["title"] = Value::String(title);
+        }
+        if let Some(role) = session_state
+            .agent_role
+            .clone()
+            .or_else(|| identity.role.map(str::to_string))
+        {
+            body["agent_role"] = Value::String(role.clone());
+            body["role"] = Value::String(role);
+        }
+        if let Some(device_id) = identity.device_id {
+            body["device_id"] = Value::String(device_id);
+        }
+        if let Some(device_name) = identity.device_name {
+            body["device_name"] = Value::String(device_name);
+        }
+        if let Some(device_os) = identity.device_os {
+            body["device_os"] = Value::String(device_os);
+        }
+        if let Some(after) = prior_cursor {
+            body["after"] = Value::String(after);
+        }
         let client = client.clone();
+        let disk_key_bg = disk_key.clone();
+        let sid_bg = session_id.clone();
         tokio::spawn(async move {
             let fetched = client
                 .post::<Value, _>("/context/hook", body)
                 .await
                 .ok()
-                .and_then(|payload| hook_context_of(&payload));
+                .and_then(|payload| {
+                    let (ctx, complete) = hook_context_of(&payload)?;
+                    let next_cursor = payload
+                        .get("data")
+                        .and_then(|d| {
+                            d.get("next_after")
+                                .or_else(|| d.get("coordination_cursor"))
+                                .or_else(|| d.get("cursor"))
+                        })
+                        .and_then(json_cursor_string);
+                    Some((ctx, complete, next_cursor))
+                });
             let mut state = server_fallback();
             state.polling = false;
-            if let Some((raw_context, complete)) = fetched {
+            if let Some((raw_context, complete, next_cursor)) = fetched {
+                if let Some(cursor) = next_cursor {
+                    state.session.last_cursor = Some(cursor);
+                }
+                state.session.api_session_id = Some(sid_bg);
                 let (rendered, _) =
                     filter_and_record_polled_context(&mut state.session, &raw_context, complete);
                 if let Some(rendered) = rendered {
@@ -3047,17 +3596,48 @@ pub async fn attach_to_tool_result(
                         .saturating_sub(MAX_PENDING_NOTICES);
                     state.session.pending.drain(0..excess);
                 }
+                let snapshot = state.session.clone();
+                drop(state);
+                let _ = update_session_entry(&disk_key_bg, |entry| *entry = snapshot);
             }
         });
     }
     if notices.is_empty() {
         return;
     }
+    let joined = notices.join("\n\n");
     match payload.get_mut("content").and_then(Value::as_array_mut) {
-        Some(content) => content.push(serde_json::json!({
-            "type": "text",
-            "text": notices.join("\n\n"),
-        })),
+        Some(content) => {
+            content.push(serde_json::json!({
+                "type": "text",
+                "text": joined,
+            }));
+            // Persist cleared `pending` and confirm `delivered` ONLY AFTER attachment.
+            let snapshot = server_fallback().session.clone();
+            let _ = update_session_entry(&disk_key, |entry| *entry = snapshot);
+            let notice_ids: Vec<String> = tagged_blocks(&joined)
+                .iter()
+                .filter(|b| b.starts_with("[COORDINATION]"))
+                .filter_map(|b| extract_notice_id_from_line(b))
+                .collect();
+            if !notice_ids.is_empty() {
+                let client = client.clone();
+                let ws = session_state.workspace_id;
+                let sid = session_id.clone();
+                let dev = mcp_client::ContextStreamClient::local_machine_id();
+                tokio::spawn(async move {
+                    let _ = client
+                        .mark_coordination_deliveries(
+                            &notice_ids,
+                            "delivered",
+                            ws,
+                            dev.as_deref(),
+                            Some(&sid),
+                        )
+                        .await;
+                });
+            }
+        }
         // Nowhere to show them: keep them for the next result.
         None => server_fallback().session.pending.extend(notices),
     }
@@ -3088,6 +3668,7 @@ mod tests {
             },
             effective_folder_path: cwd.to_string(),
             agent_name: None,
+            agent_title: None,
             coordination_session_id: None,
             host_session_id: Some("host-1".to_string()),
         };
@@ -3103,6 +3684,7 @@ mod tests {
             "claude",
             &resolved,
             false,
+            None,
         );
         assert_eq!(body["hook_type"], "mid_run_poll");
         assert_eq!(body["tool_name"], "Bash");
@@ -3117,6 +3699,7 @@ mod tests {
             "claude",
             &resolved,
             false,
+            None,
         );
         assert!(
             body.get("tool_name").is_none() && body.get("git_branch").is_none(),
@@ -3139,13 +3722,14 @@ mod tests {
             },
             effective_folder_path: cwd.to_string(),
             agent_name: None,
+            agent_title: None,
             coordination_session_id: None,
             host_session_id: Some("host-1".to_string()),
         }
     }
 
-    /// Cold look at 2457ccfb: the poll's body, key by key. Nothing else
-    /// leaves with it, whatever the hook's input holds.
+    /// Cold look at 2457ccfb + Coordination v3: the poll's body, key by key.
+    /// Nothing else leaves with it, whatever the hook's input holds.
     #[test]
     fn the_poll_body_holds_these_keys_and_no_others() {
         let _guard = crate::env_test_mutex()
@@ -3175,7 +3759,25 @@ mod tests {
             "codex",
             &hub_scope(cwd),
             false,
+            None,
         );
+        let allowed = [
+            "consume_notices",
+            "device_id",
+            "device_name",
+            "device_os",
+            "editor",
+            "folder_path",
+            "git_branch",
+            "harness",
+            "hook_type",
+            "host_session_id",
+            "repo_name",
+            "session_id",
+            "tool_name",
+            "transport",
+            "workspace_id",
+        ];
         let mut keys: Vec<&str> = body
             .as_object()
             .unwrap()
@@ -3183,20 +3785,27 @@ mod tests {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "consume_notices",
-                "editor",
-                "folder_path",
-                "git_branch",
-                "hook_type",
-                "session_id",
-                "tool_name",
-                "workspace_id",
-            ],
-            "{body}"
-        );
+        for key in &keys {
+            assert!(allowed.contains(key), "unexpected key {key:?} in {body}");
+        }
+        for required in [
+            "consume_notices",
+            "device_os",
+            "editor",
+            "folder_path",
+            "git_branch",
+            "harness",
+            "hook_type",
+            "host_session_id",
+            "repo_name",
+            "session_id",
+            "tool_name",
+            "transport",
+            "workspace_id",
+        ] {
+            assert!(keys.contains(&required), "missing {required:?} in {body}");
+        }
+        assert_eq!(body["consume_notices"], false);
         assert_eq!(body["tool_name"], "mcp__github__create_pull_request");
         for word in ["secrets", "Read the", "toolu_01", "transcript", "gpt-5"] {
             assert!(!body.to_string().contains(word), "{word}: {body}");
@@ -3224,6 +3833,7 @@ mod tests {
                 "claude",
                 &hub_scope(cwd),
                 false,
+                None,
             );
             assert!(body.get("tool_name").is_none(), "{tool:?}: {body}");
         }
@@ -3237,6 +3847,7 @@ mod tests {
             "claude",
             &hub_scope(cwd),
             false,
+            None,
         );
         assert_eq!(body["tool_name"], longest.as_str());
         let input = serde_json::json!({"session_id": "host-1", "tool_name": format!("{longest}x")});
@@ -3247,6 +3858,7 @@ mod tests {
             "claude",
             &hub_scope(cwd),
             false,
+            None,
         );
         assert!(body.get("tool_name").is_none(), "121 bytes: {body}");
     }
@@ -3274,6 +3886,7 @@ mod tests {
                 "claude",
                 &hub_scope(cwd),
                 false,
+                None,
             )
         };
 
@@ -4808,5 +5421,127 @@ mod tests {
             ),
             ""
         );
+    }
+
+    #[test]
+    fn poll_request_body_is_non_destructive_and_carries_device_and_title_metadata() {
+        let input = serde_json::json!({
+            "session_id": "host-sess-1",
+            "tool_name": "Edit",
+            "cwd": "/repo/mcp-server"
+        });
+        let resolved = ResolvedHookScope {
+            config: ApiConfig {
+                api_url: "https://api.example.com".into(),
+                api_key: "key".into(),
+                workspace_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                project_id: None,
+            },
+            effective_folder_path: "/repo/mcp-server".into(),
+            host_session_id: Some("host-sess-1".into()),
+            coordination_session_id: Some("api-sess-1".into()),
+            agent_name: Some("lead-architect".into()),
+            agent_title: Some("Lead Architect".into()),
+        };
+        let body = poll_request_body(
+            &input,
+            "/repo/mcp-server",
+            "0123456789abcdef0123456789abcdef",
+            "claude",
+            &resolved,
+            false,
+            Some("42"),
+        );
+        assert_eq!(body["consume_notices"], false);
+        assert_eq!(body["coordination_session_id"], "api-sess-1");
+        assert_eq!(body["agent_title"], "Lead Architect");
+        assert_eq!(body["agent_role"], "architect");
+        assert_eq!(body["role"], "architect");
+        assert_eq!(
+            json_cursor_string(&serde_json::json!(1234567)).as_deref(),
+            Some("1234567")
+        );
+        assert_eq!(
+            json_cursor_string(&serde_json::json!(" 99 ")).as_deref(),
+            Some("99")
+        );
+        assert_eq!(body["transport"], "hook");
+        assert_eq!(body["harness"], "claude");
+        assert_eq!(body["repo_name"], "mcp-server");
+        assert_eq!(body["tool_name"], "Edit");
+        assert_eq!(body["after"], "42");
+        assert!(body.get("device_os").and_then(Value::as_str).is_some());
+    }
+
+    #[test]
+    fn two_phase_notice_to_show_lends_and_confirms_delivered_without_auto_ack() {
+        with_temp_home(|| {
+            let input = serde_json::json!({"session_id": "two-phase-sess"});
+            let cwd = "/repo/two-phase";
+            let key = session_state_key(&input, cwd);
+            let notice_id = "88888888-8888-4888-8888-888888888888";
+            let notice_text = format!(
+                "[COORDINATION] Update API — ack via coordination(action=\"ack\", notice_id=\"{notice_id}\")"
+            );
+            let _ = update_session_entry(&key, |entry| {
+                entry.last_poll_unix_ms = now_unix_ms();
+                entry.pending.push(notice_text.clone());
+            });
+
+            // Phase 1: lend to hook (notice is held in `lent`, not lost if hook dies).
+            let lent = notice_to_show(&input, cwd, "claude").expect("lent notice");
+            assert!(lent.text.contains(notice_id));
+            let mid = read_session_entry_fast(&key).expect("state");
+            assert!(mid.pending.is_empty());
+            assert_eq!(mid.lent.len(), 1);
+            assert!(mid.pending_delivered_confirm.is_empty());
+
+            // Simulate hook dying before printing (expired timestamp -> reclaimed).
+            let _ = update_session_entry(&key, |entry| {
+                entry.lent[0].at_unix_ms = 0;
+            });
+            let reclaimed = notice_to_show(&input, cwd, "claude").expect("reclaimed");
+            assert!(reclaimed.text.contains(notice_id));
+
+            // Phase 2: confirm after stdout write -> clears `lent` & queues `delivered` confirm.
+            reclaimed.confirm_printed(&input, cwd, "claude");
+            let after = read_session_entry_fast(&key).expect("state");
+            assert!(after.lent.is_empty());
+            assert!(after
+                .pending_delivered_confirm
+                .contains(&notice_id.to_string()));
+        });
+    }
+
+    #[test]
+    fn hooks_deliver_notices_for_session_isolates_sessions_in_same_repo() {
+        with_temp_home(|| {
+            let cwd = "/repo/shared-dir";
+            let sess_a = serde_json::json!({"session_id": "session-alpha"});
+            let key_a = session_state_key(&sess_a, cwd);
+            let _ = update_session_entry(&key_a, |entry| {
+                entry.cwd = Some(cwd.to_string());
+                entry.host_session_id = Some("session-alpha".into());
+                entry.api_session_id = Some("api-alpha".into());
+                entry.last_poll_unix_ms = now_unix_ms();
+            });
+            let window = Duration::from_secs(60);
+            let cwd_path = Path::new(cwd);
+            assert!(hooks_deliver_notices_for_session(
+                cwd_path,
+                Some("session-alpha"),
+                window
+            ));
+            assert!(hooks_deliver_notices_for_session(
+                cwd_path,
+                Some("api-alpha"),
+                window
+            ));
+            assert!(
+                !hooks_deliver_notices_for_session(cwd_path, Some("session-beta"), window),
+                "Session A hooks in /repo must not silence Session B in /repo"
+            );
+            assert!(hooks_deliver_notices_for_session(cwd_path, None, window));
+        });
     }
 }

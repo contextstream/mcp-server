@@ -1811,6 +1811,10 @@ pub struct TaskContextSnapshot {
     auth_override: Option<AuthOverride>,
     config_override: Option<ConfigOverride>,
     mcp_session_id: Option<String>,
+    client_session: Option<String>,
+    agent_handle: Option<String>,
+    agent_title: Option<String>,
+    device_headers: Option<crate::agent_handle::DeviceHeaders>,
     model_id: Option<String>,
     installation_id: Option<Uuid>,
     tool_surface_profile: Option<ToolSurfaceProfile>,
@@ -1833,6 +1837,10 @@ pub fn capture_task_context() -> TaskContextSnapshot {
         auth_override: get_task_auth_override(),
         config_override: get_task_config_override(),
         mcp_session_id: get_task_mcp_session_id(),
+        client_session: crate::client_session::current(),
+        agent_handle: crate::agent_handle::header_handle(),
+        agent_title: crate::agent_handle::header_title(),
+        device_headers: crate::agent_handle::header_device_headers(),
         model_id: get_task_model_id(),
         installation_id: get_task_installation_id(),
         tool_surface_profile: get_task_tool_surface_profile(),
@@ -1884,6 +1892,31 @@ where
             let inner = scoped;
             scoped =
                 Box::pin(async move { run_with_mcp_session_id(mcp_session_id, || inner).await });
+        }
+        if let Some(client_session) = context.client_session {
+            let inner = scoped;
+            scoped =
+                Box::pin(
+                    async move { crate::client_session::run_with(client_session, || inner).await },
+                );
+        }
+        if let Some(agent_handle) = context.agent_handle {
+            let inner = scoped;
+            scoped = Box::pin(async move {
+                crate::agent_handle::run_with_header_handle(agent_handle, || inner).await
+            });
+        }
+        if let Some(agent_title) = context.agent_title {
+            let inner = scoped;
+            scoped = Box::pin(async move {
+                crate::agent_handle::run_with_header_title(agent_title, || inner).await
+            });
+        }
+        if let Some(device_headers) = context.device_headers {
+            let inner = scoped;
+            scoped = Box::pin(async move {
+                crate::agent_handle::run_with_device_headers(device_headers, || inner).await
+            });
         }
         if let Some(config_override) = context.config_override {
             let inner = scoped;
@@ -17252,10 +17285,13 @@ impl ContextStreamClient {
         exchange: Option<&FastContextExchange>,
     ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
+        let is_http = config.is_http_transport;
         let (ws_id, proj_id) = scope_ids_with_defaults(workspace_id, project_id, &config);
         drop(config);
 
-        let mut body = serde_json::json!({});
+        let mut body = serde_json::json!({
+            "consume_notices": false,
+        });
         if let Some(id) = ws_id {
             body["workspace_id"] = serde_json::json!(id.to_string());
         }
@@ -17267,7 +17303,33 @@ impl ContextStreamClient {
         }
         if let Some(sid) = session_id {
             body["session_id"] = serde_json::json!(sid);
+            body["coordination_session_id"] = serde_json::json!(sid);
         }
+        let identity = crate::agent_handle::resolve_caller_identity(
+            is_http,
+            folder_path,
+            Self::local_machine_id(),
+        );
+        if let Some(ref handle) = identity.handle {
+            body["agent_name"] = serde_json::json!(handle);
+        }
+        if let Some(ref title) = identity.title {
+            body["agent_title"] = serde_json::json!(title);
+        }
+        if let Some(role) = identity.role {
+            body["agent_role"] = serde_json::json!(role);
+            body["role"] = serde_json::json!(role);
+        }
+        if let Some(ref device_id) = identity.device_id {
+            body["device_id"] = serde_json::json!(device_id);
+        }
+        if let Some(ref device_name) = identity.device_name {
+            body["device_name"] = serde_json::json!(device_name);
+        }
+        if let Some(ref device_os) = identity.device_os {
+            body["device_os"] = serde_json::json!(device_os);
+        }
+        body["transport"] = serde_json::json!(identity.transport);
         if let Some(scope) = folder_path.and_then(Self::checkout_routing_scope) {
             body["installation_id"] = serde_json::json!(scope.installation_id);
             body["checkout_locator"] = serde_json::json!(scope.checkout_locator);
@@ -21462,7 +21524,7 @@ impl ContextStreamClient {
     }
 
     // =========================================================================
-    // Coordination
+    // Coordination (v2 + v3)
     // =========================================================================
 
     pub async fn coordination_inbox(
@@ -21472,28 +21534,109 @@ impl ContextStreamClient {
         session_id: Option<&str>,
         limit: Option<i64>,
     ) -> Result<serde_json::Value> {
+        self.coordination_inbox_v3(CoordinationInboxParams {
+            workspace_id,
+            project_id,
+            session_id: session_id.map(str::to_string),
+            limit,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn coordination_inbox_v3(
+        &self,
+        params: CoordinationInboxParams,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
-        let ws_id = workspace_id.or(config.default_workspace_id);
-        let proj_id = project_id.or(config.default_project_id);
+        let ws_id = params.workspace_id.or(config.default_workspace_id);
+        let proj_id = params.project_id.or(config.default_project_id);
         drop(config);
         let mut path = "/coordination/inbox".to_string();
-        let mut params = Vec::new();
+        let mut qs = Vec::new();
         if let Some(id) = ws_id {
-            params.push(format!("workspace_id={}", id));
+            qs.push(format!("workspace_id={}", id));
         }
         if let Some(id) = proj_id {
-            params.push(format!("project_id={}", id));
+            qs.push(format!("project_id={}", id));
         }
-        if let Some(session) = session_id {
-            params.push(format!("session_id={}", Self::url_encode(session)));
+        if let Some(ref agent_id) = params.agent_id {
+            qs.push(format!("agent_id={}", Self::url_encode(agent_id)));
         }
-        if let Some(l) = limit {
-            params.push(format!("limit={}", l));
+        if let Some(ref session) = params.session_id {
+            qs.push(format!("session_id={}", Self::url_encode(session)));
         }
-        if !params.is_empty() {
-            path.push_str(&format!("?{}", params.join("&")));
+        if let Some(ref host_session) = params.host_session_id {
+            qs.push(format!(
+                "host_session_id={}",
+                Self::url_encode(host_session)
+            ));
+        }
+        if let Some(ref device_id) = params.device_id {
+            qs.push(format!("device_id={}", Self::url_encode(device_id)));
+        }
+        if let Some(ref after) = params.after {
+            qs.push(format!("after={}", Self::url_encode(after)));
+        }
+        if let Some(l) = params.limit {
+            qs.push(format!("limit={}", l));
+        }
+        if let Some(include_delivered) = params.include_delivered {
+            qs.push(format!("include_delivered={}", include_delivered));
+        }
+        if !qs.is_empty() {
+            path.push_str(&format!("?{}", qs.join("&")));
         }
         self.get(&path).await
+    }
+
+    pub async fn coordination_agents(
+        &self,
+        params: CoordinationAgentsParams,
+    ) -> Result<serde_json::Value> {
+        let config = self.config.read().await;
+        let ws_id = params.workspace_id.or(config.default_workspace_id);
+        let proj_id = params.project_id.or(config.default_project_id);
+        drop(config);
+        let mut path = "/coordination/agents".to_string();
+        let mut qs = Vec::new();
+        if let Some(id) = ws_id {
+            qs.push(format!("workspace_id={}", id));
+        }
+        if let Some(id) = proj_id {
+            qs.push(format!("project_id={}", id));
+        }
+        if let Some(include_recent) = params.include_recent {
+            qs.push(format!("include_recent={}", include_recent));
+        }
+        if let Some(include_team) = params.include_team {
+            qs.push(format!("include_team={}", include_team));
+        }
+        if let Some(ref role) = params.role {
+            qs.push(format!("role={}", Self::url_encode(role)));
+        }
+        if let Some(ref device_id) = params.device_id {
+            qs.push(format!("device_id={}", Self::url_encode(device_id)));
+        }
+        if let Some(ref status) = params.status {
+            qs.push(format!("status={}", Self::url_encode(status)));
+        }
+        if !qs.is_empty() {
+            path.push_str(&format!("?{}", qs.join("&")));
+        }
+        self.get(&path).await
+    }
+
+    pub async fn update_coordination_agent(
+        &self,
+        agent_id: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.patch(
+            &format!("/coordination/agents/{}", Self::url_encode(agent_id)),
+            &body,
+        )
+        .await
     }
 
     pub async fn coordination_check_in(
@@ -21504,12 +21647,32 @@ impl ContextStreamClient {
         task_summary: Option<&str>,
         metadata: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
+        self.coordination_check_in_v3(CoordinationCheckInParams {
+            workspace_id,
+            project_id,
+            session_id: session_id.to_string(),
+            task_summary: task_summary.map(str::to_string),
+            metadata: metadata.cloned(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn coordination_check_in_v3(
+        &self,
+        params: CoordinationCheckInParams,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
-        let ws_id = workspace_id.or(config.default_workspace_id);
-        let proj_id = project_id.or(config.default_project_id);
+        let is_http = config.is_http_transport;
+        let ws_id = params.workspace_id.or(config.default_workspace_id);
+        let proj_id = params.project_id.or(config.default_project_id);
         drop(config);
+
+        let identity =
+            crate::agent_handle::resolve_caller_identity(is_http, None, Self::local_machine_id());
+
         let mut body = serde_json::json!({
-            "session_id": session_id,
+            "session_id": params.session_id,
         });
         if let Some(id) = ws_id {
             body["workspace_id"] = serde_json::json!(id);
@@ -21517,18 +21680,87 @@ impl ContextStreamClient {
         if let Some(id) = proj_id {
             body["project_id"] = serde_json::json!(id);
         }
-        if let Some(summary) = task_summary {
+        if let Some(ref agent_id) = params.agent_id {
+            body["agent_id"] = serde_json::json!(agent_id);
+        }
+        if let Some(ref agent_key) = params.agent_key {
+            body["agent_key"] = serde_json::json!(agent_key);
+        }
+        if let Some(ref host_session_id) = params.host_session_id {
+            body["host_session_id"] = serde_json::json!(host_session_id);
+        }
+        if let Some(ref parent_session_id) = params.parent_session_id {
+            body["parent_session_id"] = serde_json::json!(parent_session_id);
+        }
+        if let Some(ref summary) = params.task_summary {
             body["task_summary"] = serde_json::json!(summary);
+            if params.current_activity.is_none() {
+                body["current_activity"] = serde_json::json!(summary);
+            }
         }
-        // Presence metadata (git branch/commit) is evidence for the
+        if let Some(ref activity) = params.current_activity {
+            body["current_activity"] = serde_json::json!(activity);
+        }
+        let title = params.title.or(identity.title);
+        if let Some(ref title) = title {
+            body["title"] = serde_json::json!(title);
+        }
+        let role = params
+            .role
+            .or_else(|| {
+                title
+                    .as_deref()
+                    .and_then(crate::agent_handle::infer_role_from_title)
+                    .map(str::to_string)
+            })
+            .or_else(|| identity.role.map(str::to_string));
+        if let Some(ref role) = role {
+            body["role"] = serde_json::json!(role);
+        }
+        if !params.aliases.is_empty() {
+            body["aliases"] = serde_json::json!(params.aliases);
+        }
+        if let Some(device_id) = params.device_id.or(identity.device_id) {
+            body["device_id"] = serde_json::json!(device_id);
+        }
+        if let Some(device_name) = params.device_name.or(identity.device_name) {
+            body["device_name"] = serde_json::json!(device_name);
+        }
+        if let Some(device_os) = params.device_os.or(identity.device_os) {
+            body["device_os"] = serde_json::json!(device_os);
+        }
+        if let Some(ref harness) = params.harness {
+            body["harness"] = serde_json::json!(harness);
+        }
+        body["transport"] =
+            serde_json::json!(params.transport.as_deref().unwrap_or(identity.transport));
+        if let Some(ref repo_name) = params.repo_name {
+            body["repo_name"] = serde_json::json!(repo_name);
+        }
+        if let Some(ref branch) = params.branch {
+            body["branch"] = serde_json::json!(branch);
+        }
+        if let Some(ref status) = params.status {
+            body["status"] = serde_json::json!(status);
+        }
+        if let Some(team_visible) = params.team_visible {
+            body["team_visible"] = serde_json::json!(team_visible);
+        }
+
+        // Presence metadata (git branch/commit, agent_name) is evidence for the
         // coordination judge; only objects are forwarded.
-        if let Some(metadata) = metadata.filter(|value| value.is_object()) {
-            body["metadata"] = metadata.clone();
+        if let Some(metadata) = params.metadata.filter(serde_json::Value::is_object) {
+            body["metadata"] = metadata;
         }
-        // The agent's handle lets a share that names it reach this session
-        // (mcp-server#310); one the caller sent wins.
+        // Keep `metadata.agent_name` populated for backward compatibility with
+        // v2 servers; on HTTP, only the caller's header/title is ever used.
         if body["metadata"].get("agent_name").is_none() {
-            if let Some(handle) = crate::agent_handle::agent_handle(None) {
+            let compat_name = identity.handle.or_else(|| {
+                title
+                    .as_deref()
+                    .and_then(crate::agent_handle::normalize_agent_handle)
+            });
+            if let Some(handle) = compat_name {
                 if !body["metadata"].is_object() {
                     body["metadata"] = serde_json::json!({});
                 }
@@ -21540,6 +21772,78 @@ impl ContextStreamClient {
 
     pub async fn coordination_share(&self, body: serde_json::Value) -> Result<serde_json::Value> {
         self.post("/coordinations", &body).await
+    }
+
+    /// Send a Coordination v3 message via `POST /coordination/messages`,
+    /// falling back to legacy `POST /coordinations` only if an older API
+    /// returns 404.
+    pub async fn coordination_send_message(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        match self.post("/coordination/messages", &body).await {
+            Err(Error::Http { status: 404, .. }) => self.post("/coordinations", &body).await,
+            other => other,
+        }
+    }
+
+    pub async fn coordination_route_preview(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.post("/coordination/route-preview", &body).await
+    }
+
+    pub async fn coordination_messages(
+        &self,
+        params: CoordinationMessagesParams,
+    ) -> Result<serde_json::Value> {
+        let config = self.config.read().await;
+        let ws_id = params.workspace_id.or(config.default_workspace_id);
+        let proj_id = params.project_id.or(config.default_project_id);
+        drop(config);
+        let mut path = "/coordination/messages".to_string();
+        let mut qs = Vec::new();
+        if let Some(id) = ws_id {
+            qs.push(format!("workspace_id={}", id));
+        }
+        if let Some(id) = proj_id {
+            qs.push(format!("project_id={}", id));
+        }
+        if let Some(ref agent_id) = params.agent_id {
+            qs.push(format!("agent_id={}", Self::url_encode(agent_id)));
+        }
+        if let Some(ref session_id) = params.session_id {
+            qs.push(format!("session_id={}", Self::url_encode(session_id)));
+        }
+        if let Some(ref thread_id) = params.thread_id {
+            qs.push(format!("thread_id={}", Self::url_encode(thread_id)));
+        }
+        if let Some(ref role) = params.role {
+            qs.push(format!("role={}", Self::url_encode(role)));
+        }
+        if let Some(ref priority) = params.priority {
+            qs.push(format!("priority={}", Self::url_encode(priority)));
+        }
+        if let Some(ref state) = params.state {
+            qs.push(format!("state={}", Self::url_encode(state)));
+        }
+        if let Some(include_team) = params.include_team {
+            qs.push(format!("include_team={}", include_team));
+        }
+        if let Some(mine_only) = params.mine_only {
+            qs.push(format!("mine_only={}", mine_only));
+        }
+        if let Some(ref after) = params.after {
+            qs.push(format!("after={}", Self::url_encode(after)));
+        }
+        if let Some(limit) = params.limit {
+            qs.push(format!("limit={}", limit));
+        }
+        if !qs.is_empty() {
+            path.push_str(&format!("?{}", qs.join("&")));
+        }
+        self.get(&path).await
     }
 
     pub async fn get_coordination_item(&self, id: Uuid) -> Result<serde_json::Value> {
@@ -21579,6 +21883,93 @@ impl ContextStreamClient {
             &serde_json::json!({}),
         )
         .await
+    }
+
+    pub async fn mark_coordination_notice_delivered(
+        &self,
+        notice_id: &str,
+        workspace_id: Option<Uuid>,
+        device_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::json!({});
+        if let Some(ws) = workspace_id {
+            body["workspace_id"] = serde_json::json!(ws);
+        }
+        if let Some(dev) = device_id {
+            body["device_id"] = serde_json::json!(dev);
+        }
+        if let Some(sid) = session_id {
+            body["session_id"] = serde_json::json!(sid);
+        }
+        self.post(
+            &coordination_notice_path_str(notice_id, Some("delivered"), workspace_id),
+            &body,
+        )
+        .await
+    }
+
+    pub async fn mark_coordination_notice_read(
+        &self,
+        notice_id: &str,
+        workspace_id: Option<Uuid>,
+        device_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::json!({});
+        if let Some(ws) = workspace_id {
+            body["workspace_id"] = serde_json::json!(ws);
+        }
+        if let Some(dev) = device_id {
+            body["device_id"] = serde_json::json!(dev);
+        }
+        if let Some(sid) = session_id {
+            body["session_id"] = serde_json::json!(sid);
+        }
+        self.post(
+            &coordination_notice_path_str(notice_id, Some("read"), workspace_id),
+            &body,
+        )
+        .await
+    }
+
+    pub async fn mark_coordination_deliveries(
+        &self,
+        notice_ids: &[String],
+        state: &str,
+        workspace_id: Option<Uuid>,
+        device_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::json!({
+            "notice_ids": notice_ids,
+            "state": state,
+        });
+        if let Some(ws) = workspace_id {
+            body["workspace_id"] = serde_json::json!(ws);
+        }
+        if let Some(dev) = device_id {
+            body["device_id"] = serde_json::json!(dev);
+        }
+        if let Some(sid) = session_id {
+            body["session_id"] = serde_json::json!(sid);
+        }
+        self.post("/coordination/deliveries/mark", &body).await
+    }
+
+    pub async fn retry_coordination_message(
+        &self,
+        message_id: &str,
+        workspace_id: Option<Uuid>,
+    ) -> Result<serde_json::Value> {
+        let mut path = format!(
+            "/coordination/messages/{}/retry",
+            Self::url_encode(message_id)
+        );
+        if let Some(ws) = workspace_id {
+            path.push_str(&format!("?workspace_id={ws}"));
+        }
+        self.post(&path, &serde_json::json!({})).await
     }
 
     pub async fn dismiss_coordination_notice(
@@ -21635,6 +22026,54 @@ impl ContextStreamClient {
             }),
         )
         .await
+    }
+
+    pub async fn update_coordination_settings_v3(
+        &self,
+        mut body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let config = self.config.read().await;
+        let default_ws = config.default_workspace_id;
+        drop(config);
+        if let Some(obj) = body.as_object_mut() {
+            if !obj.contains_key("workspace_id") {
+                if let Some(ws) = default_ws {
+                    obj.insert("workspace_id".to_string(), serde_json::json!(ws));
+                }
+            }
+        }
+        self.patch("/coordination/settings", &body).await
+    }
+
+    pub async fn get_coordination_preferences(
+        &self,
+        workspace_id: Option<Uuid>,
+    ) -> Result<serde_json::Value> {
+        let config = self.config.read().await;
+        let ws_id = workspace_id.or(config.default_workspace_id);
+        drop(config);
+        let mut path = "/coordination/preferences".to_string();
+        if let Some(id) = ws_id {
+            path.push_str(&format!("?workspace_id={}", id));
+        }
+        self.get(&path).await
+    }
+
+    pub async fn update_coordination_preferences(
+        &self,
+        mut body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let config = self.config.read().await;
+        let default_ws = config.default_workspace_id;
+        drop(config);
+        if let Some(obj) = body.as_object_mut() {
+            if !obj.contains_key("workspace_id") {
+                if let Some(ws) = default_ws {
+                    obj.insert("workspace_id".to_string(), serde_json::json!(ws));
+                }
+            }
+        }
+        self.put("/coordination/preferences", &body).await
     }
 
     // =========================================================================
@@ -22490,7 +22929,7 @@ impl ContextStreamClient {
             serde_json::json!({"name":"project","category":"project","description":"List, inspect, create, index, and manage projects.","key_parameters":["action","project_id","folder_path"],"example":"project(action=\"index_status\")"}),
             serde_json::json!({"name":"workspace","category":"workspace","description":"List, inspect, create, and associate workspaces.","key_parameters":["action","workspace_id","folder_path"],"example":"workspace(action=\"list\")"}),
             serde_json::json!({"name":"reminder","category":"reminders","description":"List, create, snooze, complete, dismiss, and delete reminders.","key_parameters":["action","reminder_id","due_at"],"example":"reminder(action=\"active\")"}),
-            serde_json::json!({"name":"coordination","category":"memory","description":"Coordinate live agents across workspaces and projects. Distinct from handoffs and capsules.","actions":["check_in","inbox","list","get","share","ack","dismiss","settings"],"key_parameters":["action","workspace_id","project_id","session_id","notice_id","title"],"example":"coordination(action=\"inbox\")"}),
+            serde_json::json!({"name":"coordination","category":"memory","description":"Coordinate live agents across devices, workspaces, projects, and opted-in teams (titles/roles, untitled fallbacks, Bison smart routing, reliable delivery). Distinct from handoffs and capsules.","actions":["check_in","agents","set_title","register","inbox","messages","list","get","share","send","route_preview","read","ack","reply","dismiss","settings"],"key_parameters":["action","workspace_id","project_id","session_id","agent_id","notice_id","title","role","mode","to","target_roles","include_team"],"example":"coordination(action=\"agents\")"}),
             serde_json::json!({"name":"progress","category":"session","description":"Report what you are doing now so people can watch your work live: the current step, your checklist, links you open, when you are blocked, and how it ended. Also reads runs.","actions":["report","get","list"],"key_parameters":["action","step","plan","ticket_id","links","waiting","status","summary"],"example":"progress(step=\"Running the tests\", plan=[{\"title\":\"Fix the parser\",\"state\":\"done\"},{\"title\":\"Run the tests\",\"state\":\"in_progress\"}])"}),
             serde_json::json!({"name":"feed","category":"memory","description":"Read, follow, post to, share, and curate Context Feeds: curated workspace, project, and topic activity streams.","actions":["list","ensure","get","update","archive","items","post","follow","unfollow","read","share","unshare","feedback","curate","runs","sources","ground"],"key_parameters":["action","feed_id","workspace_id","project_id","view","item_id","title","content"],"example":"feed(action=\"items\", feed_id=\"<uuid>\", view=\"unread\")"}),
             serde_json::json!({"name":"integration","category":"integrations","description":"Query and manage connected GitHub, Slack, Notion, Jira, and Linear data.","key_parameters":["action","workspace_id","project_id"],"example":"integration(action=\"status\", workspace_id=\"<uuid>\")"}),
@@ -27396,7 +27835,19 @@ pub fn coordination_notice_path(
     action: Option<&str>,
     workspace_id: Option<Uuid>,
 ) -> String {
-    let mut path = format!("/coordination/notices/{notice_id}");
+    coordination_notice_path_str(&notice_id.to_string(), action, workspace_id)
+}
+
+/// String/prefix-tolerant version of [`coordination_notice_path`].
+pub fn coordination_notice_path_str(
+    notice_id: &str,
+    action: Option<&str>,
+    workspace_id: Option<Uuid>,
+) -> String {
+    let mut path = format!(
+        "/coordination/notices/{}",
+        ContextStreamClient::url_encode(notice_id)
+    );
     if let Some(action) = action {
         path.push('/');
         path.push_str(action);
@@ -27405,6 +27856,76 @@ pub fn coordination_notice_path(
         path.push_str(&format!("?workspace_id={workspace_id}"));
     }
     path
+}
+
+/// Parameters for Coordination v3 `GET /coordination/inbox`.
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationInboxParams {
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub agent_id: Option<String>,
+    pub session_id: Option<String>,
+    pub host_session_id: Option<String>,
+    pub device_id: Option<String>,
+    pub after: Option<String>,
+    pub limit: Option<i64>,
+    pub include_delivered: Option<bool>,
+}
+
+/// Parameters for Coordination v3 `GET /coordination/agents`.
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationAgentsParams {
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub include_recent: Option<bool>,
+    pub include_team: Option<bool>,
+    pub role: Option<String>,
+    pub device_id: Option<String>,
+    pub status: Option<String>,
+}
+
+/// Parameters for Coordination v3 `POST /coordination/check-in`.
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationCheckInParams {
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub agent_id: Option<String>,
+    pub agent_key: Option<String>,
+    pub session_id: String,
+    pub host_session_id: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub title: Option<String>,
+    pub role: Option<String>,
+    pub aliases: Vec<String>,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub device_os: Option<String>,
+    pub harness: Option<String>,
+    pub transport: Option<String>,
+    pub repo_name: Option<String>,
+    pub branch: Option<String>,
+    pub status: Option<String>,
+    pub current_activity: Option<String>,
+    pub task_summary: Option<String>,
+    pub team_visible: Option<bool>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Parameters for Coordination v3 `GET /coordination/messages`.
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationMessagesParams {
+    pub workspace_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub agent_id: Option<String>,
+    pub session_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub role: Option<String>,
+    pub priority: Option<String>,
+    pub state: Option<String>,
+    pub include_team: Option<bool>,
+    pub mine_only: Option<bool>,
+    pub after: Option<String>,
+    pub limit: Option<i64>,
 }
 
 /// How often, and how long apart, a project delete refused because the

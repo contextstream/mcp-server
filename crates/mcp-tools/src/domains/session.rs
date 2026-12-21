@@ -4332,21 +4332,110 @@ impl ToolHandler for InitTool {
             }
         }
 
-        // Wave 4b: presence check-in for cross-agent coordination. Best-effort
-        // and spawned; init never waits on it.
-        if let Some(session_id) = init_session_id.clone() {
+        // Coordination v3: presence check-in + Turn 1 pending notice delivery.
+        // Uses the API-assigned session id when the caller omitted session_id
+        // so fresh stdio/stateless init() calls never skip check-in or Turn 1 notices.
+        let init_coord_state = self.session.state().await;
+        let effective_init_session = init_session_id
+            .clone()
+            .or(init_coord_state.api_session_id.clone())
+            .or(init_coord_state.session_id.clone());
+        let is_http = self.client.config().await.is_http_transport;
+        if let Some(session_id) = effective_init_session.clone() {
             if resolved_workspace_id.is_some() {
                 spawn_coordination_check_in(
                     &self.client,
+                    is_http,
                     resolved_workspace_id,
                     resolved_project_id,
-                    session_id,
+                    session_id.clone(),
                     input
                         .context_hint
                         .as_deref()
                         .and_then(coordination_task_summary),
                     folder_path_owned.as_deref(),
+                    init_coord_state.coordination_agent_id.clone(),
+                    init_coord_state.agent_title.clone(),
+                    init_coord_state.agent_role.clone(),
                 );
+
+                // Deliver pending coordination notices on Turn 1 (rules instruct
+                // agents not to also call context() when init(context_hint=...) runs).
+                // Prefer any inbox payload returned inline by `/session/init`;
+                // otherwise run a bounded best-effort inbox fetch.
+                let inline_inbox = result.get("coordination_inbox").cloned().or_else(|| {
+                    result
+                        .get("coordination_notices")
+                        .and_then(Value::as_array)
+                        .filter(|arr| !arr.is_empty())
+                        .map(|arr| serde_json::json!({ "notices": arr }))
+                });
+                let init_inbox = match inline_inbox {
+                    Some(inbox) => Some(inbox),
+                    None => {
+                        let identity = mcp_client::agent_handle::resolve_caller_identity(
+                            is_http,
+                            folder_path_owned.as_deref(),
+                            if is_http {
+                                None
+                            } else {
+                                ContextStreamClient::local_machine_id()
+                            },
+                        );
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(450),
+                            self.client.coordination_inbox_v3(
+                                mcp_client::CoordinationInboxParams {
+                                    workspace_id: resolved_workspace_id,
+                                    project_id: resolved_project_id,
+                                    agent_id: init_coord_state.coordination_agent_id.clone(),
+                                    session_id: Some(session_id.clone()),
+                                    device_id: identity.device_id,
+                                    limit: Some(
+                                        (crate::domains::coordination::NOTICE_RENDER_LIMIT + 1)
+                                            as i64,
+                                    ),
+                                    ..Default::default()
+                                },
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(inbox)) => Some(inbox),
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(inbox) = init_inbox {
+                    let block = crate::domains::coordination::format_coordination_notices(
+                        &inbox,
+                        resolved_project_id,
+                        crate::domains::coordination::NOTICE_RENDER_LIMIT,
+                    );
+                    if !block.is_empty() {
+                        if !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&block);
+                        note_from(&mut notices, &block);
+                        let mut delivered_ids = crate::domains::coordination::inbox_notice_ids(
+                            &inbox,
+                            crate::domains::coordination::NOTICE_RENDER_LIMIT,
+                        );
+                        if delivered_ids.is_empty() {
+                            delivered_ids =
+                                crate::domains::coordination::extract_notice_ids_from_text(&block);
+                        }
+                        spawn_mark_notices_delivered(
+                            &self.client,
+                            is_http,
+                            resolved_workspace_id,
+                            Some(session_id),
+                            delivered_ids,
+                        );
+                        result["coordination_inbox"] = inbox;
+                    }
+                }
             }
         }
 
@@ -6501,10 +6590,37 @@ fn context_wire_result(
     context_exact_fail_honest_result(result.is_error, &policy.context, target_tokens)
 }
 
-/// Check if a hook overlay context string carries new flash / action items
-/// that would make a delta emit unsafe.
+/// Check if a hook overlay context string carries new flash / action /
+/// coordination items that would make a delta emit unsafe.
 fn overlay_has_new_dynamic_content(hook_ctx: &str) -> bool {
-    hook_ctx.contains("[FLASH]") || hook_ctx.contains("[ACTION_REQUIRED]")
+    hook_ctx.contains("[FLASH]")
+        || hook_ctx.contains("[ACTION_REQUIRED]")
+        || hook_ctx.contains("[COORDINATION]")
+}
+
+/// Extract `[COORDINATION]` notice lines from a hook overlay context string.
+fn extract_overlay_coordination_lines(hook_ctx: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_coord = false;
+    for line in hook_ctx.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_coord = false;
+            continue;
+        }
+        if trimmed.starts_with("[COORDINATION]") {
+            out.push(trimmed.to_string());
+            in_coord = true;
+        } else if trimmed.starts_with('[') {
+            in_coord = false;
+        } else if in_coord {
+            if let Some(last) = out.last_mut() {
+                last.push(' ');
+                last.push_str(trimmed);
+            }
+        }
+    }
+    out
 }
 
 /// Extract the `[GRAPH_SIGNALS]` block from a hook or context text payload, if present.
@@ -8405,47 +8521,116 @@ where
 /// data in 50 ms — gating `context()`'s response time at p50 700 ms+
 /// despite the Context cache itself hitting in <50 ms. See lesson
 /// `53be7d19` (don't gate hot path on best-effort enrichment).
-/// Best-effort presence heartbeat for cross-agent coordination. Spawned so it
-/// never adds latency to `context()` / `init()`; failures are logged at debug.
+/// Best-effort presence heartbeat for cross-agent coordination. Spawned via
+/// `spawn_with_task_context` so all HTTP headers (auth, agent handle/title,
+/// device headers, client session) propagate cleanly without blocking `context()` / `init()`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_coordination_check_in(
     client: &ContextStreamClient,
+    is_http: bool,
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
     session_id: String,
     task_summary: Option<String>,
     folder: Option<&str>,
+    agent_id: Option<String>,
+    saved_title: Option<String>,
+    saved_role: Option<String>,
 ) {
-    // The agent's handle (from its environment or agent-<name> folder) lets a
-    // share that names it reach this session (mcp-server#310).
-    let metadata = mcp_client::agent_handle::agent_handle(folder)
+    let identity = mcp_client::agent_handle::resolve_caller_identity(
+        is_http,
+        folder,
+        if is_http {
+            None
+        } else {
+            ContextStreamClient::local_machine_id()
+        },
+    );
+    let title = saved_title.or(identity.title);
+    let role = saved_role
+        .or_else(|| {
+            title
+                .as_deref()
+                .and_then(mcp_client::agent_handle::infer_role_from_title)
+                .map(str::to_string)
+        })
+        .or_else(|| identity.role.map(str::to_string));
+    let metadata = identity
+        .handle
+        .or_else(|| {
+            title
+                .as_deref()
+                .and_then(mcp_client::agent_handle::normalize_agent_handle)
+        })
         .map(|handle| serde_json::json!({ "agent_name": handle }));
+    let repo_name = folder.and_then(|p| {
+        std::path::Path::new(p.trim_end_matches('/'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+    });
+    let harness = crate::client_identity::current_client_name();
     let client = client.clone();
-    let session_key = mcp_client::get_task_session_key();
-    let caller_cache_identity = mcp_client::get_task_caller_cache_identity();
-    let auth_override = mcp_client::get_task_auth_override();
-    let config_override = mcp_client::get_task_config_override();
-    tokio::spawn(async move {
-        let result = with_caller_auth(
-            session_key,
-            caller_cache_identity,
-            auth_override,
-            config_override,
-            || async move {
-                client
-                    .coordination_check_in(
-                        workspace_id,
-                        project_id,
-                        &session_id,
-                        task_summary.as_deref(),
-                        metadata.as_ref(),
-                    )
-                    .await
-            },
-        )
-        .await;
+    mcp_client::spawn_with_task_context(async move {
+        let result = client
+            .coordination_check_in_v3(mcp_client::CoordinationCheckInParams {
+                workspace_id,
+                project_id,
+                agent_id,
+                session_id,
+                title,
+                role,
+                device_id: identity.device_id,
+                device_name: identity.device_name,
+                device_os: identity.device_os,
+                harness,
+                transport: Some(identity.transport.to_string()),
+                repo_name,
+                status: Some("working".to_string()),
+                current_activity: task_summary.clone(),
+                task_summary,
+                metadata,
+                ..Default::default()
+            })
+            .await;
         if let Err(error) = result {
             tracing::debug!("coordination check-in skipped: {}", error);
         }
+    });
+}
+
+/// Two-phase delivery confirmation: mark rendered notice IDs as `delivered`
+/// (NEVER `acked`) AFTER the tool response has been assembled for the model.
+fn spawn_mark_notices_delivered(
+    client: &ContextStreamClient,
+    is_http: bool,
+    workspace_id: Option<Uuid>,
+    session_id: Option<String>,
+    notice_ids: Vec<String>,
+) {
+    if notice_ids.is_empty() {
+        return;
+    }
+    let identity = mcp_client::agent_handle::resolve_caller_identity(
+        is_http,
+        None,
+        if is_http {
+            None
+        } else {
+            ContextStreamClient::local_machine_id()
+        },
+    );
+    let client = client.clone();
+    mcp_client::spawn_with_task_context(async move {
+        let _ = client
+            .mark_coordination_deliveries(
+                &notice_ids,
+                "delivered",
+                workspace_id,
+                identity.device_id.as_deref(),
+                session_id.as_deref(),
+            )
+            .await;
     });
 }
 
@@ -9664,6 +9849,37 @@ impl ToolHandler for ContextTool {
                             "\n[CHECKOUT_SCOPE] Fast context did not confirm the active checkout overlay. Do not infer that uncommitted worktree changes were included. Before diagnosing current production from local source, fetch upstream and either prove every inspected path matches the deployed/upstream ref or use that exact ref in a clean checkout; never declare stale drift irrelevant without that proof.",
                         );
                     }
+                    // Heartbeat presence on fast-mode turns too, and confirm
+                    // delivery for any `[COORDINATION]` notices returned by `/context/hook`.
+                    let fast_is_http = self.client.config().await.is_http_transport;
+                    if let (Some(session_id), true) =
+                        (context_session_id.clone(), workspace_id.is_some())
+                    {
+                        let snap = self.session.state().await;
+                        spawn_coordination_check_in(
+                            &self.client,
+                            fast_is_http,
+                            workspace_id,
+                            project_id,
+                            session_id.clone(),
+                            coordination_task_summary(&user_message_for_relevance),
+                            snap.folder_path.as_deref(),
+                            snap.coordination_agent_id,
+                            snap.agent_title,
+                            snap.agent_role,
+                        );
+                    }
+                    let fast_notice_ids =
+                        crate::domains::coordination::extract_notice_ids_from_text(&text);
+                    if !fast_notice_ids.is_empty() {
+                        spawn_mark_notices_delivered(
+                            &self.client,
+                            fast_is_http,
+                            workspace_id,
+                            context_session_id.clone(),
+                            fast_notice_ids,
+                        );
+                    }
                     let mut data = data;
                     attach_context_fast_route_metadata(&mut data, fast_route);
                     attach_scope_guidance(&mut data, workspace_id, project_id);
@@ -9787,6 +10003,24 @@ impl ToolHandler for ContextTool {
 
                 if can_delta {
                     self.session.increment_turn().await;
+                    let warm_is_http = self.client.config().await.is_http_transport;
+                    if let (Some(session_id), true) =
+                        (context_session_id.clone(), workspace_id.is_some())
+                    {
+                        let snap = self.session.state().await;
+                        spawn_coordination_check_in(
+                            &self.client,
+                            warm_is_http,
+                            workspace_id,
+                            project_id,
+                            session_id,
+                            coordination_task_summary(&user_message_for_relevance),
+                            snap.folder_path.as_deref(),
+                            snap.coordination_agent_id,
+                            snap.agent_title,
+                            snap.agent_role,
+                        );
+                    }
                     warm_cache_note_delta_emit(
                         workspace_id,
                         project_id,
@@ -9830,17 +10064,42 @@ impl ToolHandler for ContextTool {
 
                 // Full emit path: cached text + optional overlay append.
                 self.session.increment_turn().await;
+                let warm_is_http = self.client.config().await.is_http_transport;
+                if let (Some(session_id), true) =
+                    (context_session_id.clone(), workspace_id.is_some())
+                {
+                    let snap = self.session.state().await;
+                    spawn_coordination_check_in(
+                        &self.client,
+                        warm_is_http,
+                        workspace_id,
+                        project_id,
+                        session_id,
+                        coordination_task_summary(&user_message_for_relevance),
+                        snap.folder_path.as_deref(),
+                        snap.coordination_agent_id,
+                        snap.agent_title,
+                        snap.agent_role,
+                    );
+                }
                 let mut text = cached_text.clone();
+                let mut warm_coordination_lines: Vec<String> = Vec::new();
                 if overlay_has_new {
                     if let Some(hook_ctx) = overlay_context.as_deref() {
-                        text.push_str("\n[WARM_OVERLAY]");
-                        for line in hook_ctx.lines() {
-                            let trimmed = line.trim();
-                            if trimmed.starts_with("[FLASH]")
-                                || trimmed.starts_with("[ACTION_REQUIRED]")
-                            {
+                        warm_coordination_lines = extract_overlay_coordination_lines(hook_ctx);
+                        let flash_or_action: Vec<&str> = hook_ctx
+                            .lines()
+                            .map(str::trim)
+                            .filter(|trimmed| {
+                                trimmed.starts_with("[FLASH]")
+                                    || trimmed.starts_with("[ACTION_REQUIRED]")
+                            })
+                            .collect();
+                        if !flash_or_action.is_empty() {
+                            text.push_str("\n[WARM_OVERLAY]");
+                            for line in flash_or_action {
                                 text.push('\n');
-                                text.push_str(trimmed);
+                                text.push_str(line);
                             }
                         }
                     }
@@ -9864,8 +10123,8 @@ impl ToolHandler for ContextTool {
                         }
                     }
                 }
-                // Refresh the cache so delta_emits resets to 0 for the next
-                // window of warm hits.
+                // Refresh the cache BEFORE appending coordination lines so a
+                // later warm emit never replays stale coordination notices.
                 warm_cache_put(
                     workspace_id,
                     project_id,
@@ -9875,6 +10134,22 @@ impl ToolHandler for ContextTool {
                     &cached_response,
                     &text,
                 );
+                if !warm_coordination_lines.is_empty() {
+                    if !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    let joined = warm_coordination_lines.join("\n");
+                    text.push_str(&joined);
+                    let notice_ids =
+                        crate::domains::coordination::extract_notice_ids_from_text(&joined);
+                    spawn_mark_notices_delivered(
+                        &self.client,
+                        warm_is_http,
+                        workspace_id,
+                        context_session_id.clone(),
+                        notice_ids,
+                    );
+                }
                 return Ok(context_wire_result(
                     text,
                     structured,
@@ -10046,38 +10321,38 @@ impl ToolHandler for ContextTool {
             None
         };
 
-        // Coordination inbox (Wave 4b): fetched in parallel with the primary
-        // call and rendered as `[COORDINATION]` lines; never auto-acked. The
-        // fast route above skips it. The presence check-in is fire-and-forget.
+        // Coordination inbox (Wave 4b / v3): fetched in parallel with the primary
+        // call via `spawn_with_task_context` (preserving caller auth, agent handle/title,
+        // and device headers) and rendered as `[COORDINATION]` lines; never auto-acked.
+        let context_is_http = self.client.config().await.is_http_transport;
+        let coord_snap = self.session.state().await;
         let coordination_future = if workspace_id.is_some() {
             let client_c = self.client.clone();
-            let session_key_c = mcp_client::get_task_session_key();
-            let caller_cache_identity_c = mcp_client::get_task_caller_cache_identity();
-            let auth_override_c = mcp_client::get_task_auth_override();
-            let config_override_c = mcp_client::get_task_config_override();
             let ws_c = workspace_id;
             let pid_c = project_id;
             let sid_c = context_session_id.clone();
-            Some(tokio::spawn(async move {
-                with_caller_auth(
-                    session_key_c,
-                    caller_cache_identity_c,
-                    auth_override_c,
-                    config_override_c,
-                    || async move {
-                        client_c
-                            .coordination_inbox(
-                                ws_c,
-                                pid_c,
-                                sid_c.as_deref(),
-                                Some(
-                                    (crate::domains::coordination::NOTICE_RENDER_LIMIT + 1) as i64,
-                                ),
-                            )
-                            .await
-                    },
-                )
-                .await
+            let agent_id_c = coord_snap.coordination_agent_id.clone();
+            let identity_c = mcp_client::agent_handle::resolve_caller_identity(
+                context_is_http,
+                coord_snap.folder_path.as_deref(),
+                if context_is_http {
+                    None
+                } else {
+                    ContextStreamClient::local_machine_id()
+                },
+            );
+            Some(mcp_client::spawn_with_task_context(async move {
+                client_c
+                    .coordination_inbox_v3(mcp_client::CoordinationInboxParams {
+                        workspace_id: ws_c,
+                        project_id: pid_c,
+                        agent_id: agent_id_c,
+                        session_id: sid_c,
+                        device_id: identity_c.device_id,
+                        limit: Some((crate::domains::coordination::NOTICE_RENDER_LIMIT + 1) as i64),
+                        ..Default::default()
+                    })
+                    .await
             }))
         } else {
             None
@@ -10117,11 +10392,15 @@ impl ToolHandler for ContextTool {
         if let (Some(session_id), true) = (context_session_id.clone(), workspace_id.is_some()) {
             spawn_coordination_check_in(
                 &self.client,
+                context_is_http,
                 workspace_id,
                 project_id,
                 session_id,
                 coordination_task_summary(&user_message_for_relevance),
-                self.session.state().await.folder_path.as_deref(),
+                coord_snap.folder_path.as_deref(),
+                coord_snap.coordination_agent_id.clone(),
+                coord_snap.agent_title.clone(),
+                coord_snap.agent_role.clone(),
             );
         }
 
@@ -10435,8 +10714,10 @@ impl ToolHandler for ContextTool {
         };
         let grounding_hits = &grounding_recall.hits;
 
+        // Coordination notices must not be dropped by the 75 ms Atlas hit ceiling.
+        let coordination_bound = proactive_bound.max(std::time::Duration::from_millis(400));
         let coordination_inbox: Option<Value> = if let Some(handle) = coordination_future {
-            match tokio::time::timeout(proactive_bound, handle).await {
+            match tokio::time::timeout(coordination_bound, handle).await {
                 Ok(Ok(Ok(inbox))) => Some(inbox),
                 Ok(Ok(Err(error))) => {
                     tracing::debug!("coordination inbox unavailable: {}", error);
@@ -11300,12 +11581,26 @@ impl ToolHandler for ContextTool {
         }
 
         // `[COORDINATION]` lines go after the warm-cache write so a later
-        // warm emit never replays stale notices.
+        // warm emit never replays stale notices. Confirm `delivered` (never
+        // `acked`) once rendered into the response.
         if !coordination_block.is_empty() {
             if !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str(&coordination_block);
+            if let Some(inbox) = coordination_inbox.as_ref() {
+                let notice_ids = crate::domains::coordination::inbox_notice_ids(
+                    inbox,
+                    crate::domains::coordination::NOTICE_RENDER_LIMIT,
+                );
+                spawn_mark_notices_delivered(
+                    &self.client,
+                    context_is_http,
+                    workspace_id,
+                    context_session_id.clone(),
+                    notice_ids,
+                );
+            }
         }
         // First, like the hook's: it is the one thing to do before the work starts.
         if let Some(handle) = contextagents_future {
@@ -18270,13 +18565,26 @@ async fn execute_session_ground(
     if grounding_recall.status == "unavailable" {
         text.push_str("[GROUNDING_UNAVAILABLE] Prior-work retrieval was unavailable; do not interpret this as no prior work.\n\n");
     }
+    let ground_is_http = client.config().await.is_http_transport;
+    let ground_identity = mcp_client::agent_handle::resolve_caller_identity(
+        ground_is_http,
+        session_state.folder_path.as_deref(),
+        if ground_is_http {
+            None
+        } else {
+            ContextStreamClient::local_machine_id()
+        },
+    );
     if let Ok(inbox) = client
-        .coordination_inbox(
-            scope.workspace_id,
-            scope.project_id,
-            session_id.as_deref(),
-            Some(5),
-        )
+        .coordination_inbox_v3(mcp_client::CoordinationInboxParams {
+            workspace_id: scope.workspace_id,
+            project_id: scope.project_id,
+            agent_id: session_state.coordination_agent_id.clone(),
+            session_id: session_id.clone(),
+            device_id: ground_identity.device_id,
+            limit: Some(5),
+            ..Default::default()
+        })
         .await
     {
         let block = crate::domains::coordination::format_coordination_notices(
@@ -18287,6 +18595,17 @@ async fn execute_session_ground(
         if !block.is_empty() {
             text.push_str(&block);
             text.push('\n');
+            let notice_ids = crate::domains::coordination::inbox_notice_ids(
+                &inbox,
+                crate::domains::coordination::NOTICE_RENDER_LIMIT,
+            );
+            spawn_mark_notices_delivered(
+                client,
+                ground_is_http,
+                scope.workspace_id,
+                session_id.clone(),
+                notice_ids,
+            );
         }
     }
     // `[LESSONS_WARNING]` through the same renderer `context()` uses:

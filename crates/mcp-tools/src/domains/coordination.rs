@@ -22,8 +22,52 @@ const COORDINATION_RECORD: lookup::RecordKind<'static> = lookup::RecordKind::new
 );
 
 const VALID_ACTIONS: &[&str] = &[
-    "check_in", "inbox", "list", "get", "share", "ack", "reply", "dismiss", "settings",
+    "check_in",
+    "agents",
+    "set_title",
+    "register",
+    "inbox",
+    "messages",
+    "list",
+    "get",
+    "share",
+    "send",
+    "route_preview",
+    "read",
+    "ack",
+    "reply",
+    "dismiss",
+    "settings",
 ];
+
+/// Coordination targeting modes accepted by `POST /coordination/messages`.
+pub const VALID_MODES: &[&str] = &["direct", "role", "smart", "broadcast"];
+
+/// Delivery strategies accepted by `POST /coordination/messages`.
+pub const VALID_DELIVERY_STRATEGIES: &[&str] = &["interrupt_now", "next_turn", "inbox_only"];
+
+/// Priorities/urgencies accepted by Coordination v3.
+pub const VALID_PRIORITIES: &[&str] = &["blocking", "important", "normal", "info"];
+
+/// Agent presence statuses.
+pub const VALID_AGENT_STATUSES: &[&str] = &["online", "working", "idle", "offline"];
+
+/// Team visibility levels for member preferences.
+pub const VALID_VISIBILITY_LEVELS: &[&str] = &[
+    "off",
+    "presence_only",
+    "titles_and_activity",
+    "full_coordination",
+];
+
+/// Team message receive filters for member preferences.
+pub const VALID_RECEIVE_FROM: &[&str] = &["all_team", "project_members", "direct_only"];
+
+/// Team coordination scopes for workspace policy.
+pub const VALID_TEAM_SCOPES: &[&str] = &["workspace", "shared_projects_only", "explicit_members"];
+
+/// Who may send team-wide broadcasts.
+pub const VALID_BROADCAST_PERMISSIONS: &[&str] = &["admins", "members"];
 
 /// Coordination item kinds accepted by `POST /coordinations`. Validated
 /// client-side so a typo fails fast instead of round-tripping a 4xx. This
@@ -53,30 +97,90 @@ pub struct CoordinationInput {
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
     pub session_id: Option<String>,
+    pub host_session_id: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_key: Option<String>,
     pub task_summary: Option<String>,
+    pub current_activity: Option<String>,
     pub id: Option<String>,
     pub notice_id: Option<String>,
     pub title: Option<String>,
+    pub subject: Option<String>,
     pub summary: Option<String>,
+    pub body: Option<String>,
     pub why_it_matters: Option<String>,
     pub kind: Option<String>,
+    pub priority: Option<String>,
+    pub urgency: Option<String>,
+    pub delivery_strategy: Option<String>,
+    pub role: Option<String>,
+    pub aliases: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub team_visible: Option<bool>,
     pub target_workspace_ids: Option<Vec<String>>,
     pub target_project_ids: Option<Vec<String>>,
+    pub mode: Option<String>,
+    pub target_agent_ids: Option<Vec<String>>,
+    pub target_roles: Option<Vec<String>>,
+    pub target_device_id: Option<String>,
+    pub device_id: Option<String>,
+    pub include_team: Option<bool>,
+    pub include_recent: Option<bool>,
+    pub include_delivered: Option<bool>,
+    pub mine_only: Option<bool>,
+    pub parent_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub client_msg_id: Option<String>,
+    pub expires_at: Option<String>,
+    pub after: Option<String>,
+    pub filter: Option<String>,
+    pub state: Option<String>,
     pub enabled: Option<bool>,
+    pub team_coordination_enabled: Option<bool>,
+    pub team_scope: Option<String>,
+    pub allow_cross_member_discovery: Option<bool>,
+    pub allow_cross_member_messaging: Option<bool>,
+    pub allow_cross_member_role_routing: Option<bool>,
+    pub allow_cross_member_broadcast: Option<bool>,
+    pub broadcast_permission: Option<String>,
+    pub bison_routing_enabled: Option<bool>,
+    pub bison_cross_member_routing: Option<bool>,
+    pub default_member_opt_in: Option<bool>,
+    pub member_opt_in: Option<bool>,
+    pub visibility_level: Option<String>,
+    pub receive_from: Option<String>,
+    pub default_agent_team_visible: Option<bool>,
+    pub expose_device_name: Option<bool>,
+    pub expose_activity_summary: Option<bool>,
     pub limit: Option<i64>,
     /// Reply text for action=reply.
     pub message: Option<String>,
     /// Presence metadata for check_in, e.g. {"git": {"branch", "commit"}}.
     pub metadata: Option<Value>,
-    /// For action=share: the one agent (e.g. "cc-qa") or session id of the
-    /// sender's own the share is for. Only that agent's sessions receive it.
+    /// For action=share/send: agent title/handle, role, or session id to address.
     pub to: Option<String>,
 }
 
 // A notice action names its workspace so the API looks the notice up on that
 // workspace's home primary (#309).
 const SCOPE_DEFAULTED_ACTIONS: &[&str] = &[
-    "check_in", "inbox", "list", "share", "settings", "get", "ack", "reply", "dismiss",
+    "check_in",
+    "agents",
+    "set_title",
+    "register",
+    "inbox",
+    "messages",
+    "list",
+    "share",
+    "send",
+    "route_preview",
+    "settings",
+    "get",
+    "read",
+    "ack",
+    "reply",
+    "dismiss",
 ];
 
 /// Fill the scope a call left out from the session's. Returns true when the
@@ -311,6 +415,150 @@ impl CoordinationTool {
             })
             .collect()
     }
+
+    async fn resolve_session_id(&self, explicit: Option<&str>) -> Option<String> {
+        if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(id.to_string());
+        }
+        if let Some(session) = self.session.as_deref() {
+            let state = session.state().await;
+            if let Some(id) = state
+                .api_session_id
+                .or(state.session_id)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(id);
+            }
+        }
+        mcp_client::get_task_mcp_session_id().or_else(mcp_client::client_session::current)
+    }
+
+    async fn resolve_caller_context(
+        &self,
+        explicit_title: Option<&str>,
+        explicit_role: Option<&str>,
+    ) -> (
+        mcp_client::agent_handle::CallerAgentIdentity,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        let is_http = self.client.config().await.is_http_transport;
+        let (folder, saved_agent_id, saved_title, saved_role) = match self.session.as_deref() {
+            Some(session) => {
+                let state = session.state().await;
+                (
+                    state.folder_path,
+                    state.coordination_agent_id,
+                    state.agent_title,
+                    state.agent_role,
+                )
+            }
+            None => (None, None, None, None),
+        };
+        let mut identity = mcp_client::agent_handle::resolve_caller_identity(
+            is_http,
+            folder.as_deref(),
+            if is_http {
+                None
+            } else {
+                ContextStreamClient::local_machine_id()
+            },
+        );
+        if let Some(title) = explicit_title
+            .and_then(mcp_client::agent_handle::normalize_agent_title)
+            .or(saved_title)
+        {
+            identity.title = Some(title);
+        }
+        let resolved_role = explicit_role
+            .and_then(mcp_client::agent_handle::normalize_canonical_role)
+            .map(str::to_string)
+            .or(saved_role)
+            .or_else(|| {
+                identity
+                    .title
+                    .as_deref()
+                    .and_then(mcp_client::agent_handle::infer_role_from_title)
+                    .map(str::to_string)
+            })
+            .or_else(|| identity.role.map(str::to_string));
+        let repo_name = folder.as_deref().and_then(|p| {
+            std::path::Path::new(p.trim_end_matches('/'))
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        });
+        (identity, saved_agent_id, resolved_role, repo_name)
+    }
+}
+
+fn validate_optional_enum(
+    value: Option<&str>,
+    allowed: &[&str],
+    field: &str,
+) -> Result<Option<String>> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if allowed.contains(&lower.as_str()) {
+        Ok(Some(lower))
+    } else {
+        Err(Error::Validation(format!(
+            "Invalid {field} '{raw}'. Use one of: {}",
+            allowed.join(", ")
+        )))
+    }
+}
+
+fn clean_nonempty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn has_v3_send_fields(input: &CoordinationInput) -> bool {
+    input.mode.is_some()
+        || input
+            .target_agent_ids
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+        || input.target_roles.as_ref().is_some_and(|v| !v.is_empty())
+        || input.target_device_id.is_some()
+        || input.include_team.is_some()
+        || input.subject.is_some()
+        || input.body.is_some()
+        || input.priority.is_some()
+        || input.urgency.is_some()
+        || input.delivery_strategy.is_some()
+        || input.parent_id.is_some()
+        || input.thread_id.is_some()
+        || input.client_msg_id.is_some()
+        || input.expires_at.is_some()
+}
+
+fn has_v3_workspace_settings(input: &CoordinationInput) -> bool {
+    input.team_coordination_enabled.is_some()
+        || input.team_scope.is_some()
+        || input.allow_cross_member_discovery.is_some()
+        || input.allow_cross_member_messaging.is_some()
+        || input.allow_cross_member_role_routing.is_some()
+        || input.allow_cross_member_broadcast.is_some()
+        || input.broadcast_permission.is_some()
+        || input.bison_routing_enabled.is_some()
+        || input.bison_cross_member_routing.is_some()
+        || input.default_member_opt_in.is_some()
+}
+
+fn has_member_preferences(input: &CoordinationInput) -> bool {
+    input.member_opt_in.is_some()
+        || input.visibility_level.is_some()
+        || input.receive_from.is_some()
+        || input.default_agent_team_visible.is_some()
+        || input.expose_device_name.is_some()
+        || input.expose_activity_summary.is_some()
 }
 
 #[async_trait]
@@ -319,6 +567,7 @@ impl ToolHandler for CoordinationTool {
         let mut input: CoordinationInput =
             serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
         let action = input.action.to_lowercase();
+        let explicit_project_id = input.project_id.is_some();
         let mut project_not_borrowed = false;
         if SCOPE_DEFAULTED_ACTIONS.contains(&action.as_str()) {
             let defaults =
@@ -329,55 +578,303 @@ impl ToolHandler for CoordinationTool {
         let project_id = Self::parse_uuid(&input.project_id, "project_id")?;
 
         match action.as_str() {
-            "check_in" => {
-                let session_id = input.session_id.ok_or_else(|| {
-                    Error::Validation("session_id is required for check_in".into())
-                })?;
-                // The agent's handle lets a share that names it reach this
-                // session (#310); one the caller sent wins.
+            "check_in" | "register" | "set_title" => {
+                let clear_title = matches!(input.title.as_deref().map(str::trim), Some(""));
+                let explicit_title = input
+                    .title
+                    .as_deref()
+                    .and_then(mcp_client::agent_handle::normalize_agent_title);
+                if action == "set_title"
+                    && !clear_title
+                    && explicit_title.is_none()
+                    && input.role.is_none()
+                    && input.team_visible.is_none()
+                    && input.aliases.is_none()
+                    && input.status.is_none()
+                {
+                    return Err(Error::Validation(
+                        "set_title requires at least one of title, role, aliases, team_visible, or status"
+                            .into(),
+                    ));
+                }
+                let explicit_role = match input
+                    .role
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(
+                        mcp_client::agent_handle::normalize_canonical_role(raw)
+                            .ok_or_else(|| {
+                                Error::Validation(format!(
+                                    "Unknown canonical role '{raw}'. Use one of: {}",
+                                    mcp_client::agent_handle::CANONICAL_ROLES.join(", ")
+                                ))
+                            })?
+                            .to_string(),
+                    ),
+                    None => None,
+                };
+                let status = validate_optional_enum(
+                    input.status.as_deref(),
+                    VALID_AGENT_STATUSES,
+                    "status",
+                )?;
+                let (mut identity, saved_agent_id, resolved_role, repo_name) = self
+                    .resolve_caller_context(explicit_title.as_deref(), explicit_role.as_deref())
+                    .await;
+                if clear_title {
+                    identity.title = None;
+                }
+                let target_agent_id = clean_nonempty(input.agent_id.as_deref()).or(saved_agent_id);
+
+                // If set_title targets an already-registered agent_id and the caller
+                // didn't explicitly ask for a fresh session check-in, PATCH the agent directly.
+                if action == "set_title" && target_agent_id.is_some() && input.session_id.is_none()
+                {
+                    let aid = target_agent_id.clone().unwrap();
+                    let mut patch_body = serde_json::json!({});
+                    if let Some(ws) = workspace_id {
+                        patch_body["workspace_id"] = serde_json::json!(ws);
+                    }
+                    if clear_title {
+                        patch_body["title"] = serde_json::json!("");
+                        patch_body["clear_title"] = serde_json::json!(true);
+                    } else if let Some(ref title) = explicit_title {
+                        patch_body["title"] = serde_json::json!(title);
+                    }
+                    if let Some(ref role) = explicit_role.or_else(|| {
+                        explicit_title
+                            .as_deref()
+                            .and_then(mcp_client::agent_handle::infer_role_from_title)
+                            .map(str::to_string)
+                    }) {
+                        patch_body["role"] = serde_json::json!(role);
+                    }
+                    if let Some(ref aliases) = input.aliases {
+                        patch_body["aliases"] = serde_json::json!(aliases);
+                    }
+                    if let Some(tv) = input.team_visible {
+                        patch_body["team_visible"] = serde_json::json!(tv);
+                    }
+                    if let Some(ref st) = status {
+                        patch_body["status"] = serde_json::json!(st);
+                    }
+                    if let Some(ref activity) = clean_nonempty(input.current_activity.as_deref())
+                        .or_else(|| clean_nonempty(input.task_summary.as_deref()))
+                    {
+                        patch_body["current_activity"] = serde_json::json!(activity);
+                    }
+                    let result = self
+                        .client
+                        .update_coordination_agent(&aid, patch_body)
+                        .await?;
+                    if let Some(session) = self.session.as_deref() {
+                        let agent = result
+                            .get("data")
+                            .unwrap_or(&result)
+                            .get("agent")
+                            .unwrap_or_else(|| result.get("data").unwrap_or(&result));
+                        let returned_title = agent
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if clear_title && returned_title.is_none() {
+                            session.clear_coordination_title().await;
+                        }
+                        session
+                            .set_coordination_identity(
+                                agent
+                                    .get("agent_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .or(Some(aid)),
+                                returned_title.or(if clear_title { None } else { explicit_title }),
+                                agent
+                                    .get("role")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .or(resolved_role),
+                            )
+                            .await;
+                    }
+                    return Ok(ToolResult::with_structured(
+                        format_agent_update(&result),
+                        result,
+                    ));
+                }
+
+                let session_id = self
+                    .resolve_session_id(input.session_id.as_deref())
+                    .await
+                    .ok_or_else(|| {
+                        Error::Validation(
+                            "session_id is required for check_in (pass session_id or call init first)"
+                                .into(),
+                        )
+                    })?;
                 let mut metadata = input
                     .metadata
                     .clone()
                     .filter(Value::is_object)
                     .unwrap_or_else(|| serde_json::json!({}));
                 if metadata.get("agent_name").is_none() {
-                    let folder = match self.session.as_deref() {
-                        Some(session) => session.state().await.folder_path,
-                        None => None,
-                    };
-                    if let Some(handle) = mcp_client::agent_handle::agent_handle(folder.as_deref())
-                    {
+                    if let Some(handle) = identity.handle.clone().or_else(|| {
+                        identity
+                            .title
+                            .as_deref()
+                            .and_then(mcp_client::agent_handle::normalize_agent_handle)
+                    }) {
                         metadata["agent_name"] = serde_json::json!(handle);
                     }
                 }
+                let branch = metadata
+                    .pointer("/git/branch")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let harness = crate::client_identity::current_client_name();
                 let result = self
                     .client
-                    .coordination_check_in(
+                    .coordination_check_in_v3(mcp_client::CoordinationCheckInParams {
                         workspace_id,
                         project_id,
-                        &session_id,
-                        input.task_summary.as_deref(),
-                        Some(&metadata),
-                    )
+                        agent_id: target_agent_id,
+                        agent_key: clean_nonempty(input.agent_key.as_deref()),
+                        session_id: session_id.clone(),
+                        host_session_id: clean_nonempty(input.host_session_id.as_deref()),
+                        parent_session_id: clean_nonempty(input.parent_session_id.as_deref()),
+                        title: identity.title.clone(),
+                        role: resolved_role.clone(),
+                        aliases: input.aliases.clone().unwrap_or_default(),
+                        device_id: clean_nonempty(input.device_id.as_deref())
+                            .or(identity.device_id),
+                        device_name: identity.device_name,
+                        device_os: identity.device_os,
+                        harness,
+                        transport: Some(identity.transport.to_string()),
+                        repo_name,
+                        branch,
+                        status: status.or_else(|| Some("working".to_string())),
+                        current_activity: clean_nonempty(input.current_activity.as_deref())
+                            .or_else(|| clean_nonempty(input.task_summary.as_deref())),
+                        task_summary: clean_nonempty(input.task_summary.as_deref()),
+                        team_visible: input.team_visible,
+                        metadata: Some(metadata),
+                    })
                     .await?;
+                if let Some(session) = self.session.as_deref() {
+                    let payload = result.get("data").unwrap_or(&result);
+                    let agent = payload.get("agent").unwrap_or(payload);
+                    let returned_title = agent
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if clear_title && returned_title.is_none() {
+                        session.clear_coordination_title().await;
+                    }
+                    session
+                        .set_coordination_identity(
+                            agent
+                                .get("agent_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            returned_title.or(identity.title),
+                            agent
+                                .get("role")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .or(resolved_role),
+                        )
+                        .await;
+                }
                 Ok(ToolResult::with_structured(
-                    format!(
-                        "Coordination check-in recorded for session {session_id}. context() already heartbeats presence."
-                    ),
+                    format_check_in(&result, &session_id),
                     result,
                 ))
             }
-            "inbox" | "list" => {
+            "agents" => {
+                let role = input
+                    .role
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| {
+                        mcp_client::agent_handle::normalize_canonical_role(raw)
+                            .unwrap_or(raw)
+                            .to_string()
+                    });
+                let status = validate_optional_enum(
+                    input.status.as_deref(),
+                    VALID_AGENT_STATUSES,
+                    "status",
+                )?;
                 let result = self
                     .client
-                    .coordination_inbox(
+                    .coordination_agents(mcp_client::CoordinationAgentsParams {
                         workspace_id,
                         project_id,
-                        input.session_id.as_deref(),
-                        input.limit,
-                    )
+                        include_recent: input.include_recent,
+                        include_team: input.include_team,
+                        role,
+                        device_id: clean_nonempty(input.device_id.as_deref()),
+                        status,
+                    })
+                    .await?;
+                Ok(ToolResult::with_structured(format_agents(&result), result))
+            }
+            "inbox" | "list" => {
+                let session_id = self.resolve_session_id(input.session_id.as_deref()).await;
+                let (identity, saved_agent_id, _, _) =
+                    self.resolve_caller_context(None, None).await;
+                let result = self
+                    .client
+                    .coordination_inbox_v3(mcp_client::CoordinationInboxParams {
+                        workspace_id,
+                        project_id,
+                        agent_id: clean_nonempty(input.agent_id.as_deref()).or(saved_agent_id),
+                        session_id,
+                        host_session_id: clean_nonempty(input.host_session_id.as_deref()),
+                        device_id: clean_nonempty(input.device_id.as_deref())
+                            .or(identity.device_id),
+                        after: clean_nonempty(input.after.as_deref()),
+                        limit: input.limit,
+                        include_delivered: input.include_delivered,
+                    })
                     .await?;
                 Ok(ToolResult::with_structured(format_inbox(&result), result))
+            }
+            "messages" => {
+                let session_id = self.resolve_session_id(input.session_id.as_deref()).await;
+                let (_, saved_agent_id, _, _) = self.resolve_caller_context(None, None).await;
+                let result = self
+                    .client
+                    .coordination_messages(mcp_client::CoordinationMessagesParams {
+                        workspace_id,
+                        project_id,
+                        agent_id: clean_nonempty(input.agent_id.as_deref()).or(saved_agent_id),
+                        session_id,
+                        thread_id: clean_nonempty(input.thread_id.as_deref()),
+                        role: clean_nonempty(input.role.as_deref()),
+                        priority: validate_optional_enum(
+                            input.priority.as_deref().or(input.urgency.as_deref()),
+                            VALID_PRIORITIES,
+                            "priority",
+                        )?,
+                        state: clean_nonempty(input.state.as_deref()),
+                        include_team: input.include_team,
+                        mine_only: input.mine_only,
+                        after: clean_nonempty(input.after.as_deref()),
+                        limit: input.limit,
+                    })
+                    .await?;
+                Ok(ToolResult::with_structured(
+                    format_messages(&result),
+                    result,
+                ))
             }
             "get" => {
                 let id = input
@@ -409,39 +906,66 @@ impl ToolHandler for CoordinationTool {
                     }
                 }
             }
-            "share" => {
-                let title = input
-                    .title
-                    .ok_or_else(|| Error::Validation("title is required for share".into()))?;
+            "share" | "send" => {
+                let use_v3_endpoint = action == "send" || has_v3_send_fields(&input);
+                let title = clean_nonempty(input.subject.as_deref())
+                    .or_else(|| clean_nonempty(input.title.as_deref()))
+                    .ok_or_else(|| {
+                        Error::Validation(format!(
+                            "{} is required for {action}",
+                            if action == "send" {
+                                "subject or title"
+                            } else {
+                                "title"
+                            }
+                        ))
+                    })?;
                 let kind = validate_kind(input.kind.as_deref())?;
                 let workspace_id = workspace_id.ok_or_else(|| {
-                    Error::Validation(
-                        "workspace_id is required for action=\"share\" (pass workspace_id explicitly or call init(...) first)"
-                            .into(),
-                    )
+                    Error::Validation(format!(
+                        "workspace_id is required for action=\"{action}\" (pass workspace_id explicitly or call init(...) first)"
+                    ))
                 })?;
-                // The session's project is used when the call names none; with
-                // none to use, say why and what to pass. "Call init first"
-                // misled agents whose init was in another session: hosted
-                // connections keep scope per session, and every share they
-                // sent afterwards failed (coordination/share missing
-                // project_id, 2026-11-02).
-                let project_id = project_id.ok_or_else(|| {
-                    Error::Validation(if project_not_borrowed {
+                if !use_v3_endpoint && project_id.is_none() {
+                    return Err(Error::Validation(if project_not_borrowed {
                         "project_id is required for action=\"share\": the workspace_id you passed is not this session's, so this session's project isn't used. Pass the project_id the share is about.".to_string()
                     } else {
                         "project_id is required for action=\"share\": this session has no project (scope lasts only within the session that called init). Pass the project_id the share is about, or call init with folder_path in this session.".to_string()
-                    })
-                })?;
+                    }));
+                }
+
+                let mode = validate_optional_enum(input.mode.as_deref(), VALID_MODES, "mode")?;
+                let priority = validate_optional_enum(
+                    input.priority.as_deref().or(input.urgency.as_deref()),
+                    VALID_PRIORITIES,
+                    "priority",
+                )?;
+                let delivery_strategy = validate_optional_enum(
+                    input.delivery_strategy.as_deref(),
+                    VALID_DELIVERY_STRATEGIES,
+                    "delivery_strategy",
+                )?;
+
+                let summary = clean_nonempty(input.body.as_deref())
+                    .or_else(|| clean_nonempty(input.summary.as_deref()));
+
                 let mut body = serde_json::json!({
                     "title": title,
-                    "summary": input.summary,
+                    "summary": summary,
                     "why_it_matters": input.why_it_matters,
                     "kind": kind,
                     "workspace_id": workspace_id,
-                    "project_id": project_id,
                     "created_by": "agent",
                 });
+                if let Some(pid) = project_id {
+                    body["project_id"] = serde_json::json!(pid);
+                }
+                if use_v3_endpoint {
+                    body["subject"] = serde_json::json!(title);
+                    if let Some(ref text) = summary {
+                        body["body"] = serde_json::json!(text);
+                    }
+                }
                 let targets = Self::parse_uuid_list(&input.target_workspace_ids)?;
                 if !targets.is_empty() {
                     body["target_workspace_ids"] = serde_json::json!(targets);
@@ -450,37 +974,178 @@ impl ToolHandler for CoordinationTool {
                 if !target_projects.is_empty() {
                     body["target_project_ids"] = serde_json::json!(target_projects);
                 }
-                if let Some(to) = input
-                    .to
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|to| !to.is_empty())
-                {
+                if let Some(to) = clean_nonempty(input.to.as_deref()) {
                     body["to"] = serde_json::json!(to);
                 }
-                // The share names its sending session: that session never receives
-                // it back, and a reply to its notices reaches it. On the stateless
-                // hosted gateway there is no session state, so the caller's
-                // session_id stands in; without either, no reply can reach the
-                // sender (0 of 708 agents' shares named one, 2026-11-01).
-                let state_session = match self.session.as_deref() {
-                    Some(session) => session.state().await.api_session_id.clone(),
-                    None => None,
-                };
-                let sender = state_session.or_else(|| {
-                    input
-                        .session_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_string)
-                });
-                if let Some(session_id) = sender {
-                    body["session_id"] = serde_json::json!(session_id);
+                if let Some(ref mode) = mode {
+                    body["mode"] = serde_json::json!(mode);
                 }
-                let result = self.client.coordination_share(body).await?;
+                let target_agent_uuids = Self::parse_uuid_list(&input.target_agent_ids)
+                    .map_err(|e| Error::Validation(format!("target_agent_ids: {e}")))?;
+                if !target_agent_uuids.is_empty() {
+                    body["target_agent_ids"] = serde_json::json!(target_agent_uuids);
+                }
+                if let Some(ref roles) = input.target_roles {
+                    if !roles.is_empty() {
+                        let normalized: Vec<String> = roles
+                            .iter()
+                            .map(|r| {
+                                mcp_client::agent_handle::normalize_canonical_role(r)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| r.trim().to_ascii_lowercase())
+                            })
+                            .collect();
+                        body["target_roles"] = serde_json::json!(normalized);
+                    }
+                }
+                if let Some(ref dev) = clean_nonempty(input.target_device_id.as_deref()) {
+                    body["target_device_id"] = serde_json::json!(dev);
+                }
+                if let Some(include_team) = input.include_team {
+                    body["include_team"] = serde_json::json!(include_team);
+                }
+                if let Some(ref priority) = priority {
+                    body["priority"] = serde_json::json!(priority);
+                    body["urgency"] = serde_json::json!(priority);
+                }
+                if let Some(ref strategy) = delivery_strategy {
+                    body["delivery_strategy"] = serde_json::json!(strategy);
+                }
+                if let Some(ref parent_id) = clean_nonempty(input.parent_id.as_deref()) {
+                    body["parent_id"] = serde_json::json!(parent_id);
+                }
+                if let Some(ref thread_id) = clean_nonempty(input.thread_id.as_deref()) {
+                    body["thread_id"] = serde_json::json!(thread_id);
+                }
+                if let Some(ref expires_at) = clean_nonempty(input.expires_at.as_deref()) {
+                    body["expires_at"] = serde_json::json!(expires_at);
+                }
+                if use_v3_endpoint {
+                    let msg_id = clean_nonempty(input.client_msg_id.as_deref())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    body["client_msg_id"] = serde_json::json!(msg_id);
+                }
+
+                // Sender identity so replies return to this session across devices.
+                let sender = self.resolve_session_id(input.session_id.as_deref()).await;
+                if let Some(ref session_id) = sender {
+                    body["session_id"] = serde_json::json!(session_id);
+                    if use_v3_endpoint {
+                        body["from_session_id"] = serde_json::json!(session_id);
+                    }
+                }
+                if use_v3_endpoint {
+                    let (identity, saved_agent_id, _, _) =
+                        self.resolve_caller_context(None, None).await;
+                    if let Some(aid) = clean_nonempty(input.agent_id.as_deref()).or(saved_agent_id)
+                    {
+                        body["from_agent_id"] = serde_json::json!(aid);
+                    }
+                    if let Some(from_title) = identity.title {
+                        body["from_title"] = serde_json::json!(from_title);
+                    }
+                    if let Some(dev_id) = identity.device_id {
+                        body["from_device_id"] = serde_json::json!(dev_id);
+                    }
+                    if let Some(dev_name) = identity.device_name {
+                        body["from_device_name"] = serde_json::json!(dev_name);
+                    }
+                    if let Some(harness) = crate::client_identity::current_client_name() {
+                        body["from_harness"] = serde_json::json!(harness);
+                    }
+                }
+
+                let result = if use_v3_endpoint {
+                    self.client.coordination_send_message(body).await?
+                } else {
+                    self.client.coordination_share(body).await?
+                };
                 Ok(ToolResult::with_structured(
                     format_share(&result, &title),
+                    result,
+                ))
+            }
+            "route_preview" => {
+                let workspace_id = workspace_id.ok_or_else(|| {
+                    Error::Validation(
+                        "workspace_id is required for action=\"route_preview\" (pass workspace_id or call init first)"
+                            .into(),
+                    )
+                })?;
+                let mut body = serde_json::json!({
+                    "workspace_id": workspace_id,
+                });
+                if let Some(pid) = project_id {
+                    body["project_id"] = serde_json::json!(pid);
+                }
+                if let Some(mode) =
+                    validate_optional_enum(input.mode.as_deref(), VALID_MODES, "mode")?
+                {
+                    body["mode"] = serde_json::json!(mode);
+                }
+                if let Some(to) = clean_nonempty(input.to.as_deref()) {
+                    body["to"] = serde_json::json!(to);
+                }
+                if let Some(ref roles) = input.target_roles {
+                    if !roles.is_empty() {
+                        body["target_roles"] = serde_json::json!(roles);
+                    }
+                }
+                let target_agent_uuids = Self::parse_uuid_list(&input.target_agent_ids)
+                    .map_err(|e| Error::Validation(format!("target_agent_ids: {e}")))?;
+                if !target_agent_uuids.is_empty() {
+                    body["target_agent_ids"] = serde_json::json!(target_agent_uuids);
+                }
+                if let Some(include_team) = input.include_team {
+                    body["include_team"] = serde_json::json!(include_team);
+                }
+                if let Some(subject) = clean_nonempty(input.subject.as_deref())
+                    .or_else(|| clean_nonempty(input.title.as_deref()))
+                {
+                    body["subject"] = serde_json::json!(subject);
+                    body["title"] = serde_json::json!(subject);
+                }
+                if let Some(text) = clean_nonempty(input.body.as_deref())
+                    .or_else(|| clean_nonempty(input.summary.as_deref()))
+                {
+                    body["body"] = serde_json::json!(text);
+                    body["summary"] = serde_json::json!(text);
+                }
+                if let Some(why) = clean_nonempty(input.why_it_matters.as_deref()) {
+                    body["why_it_matters"] = serde_json::json!(why);
+                }
+                let result = self.client.coordination_route_preview(body).await?;
+                Ok(ToolResult::with_structured(
+                    format_route_preview(&result),
+                    result,
+                ))
+            }
+            "read" => {
+                let notice_id = input
+                    .notice_id
+                    .or(input.id)
+                    .ok_or_else(|| Error::Validation("notice_id is required for read".into()))?;
+                let uuid = match self
+                    .coordination_id("read", &notice_id, "notice_id", workspace_id, project_id)
+                    .await?
+                {
+                    Lookup::Found(found) => found.id,
+                    Lookup::Candidates(candidates) => return Ok(candidates),
+                };
+                let session_id = self.resolve_session_id(input.session_id.as_deref()).await;
+                let (identity, _, _, _) = self.resolve_caller_context(None, None).await;
+                let result = self
+                    .client
+                    .mark_coordination_notice_read(
+                        &uuid.to_string(),
+                        workspace_id,
+                        identity.device_id.as_deref(),
+                        session_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| not_this_sessions_notice(&notice_id, e))?;
+                Ok(ToolResult::with_structured(
+                    format!("Marked coordination notice {notice_id} as read (still open until acked or dismissed)."),
                     result,
                 ))
             }
@@ -609,15 +1274,138 @@ impl ToolHandler for CoordinationTool {
                 ))
             }
             "settings" => {
-                let result = if let Some(enabled) = input.enabled {
-                    self.client
-                        .update_coordination_settings(workspace_id, project_id, enabled)
-                        .await?
-                } else {
-                    self.client
+                let update_ws = input.enabled.is_some() || has_v3_workspace_settings(&input);
+                let update_prefs = has_member_preferences(&input);
+                if !update_ws && !update_prefs {
+                    let result = self
+                        .client
                         .get_coordination_settings(workspace_id, project_id)
-                        .await?
-                };
+                        .await?;
+                    return Ok(ToolResult::with_structured(
+                        format_settings(&result),
+                        result,
+                    ));
+                }
+
+                // Validate enums before sending any mutation.
+                let team_scope = validate_optional_enum(
+                    input.team_scope.as_deref(),
+                    VALID_TEAM_SCOPES,
+                    "team_scope",
+                )?;
+                let broadcast_permission = validate_optional_enum(
+                    input.broadcast_permission.as_deref(),
+                    VALID_BROADCAST_PERMISSIONS,
+                    "broadcast_permission",
+                )?;
+                let visibility_level = validate_optional_enum(
+                    input.visibility_level.as_deref(),
+                    VALID_VISIBILITY_LEVELS,
+                    "visibility_level",
+                )?;
+                let receive_from = validate_optional_enum(
+                    input.receive_from.as_deref(),
+                    VALID_RECEIVE_FROM,
+                    "receive_from",
+                )?;
+
+                let mut last_result: Option<Value> = None;
+                if update_ws {
+                    if let (Some(enabled), false) =
+                        (input.enabled, has_v3_workspace_settings(&input))
+                    {
+                        last_result = Some(
+                            self.client
+                                .update_coordination_settings(
+                                    workspace_id,
+                                    if explicit_project_id {
+                                        project_id
+                                    } else {
+                                        None
+                                    },
+                                    enabled,
+                                )
+                                .await?,
+                        );
+                    } else {
+                        let mut body = serde_json::json!({});
+                        if let Some(ws) = workspace_id {
+                            body["workspace_id"] = serde_json::json!(ws);
+                        }
+                        // Never silently borrow session project_id onto workspace-level
+                        // team policy updates: backend writes to project.settings when
+                        // project_id is present, whereas team policy lives on workspace.
+                        if let Some(v) = input.enabled {
+                            body["enabled"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.team_coordination_enabled {
+                            body["team_coordination_enabled"] = serde_json::json!(v);
+                        }
+                        if let Some(ref v) = team_scope {
+                            body["team_scope"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.allow_cross_member_discovery {
+                            body["allow_cross_member_discovery"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.allow_cross_member_messaging {
+                            body["allow_cross_member_messaging"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.allow_cross_member_role_routing {
+                            body["allow_cross_member_role_routing"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.allow_cross_member_broadcast {
+                            body["allow_cross_member_broadcast"] = serde_json::json!(v);
+                        }
+                        if let Some(ref v) = broadcast_permission {
+                            body["broadcast_permission"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.bison_routing_enabled {
+                            body["bison_routing_enabled"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.bison_cross_member_routing {
+                            body["bison_cross_member_routing"] = serde_json::json!(v);
+                        }
+                        if let Some(v) = input.default_member_opt_in {
+                            body["default_member_opt_in"] = serde_json::json!(v);
+                        }
+                        last_result =
+                            Some(self.client.update_coordination_settings_v3(body).await?);
+                    }
+                }
+                if update_prefs {
+                    let mut prefs = serde_json::json!({});
+                    if let Some(ws) = workspace_id {
+                        prefs["workspace_id"] = serde_json::json!(ws);
+                    }
+                    if let Some(v) = input.member_opt_in {
+                        prefs["opted_in"] = serde_json::json!(v);
+                        prefs["member_opt_in"] = serde_json::json!(v);
+                    }
+                    if let Some(ref v) = visibility_level {
+                        prefs["visibility_level"] = serde_json::json!(v);
+                    }
+                    if let Some(ref v) = receive_from {
+                        prefs["receive_from"] = serde_json::json!(v);
+                    }
+                    if let Some(v) = input.default_agent_team_visible {
+                        prefs["default_agent_team_visible"] = serde_json::json!(v);
+                    }
+                    if let Some(v) = input.expose_device_name {
+                        prefs["expose_device_name"] = serde_json::json!(v);
+                    }
+                    if let Some(v) = input.expose_activity_summary {
+                        prefs["expose_activity_summary"] = serde_json::json!(v);
+                    }
+                    let pref_result = self.client.update_coordination_preferences(prefs).await?;
+                    last_result = Some(match last_result {
+                        Some(ws_res) => serde_json::json!({
+                            "settings": ws_res,
+                            "preferences": pref_result,
+                        }),
+                        None => pref_result,
+                    });
+                }
+                let result = last_result.unwrap_or_else(|| serde_json::json!({}));
                 Ok(ToolResult::with_structured(
                     format_settings(&result),
                     result,
@@ -635,16 +1423,18 @@ impl ToolHandler for CoordinationTool {
         static METADATA: std::sync::OnceLock<ToolMetadata> = std::sync::OnceLock::new();
         METADATA.get_or_init(|| ToolMetadata {
             name: "coordination".to_string(),
-            title: "Cross-workspace Agent Coordination".to_string(),
-            description: "Ongoing shared awareness between live agents, plus durable \
-                coordination items when knowledge from one workspace/project is needed \
-                in another. Distinct from handoffs (ownership transfer) and capsules \
-                (portable bundles). Actions: check_in, inbox/list, get, share, ack, \
-                reply, dismiss, settings. context() and init() already heartbeat presence. \
-                When [COORDINATION] appears, read it before continuing and ack after use. \
-                A (blocking) notice is a direct conflict with another session: read it \
-                before continuing, then ack or reply (action=reply, notice_id, message) so \
-                the other session sees your answer on its next turn."
+            title: "Cross-Device & Team Agent Coordination".to_string(),
+            description: "Coordinate live agents across devices, workspaces, projects, and \
+                opted-in teams. Supports identifiable common titles/roles (orchestrator, \
+                facilitator, designer, architect, product, researcher, engineer, reviewer, \
+                qa, devops, security, general), seamless untitled fallbacks, Bison smart \
+                routing, and durable cross-device delivery. Distinct from handoffs (ownership \
+                transfer) and capsules (portable bundles). Actions: agents (discover live/recent \
+                own + teammates' agents), set_title/register/check_in, send/share (direct, role, \
+                smart, or broadcast), route_preview, inbox/list, messages (threaded feed), get, \
+                read, ack, reply, dismiss, settings (team policy & personal opt-in; transcripts \
+                remain strictly owner-only). When [COORDINATION] appears, read it before \
+                continuing and ack or reply after use."
                 .to_string(),
             category: ToolCategory::Memory,
             annotations: ToolAnnotations::destructive(),
@@ -655,7 +1445,7 @@ impl ToolHandler for CoordinationTool {
 
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
-            .description("Coordinate live agents across workspaces/projects. Not a handoff.")
+            .description("Coordinate live agents across devices, workspaces, projects, and opted-in teams. Not a handoff.")
             .string_enum("action", "Action to perform", VALID_ACTIONS, true)
             .uuid(
                 "workspace_id",
@@ -664,46 +1454,143 @@ impl ToolHandler for CoordinationTool {
             )
             .uuid(
                 "project_id",
-                "Project ID. Defaults to this session's project (set by init in this session). action=\"share\" needs one: pass it when this session has none.",
+                "Project ID. Defaults to this session's project (set by init in this session). Legacy action=\"share\" needs one; action=\"send\" works workspace-wide too.",
                 false,
             )
             .string(
                 "session_id",
-                "Your live session id (the one you pass to context/init): for check_in / inbox, and on share so replies to it reach you.",
+                "Your live session id (defaults to active session): used for check_in / inbox / messages and on send/share so replies reach you.",
+                false,
+            )
+            .string(
+                "host_session_id",
+                "Optional host editor session id to link with the API session id.",
+                false,
+            )
+            .string(
+                "parent_session_id",
+                "Optional parent session id for subagents/workers.",
+                false,
+            )
+            .string(
+                "agent_id",
+                "Registered coordination agent id for set_title, inbox, messages, or check_in.",
+                false,
+            )
+            .string(
+                "agent_key",
+                "Optional stable agent key across reconnects.",
                 false,
             )
             .string("task_summary", "What this agent is working on.", false)
+            .string("current_activity", "Short live activity description for presence.", false)
             .object(
                 "metadata",
-                "Presence metadata for check_in shown to the judge as evidence, e.g. {\"git\": {\"branch\": \"...\", \"commit\": \"...\"}}.",
+                "Presence metadata for check_in shown as evidence, e.g. {\"git\": {\"branch\": \"...\", \"commit\": \"...\"}}.",
                 false,
             )
             .string(
                 "id",
-                "Coordination item id for get: the whole id, or its first 8+ characters as inbox shows it.",
+                "Coordination item or message id for get: the whole id, or its first 8+ characters.",
                 false,
             )
             .string(
                 "notice_id",
-                "Notice id for ack / reply / dismiss: the whole id, or its first 8+ characters.",
+                "Notice id for read / ack / reply / dismiss: the whole id, or its first 8+ characters.",
                 false,
             )
-            .integer("limit", "Most items and notices inbox / list returns.", false)
+            .integer("limit", "Most items, messages, or notices returned.", false)
             .string(
                 "message",
-                "Reply text for action=reply; delivered to the session that raised the notice.",
+                "Reply text for action=reply; delivered to the session/agent that raised the notice.",
                 false,
             )
-            .string("title", "Title when sharing an item.", false)
+            .string(
+                "title",
+                "Agent title for set_title/register/check_in (spaces allowed, e.g. \"Lead Architect\" or \"orchestrator\"), or item title for share/send.",
+                false,
+            )
+            .string("subject", "Message subject for action=send / route_preview.", false)
+            .string(
+                "role",
+                "Canonical agent role slug: orchestrator, facilitator, designer, architect, product, researcher, engineer, reviewer, qa, devops, security, or general (synonyms normalized).",
+                false,
+            )
+            .array(
+                "aliases",
+                "Additional handles/aliases that can address this agent.",
+                "string",
+                false,
+            )
+            .string_enum(
+                "status",
+                "Agent presence status (online, working, idle, offline) for check_in/set_title/agents.",
+                VALID_AGENT_STATUSES,
+                false,
+            )
+            .boolean(
+                "team_visible",
+                "Whether this agent's metadata/title is discoverable by teammates when Team Agent Coordination is enabled (transcripts stay owner-only).",
+                false,
+            )
             .string(
                 "to",
-                "For share: one agent of yours (e.g. \"cc-qa\") or a session id. Only that agent receives the share, mid-run included. An agent's name is its CONTEXTSTREAM_AGENT_NAME or its agent-<name> folder; the reply says how many of its live sessions got the share.",
+                "Recipient for share/send: an agent title/handle (e.g. \"Lead Architect\", \"cc-qa\"), canonical role (\"designer\"), or session/agent id.",
+                false,
+            )
+            .string_enum(
+                "mode",
+                "Targeting mode for send / route_preview: direct (specific agent/session), role (canonical role), smart (Bison-assisted routing across explicit/inferred/untitled agents), or broadcast.",
+                VALID_MODES,
+                false,
+            )
+            .array(
+                "target_agent_ids",
+                "Specific target agent IDs for mode=direct.",
+                "string",
+                false,
+            )
+            .array(
+                "target_roles",
+                "Canonical target roles (e.g. [\"architect\", \"designer\"]) for mode=role.",
+                "string",
+                false,
+            )
+            .string(
+                "target_device_id",
+                "Target a specific device_id across devices.",
+                false,
+            )
+            .string(
+                "device_id",
+                "Filter or attach device_id for agents/inbox/check_in.",
+                false,
+            )
+            .boolean(
+                "include_team",
+                "Include opted-in teammates' agents when discovering (agents), messaging (send/route_preview), or reading (messages), if Team Agent Coordination is enabled.",
+                false,
+            )
+            .boolean(
+                "include_recent",
+                "For action=agents: include recently offline agents as well as live ones.",
+                false,
+            )
+            .boolean(
+                "include_delivered",
+                "For action=inbox: include already-delivered notices that are still unacked.",
+                false,
+            )
+            .boolean(
+                "mine_only",
+                "For action=messages: restrict to messages sent by or delivered to your own agents.",
                 false,
             )
             .string("summary", "Short summary of the shared knowledge.", false)
+            .string("body", "Message body for action=send / route_preview.", false)
             .string(
                 "why_it_matters",
-                "Why another workspace/project needs this.",
+                "Why target agents or another workspace/project need this.",
                 false,
             )
             .string_enum(
@@ -712,6 +1599,31 @@ impl ToolHandler for CoordinationTool {
                 VALID_KINDS,
                 false,
             )
+            .string_enum(
+                "priority",
+                "Message priority/urgency: blocking, important, normal, or info.",
+                VALID_PRIORITIES,
+                false,
+            )
+            .string_enum(
+                "urgency",
+                "Alias for priority (blocking, important, normal, info).",
+                VALID_PRIORITIES,
+                false,
+            )
+            .string_enum(
+                "delivery_strategy",
+                "Delivery strategy: interrupt_now, next_turn, or inbox_only.",
+                VALID_DELIVERY_STRATEGIES,
+                false,
+            )
+            .string("parent_id", "Parent message id when threading a reply via action=send.", false)
+            .string("thread_id", "Thread id to filter or continue in action=messages / send.", false)
+            .string("client_msg_id", "Idempotency key for action=send.", false)
+            .string("expires_at", "Optional RFC3339 expiry timestamp for a message.", false)
+            .string("after", "Cursor returned by a previous inbox/messages call for incremental catch-up.", false)
+            .string("filter", "Optional filter for action=messages.", false)
+            .string("state", "Filter by delivery state (queued, pending, delivered, read, acked, replied, dismissed, expired, failed).", false)
             .array(
                 "target_workspace_ids",
                 "Workspaces this knowledge should reach.",
@@ -726,7 +1638,91 @@ impl ToolHandler for CoordinationTool {
             )
             .boolean(
                 "enabled",
-                "When set with action=settings, updates enablement.",
+                "When set with action=settings, updates coordination enablement.",
+                false,
+            )
+            .boolean(
+                "team_coordination_enabled",
+                "Admin policy for action=settings: enable/disable Team Agent Coordination for the workspace.",
+                false,
+            )
+            .string_enum(
+                "team_scope",
+                "Admin policy for action=settings: workspace, shared_projects_only, or explicit_members.",
+                VALID_TEAM_SCOPES,
+                false,
+            )
+            .boolean(
+                "allow_cross_member_discovery",
+                "Admin policy for action=settings: allow discovering opted-in teammates' agents.",
+                false,
+            )
+            .boolean(
+                "allow_cross_member_messaging",
+                "Admin policy for action=settings: allow messaging opted-in teammates' agents.",
+                false,
+            )
+            .boolean(
+                "allow_cross_member_role_routing",
+                "Admin policy for action=settings: allow role-based targeting across teammates.",
+                false,
+            )
+            .boolean(
+                "allow_cross_member_broadcast",
+                "Admin policy for action=settings: allow broadcasts across teammates.",
+                false,
+            )
+            .string_enum(
+                "broadcast_permission",
+                "Admin policy for action=settings: who may broadcast (admins or members).",
+                VALID_BROADCAST_PERMISSIONS,
+                false,
+            )
+            .boolean(
+                "bison_routing_enabled",
+                "Admin policy for action=settings: enable Bison smart routing & role inference.",
+                false,
+            )
+            .boolean(
+                "bison_cross_member_routing",
+                "Admin policy for action=settings: allow Bison smart routing to select teammates' agents.",
+                false,
+            )
+            .boolean(
+                "default_member_opt_in",
+                "Admin policy for action=settings: default opt-in for workspace members.",
+                false,
+            )
+            .boolean(
+                "member_opt_in",
+                "Personal preference for action=settings: opt your own agents into Team Agent Coordination.",
+                false,
+            )
+            .string_enum(
+                "visibility_level",
+                "Personal preference for action=settings: off, presence_only, titles_and_activity, or full_coordination.",
+                VALID_VISIBILITY_LEVELS,
+                false,
+            )
+            .string_enum(
+                "receive_from",
+                "Personal preference for action=settings: all_team, project_members, or direct_only.",
+                VALID_RECEIVE_FROM,
+                false,
+            )
+            .boolean(
+                "default_agent_team_visible",
+                "Personal preference for action=settings: default team visibility for newly started agents.",
+                false,
+            )
+            .boolean(
+                "expose_device_name",
+                "Personal preference for action=settings: whether teammates see your device name.",
+                false,
+            )
+            .boolean(
+                "expose_activity_summary",
+                "Personal preference for action=settings: whether teammates see your current activity summary.",
                 false,
             )
             .build()
@@ -776,10 +1772,60 @@ fn notice_project_id(notice: &Value) -> Option<Uuid> {
         .and_then(|raw| Uuid::parse_str(raw).ok())
 }
 
+/// Extract the notice ids that `format_coordination_notices` rendered (up to
+/// `limit`), for two-phase `delivered` confirmation after model emission.
+/// Supports both JSON notice objects and pre-formatted `[COORDINATION]` strings
+/// (as returned inline by `POST /api/v1/session/init`).
+pub fn inbox_notice_ids(inbox: &Value, limit: usize) -> Vec<String> {
+    let limit = limit.max(1);
+    let mut ids = Vec::new();
+    for notice in inbox_notices(inbox).iter().take(limit) {
+        if let Some(line) = notice.as_str() {
+            for id in extract_notice_ids_from_text(line) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            continue;
+        }
+        if let Some(id) = notice
+            .get("id")
+            .or_else(|| notice.get("notice_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Extract notice ids referenced by `notice_id="..."` in rendered text.
+pub fn extract_notice_ids_from_text(text: &str) -> Vec<String> {
+    const MARKER: &str = "notice_id=\"";
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(MARKER) {
+        let after = &rest[pos + MARKER.len()..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let id = after[..end].trim();
+        if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    ids
+}
+
 /// Render `[COORDINATION]` lines for an inbox payload.
 ///
 /// * At most `limit` notices are rendered; the rest collapse into a
-///   `… N more` trailer (using `total_pending` when the server reports it).
+///   `… N more` trailer (using `total_pending` / `pending_count` when reported).
 /// * Notices from another project are prefixed `[other project]`.
 /// * The lines only *describe* the manual ack call. Nothing here (or in any
 ///   caller) acks a notice automatically.
@@ -796,14 +1842,71 @@ pub fn format_coordination_notices(
     let limit = limit.max(1);
     let mut text = String::new();
     for notice in notices.iter().take(limit) {
-        let reason = notice
+        // Live backend `POST /api/v1/session/init` returns `coordination_notices: Vec<String>`
+        // (pre-formatted `[COORDINATION] ...` lines). Emit those verbatim rather than
+        // falling back to `"shared context"`.
+        if let Some(line) = notice.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if line.starts_with("[COORDINATION]") {
+                text.push_str(line);
+            } else {
+                text.push_str("[COORDINATION] ");
+                text.push_str(line);
+            }
+            text.push('\n');
+            continue;
+        }
+        let raw_reason = notice
             .get("reason")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .or_else(|| notice.get("title").and_then(Value::as_str))
+            .or_else(|| {
+                notice
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            })
+            .or_else(|| {
+                notice
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            })
             .unwrap_or("shared context");
-        let id = notice.get("id").and_then(Value::as_str).unwrap_or_default();
+        let is_direct = notice
+            .get("direct")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sender = notice
+            .pointer("/sender/agent_title")
+            .or_else(|| notice.get("from_title"))
+            .or_else(|| notice.pointer("/sender/owner_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reason_owned: String;
+        let reason = if is_direct || sender.is_some() {
+            let mut prefix = String::new();
+            if is_direct {
+                prefix.push_str("[direct] ");
+            }
+            if let Some(from) = sender {
+                if !raw_reason.contains(from) {
+                    prefix.push_str(&format!("from {from}: "));
+                }
+            }
+            reason_owned = format!("{prefix}{raw_reason}");
+            reason_owned.as_str()
+        } else {
+            raw_reason
+        };
+        let id = notice
+            .get("id")
+            .or_else(|| notice.get("notice_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let other_project = match (notice_project_id(notice), current_project_id) {
             (Some(from), Some(current)) => from != current,
             (Some(_), None) => false,
@@ -813,13 +1916,18 @@ pub fn format_coordination_notices(
             reason,
             id,
             other_project,
-            notice.get("urgency").and_then(Value::as_str),
+            notice
+                .get("urgency")
+                .or_else(|| notice.get("priority"))
+                .and_then(Value::as_str),
         ));
         text.push('\n');
     }
     let shown = notices.len().min(limit);
     let total_pending = payload
         .get("total_pending")
+        .or_else(|| payload.get("pending_count"))
+        .or_else(|| payload.get("total_unread"))
         .and_then(Value::as_u64)
         .map(|value| value as usize);
     let truncated = payload
@@ -862,7 +1970,21 @@ fn format_inbox(result: &Value) -> String {
         text.push_str("\nItems:\n");
         text.push_str(&item_lines);
     }
+    if let Some(next_after) = data.get("next_after").and_then(json_cursor_string) {
+        text.push_str(&format!("\nCursor: after=\"{next_after}\""));
+    }
     text
+}
+
+fn json_cursor_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// One line per coordination item (the first 20): id, kind, title, summary
@@ -905,12 +2027,78 @@ fn coordination_item_lines(data: &Value) -> String {
 }
 
 fn format_share(result: &Value, title: &str) -> String {
-    let shared = match coordination_id(result) {
+    let payload = result.get("data").unwrap_or(result);
+    let msg_id = payload
+        .pointer("/message/id")
+        .and_then(Value::as_str)
+        .or_else(|| coordination_id(result));
+    let shared = match msg_id {
         Some(id) => format!("Shared coordination item {id} ({title})."),
         None => format!("Shared coordination item ({title})."),
     };
-    // A share that names an agent says whether that agent got it (#310).
-    let payload = result.get("data").unwrap_or(result);
+
+    // Coordination v3 delivery & Bison routing summary.
+    let mut parts = vec![shared];
+    if let Some(deliveries) = payload.get("deliveries").and_then(Value::as_array) {
+        if deliveries.is_empty() {
+            parts.push(
+                "No matching recipient agents right now; durable message is queued for catch-up."
+                    .to_string(),
+            );
+        } else {
+            let recipients: Vec<String> = deliveries
+                .iter()
+                .take(8)
+                .map(|d| {
+                    let label = d
+                        .get("recipient_label")
+                        .and_then(Value::as_str)
+                        .or_else(|| d.get("recipient_agent_id").and_then(Value::as_str))
+                        .unwrap_or("agent");
+                    let state = d.get("state").and_then(Value::as_str).unwrap_or("queued");
+                    let dev = d
+                        .get("device_name")
+                        .and_then(Value::as_str)
+                        .map(|n| format!("@{n}"))
+                        .unwrap_or_default();
+                    format!("{label}{dev} [{state}]")
+                })
+                .collect();
+            let extra = if deliveries.len() > 8 {
+                format!(" (+{} more)", deliveries.len() - 8)
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "Routed to {} recipient(s): {}{extra}.",
+                deliveries.len(),
+                recipients.join(", ")
+            ));
+        }
+        if let Some(routing) = payload.get("routing") {
+            let used_bison = routing
+                .get("used_bison")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(reason) = routing
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let prefix = if used_bison {
+                    "Bison routing"
+                } else {
+                    "Routing"
+                };
+                parts.push(format!("{prefix}: {}.", one_line(reason, 160)));
+            }
+        }
+        parts.push("This is not a handoff.".to_string());
+        return parts.join(" ");
+    }
+
+    // Legacy v2 delivery summary (#310): a share that names an agent says whether that agent got it.
     let delivery = payload.get("delivery").and_then(|delivery| {
         Some((
             delivery.get("to")?.as_str()?,
@@ -920,14 +2108,312 @@ fn format_share(result: &Value, title: &str) -> String {
     let addressed = match delivery {
         None => String::new(),
         Some((to, Some(0))) => format!(
-            " No live agent named \"{to}\" right now; it reaches that agent if it checks in within 24 hours. An agent's name is its CONTEXTSTREAM_AGENT_NAME or its agent-<name> folder."
+            " No live agent named \"{to}\" right now; it reaches that agent if it checks in within 24 hours. An agent's name is its CONTEXTSTREAM_AGENT_NAME, CONTEXTSTREAM_AGENT_TITLE, or its agent-<name> folder."
         ),
         Some((to, Some(live))) => format!(
             " Delivered to {live} live session(s) of {to}: shown at their next tool call (with hooks) or their next context() or inbox."
         ),
         Some((to, None)) => format!(" Addressed to {to}; delivering in the background."),
     };
-    format!("{shared}{addressed} This is not a handoff.")
+    format!("{}{addressed} This is not a handoff.", parts[0])
+}
+
+fn agent_display_label(agent: &Value) -> String {
+    let pick = |key: &str| {
+        agent
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let source = pick("title_source").unwrap_or("fallback");
+    if let Some(title) = pick("title") {
+        return title.to_string();
+    }
+    if let Some(inferred) = pick("inferred_title") {
+        return if source == "inferred" {
+            format!("{inferred} (inferred)")
+        } else {
+            inferred.to_string()
+        };
+    }
+    if let Some(fb) = pick("fallback_label") {
+        return fb.to_string();
+    }
+    mcp_client::agent_handle::fallback_label(
+        pick("harness"),
+        pick("device_name"),
+        pick("repo_name"),
+        pick("branch"),
+        pick("session_id").or_else(|| pick("agent_id")),
+    )
+}
+
+fn format_check_in(result: &Value, session_id: &str) -> String {
+    let payload = result.get("data").unwrap_or(result);
+    if let Some(agent) = payload.get("agent") {
+        let label = agent_display_label(agent);
+        let role = agent
+            .get("role")
+            .or_else(|| agent.get("inferred_role"))
+            .and_then(Value::as_str)
+            .unwrap_or("general");
+        let status = agent
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("working");
+        let agent_id = agent
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id);
+        let device = agent
+            .get("device_name")
+            .and_then(Value::as_str)
+            .map(|d| format!(" on {d}"))
+            .unwrap_or_default();
+        let pending = payload
+            .get("pending_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return format!(
+            "Coordination check-in recorded: \"{label}\" (role={role}, status={status}, agent_id={agent_id}{device}). {pending} pending notice(s)."
+        );
+    }
+    format!(
+        "Coordination check-in recorded for session {session_id}. context() already heartbeats presence."
+    )
+}
+
+fn format_agent_update(result: &Value) -> String {
+    let payload = result.get("data").unwrap_or(result);
+    let agent = payload.get("agent").unwrap_or(payload);
+    let label = agent_display_label(agent);
+    let role = agent
+        .get("role")
+        .or_else(|| agent.get("inferred_role"))
+        .and_then(Value::as_str)
+        .unwrap_or("general");
+    let agent_id = agent
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or("current");
+    let vis = agent
+        .get("team_visible")
+        .and_then(Value::as_bool)
+        .map(|b| format!(", team_visible={b}"))
+        .unwrap_or_default();
+    format!("Updated agent {agent_id}: \"{label}\" (role={role}{vis}).")
+}
+
+fn format_agents(result: &Value) -> String {
+    let payload = result.get("data").unwrap_or(result);
+    let agents = payload
+        .get("agents")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let team_enabled = payload
+        .get("team_coordination_enabled")
+        .and_then(Value::as_bool);
+    let member_opt_in = payload.get("member_opt_in").and_then(Value::as_bool);
+
+    let mut lines = Vec::new();
+    let team_note = match (team_enabled, member_opt_in) {
+        (Some(true), Some(true)) => {
+            "Team Agent Coordination: enabled (opted in; metadata & coordination messages only — transcripts stay owner-only)."
+        }
+        (Some(true), Some(false)) => {
+            "Team Agent Coordination: enabled for workspace, but you are not opted in (use coordination(action=\"settings\", member_opt_in=true) to join; transcripts stay owner-only)."
+        }
+        (Some(false), _) => {
+            "Team Agent Coordination: disabled for this workspace (showing your own agents across devices only; enable via coordination(action=\"settings\", team_coordination_enabled=true))."
+        }
+        _ => "Showing discoverable agents across devices.",
+    };
+    lines.push(format!(
+        "Coordination agents ({} found). {team_note}",
+        agents.len()
+    ));
+
+    for agent in agents.iter().take(40) {
+        let label = agent_display_label(agent);
+        let id = agent
+            .get("agent_id")
+            .or_else(|| agent.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let role = agent
+            .get("role")
+            .or_else(|| agent.get("inferred_role"))
+            .and_then(Value::as_str)
+            .unwrap_or("general");
+        let status = agent
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("online");
+        let is_self = agent
+            .get("is_self")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let owner = if is_self {
+            "you".to_string()
+        } else {
+            agent
+                .get("owner_name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "team member".to_string())
+        };
+        let device = agent
+            .get("device_name")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown-device");
+        let harness = agent
+            .get("harness")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp");
+        let repo_branch = match (
+            agent.get("repo_name").and_then(Value::as_str),
+            agent.get("branch").and_then(Value::as_str),
+        ) {
+            (Some(r), Some(b)) if !r.is_empty() && !b.is_empty() => format!(" {r}/{b}"),
+            (Some(r), _) if !r.is_empty() => format!(" {r}"),
+            _ => String::new(),
+        };
+        let activity = agent
+            .get("current_activity")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|a| format!(" — {}", one_line(a, 100)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- [{status}] {label} (id={id}, role={role}, owner={owner}, {harness}@{device}{repo_branch}){activity}"
+        ));
+    }
+    if agents.len() > 40 {
+        lines.push(format!("… and {} more.", agents.len() - 40));
+    }
+    lines.join("\n")
+}
+
+fn format_messages(result: &Value) -> String {
+    let payload = result.get("data").unwrap_or(result);
+    let messages = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut lines = vec![format!(
+        "Coordination messages: {} message(s).",
+        messages.len()
+    )];
+    for msg in messages.iter().take(20) {
+        let id = msg.get("id").and_then(Value::as_str).unwrap_or("?");
+        let subject = msg
+            .get("subject")
+            .or_else(|| msg.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("(no subject)");
+        let priority = msg
+            .get("priority")
+            .and_then(Value::as_str)
+            .unwrap_or("normal");
+        let sender = msg
+            .pointer("/sender/agent_title")
+            .or_else(|| msg.pointer("/sender/owner_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("agent");
+        let replies = msg.get("reply_count").and_then(Value::as_u64).unwrap_or(0);
+        let delivery_states: Vec<String> = msg
+            .get("deliveries")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .take(5)
+                    .map(|d| {
+                        let who = d
+                            .get("recipient_label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("agent");
+                        let st = d.get("state").and_then(Value::as_str).unwrap_or("queued");
+                        format!("{who}:{st}")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let delivery_str = if delivery_states.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", delivery_states.join(", "))
+        };
+        let reply_str = if replies > 0 {
+            format!(" ({replies} replies)")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "- {id} ({priority}) from {sender}: {}{delivery_str}{reply_str}",
+            one_line(subject, 120)
+        ));
+    }
+    if let Some(next_after) = payload.get("next_after").and_then(json_cursor_string) {
+        lines.push(format!("Cursor: after=\"{next_after}\""));
+    }
+    lines.join("\n")
+}
+
+fn format_route_preview(result: &Value) -> String {
+    let payload = result.get("data").unwrap_or(result);
+    let used_bison = payload
+        .get("used_bison")
+        .or_else(|| payload.pointer("/routing/used_bison"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let targets = payload
+        .get("resolved_targets")
+        .or_else(|| payload.pointer("/routing/resolved_targets"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let target_list: Vec<String> = targets
+        .iter()
+        .map(|t| {
+            t.as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    t.get("label")
+                        .or_else(|| t.get("title"))
+                        .or_else(|| t.get("agent_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "agent".to_string())
+        })
+        .collect();
+    let reason = payload
+        .pointer("/routing/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let priority = payload
+        .pointer("/triage/priority")
+        .and_then(Value::as_str)
+        .unwrap_or("normal");
+    let strategy = payload
+        .pointer("/triage/delivery_strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("next_turn");
+    let mode_tag = if used_bison { "Bison" } else { "Deterministic" };
+    format!(
+        "Route preview ({mode_tag}): {} target(s) [{}], priority={priority}, delivery={strategy}{}.",
+        target_list.len(),
+        target_list.join(", "),
+        if reason.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", one_line(reason, 180))
+        }
+    )
 }
 
 /// One coordination item as `get` shows it: its title line, then what it
@@ -1039,7 +2525,7 @@ fn format_reply(result: &Value, notice_id: &str) -> String {
         .unwrap_or("the origin session");
     if created {
         format!(
-            "Replied to coordination notice {notice_id}; {to_session} sees it on its next turn. The original notice is still open — ack it when you are done."
+            "Replied to coordination notice {notice_id}; {to_session} sees it on its next turn. The original notice is now marked replied."
         )
     } else {
         format!("An identical reply to coordination notice {notice_id} already exists; nothing new was sent.")
@@ -1056,17 +2542,74 @@ pub(crate) fn format_notice(result: &Value, id: &str) -> String {
 }
 
 fn format_settings(result: &Value) -> String {
-    let payload = result.get("data").unwrap_or(result);
-    let enabled = payload.get("enabled").and_then(Value::as_bool);
-    let workspace_enabled = payload.get("workspace_enabled").and_then(Value::as_bool);
-    let project_enabled = payload.get("project_enabled").and_then(Value::as_bool);
-    match (enabled, workspace_enabled, project_enabled) {
-        (Some(enabled), Some(workspace_enabled), Some(project_enabled)) => format!(
-            "Coordination settings: enabled={enabled} workspace_enabled={workspace_enabled} project_enabled={project_enabled}"
-        ),
-        (Some(enabled), _, _) => format!("Coordination settings: enabled={enabled}"),
-        _ => "Coordination settings".to_string(),
+    let root = result.get("data").unwrap_or(result);
+    let ws_payload = root
+        .get("settings")
+        .map(|s| s.get("data").unwrap_or(s))
+        .unwrap_or(root);
+    let pref_root = root
+        .get("preferences")
+        .map(|p| p.get("data").unwrap_or(p))
+        .unwrap_or(root);
+    let enabled = ws_payload.get("enabled").and_then(Value::as_bool);
+    let workspace_enabled = ws_payload.get("workspace_enabled").and_then(Value::as_bool);
+    let project_enabled = ws_payload.get("project_enabled").and_then(Value::as_bool);
+    let team_enabled = ws_payload
+        .get("team_coordination_enabled")
+        .and_then(Value::as_bool);
+    let member_opt_in = pref_root
+        .get("member_opt_in")
+        .or_else(|| pref_root.get("opted_in"))
+        .or_else(|| pref_root.pointer("/member_preference/opted_in"))
+        .or_else(|| ws_payload.pointer("/member_preference/opted_in"))
+        .and_then(Value::as_bool);
+    let visibility = pref_root
+        .get("visibility_level")
+        .or_else(|| pref_root.pointer("/member_preference/visibility_level"))
+        .or_else(|| ws_payload.pointer("/member_preference/visibility_level"))
+        .and_then(Value::as_str);
+
+    // Keep legacy concise shape when only v2 flags are returned.
+    if team_enabled.is_none() && member_opt_in.is_none() && visibility.is_none() {
+        return match (enabled, workspace_enabled, project_enabled) {
+            (Some(enabled), Some(workspace_enabled), Some(project_enabled)) => format!(
+                "Coordination settings: enabled={enabled} workspace_enabled={workspace_enabled} project_enabled={project_enabled}"
+            ),
+            (Some(enabled), _, _) => format!("Coordination settings: enabled={enabled}"),
+            _ => "Coordination settings".to_string(),
+        };
     }
+
+    let mut parts = Vec::new();
+    if let Some(e) = enabled {
+        parts.push(format!("enabled={e}"));
+    }
+    if let Some(we) = workspace_enabled {
+        parts.push(format!("workspace_enabled={we}"));
+    }
+    if let Some(pe) = project_enabled {
+        parts.push(format!("project_enabled={pe}"));
+    }
+    if let Some(te) = team_enabled {
+        parts.push(format!("team_coordination_enabled={te}"));
+    }
+    if let Some(scope) = ws_payload.get("team_scope").and_then(Value::as_str) {
+        parts.push(format!("team_scope={scope}"));
+    }
+    if let Some(opt) = member_opt_in {
+        parts.push(format!("member_opt_in={opt}"));
+    }
+    if let Some(vis) = visibility {
+        parts.push(format!("visibility_level={vis}"));
+    }
+    if let Some(bison) = ws_payload
+        .get("bison_routing_enabled")
+        .and_then(Value::as_bool)
+    {
+        parts.push(format!("bison_routing_enabled={bison}"));
+    }
+    parts.push("share_transcripts=false (owner-only transcript bodies stay private)".to_string());
+    format!("Coordination settings: {}", parts.join(", "))
 }
 
 pub fn register_coordination_tools(
@@ -1189,6 +2732,8 @@ mod tests {
         let text = format_reply(&created, "n1");
         assert!(text.contains("Replied to coordination notice n1"));
         assert!(text.contains("origin-1 sees it on its next turn"));
+        assert!(text.contains("marked replied"), "{text}");
+        assert!(!text.contains("still open"), "{text}");
         let duplicate = json!({"created": false, "notice": {"to_session_id": "origin-1"}});
         assert!(format_reply(&duplicate, "n1").contains("already exists"));
         assert!(VALID_ACTIONS.contains(&"reply"));
@@ -2027,5 +3572,462 @@ mod item_id_notice_tests {
                 && l.contains("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")),
             "the inbox is read for the caller's session: {lines:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod coordination_v3_tests {
+    use super::*;
+    use crate::testing::{MockConnections, ServedRequests, TestFixtures, ToolResultAssert};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug, Clone)]
+    struct CapturedHttp {
+        request_line: String,
+        body: Value,
+    }
+
+    fn serve_v3(
+        listener: tokio::net::TcpListener,
+        handler: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    ) -> ServedRequests<Vec<CapturedHttp>> {
+        let handler = Arc::new(handler);
+        let (mut connections, done) = MockConnections::new(listener);
+        let task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(mut socket) = connections.accept().await {
+                let mut buffer = vec![0u8; 32 * 1024];
+                let read = socket.read(&mut buffer).await.expect("read request");
+                let raw = String::from_utf8_lossy(&buffer[..read]);
+                let request_line = raw.lines().next().unwrap_or_default().to_string();
+                let body_str = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let parsed_body = serde_json::from_str::<Value>(body_str).unwrap_or(Value::Null);
+                let (status, resp_body) = handler(&request_line, &parsed_body);
+                seen.push(CapturedHttp {
+                    request_line,
+                    body: parsed_body,
+                });
+                let payload = resp_body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+            seen
+        });
+        ServedRequests::new(task, done)
+    }
+
+    async fn tool_with_session(
+        ws: &str,
+        project: Option<&str>,
+    ) -> (
+        CoordinationTool,
+        Arc<mcp_session::SessionManager>,
+        tokio::net::TcpListener,
+    ) {
+        let ws_uuid = Uuid::parse_str(ws).expect("ws uuid");
+        let proj_uuid = project.map(|p| Uuid::parse_str(p).expect("proj uuid"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{}", listener.local_addr().expect("addr"));
+        config.api_key = Some("test-key".to_string());
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(mcp_session::SessionManager::new(client.clone(), config));
+        session
+            .initialize(Some(ws_uuid), proj_uuid, None, None)
+            .await;
+        (
+            CoordinationTool::new(client).with_session(session.clone()),
+            session,
+            listener,
+        )
+    }
+
+    #[tokio::test]
+    async fn agents_action_lists_own_and_teammates_with_privacy_note() {
+        let ws = TestFixtures::workspace_id();
+        let (tool, _session, listener) = tool_with_session(&ws, None).await;
+        let seen = serve_v3(listener, |line, _| {
+            assert!(
+                line.starts_with("GET /api/v1/coordination/agents"),
+                "{line}"
+            );
+            (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "team_coordination_enabled": true,
+                        "member_opt_in": true,
+                        "agents": [
+                            {
+                                "agent_id": "11111111-1111-4111-8111-111111111111",
+                                "title": "Lead Architect",
+                                "title_source": "explicit",
+                                "role": "architect",
+                                "status": "working",
+                                "is_self": true,
+                                "device_name": "macbook-pro",
+                                "harness": "claude-code",
+                                "repo_name": "mcp-server",
+                                "branch": "main"
+                            },
+                            {
+                                "agent_id": "22222222-2222-4222-8222-222222222222",
+                                "title_source": "fallback",
+                                "fallback_label": "cursor · linux-dev · web/feat-ui",
+                                "role": "designer",
+                                "status": "online",
+                                "is_self": false,
+                                "owner_name": "Maya",
+                                "device_name": "linux-dev",
+                                "harness": "cursor"
+                            }
+                        ]
+                    }
+                }),
+            )
+        });
+        let result = tool
+            .execute(serde_json::json!({
+                "action": "agents",
+                "role": "pm",
+                "include_team": true,
+                "workspace_id": ws
+            }))
+            .await
+            .expect("agents");
+        let text = result.text();
+        assert!(text.contains("Lead Architect"), "{text}");
+        assert!(text.contains("cursor · linux-dev · web/feat-ui"), "{text}");
+        assert!(text.contains("owner=Maya"), "{text}");
+        assert!(text.contains("transcripts stay owner-only"), "{text}");
+        let reqs = seen.await.unwrap();
+        assert!(reqs[0].request_line.contains("role=product"), "{reqs:?}");
+        assert!(
+            reqs[0].request_line.contains("include_team=true"),
+            "{reqs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_title_patches_existing_agent_and_supports_clear_title() {
+        let ws = TestFixtures::workspace_id();
+        let agent_id = "11111111-1111-4111-8111-111111111111";
+        let (tool, session, listener) = tool_with_session(&ws, None).await;
+        session
+            .set_coordination_identity(Some(agent_id.to_string()), None, None)
+            .await;
+        let seen = serve_v3(listener, move |line, body| {
+            assert!(
+                line.starts_with(&format!("PATCH /api/v1/coordination/agents/{agent_id}")),
+                "{line}"
+            );
+            let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+            (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "agent": {
+                            "agent_id": agent_id,
+                            "title": if title.is_empty() { Value::Null } else { serde_json::json!(title) },
+                            "fallback_label": "claude · dev · repo",
+                            "role": body.get("role").cloned().unwrap_or_else(|| serde_json::json!("general")),
+                            "team_visible": true
+                        }
+                    }
+                }),
+            )
+        });
+        let result = tool
+            .execute(serde_json::json!({
+                "action": "set_title",
+                "title": "Lead Architect",
+                "team_visible": true,
+                "workspace_id": ws
+            }))
+            .await
+            .expect("set_title");
+        assert!(result.text().contains("Lead Architect"));
+        assert!(result.text().contains("role=architect"));
+        assert_eq!(
+            session.state().await.agent_title.as_deref(),
+            Some("Lead Architect")
+        );
+
+        // Clearing explicit title sends clear_title=true & empty title and clears SessionState.agent_title.
+        let cleared = tool
+            .execute(serde_json::json!({
+                "action": "set_title",
+                "title": "",
+                "workspace_id": ws
+            }))
+            .await
+            .expect("clear_title");
+        assert!(cleared.text().contains("claude · dev · repo"));
+        assert_eq!(
+            session.state().await.agent_title,
+            None,
+            "clearing title must clear cached SessionState.agent_title"
+        );
+
+        let reqs = seen.await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].body["title"], "Lead Architect");
+        assert_eq!(reqs[0].body["role"], "architect");
+        assert_eq!(reqs[1].body["title"], "");
+        assert_eq!(reqs[1].body["clear_title"], true);
+    }
+
+    #[tokio::test]
+    async fn send_v3_routes_via_messages_endpoint_with_idempotency_and_validates_target_uuids() {
+        let ws = TestFixtures::workspace_id();
+        let (tool, _session, listener) = tool_with_session(&ws, None).await;
+        let seen = serve_v3(listener, |line, _body| {
+            assert!(
+                line.starts_with("POST /api/v1/coordination/messages"),
+                "{line}"
+            );
+            (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "message": {"id": "33333333-3333-4333-8333-333333333333"},
+                        "deliveries": [
+                            {
+                                "recipient_label": "Design Lead",
+                                "device_name": "mac-studio",
+                                "state": "queued"
+                            }
+                        ],
+                        "routing": {
+                            "used_bison": true,
+                            "reason": "Matched designer role on UI worktree"
+                        }
+                    }
+                }),
+            )
+        });
+
+        // Invalid non-UUID target_agent_ids is rejected client-side before sending.
+        let err = tool
+            .execute(serde_json::json!({
+                "action": "send",
+                "subject": "Review API",
+                "target_agent_ids": ["not-a-uuid"],
+                "workspace_id": ws
+            }))
+            .await
+            .expect_err("invalid target_agent_ids rejected");
+        assert!(err.to_string().contains("target_agent_ids"), "{err}");
+
+        let result = tool
+            .execute(serde_json::json!({
+                "action": "send",
+                "mode": "role",
+                "target_roles": ["ui-ux", "arch"],
+                "subject": "Ship v3",
+                "body": "Frozen contract ready",
+                "include_team": true,
+                "priority": "important",
+                "delivery_strategy": "interrupt_now",
+                "client_msg_id": "msg-key-1",
+                "workspace_id": ws
+            }))
+            .await
+            .expect("send");
+        let text = result.text();
+        assert!(text.contains("Design Lead@mac-studio [queued]"), "{text}");
+        assert!(
+            text.contains("Bison routing: Matched designer role"),
+            "{text}"
+        );
+        let reqs = seen.await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].body["target_roles"],
+            serde_json::json!(["designer", "architect"])
+        );
+        assert_eq!(reqs[0].body["client_msg_id"], "msg-key-1");
+        assert_eq!(reqs[0].body["include_team"], true);
+    }
+
+    #[tokio::test]
+    async fn route_preview_messages_and_read_actions_work_with_numeric_cursors() {
+        let ws = TestFixtures::workspace_id();
+        let notice_id = "44444444-4444-4444-8444-444444444444";
+        let (tool, _session, listener) = tool_with_session(&ws, None).await;
+        let seen = serve_v3(listener, move |line, _| {
+            if line.starts_with("POST /api/v1/coordination/route-preview") {
+                (
+                    200,
+                    serde_json::json!({
+                        "data": {
+                            "used_bison": true,
+                            "resolved_targets": [{"label": "Lead Architect"}],
+                            "routing": {"reason": "Matched active schema thread"},
+                            "triage": {"priority": "important", "delivery_strategy": "next_turn"}
+                        }
+                    }),
+                )
+            } else if line.starts_with("GET /api/v1/coordination/messages") {
+                (
+                    200,
+                    serde_json::json!({
+                        "data": {
+                            "messages": [
+                                {
+                                    "id": "55555555-5555-4555-8555-555555555555",
+                                    "subject": "Contract frozen",
+                                    "priority": "blocking",
+                                    "sender": {"agent_title": "Orchestrator"},
+                                    "deliveries": [{"recipient_label": "Engineer", "state": "delivered"}]
+                                }
+                            ],
+                            "next_after": 42
+                        }
+                    }),
+                )
+            } else if line.starts_with(&format!(
+                "POST /api/v1/coordination/notices/{notice_id}/read"
+            )) {
+                (200, serde_json::json!({"data": {"state": "read"}}))
+            } else {
+                (404, serde_json::json!({"error": "unexpected"}))
+            }
+        });
+
+        let preview = tool
+            .execute(serde_json::json!({
+                "action": "route_preview",
+                "mode": "smart",
+                "subject": "Who owns schema?",
+                "workspace_id": ws
+            }))
+            .await
+            .expect("route_preview");
+        assert!(preview
+            .text()
+            .contains("Route preview (Bison): 1 target(s) [Lead Architect]"));
+
+        let msgs = tool
+            .execute(serde_json::json!({
+                "action": "messages",
+                "workspace_id": ws
+            }))
+            .await
+            .expect("messages");
+        assert!(msgs.text().contains("Contract frozen"));
+        assert!(msgs.text().contains("Cursor: after=\"42\""));
+
+        let read_res = tool
+            .execute(serde_json::json!({
+                "action": "read",
+                "notice_id": notice_id,
+                "workspace_id": ws
+            }))
+            .await
+            .expect("read");
+        assert!(read_res.text().contains("as read"));
+
+        let reqs = seen.await.unwrap();
+        assert_eq!(reqs.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn settings_updates_workspace_policy_without_borrowing_project_id_and_updates_member_prefs(
+    ) {
+        let ws = TestFixtures::workspace_id();
+        let proj = TestFixtures::project_id();
+        let (tool, _session, listener) = tool_with_session(&ws, Some(&proj)).await;
+        let ws_resp = ws.clone();
+        let seen = serve_v3(listener, move |line, _| {
+            if line.starts_with("PATCH /api/v1/coordination/settings") {
+                (
+                    200,
+                    serde_json::json!({
+                        "data": {
+                            "enabled": true,
+                            "workspace_enabled": true,
+                            "team_coordination_enabled": true,
+                            "team_scope": "workspace",
+                            "bison_routing_enabled": true
+                        }
+                    }),
+                )
+            } else if line.starts_with("PUT /api/v1/coordination/preferences") {
+                (
+                    200,
+                    serde_json::json!({
+                        "data": {
+                            "workspace_id": ws_resp,
+                            "share_transcripts": false,
+                            "member_preference": {
+                                "opted_in": true,
+                                "visibility_level": "full_coordination"
+                            }
+                        }
+                    }),
+                )
+            } else {
+                (404, serde_json::json!({"error": "unexpected"}))
+            }
+        });
+
+        let result = tool
+            .execute(serde_json::json!({
+                "action": "settings",
+                "team_coordination_enabled": true,
+                "team_scope": "workspace",
+                "bison_routing_enabled": true,
+                "member_opt_in": true,
+                "visibility_level": "full_coordination"
+            }))
+            .await
+            .expect("settings update");
+        let text = result.text();
+        assert!(text.contains("team_coordination_enabled=true"), "{text}");
+        assert!(text.contains("member_opt_in=true"), "{text}");
+        assert!(
+            text.contains("visibility_level=full_coordination"),
+            "{text}"
+        );
+        assert!(text.contains("share_transcripts=false"), "{text}");
+
+        let reqs = seen.await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0]
+            .request_line
+            .starts_with("PATCH /api/v1/coordination/settings"));
+        assert!(
+            reqs[0].body.get("project_id").is_none(),
+            "workspace policy PATCH must not borrow active session project_id: {:?}",
+            reqs[0].body
+        );
+        assert!(reqs[1]
+            .request_line
+            .starts_with("PUT /api/v1/coordination/preferences"));
+        assert_eq!(reqs[1].body["opted_in"], true);
+    }
+
+    #[test]
+    fn preformatted_string_coordination_notices_render_verbatim_and_extract_ids() {
+        let notice_id = "11111111-1111-4111-8111-111111111111";
+        let line = format!(
+            "[COORDINATION] (blocking) Freeze v3 schema — ack via coordination(action=\"ack\", notice_id=\"{notice_id}\")"
+        );
+        let inbox = serde_json::json!({
+            "notices": [line]
+        });
+        let rendered = format_coordination_notices(&inbox, None, 5);
+        assert!(rendered.contains("Freeze v3 schema"), "{rendered}");
+        assert!(!rendered.contains("shared context"), "{rendered}");
+        assert_eq!(inbox_notice_ids(&inbox, 5), vec![notice_id.to_string()]);
     }
 }

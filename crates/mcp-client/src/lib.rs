@@ -101,6 +101,10 @@ pub use client::{
     CheckoutRoutingScope,
     ContextParams,
     ContextStreamClient,
+    CoordinationAgentsParams,
+    CoordinationCheckInParams,
+    CoordinationInboxParams,
+    CoordinationMessagesParams,
     // Doc params
     CreateCapsuleParams,
     // Diagram params

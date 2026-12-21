@@ -368,7 +368,11 @@ fn the_first_prompt_is_full_and_the_second_carries_one_line() {
     for request in &requests {
         assert_eq!(request["hook_type"], "user_prompt_submit");
         assert_eq!(request["session_id"], "s1");
-        assert!(request.get("consume_notices").is_none(), "{request}");
+        assert_eq!(
+            request["consume_notices"],
+            serde_json::json!(false),
+            "{request}"
+        );
     }
     let (_, state) = sandbox.only_state();
     assert_eq!(state["seen_preference_lines"].as_array().unwrap().len(), 5);
@@ -499,7 +503,11 @@ fn a_coordination_notice_is_printed_once_then_counted_until_it_is_gone() {
 
     // The prompt hook never asked the API to acknowledge a notice.
     for request in api.hook_requests() {
-        assert!(request.get("consume_notices").is_none(), "{request}");
+        assert_eq!(
+            request["consume_notices"],
+            serde_json::json!(false),
+            "{request}"
+        );
     }
 }
 

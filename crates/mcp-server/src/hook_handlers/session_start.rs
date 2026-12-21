@@ -392,6 +392,13 @@ pub async fn handle() -> Result<()> {
         output_text.push('\n');
         output_text.push_str(rules);
     }
+    // Preserve pending `[COORDINATION]` notices returned on SessionStart so
+    // agents waking up or resuming on any device see them immediately.
+    let startup_coordination = hook_context.and_then(startup_coordination_lines);
+    if let Some(coord) = startup_coordination.as_deref() {
+        output_text.push('\n');
+        output_text.push_str(coord);
+    }
     // What this text holds once it is written, the prompt hook does not
     // print again with the session's first prompt: exactly the standing
     // rules printed above, and nothing this hook did not print.
@@ -521,6 +528,9 @@ pub async fn handle() -> Result<()> {
     }
     if let Some(notice) = shell_copy {
         notice.mark_told();
+    }
+    if let Some(coord) = startup_coordination.as_deref() {
+        super::mid_run_notices::record_prompt_delivery(&input, &cwd, coord, None);
     }
     // After the text, so it waits on nothing: the first session start in a
     // linked folder gives it the project rules of the editors set up here
@@ -1157,6 +1167,10 @@ fn standing_rules_body(config: &ApiConfig, session_id: &str, cwd: &str, cursor: 
             "session_id".to_string(),
             Value::String(session_id.to_string()),
         );
+        body.insert(
+            "host_session_id".to_string(),
+            Value::String(session_id.to_string()),
+        );
     }
     body.insert(
         "hook_type".to_string(),
@@ -1164,11 +1178,46 @@ fn standing_rules_body(config: &ApiConfig, session_id: &str, cwd: &str, cursor: 
     );
     if !cwd.trim().is_empty() {
         body.insert("folder_path".to_string(), Value::String(cwd.to_string()));
+        if let Some(repo_name) = Path::new(cwd.trim_end_matches('/'))
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+        {
+            body.insert(
+                "repo_name".to_string(),
+                Value::String(repo_name.to_string()),
+            );
+        }
+    }
+    let editor = if cursor { "cursor" } else { "claude" };
+    body.insert("editor".to_string(), Value::String(editor.to_string()));
+    body.insert("harness".to_string(), Value::String(editor.to_string()));
+    body.insert("transport".to_string(), Value::String("hook".to_string()));
+    if let Some(agent_name) = mcp_client::agent_handle::agent_handle(Some(cwd)) {
+        body.insert("agent_name".to_string(), Value::String(agent_name));
+    }
+    if let Some(agent_title) = mcp_client::agent_handle::agent_title(Some(cwd)) {
+        body.insert(
+            "agent_title".to_string(),
+            Value::String(agent_title.clone()),
+        );
+        body.insert("title".to_string(), Value::String(agent_title.clone()));
+        if let Some(role) = mcp_client::agent_handle::infer_role_from_title(&agent_title) {
+            body.insert("agent_role".to_string(), Value::String(role.to_string()));
+            body.insert("role".to_string(), Value::String(role.to_string()));
+        }
+    }
+    if let Some(device_id) = mcp_client::ContextStreamClient::local_machine_id() {
+        body.insert("device_id".to_string(), Value::String(device_id));
+    }
+    if let Some(device_name) = mcp_client::agent_handle::local_device_name() {
+        body.insert("device_name".to_string(), Value::String(device_name));
     }
     body.insert(
-        "editor".to_string(),
-        Value::String(if cursor { "cursor" } else { "claude" }.to_string()),
+        "device_os".to_string(),
+        Value::String(mcp_client::agent_handle::local_device_os().to_string()),
     );
+    body.insert("consume_notices".to_string(), Value::Bool(false));
     Value::Object(body)
 }
 
@@ -1208,6 +1257,32 @@ fn lines_the_session_holds(hook_context: &str) -> String {
         .flatten()
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Extract `[COORDINATION]` notice lines from SessionStart hook context so
+/// pending coordination messages are surfaced immediately at session start/resume.
+fn startup_coordination_lines(context: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_coord = false;
+    for line in context.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_coord = false;
+            continue;
+        }
+        if trimmed.starts_with("[COORDINATION]") {
+            lines.push(trimmed.to_string());
+            in_coord = true;
+        } else if trimmed.starts_with('[') {
+            in_coord = false;
+        } else if in_coord {
+            if let Some(last) = lines.last_mut() {
+                last.push(' ');
+                last.push_str(trimmed);
+            }
+        }
+    }
+    (!lines.is_empty()).then(|| format!("\n{}\n", lines.join("\n")))
 }
 
 /// Tags of the lines that hold on every turn.
@@ -1956,5 +2031,24 @@ mod tests {
             scope_ids(id(upper), None, Some((id(lower), id(p)))),
             (id(upper), id(p))
         );
+    }
+
+    #[test]
+    fn startup_coordination_lines_preserves_pending_coordination_notices() {
+        let hook_text = concat!(
+            "[CONTEXTSTREAM] core\n",
+            "[PREFERENCE] tooling: concise\n",
+            "[COORDINATION] (blocking) Schema frozen — ack via coordination(action=\"ack\", notice_id=\"99999999-9999-4999-8999-999999999999\")\n",
+            "- follow-up detail\n",
+            "[DECISION] unrelated\n"
+        );
+        let coord = startup_coordination_lines(hook_text).expect("coordination lines preserved");
+        assert!(
+            coord.contains("[COORDINATION] (blocking) Schema frozen"),
+            "{coord}"
+        );
+        assert!(coord.contains("- follow-up detail"), "{coord}");
+        assert!(!coord.contains("[DECISION]"), "{coord}");
+        assert!(startup_coordination_lines("[CONTEXTSTREAM] core\n[PREFERENCE] p").is_none());
     }
 }

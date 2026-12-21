@@ -342,7 +342,13 @@ fn acceleration_observation_action(name: &str, input: &Value) -> Option<&'static
             _ => None,
         },
         "coordination" => match input_action(input) {
-            Some("inbox") | Some("list") | Some("get") | Some("settings") => Some("list"),
+            Some("inbox")
+            | Some("list")
+            | Some("messages")
+            | Some("agents")
+            | Some("route_preview")
+            | Some("get")
+            | Some("settings") => Some("list"),
             _ => None,
         },
         "feed" => match input_action(input) {

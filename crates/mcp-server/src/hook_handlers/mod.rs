@@ -783,6 +783,7 @@ pub const HOOKS: &[(&str, OffAnswer)] = &[
     (hook_rules::FETCH_HOOK, OffAnswer::Silent),
     (journal::upload::SEND_HOOK, OffAnswer::Silent),
     (mid_run_notices::BACKGROUND_POLL_HOOK, OffAnswer::Silent),
+    (mid_run_notices::BACKGROUND_CONFIRM_HOOK, OffAnswer::Silent),
     (prewarm::PREPARE_HOOK, OffAnswer::Silent),
     (post_tool_use::LIVE_INDEX_PUSH_HOOK, OffAnswer::Silent),
     (transcript_capture::DRAIN_HOOK, OffAnswer::Silent),
@@ -1205,6 +1206,8 @@ async fn run_handler(name: &str) -> Result<()> {
         hook_rules::FETCH_HOOK => hook_rules::run_fetch().await,
         journal::upload::SEND_HOOK => journal::upload::run().await,
         mid_run_notices::BACKGROUND_POLL_HOOK => mid_run_notices::run_background_poll().await,
+        // Detached two-phase `delivered` confirmation worker.
+        mid_run_notices::BACKGROUND_CONFIRM_HOOK => mid_run_notices::run_background_confirm().await,
         // Detached keep-alive of a session's runs, started by a hook.
         run_progress::BEAT_HOOK => run_progress::run_beater().await,
         // Detached predictive workspace pre-warming (`:prepare`).

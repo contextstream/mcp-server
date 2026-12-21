@@ -6,6 +6,7 @@
 - **Workspace hook rules.** Prompts can renew active rules in the background halfway through their lifetime. Expired rules remain inactive.
 - **Graph impact.** `graph_read` and `graph` now accept `changed_files` for `impact`. Results follow input order and identify any failed paths while keeping the successful results.
 - **Plan steps.** New plans accept numeric step IDs and whole numbers sent as text for step order. Invalid steps now identify the item and field to correct.
+- **Remote checks in every folder.** When the hosted-tools catalog lists no tools for one folder's workspace, only that folder's run uses the empty list. The hints file every folder shares keeps the account's own list, read without a workspace. Before, one folder bound to a workspace the key could not read turned remote checks off in every folder on the machine until the list was read again.
 
 ## 1.0.191
 

@@ -196,6 +196,80 @@ async fn only_unsent_entries_go_to_the_named_endpoint() {
 }
 
 #[tokio::test]
+async fn explicit_failures_and_interruptions_cannot_record_a_successful_command() {
+    let home = Home::with_upload(true).await;
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    let path = home.dir().join("rules.json");
+    let mut cache: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cache["rules"]["numeric_output_class"] = json!({"id":"quantity","patterns":["^show "]});
+    std::fs::write(&path, cache.to_string()).unwrap();
+    let cases = [
+        ("echo one", json!({}), true, Some("t"), Some(0)),
+        (
+            "echo two",
+            json!({"exit_code":7}),
+            false,
+            Some("t"),
+            Some(7),
+        ),
+        (
+            "echo three",
+            json!({"interrupted":true,"exit_code":0}),
+            false,
+            Some("t"),
+            None,
+        ),
+        (
+            "show sample",
+            json!({"stdout":"private 10 ms","exit_code":1}),
+            false,
+            None,
+            Some(1),
+        ),
+        (
+            "echo four",
+            json!({"exitCode":"2"}),
+            false,
+            Some("t"),
+            Some(2),
+        ),
+        (
+            "echo five",
+            json!({"exit_code":0,"success":false}),
+            false,
+            Some("t"),
+            None,
+        ),
+    ];
+    for (cmd, response, ..) in &cases {
+        home.hook(
+            "git-bash-observed",
+            "on",
+            "example-key",
+            json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+                   "tool_input":{"command":cmd},"tool_response":response}),
+        )
+        .await;
+    }
+    home.hook("journal-send", "on", "example-key", json!({}))
+        .await;
+    let bodies = home.bodies.lock().unwrap();
+    let sent = &bodies[0]["entries"];
+    assert_eq!(sent.as_array().unwrap().len(), cases.len());
+    for (i, (_, _, ok, class, code)) in cases.iter().enumerate() {
+        assert_eq!(sent[i]["ok"].as_bool(), Some(*ok), "row {i}");
+        assert_eq!(sent[i]["class"].as_str(), *class, "row {i}");
+        assert_eq!(sent[i]["exit_code"].as_i64(), *code, "row {i}");
+    }
+    assert!(!sent.to_string().contains("private"));
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(home.dir().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["last_ok"]["t"]["seq"], 1);
+    assert_eq!(state["last_ok"]["shell"]["seq"], 1);
+}
+
+#[tokio::test]
 async fn only_the_class_of_a_numeric_result_is_kept_and_sent() {
     let home = Home::with_upload(true).await;
     home.hook("hook-rules-fetch", "on", "example-key", json!({}))

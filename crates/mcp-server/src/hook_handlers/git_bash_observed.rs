@@ -212,6 +212,31 @@ fn extract_agent(input: &Value) -> Option<String> {
 /// the hook at 5 s; the session tagging runs alongside.
 const LIVE_INDEX_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
 
+/// A successful PostToolUse may omit the exit status. An explicit failure
+/// or an interruption takes precedence over that default, even with code 0.
+fn shell_outcome(response: &Value) -> (bool, Option<i32>) {
+    let failed = response["interrupted"] == true
+        || response["success"] == false
+        || response["is_error"] == true;
+    for key in ["exit_code", "exitCode"] {
+        let Some(value) = response.get(key) else {
+            continue;
+        };
+        let code = value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .or_else(|| value.as_str()?.trim().parse().ok());
+        if code != Some(0) {
+            return (false, code);
+        }
+    }
+    if failed {
+        (false, None)
+    } else {
+        (true, Some(0))
+    }
+}
+
 pub async fn handle() -> Result<()> {
     let input = read_stdin_json()?;
     // Before anything that takes time: how long a check the line kept on this
@@ -219,18 +244,13 @@ pub async fn handle() -> Result<()> {
     super::check_timing::settle(&input);
     let command = extract_command(&input);
 
-    // A command that succeeded goes in the session's journal, which is kept
-    // on this machine and only where it is turned on (`journal`). Claude Code
-    // runs this hook after a successful call; Cursor runs it after every
-    // shell command, failed ones too, so its commands are not journalled.
+    let response = &input["tool_response"];
+    let (ok, exit_code) = shell_outcome(response);
+    // Keep the existing host boundary. Cursor runs this hook for every
+    // shell command and does not supply a reliable success signal here.
     if !super::input_is_cursor(&input) && !command.trim().is_empty() {
         if let Some(session) = common::host_session_key(&input) {
-            let stdout = input
-                .get("tool_response")
-                .filter(|r| r.get("interrupted").and_then(Value::as_bool) != Some(true))
-                .and_then(|r| r.get("stdout"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let stdout = response["stdout"].as_str().unwrap_or_default();
             super::journal::record_with_stdout(
                 &session,
                 super::journal::Event::Shell {
@@ -240,8 +260,8 @@ pub async fn handle() -> Result<()> {
                         .unwrap_or_default()
                         .to_string(),
                     command: command.clone(),
-                    ok: true,
-                    exit_code: Some(0),
+                    ok,
+                    exit_code,
                     duration_ms: super::journal::duration_ms(&input),
                 },
                 stdout,
@@ -251,7 +271,7 @@ pub async fn handle() -> Result<()> {
 
     let cwd = common::extract_cwd(&input);
     let tag_session = async {
-        if command.trim().is_empty() {
+        if !ok || command.trim().is_empty() {
             return;
         }
         let verbs = classify(&command);

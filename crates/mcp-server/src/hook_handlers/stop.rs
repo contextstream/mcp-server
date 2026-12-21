@@ -262,7 +262,7 @@ async fn hosted_answer(
     }
     let reply = tokio::time::timeout_at(until.into(), async {
         let tree = tokio::time::timeout(
-            Duration::from_millis(300),
+            tree_budget(until.saturating_duration_since(Instant::now())),
             mcp_client::checkout_snapshot::compute_target_tree(Path::new(cwd)),
         )
         .await
@@ -308,6 +308,13 @@ async fn hosted_answer(
     Some(Answer::new(super::stdout_json_line(&output).ok()?).recording_all(record))
 }
 
+/// A large checkout can exhaust a short deadline before the server replies.
+/// Reserve three quarters of the remaining time for the call. A timed-out
+/// read still omits the tree instead of substituting an older checkout.
+fn tree_budget(remaining: Duration) -> Duration {
+    (remaining / 4).min(Duration::from_millis(300))
+}
+
 /// The default answer.
 fn empty_answer() -> Answer {
     Answer::new(super::stdout_json_line(&HookOutput::empty()).ok().flatten())
@@ -326,6 +333,15 @@ fn cap_assistant_message(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_checkout_leaves_time_for_the_hosted_answer() {
+        let ms = Duration::from_millis;
+        assert_eq!(tree_budget(ms(600)), ms(150));
+        assert_eq!(tree_budget(ms(200)), ms(50));
+        assert_eq!(tree_budget(ms(0)), ms(0));
+        assert_eq!(tree_budget(ms(2000)), ms(300));
+    }
 
     #[tokio::test]
     async fn the_checkpoint_can_start_while_indexing_after_a_hosted_call() {

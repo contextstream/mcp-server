@@ -229,6 +229,80 @@ fn a_blip_keeps_the_tools_known_before() {
         .is_empty());
 }
 
+/// 2026-12-21: after the API's restart a host's hints held no tools for five minutes and its sessions
+/// ran their cargo locally. A refusal (401, 403) is no list unless one was read before, which stands
+/// as it does through an API that cannot be reached; a 404 is still an API with no hosted tools.
+#[test]
+fn a_catalog_answer_is_read_as_it_means() {
+    let answer = |status: u16, data: Value| HostedToolsAnswer {
+        status,
+        data: data.clone(),
+        body: data,
+    };
+    match Read::from_answer(&answer(200, json!({"tools": [echo_definition("api")]}))) {
+        Read::Known { tools, .. } => assert_eq!(tools.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    for status in [401, 403] {
+        assert!(
+            matches!(Read::from_answer(&answer(status, json!({}))), Read::Refused),
+            "{status}"
+        );
+    }
+    assert!(matches!(
+        Read::from_answer(&answer(404, json!({}))),
+        Read::Known { ref tools, .. } if tools.is_empty()
+    ));
+    for status in [500, 502, 503] {
+        assert!(
+            matches!(Read::from_answer(&answer(status, json!({}))), Read::Unreachable),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_keeps_the_tools_known_before() {
+    let gate = HostedToolsGate::new();
+    let known = Read::Known {
+        tools: Arc::new(parse_catalog(&json!({"tools": [echo_definition("api")]}))),
+        speculative_checks: None,
+    };
+    assert_eq!(gate.record("me", known, None).len(), 1);
+    assert_eq!(gate.record("me", Read::Refused, None).len(), 1);
+    assert_eq!(gate.fresh("me", None).map(|tools| tools.len()), Some(1));
+    // With no list before, a refusal is no tools, kept as a read is.
+    assert!(gate.record("new", Read::Refused, None).is_empty());
+    assert_eq!(gate.fresh("new", None).map(|tools| tools.len()), Some(0));
+}
+
+#[test]
+fn the_last_good_hints_stand_only_under_the_same_settings_and_with_a_tool() {
+    let cache = |tools: Value, changed: Option<SystemTime>| -> command_hints::Cache {
+        serde_json::from_value(json!({
+            "version": 1,
+            "identity": "local:me",
+            "api_url": "https://api.example",
+            "written_at": 1,
+            "settings_changed": changed,
+            "tools": tools,
+        }))
+        .unwrap()
+    };
+    let check = json!([{
+        "name": "check",
+        "transport": "stream",
+        "hints": {"argument": "command", "patterns": ["^cargo test$"]},
+    }]);
+    let then = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+    assert!(last_good_hints(Some(cache(check.clone(), None)), None).is_some());
+    assert!(last_good_hints(Some(cache(check.clone(), then)), then).is_some());
+    // Settings changed since (a check turned off): never offered again from the old list.
+    assert!(last_good_hints(Some(cache(check, None)), then).is_none());
+    assert!(last_good_hints(Some(cache(json!([]), None)), None).is_none());
+    assert!(last_good_hints(None, None).is_none());
+}
+
 /// Today: the API has no such route, so nothing is listed and nothing runs.
 #[tokio::test]
 async fn an_api_that_defines_no_hosted_tools_lists_none() {

@@ -9195,6 +9195,9 @@ url = "https://mcp.contextstream.io/mcp?default_context_mode=fast"
 
     #[test]
     fn test_migrate_project_mcp_config_claude_converts_local_env_to_remote_headers() {
+        // Other setup tests temporarily point the process at a loopback gateway.
+        let _guard = env_test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let _gateway = EnvVarGuard::set("CONTEXTSTREAM_MCP_HTTP_URL", "");
         let temp = tempfile::tempdir().expect("tempdir");
         let project = temp.path();
         let mcp_path = project.join(".mcp.json");

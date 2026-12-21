@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.189
+
+- **Stop hooks.** Hosted calls can run alongside checkpoint and indexing work within the existing deadline. With workspace rules and the local journal enabled, the journal records the time and outcome of each Stop, including skipped calls and whether a block was printed.
+- **Workspace command classes.** A class can require a numeric result. The hook detects quantities locally and keeps only the class label.
+
 ## 1.0.188
 
 - **File impact analysis.** `graph_read` and `graph` now accept `file_path` for `action=impact`, with `target_id` taking precedence when both are supplied.

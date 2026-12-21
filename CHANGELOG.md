@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.193
+
+- **Remote checks in every folder.** When the hosted-tools catalog lists no tools for one folder's workspace, only that folder's run uses the empty list. The hints file every folder shares keeps the account's own list, read without a workspace. Before, one folder bound to a workspace the key could not read turned remote checks off in every folder on the machine until the list was read again.
+
 ## 1.0.192
 
 - **Stop retries.** When a checkout read timed out before a printed block, a retry on the same turn gives a fresh read up to 50 ms. This leaves more time for the reply. Local results separate checkout and request time.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.188
+
+- **File impact analysis.** `graph_read` and `graph` now accept `file_path` for `action=impact`, with `target_id` taking precedence when both are supplied.
+
 ## 1.0.187
 
 - **Remote checks stay on through a refused or unreachable catalog.** When the hosted-tools catalog answers 401 or 403, or cannot be reached, the list read before for the same caller stands and is asked again later, so commands keep running remotely instead of falling back to the local machine. A refusal never clears the saved command hints.

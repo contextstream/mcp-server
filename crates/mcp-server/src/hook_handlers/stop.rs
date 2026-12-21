@@ -450,6 +450,27 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_that_is_not_utf8_early_in_the_file_hides_no_setup_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript.jsonl");
+        let mut bytes = b"{\"type\":\"user\",\"message\":{\"content\":\"caf\xe9\"}}\n".to_vec();
+        bytes.extend(
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "tool_use", "name": "mcp__contextstream__account"})
+            )
+            .bytes(),
+        );
+        std::fs::write(&transcript, bytes).unwrap();
+        let reply = prepare_assistant_reply(
+            "Code 654321",
+            &serde_json::json!({"transcript_path": transcript}),
+        )
+        .expect("prepared setup reply");
+        assert!(!reply.contains("654321"), "{reply}");
+    }
+
+    #[test]
     fn prepare_assistant_reply_skips_blank_text() {
         assert_eq!(
             prepare_assistant_reply("   \n\t ", &serde_json::json!({})),

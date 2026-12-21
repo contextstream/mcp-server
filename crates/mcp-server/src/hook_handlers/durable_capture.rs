@@ -244,7 +244,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// which on a busy disk is seconds inside a hook its client stops at 5 s;
 /// what these files hold (notices shown, a run's beats, a transcript's
 /// queue that the API deduplicates) is worth less than that.
-fn write_state_atomically<S: Serialize>(path: &Path, state: &S) -> std::io::Result<()> {
+pub(crate) fn write_state_atomically<S: Serialize>(path: &Path, state: &S) -> std::io::Result<()> {
     let json = serde_json::to_vec(state).map_err(std::io::Error::other)?;
     let file_name = path
         .file_name()

@@ -27,11 +27,12 @@ use std::time::{Duration, Instant};
 
 use super::common::{
     extract_id, extract_items, host_session_key, prefix_within_bytes, scrub_credential_tokens,
-    scrub_setup_secrets, transcript_has_account_setup, TranscriptHookConfig,
+    scrub_setup_secrets, TranscriptHookConfig,
 };
 use super::durable_capture::{
     plain_session_id, sha256_hex, state_dir, with_locked_json, with_locked_json_then,
 };
+use super::transcript_scan::{has_account_setup, read_from_end};
 
 /// Maximum UTF-8 byte length kept for a transcript message appended from hooks.
 pub(crate) const MAX_TRANSCRIPT_MESSAGE_BYTES: usize = 16 * 1024;
@@ -168,8 +169,7 @@ pub(crate) fn prepare_transcript_message(text: &str, input: &Value) -> Option<St
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .is_some_and(|raw| transcript_has_account_setup(&raw));
+        .is_some_and(|path| has_account_setup(Path::new(path)));
 
     let scrubbed = if setup_flow {
         scrub_setup_secrets(trimmed)
@@ -482,6 +482,9 @@ pub(crate) async fn append_assistant_reply(
 const FILE_EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 /// Most file edits named on one reply.
 const MAX_TURN_FILE_EDITS: usize = 64;
+/// The end of the session file read first for the last turn: it grows until
+/// it holds the turn's prompt ([`read_from_end`]).
+const TURN_WINDOW_BYTES: u64 = 256 * 1024;
 
 /// The file edits the agent made in the turn that just ended, read from the
 /// host's session file (`transcript_path`), as `[{"name": "Edit"}, ...]`: the
@@ -498,8 +501,10 @@ pub(crate) fn turn_file_edits(input: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|path| !path.is_empty())?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    let edits = file_edits_in_last_turn(&raw);
+    let edits = read_from_end(Path::new(path), TURN_WINDOW_BYTES, |lines, whole_file| {
+        let (edits, prompt_seen) = last_turn_edits(lines);
+        (prompt_seen || whole_file).then_some(edits)
+    })?;
     (!edits.is_empty()).then(|| {
         Value::Array(
             edits
@@ -511,10 +516,19 @@ pub(crate) fn turn_file_edits(input: &Value) -> Option<Value> {
 }
 
 /// File-edit tool names called after the last prompt the person typed, oldest
-/// first. Read from the end of the session file, so a long session costs only
-/// its last turn.
+/// first.
+#[cfg(test)]
 fn file_edits_in_last_turn(raw: &str) -> Vec<&'static str> {
+    last_turn_edits(raw).0
+}
+
+/// File-edit tool names called after the last prompt the person typed in
+/// `raw`, oldest first, and whether that prompt is in `raw`: without it, the
+/// turn may have begun before the first line. The lines are read from the
+/// last back, so a long session costs only its last turn.
+fn last_turn_edits(raw: &str) -> (Vec<&'static str>, bool) {
     let mut edits = Vec::new();
+    let mut prompt_seen = false;
     for line in raw.lines().rev() {
         let Ok(entry) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
@@ -527,6 +541,7 @@ fn file_edits_in_last_turn(raw: &str) -> Vec<&'static str> {
                 if is_typed_prompt(content)
                     && entry.get("isMeta").and_then(Value::as_bool) != Some(true) =>
             {
+                prompt_seen = true;
                 break;
             }
             Some("assistant") => {
@@ -546,7 +561,7 @@ fn file_edits_in_last_turn(raw: &str) -> Vec<&'static str> {
     }
     edits.reverse();
     edits.truncate(MAX_TURN_FILE_EDITS);
-    edits
+    (edits, prompt_seen)
 }
 
 /// A user line holding words the person typed, not tool results.
@@ -1393,5 +1408,101 @@ mod tests {
             turn_file_edits(&serde_json::json!({"transcript_path": "/nonexistent/x.jsonl"})),
             None
         );
+    }
+
+    #[test]
+    fn a_byte_that_is_not_utf8_early_in_the_file_hides_no_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut bytes = b"{\"type\":\"user\",\"message\":{\"content\":\"caf\xe9\"}}\n".to_vec();
+        for entry in [
+            serde_json::json!({"type": "user", "message": {"content": "edit it"}}),
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": "a"}}
+            ]}}),
+        ] {
+            bytes.extend(format!("{entry}\n").bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            turn_file_edits(&serde_json::json!({"transcript_path": path})),
+            Some(serde_json::json!([{"name": "Edit"}]))
+        );
+    }
+
+    #[test]
+    fn the_last_turn_read_from_the_end_matches_reading_the_whole_file() {
+        let entry = |value: Value| format!("{value}\n");
+        let tool = |name: &str| {
+            entry(
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": name, "input": {"file_path": "a"}}
+                ]}}),
+            )
+        };
+        let kinds = [
+            entry(serde_json::json!({"type": "user", "message": {"content": "typed"}})),
+            entry(serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "text", "text": "typed ☕"}
+            ]}})),
+            entry(
+                serde_json::json!({"type": "user", "isMeta": true, "message": {"content": "meta"}}),
+            ),
+            entry(serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": "ok"}
+            ]}})),
+            tool("Edit"),
+            tool("Write"),
+            tool("Read"),
+            tool("MultiEdit"),
+            tool("NotebookEdit"),
+            entry(
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": "café"}
+                ]}}),
+            ),
+            "not json\n".to_string(),
+            "\n".to_string(),
+            tool("Edit").replace('\n', "\r\n"),
+        ];
+        let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        for round in 0..80 {
+            let mut text: String = (0..next() % 40)
+                .map(|_| {
+                    // Tool calls are more common than prompts, as in a session.
+                    let pick = (next() % (kinds.len() as u64 + 6)) as usize;
+                    kinds[if pick < kinds.len() {
+                        pick
+                    } else {
+                        4 + pick % 5
+                    }]
+                    .clone()
+                })
+                .collect();
+            if round % 3 == 0 {
+                text.pop();
+            }
+            std::fs::write(&path, &text).unwrap();
+            let whole = file_edits_in_last_turn(&text);
+            for window in [1, 2, 3, 5, 17, 64, 1000, TURN_WINDOW_BYTES] {
+                let edits = read_from_end(&path, window, |lines, whole_file| {
+                    let (edits, prompt_seen) = last_turn_edits(lines);
+                    (prompt_seen || whole_file).then_some(edits)
+                });
+                assert_eq!(
+                    edits.as_ref(),
+                    Some(&whole),
+                    "round {round}, window {window}"
+                );
+            }
+        }
     }
 }

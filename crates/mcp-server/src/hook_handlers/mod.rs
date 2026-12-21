@@ -66,6 +66,7 @@ pub mod task_completed;
 pub mod task_created;
 pub mod teammate_idle;
 pub(crate) mod transcript_capture;
+pub(crate) mod transcript_scan;
 pub mod user_prompt_submit;
 pub(crate) mod verification_gate;
 pub(crate) mod working_set;

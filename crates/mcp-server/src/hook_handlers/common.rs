@@ -1287,26 +1287,47 @@ pub fn scrub_setup_secrets(text: &str) -> String {
 /// Detect account calls even in nested host transcript formats before text
 /// extraction drops tool-use blocks or their correlation identifiers.
 pub fn transcript_has_account_setup(text: &str) -> bool {
-    fn contains_call(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Object(object) => {
-                ["name", "tool_name", "toolName"].iter().any(|key| {
-                    object
-                        .get(*key)
-                        .and_then(|v| v.as_str())
-                        .is_some_and(is_account_setup_tool)
-                }) || object.values().any(contains_call)
-            }
-            serde_json::Value::Array(values) => values.iter().any(contains_call),
-            _ => false,
-        }
-    }
-    text.lines().any(|line| {
-        serde_json::from_str(line)
+    text.lines().any(line_has_account_setup)
+}
+
+/// Whether one line of a host transcript is JSON naming an account tool
+/// ([`is_account_setup_tool`]) under `name`, `tool_name` or `toolName`, at any
+/// depth. Only a line that could spell such a name is parsed.
+pub(crate) fn line_has_account_setup(line: &str) -> bool {
+    may_name_account_tool(line)
+        && serde_json::from_str(line)
             .ok()
             .as_ref()
-            .is_some_and(contains_call)
-    })
+            .is_some_and(names_account_tool)
+}
+
+/// Held by every name [`is_account_setup_tool`] accepts.
+const ACCOUNT_TOOL_MARK: &str = "account";
+
+/// Whether `line` could hold an account tool's name. JSON writes each letter
+/// of [`ACCOUNT_TOOL_MARK`] as itself or as an escape from `\u0060` to
+/// `\u007f`, so a line with neither the word nor such an escape holds no such
+/// name, and parsing it would find none.
+fn may_name_account_tool(line: &str) -> bool {
+    line.contains(ACCOUNT_TOOL_MARK)
+        || line
+            .match_indices("\\u00")
+            .any(|(at, _)| matches!(line.as_bytes().get(at + 4), Some(b'6' | b'7')))
+}
+
+fn names_account_tool(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            ["name", "tool_name", "toolName"].iter().any(|key| {
+                object
+                    .get(*key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(is_account_setup_tool)
+            }) || object.values().any(names_account_tool)
+        }
+        serde_json::Value::Array(values) => values.iter().any(names_account_tool),
+        _ => false,
+    }
 }
 
 fn message_tool_name(message: &serde_json::Value) -> Option<&str> {
@@ -1430,6 +1451,74 @@ mod account_scrub_tests {
         let output = serde_json::to_string(&result).unwrap();
         assert!(!output.contains("112233"));
         assert!(!output.contains("arbitrary-client-secret"));
+    }
+
+    #[test]
+    fn every_account_tool_name_holds_the_mark_lines_are_checked_for() {
+        for name in ACCOUNT_SETUP_TOOL_NAMES {
+            assert!(name.contains(ACCOUNT_TOOL_MARK), "{name}");
+            assert!(is_account_setup_tool(name));
+        }
+        assert!(is_account_setup_tool(&format!("x__{ACCOUNT_TOOL_MARK}")));
+    }
+
+    #[test]
+    fn lines_left_unparsed_are_lines_parsing_finds_no_account_tool_in() {
+        let parsed = |line: &str| {
+            serde_json::from_str(line)
+                .ok()
+                .as_ref()
+                .is_some_and(names_account_tool)
+        };
+        // Each letter of a name, written as itself or as a JSON escape.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut lines = vec![
+            json!({"name": "account"}).to_string(),
+            json!({"text": "account", "name": "Read"}).to_string(),
+            json!({"name": "accounts"}).to_string(),
+            json!({"tool_name": " mcp__contextstream__account\n"}).to_string(),
+            json!({"a": [{"b": {"toolName": "z__account"}}]}).to_string(),
+            "{\"name\":\"\\u0041ccount\"}".to_string(),
+            "{\"name\":\"acc\\u00f6unt\"}".to_string(),
+            "{\"name\":\"\\\\u0061ccount\"}".to_string(),
+            "{\"name\":\"account\"".to_string(),
+            "[\"account\"]".to_string(),
+            "\"account\"".to_string(),
+            String::new(),
+        ];
+        for name in [
+            "account",
+            "mcp__contextstream__account",
+            "q__account",
+            "acount",
+        ] {
+            for key in ["name", "tool_name", "toolName", "nam\\u0065"] {
+                for _ in 0..8 {
+                    let spelled: String = name
+                        .chars()
+                        .map(|c| match next() % 3 {
+                            0 => format!("\\u{:04x}", c as u32),
+                            1 => format!("\\u{:04X}", c as u32),
+                            _ => c.to_string(),
+                        })
+                        .collect();
+                    lines.push(format!("{{\"{key}\":\"{spelled}\"}}"));
+                    lines.push(format!("[1,{{\"x\":{{\"{key}\":\" {spelled}\\t\"}}}}]"));
+                }
+            }
+        }
+        let mut found = 0;
+        for line in &lines {
+            assert_eq!(line_has_account_setup(line), parsed(line), "{line}");
+            found += usize::from(parsed(line));
+        }
+        assert!(found > lines.len() / 3, "{found} of {}", lines.len());
     }
 
     #[test]

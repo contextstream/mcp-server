@@ -229,6 +229,11 @@ enum Read {
     },
     /// The API could not be reached.
     Unreachable,
+    /// The API refused this caller now (401 or 403). A list read before for the same caller stands, as
+    /// for [`Read::Unreachable`]: a key the API could not check at a restart or a database blip is not
+    /// a tool taken away, which the API says with a 200 that lists fewer tools. With no list before,
+    /// it is no tools.
+    Refused,
 }
 
 impl Read {
@@ -249,7 +254,8 @@ impl Read {
                 tools: Arc::new(parse_catalog(&answer.data)),
                 speculative_checks: parse_speculative_checks(&answer.data),
             },
-            401 | 403 | 404 => Self::Known {
+            401 | 403 => Self::Refused,
+            404 => Self::Known {
                 tools: Arc::new(Vec::new()),
                 speculative_checks: None,
             },
@@ -260,7 +266,7 @@ impl Read {
     fn tools(&self) -> Arc<Vec<HostedTool>> {
         match self {
             Self::Known { tools, .. } => tools.clone(),
-            Self::Unreachable => Arc::new(Vec::new()),
+            Self::Unreachable | Self::Refused => Arc::new(Vec::new()),
         }
     }
 }
@@ -316,7 +322,9 @@ impl HostedToolsGate {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let shown = entries.get(identity).and_then(|entry| entry.shown.clone());
         let kept = match (&read, entries.get(identity)) {
-            (Read::Unreachable, Some(previous)) if matches!(previous.read, Read::Known { .. }) => {
+            (Read::Unreachable | Read::Refused, Some(previous))
+                if matches!(previous.read, Read::Known { .. }) =>
+            {
                 Entry {
                     read: previous.read.clone(),
                     read_at: previous.read_at,
@@ -329,6 +337,16 @@ impl HostedToolsGate {
                 read: Read::Unreachable,
                 read_at: now,
                 refresh_at: now + UNREACHABLE_RETRY,
+                settings_changed: changed,
+                shown,
+            },
+            (Read::Refused, _) => Entry {
+                read: Read::Known {
+                    tools: Arc::new(Vec::new()),
+                    speculative_checks: None,
+                },
+                read_at: now,
+                refresh_at: now + KNOWN_TTL,
                 settings_changed: changed,
                 shown,
             },
@@ -513,13 +531,18 @@ pub async fn command_hints_for_run(
     {
         return Some(cache);
     }
+    // The list last read for this caller stands while the catalog cannot be read: an API that is
+    // restarting or refuses a key it cannot check never turns remote checks off for every command
+    // of the next five minutes (2026-12-21: a host's hints held no tools after the API's restart,
+    // and its sessions ran their cargo locally).
+    let last_good = || last_good_hints(command_hints::read(identity, api_url), changed);
     if CheckMarker::CatalogUnreachable
         .modified(identity, api_url)
         .filter(|failed| changed.is_none_or(|changed| *failed >= changed))
         .and_then(|failed| failed.elapsed().ok())
         .is_some_and(|age| age < UNREACHABLE_RETRY)
     {
-        return None;
+        return last_good();
     }
 
     let read = tokio::time::timeout(budget, async {
@@ -535,13 +558,22 @@ pub async fn command_hints_for_run(
         } => remember_hints(identity, api_url, &tools, speculative_checks, changed)
             .await
             .filter(|cache| cache.settings_changed == settings_changed()),
-        Read::Unreachable => {
+        Read::Unreachable | Read::Refused => {
             if changed == settings_changed() {
                 CheckMarker::CatalogUnreachable.mark(identity, api_url);
             }
-            None
+            last_good()
         }
     }
+}
+
+/// The hints read before for this caller, when they still say what it may run: written under the
+/// same settings (a check turned off since is never offered again) and naming a tool.
+fn last_good_hints(
+    cache: Option<command_hints::Cache>,
+    changed: Option<SystemTime>,
+) -> Option<command_hints::Cache> {
+    cache.filter(|cache| cache.settings_changed == changed && !cache.tools.is_empty())
 }
 
 /// Keep a local caller's command hints where the editor hook can read them,

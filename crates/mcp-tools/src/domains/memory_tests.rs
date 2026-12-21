@@ -963,6 +963,71 @@ mod transcript_page_tests {
         );
         assert_eq!(ids(&big).len(), 50);
     }
+
+    /// The API sends every match with its whole conversation: six long ones
+    /// made one answer of 9 MB. The answer quotes what matched and names each
+    /// transcript; the conversations stay out of it.
+    #[tokio::test]
+    async fn a_transcript_search_does_not_return_whole_conversations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let long = "x".repeat(400_000);
+        let body = json!({"success": true, "data": {"items": [
+            {"id": "t-counted", "title": "Disk", "message_count": 3, "messages": [
+                {"role": "user", "content": "the disk is full again"},
+                {"role": "assistant", "content": long},
+                {"role": "user", "content": "thanks"},
+            ]},
+            {"id": "t-uncounted", "title": "Worktrees", "messages": [
+                {"role": "assistant", "content": format!("{long} the disk is full {long}")},
+            ]},
+        ]}})
+        .to_string();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = vec![0u8; 16 * 1024];
+                let _ = socket.read(&mut buffer).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        let mut config = super::TestFixtures::test_config();
+        config.api_url = format!("http://{addr}");
+        config.api_key = Some("test-key".to_string());
+        let client = mcp_client::ContextStreamClient::new(config);
+        let session = super::create_mock_session(&client);
+        let tool = super::MemoryTool::new(client, session, mcp_types::atlas_layer::noop_layer());
+        let answer = super::ToolHandler::execute(
+            &tool,
+            json!({
+                "action": "search_transcripts",
+                "query": "disk is full",
+                "workspace_id": uuid::Uuid::new_v4(),
+                "project_id": uuid::Uuid::new_v4(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let structured = answer.structured_content.as_ref().unwrap();
+        // The client takes the answer out of its `data` wrapper.
+        let items = structured["items"].as_array().unwrap();
+        assert_eq!(items[0]["id"], "t-counted");
+        assert_eq!(items[1]["id"], "t-uncounted");
+        assert!(items.iter().all(|item| item.get("messages").is_none()));
+        assert_eq!(items[0]["message_count"], 3);
+        assert_eq!(items[1]["message_count"], 1);
+        let whole = serde_json::to_string(&answer).unwrap();
+        assert!(whole.len() < 10_000, "{} bytes", whole.len());
+        for part in ["the disk is full again", "id: t-counted", "id: t-uncounted"] {
+            assert!(whole.contains(part), "{part:?} is missing: {whole}");
+        }
+    }
 }
 
 mod format_doc_detail_tests {

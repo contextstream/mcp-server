@@ -499,6 +499,22 @@ fn page_transcript_matches(
     text
 }
 
+/// Leaves the conversations themselves out of a page of transcript matches: the
+/// API sends each match whole, and a few long ones come to megabytes. The text
+/// quotes what matched, and `get_transcript` reads one conversation.
+fn drop_matched_conversations(result: &mut Value) {
+    for item in extract_collection_array_mut(result).into_iter().flatten() {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(Value::Array(messages)) = item.remove("messages") else {
+            continue;
+        };
+        item.entry("message_count")
+            .or_insert_with(|| messages.len().into());
+    }
+}
+
 fn extract_metadata_str<'a>(item: &'a Value, field: &str) -> Option<&'a str> {
     item.get("metadata")
         .and_then(|value| value.get(field))
@@ -8153,6 +8169,7 @@ impl MemoryTool {
                 }
                 // Each match, so get_transcript can follow (#390).
                 text.push_str(&format_transcript_matches(&result, &query, offset));
+                drop_matched_conversations(&mut result);
                 if let Some(cache_key) = cache_key {
                     put_transcripts_search_cache(
                         caller_cache_identity.as_deref(),

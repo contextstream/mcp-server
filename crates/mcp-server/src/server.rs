@@ -4113,7 +4113,7 @@ mod tests {
             // Wave 10 additive write action: `resolve_drift` (`finding_id`, `status` or `resolution`).
             // Additive optional `is_personal` (entity_upsert's visibility).
             "graph",
-            "6395212cb08564702f1aafc15d7a6b3a1a958a1b6668668366d1c1d3bf692ef7",
+            "dc10c15bda3572b0b10639f1c6e09ff09441fc543cb57e86e01554cff2f457be",
         ),
         (
             // Read-only twin of `graph` (readOnlyHint: true) exposing pure-read
@@ -4122,7 +4122,7 @@ mod tests {
             // prompts and refusing `code_drift` refresh=true, `resolve_contradiction`, and `resolve_drift`.
             // Carries the tool's additive optional `is_personal` (read by no read action).
             "graph_read",
-            "3bf8e71b9868d6534460b1162bb66db68900897466fcdebb513750a73e173543",
+            "81d067ac030a3077bb01b7b953bed15ef49ceb8b0343f3b7372636e9a6138edc",
         ),
         (
             // Advanced when the `feeds` bundle joined the `bundle` enum, and
@@ -4593,6 +4593,30 @@ mod tests {
             }
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn impact_only_added_an_optional_file_path_to_both_graph_tools() {
+        let tools = contextstream_tools_list(&test_registry(Config::default()), None);
+        for (name, previous) in [
+            (
+                "graph",
+                "6395212cb08564702f1aafc15d7a6b3a1a958a1b6668668366d1c1d3bf692ef7",
+            ),
+            (
+                "graph_read",
+                "3bf8e71b9868d6534460b1162bb66db68900897466fcdebb513750a73e173543",
+            ),
+        ] {
+            let mut schema = tool_by_name(&tools, name)["inputSchema"].clone();
+            let path = schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("file_path")
+                .expect("impact accepts file_path");
+            assert_eq!(path["type"], "string");
+            assert_eq!(schema_contract_hash(&schema), previous, "{name}");
+        }
     }
 
     /// The contract of `search` before the compact answer (MCP 1.0.136).

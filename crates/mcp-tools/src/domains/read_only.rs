@@ -715,21 +715,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn graph_read_lists_both_impact_targets() {
-        let twin = READ_ONLY_TWINS
-            .iter()
-            .find(|t| t.name == "graph_read")
-            .unwrap();
-        let client =
-            mcp_client::ContextStreamClient::new(crate::testing::TestFixtures::test_config());
-        let graph = crate::domains::graph::GraphTool::new(client);
-        let schema = twin_schema(twin, &graph.input_schema());
-        for field in ["target_id", "file_path"] {
-            assert_eq!(schema["properties"][field]["type"], "string");
-        }
-    }
-
     #[tokio::test]
     async fn graph_read_runs_reads_and_refuses_writes_and_refresh() {
         let twin = READ_ONLY_TWINS

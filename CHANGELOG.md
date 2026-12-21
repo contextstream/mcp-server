@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.183
+
+- **Hosted Stop calls.** After a hosted call, the Stop hook saves its checkpoint while checking for file changes. It still waits for both tasks to finish before returning.
+
 ## 1.0.182
 
 - **Workspace-scoped hooks.** Hook project and checkout selection stay within the configured workspace, so a folder that does not match it no longer picks another workspace's project.

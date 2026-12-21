@@ -3917,7 +3917,7 @@ impl ToolHandler for GraphTool {
         ];
 
         SchemaBuilder::new()
-            .description("Code graph analysis and Code Health dashboard data with recommendation-oriented summaries")
+            .description("Code graph and Code Health analysis")
             .string_enum("action", "Operation to perform", all_actions, true)
             // Common fields
             .uuid("workspace_id", "Workspace ID", false)
@@ -3925,7 +3925,7 @@ impl ToolHandler for GraphTool {
             .integer("max_depth", "Maximum traversal depth", false)
             .boolean(
                 "include_transitive",
-                "Include transitive relationships (for dependencies)",
+                "Include transitive dependencies",
                 false,
             )
             .integer(
@@ -3935,7 +3935,7 @@ impl ToolHandler for GraphTool {
             )
             .integer(
                 "offset",
-                "Pagination offset (for complexity_metrics and dashboard-quality endpoints that support it)",
+                "Offset for paginated quality metrics",
                 false,
             )
             .string(
@@ -3945,39 +3945,39 @@ impl ToolHandler for GraphTool {
             )
             .string(
                 "start_date",
-                "Trend start date, YYYY-MM-DD (for quality_trends)",
+                "quality_trends start (YYYY-MM-DD)",
                 false,
             )
             .string(
                 "end_date",
-                "Trend end date, YYYY-MM-DD (for quality_trends)",
+                "quality_trends end (YYYY-MM-DD)",
                 false,
             )
             // Dependencies/Impact fields
             .string(
                 "target_type",
-                "Target type: module, function, type, variable (for dependencies/impact/call_path)",
+                "Module, function, type or variable for dependencies/impact/call_path",
                 false,
             )
             .string(
                 "target_id",
-                "Target identifier (for dependencies/impact/call_path; for decisions, a function, type or constant id or a file path)",
+                "File path or symbol ID for dependencies, impact, call_path or decisions",
                 false,
             )
             // Impact specific
             .string(
                 "file_path",
-                "Repository-relative file path for impact when target_id is omitted. Defaults to target_type=module.",
+                "Repo-relative path for impact without target_id (module)",
                 false,
             )
             .string(
                 "element_name",
-                "Element name for impact (defaults to target_id or file_path)",
+                "Impact name (default target_id or file_path)",
                 false,
             )
             .string(
                 "change_type",
-                "Change type: modify_signature, delete, rename (for impact)",
+                "Impact change (modify_signature, delete, rename)",
                 false,
             )
             // Related fields

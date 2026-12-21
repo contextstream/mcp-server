@@ -474,7 +474,9 @@ impl ProgressTool {
                         fields.insert("deliveries".into(), json!(offered.shown));
                     }
                 }
-                Ok(ToolResult::with_structured(text, answer))
+                let result = ToolResult::with_structured(text, answer);
+                run_deliveries::tell_returned(&self.client, offered.returned);
+                Ok(result)
             }
             Err(error) => {
                 if report.is_terminal() {
@@ -739,7 +741,9 @@ impl ProgressTool {
                                 fields.insert("deliveries".into(), json!(offered.shown));
                             }
                         }
-                        ToolResult::with_structured(text, view)
+                        let result = ToolResult::with_structured(text, view);
+                        run_deliveries::tell_returned(&self.client, offered.returned);
+                        result
                     }
                     Err(error) => api_failure("Not read", &error),
                 },

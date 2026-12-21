@@ -53,6 +53,11 @@
 //!   which changes with every refresh, nor to a key limited to one workspace.
 //!   So a session that reports under anything else reads nothing and is never
 //!   told to wait for an answer ([`ContextStreamClient::receives_deliveries`]).
+//! - The API is told when the words were handed over, where a claim's answer
+//!   asks for it, and only what is known: that a tool's result just composed
+//!   holds them ([`tell_returned`]). A pointer at a delivery is not that, nor
+//!   is a frame no answer returned. The word leaves by a task of its own, once,
+//!   so the tool's answer neither waits for it nor fails with it.
 //! - A read is a side note to the agent's own call. An API without the
 //!   routes (they answer an unknown path's 404 where the feature is off), one
 //!   whose database cannot hold deliveries yet (503 `deliveries_not_ready`),
@@ -337,6 +342,8 @@ struct Shown {
     /// is shown only by the response that clears that record, so a replica
     /// that took the claim up again cannot show it a second time.
     attempt: Option<Uuid>,
+    /// The claim's answer asked to hear when the words were handed over.
+    reports_inserted: bool,
 }
 
 impl Shown {
@@ -353,6 +360,7 @@ impl Shown {
             held_at: Instant::now(),
             pending: None,
             attempt: None,
+            reports_inserted: false,
         }
     }
 
@@ -668,6 +676,7 @@ impl Ledger {
         let mut entry = Shown::new(run_id, delivery.previous_claims, token);
         entry.pending = Some((delivery.kind, frame_body(delivery)));
         entry.attempt = delivery.claim_attempt;
+        entry.reports_inserted = delivery.reports_inserted;
         self.store(session, delivery.id, entry);
     }
 
@@ -716,8 +725,14 @@ impl Ledger {
         settle: impl FnOnce(&Unshown) -> Option<HashSet<Uuid>>,
     ) -> Offered {
         // Copied, not taken, until settled: a record cleared for this response
-        // still shows its frame if the owner is evicted in between.
-        type Chosen = (Uuid, Option<(usize, Uuid)>, (&'static str, String));
+        // still shows its frame if the owner is evicted in between. The token
+        // comes along where the API asks to hear of the frame.
+        type Chosen = (
+            Uuid,
+            Option<(usize, Uuid)>,
+            (&'static str, String),
+            Option<ClaimToken>,
+        );
         let chosen: Vec<Chosen> = self.lookup(owner, |mem| {
             let mut ready: Vec<_> = mem
                 .shown
@@ -728,12 +743,15 @@ impl Ledger {
             ready
                 .into_iter()
                 .take(limit)
-                .filter_map(|(id, s)| Some((*id, s.record(), s.pending.clone()?)))
+                .filter_map(|(id, s)| {
+                    let token = s.token.clone().filter(|_| s.reports_inserted);
+                    Some((*id, s.record(), s.pending.clone()?, token))
+                })
                 .collect()
         });
         let records: Unshown = chosen
             .iter()
-            .filter_map(|(id, record, _)| Some((*id, (*record)?)))
+            .filter_map(|(id, record, _, _)| Some((*id, (*record)?)))
             .collect();
         let cleared = if records.is_empty() {
             Some(HashSet::new())
@@ -742,7 +760,7 @@ impl Ledger {
         };
         let taken: HashSet<Uuid> = self.lookup(owner, |mem| {
             let mut taken = HashSet::new();
-            for (id, record, _) in &chosen {
+            for (id, record, _, _) in &chosen {
                 let Some(entry) = mem.shown.get_mut(id) else {
                     continue;
                 };
@@ -763,7 +781,7 @@ impl Ledger {
             taken
         });
         let mut offered = Offered::default();
-        for (id, record, (kind, text)) in chosen {
+        for (id, record, (kind, text), token) in chosen {
             let show = match record {
                 None => taken.contains(&id),
                 Some(_) => cleared
@@ -776,6 +794,9 @@ impl Ledger {
                     kind,
                     frame: with_confirmation(&text, id, tool),
                 });
+                offered
+                    .returned
+                    .extend(token.map(|token| Returned { id, run, token }));
             }
         }
         offered
@@ -900,6 +921,68 @@ pub(crate) struct ShownDelivery {
 pub(crate) struct Offered {
     pub shown: Vec<ShownDelivery>,
     pub notice: Option<String>,
+    /// The ones of `shown` the API asks to hear of once an answer holds them
+    /// ([`tell_returned`]).
+    pub returned: Vec<Returned>,
+}
+
+/// A delivery whose words an answer returns, and the claim it was shown under.
+#[derive(Debug)]
+pub(crate) struct Returned {
+    id: Uuid,
+    run: Uuid,
+    token: ClaimToken,
+}
+
+/// Whether an API, by its address, has the route [`tell_returned`] uses:
+/// `None` until an answer said so.
+type Route = Arc<tokio::sync::Mutex<Option<bool>>>;
+
+fn returned_route(api: &str) -> Route {
+    static ROUTES: std::sync::LazyLock<Mutex<HashMap<String, Route>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+    routes.entry(api.to_string()).or_default().clone()
+}
+
+/// Tell the API that the words of `returned` are in a tool's result: called
+/// once that result is composed, for the deliveries whose claim asked for it.
+/// A task of its own sends each word once. Nothing waits for it, and what
+/// comes of it is said nowhere: without it the API still knows that the
+/// delivery is claimed, and no more.
+///
+/// An API that offered the route and answers the first word with a 404 has
+/// none, and this process does not ask it again: until one is answered they go
+/// out one at a time. Once it has taken one, a 404 is about that delivery
+/// alone, and nobody's word waits for another's.
+pub(super) fn tell_returned(client: &ContextStreamClient, returned: Vec<Returned>) {
+    if returned.is_empty() {
+        return;
+    }
+    let client = client.clone();
+    mcp_client::spawn_with_task_context(async move {
+        let route = returned_route(&client.config().await.api_url);
+        for Returned { id, run, token } in returned {
+            let has_route = route.lock().await;
+            let first = match *has_route {
+                Some(false) => return,
+                Some(true) => None,
+                None => Some(has_route),
+            };
+            let said = client.delivery_inserted(id, run, &token).await;
+            if let Err(error) = &said {
+                let tag = error_tag(error);
+                tracing::debug!("run delivery {id} not told of as returned: {tag}");
+            }
+            if let Some(mut has_route) = first {
+                *has_route = match said {
+                    Ok(()) => Some(true),
+                    Err(error) if is_not_there(&error) => Some(false),
+                    Err(_) => None,
+                };
+            }
+        }
+    });
 }
 
 impl Offered {
@@ -2066,6 +2149,46 @@ mod tests {
         drop(producer); // the worker unwound before publishing its result
         poll(&client, &ledger, &owner, run, &json!({}), PollFor::Get).await;
         assert!(ledger.recently_read(&owner));
+        assert_eq!(api.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn answers_that_end_together_ask_an_api_without_the_route_once() {
+        const ROUTE: &str = "POST /inserted";
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let api = crate::domains::plan_loops_tests::Api::start_gated(
+            vec![(ROUTE, 404, json!({}))],
+            false,
+            None,
+            None,
+            Some((ROUTE, answers.clone())),
+        )
+        .await;
+        let (client, _) = crate::domains::parity_eval_tests::client_and_session(
+            &api.base_url,
+            Uuid::new_v4(),
+            None,
+        );
+        for _ in 0..3 {
+            tell_returned(
+                &client,
+                vec![Returned {
+                    id: Uuid::new_v4(),
+                    run: Uuid::new_v4(),
+                    token: ClaimToken::new("held").unwrap(),
+                }],
+            );
+        }
+        // The first is on its way and has no answer: the others wait to hear
+        // whether there is a route at all.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while api.requests().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(api.requests().len(), 1);
+        answers.add_permits(3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(api.requests().len(), 1);
     }
 

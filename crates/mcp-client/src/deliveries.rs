@@ -21,6 +21,14 @@
 //!   cannot_apply, note?, run_id?, agent?, claim_token?}`. The server itself
 //!   ends a delivery nobody took for a week as declined, `undeliverable`.
 //!
+//! And one more, only for a claim whose answer lists `inserted` under
+//! `reports`:
+//!
+//! - `POST /decision-requests/deliveries/:id/inserted` `{claim_token,
+//!   boundary, run_id}`: the words were handed to the agent, and where
+//!   ([`IN_TOOL_RESULT`]). It moves nothing: whether the agent acted on them is
+//!   still for `applied` and `declined` to say.
+//!
 //! **The claim's token** is the proof that this agent holds the claim (two
 //! agents may share one credential). It is kept as a [`ClaimToken`], which
 //! prints as a placeholder and is never part of [`Delivery::raw`]: nothing
@@ -60,6 +68,11 @@ pub const KIND_ANSWER: &str = "answer";
 
 /// `kind` of a delivery that carries a message a person wrote to the run.
 pub const KIND_PERSON_MESSAGE: &str = "person_message";
+
+/// Where this client hands a delivery's words to the agent: in the result of
+/// a tool call. More than that it cannot know, such as whether the agent has
+/// read them.
+pub const IN_TOOL_RESULT: &str = "tool_result";
 
 /// What a delivery of a kind this client does not know is called. The kind
 /// the API wrote is not passed on.
@@ -251,6 +264,10 @@ pub struct Delivery {
     /// The claim's token, on what a claim, a renewal or an ending answered
     /// its holder with.
     pub claim_token: Option<ClaimToken>,
+    /// The API asks the claim's holder to say when the words were handed to
+    /// the agent ([`ContextStreamClient::delivery_inserted`]). One that does
+    /// not ask has no route to say it on.
+    pub reports_inserted: bool,
 }
 
 /// The states a delivery can be in.
@@ -371,6 +388,10 @@ impl Delivery {
                 .get("claim_token")
                 .and_then(Value::as_str)
                 .and_then(ClaimToken::new),
+            reports_inserted: value
+                .get("reports")
+                .and_then(Value::as_array)
+                .is_some_and(|asked| asked.iter().any(|word| word.as_str() == Some("inserted"))),
         })
     }
 
@@ -411,6 +432,7 @@ const REFUSALS: &[&str] = &[
     "not_the_asker",
     "looks_like_a_secret",
     "deliveries_not_ready",
+    "not_claimed",
     "run_not_allowed",
     "too_many_requests",
     "body_too_large",
@@ -806,6 +828,31 @@ impl ContextStreamClient {
             body.insert("note".into(), json!(note));
         }
         self.end_delivery(id, "applied", Value::Object(body)).await
+    }
+
+    /// Say that a delivery's words were handed to the agent in the result of
+    /// a tool call, for the claim `token` was given for. Sent once, and only
+    /// where the claim's answer asked for it ([`Delivery::reports_inserted`]).
+    /// Endpoint: `POST /decision-requests/deliveries/:id/inserted`.
+    pub async fn delivery_inserted(
+        &self,
+        id: Uuid,
+        run_id: Uuid,
+        token: &ClaimToken,
+    ) -> Result<()> {
+        let body = json!({
+            "claim_token": token.expose(),
+            "boundary": IN_TOOL_RESULT,
+            "run_id": run_id,
+        });
+        self.delivery_request(
+            "POST",
+            &format!("/decision-requests/deliveries/{id}/inserted"),
+            Some(&body),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|refused| refused.error)
     }
 
     /// `applied` or `declined`, sent once. A refusal keeps what its details
@@ -1882,6 +1929,53 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    #[test]
+    fn an_api_asks_for_the_word_that_the_words_were_returned_by_naming_it() {
+        let mut claimed = answer_view(Uuid::new_v4(), Uuid::new_v4());
+        assert!(!Delivery::from_value(&claimed).unwrap().reports_inserted);
+        for (reports, asks) in [
+            (json!(["inserted"]), true),
+            (json!(["read", " inserted", "inserted"]), true),
+            (json!([]), false),
+            (json!(["Inserted", 1, null]), false),
+            (json!("inserted"), false),
+            (json!({"inserted": true}), false),
+        ] {
+            claimed["reports"] = reports.clone();
+            let delivery = Delivery::from_value(&claimed).unwrap();
+            assert_eq!(delivery.reports_inserted, asks, "{reports}");
+        }
+    }
+
+    #[tokio::test]
+    async fn that_the_words_were_returned_is_said_with_the_claims_token_and_no_more() {
+        let (run, id) = (Uuid::new_v4(), Uuid::new_v4());
+        let token = ClaimToken::new(TOKEN).unwrap();
+        let (client, server) = client_answered(vec![
+            ("200 OK", json!({"success": true, "data": {}}).to_string()),
+            ("404 Not Found", String::new()),
+        ])
+        .await;
+        client
+            .delivery_inserted(id, run, &token)
+            .await
+            .expect("taken");
+        let error = client
+            .delivery_inserted(id, run, &token)
+            .await
+            .expect_err("no such route");
+        assert!(is_not_there(&error));
+        let requests = server.await.unwrap();
+        assert_eq!(
+            first_line(&requests[0]),
+            format!("POST /api/v1/decision-requests/deliveries/{id}/inserted HTTP/1.1")
+        );
+        assert_eq!(
+            body_of(&requests[0]),
+            json!({"claim_token": TOKEN, "boundary": "tool_result", "run_id": run})
+        );
     }
 
     #[tokio::test]

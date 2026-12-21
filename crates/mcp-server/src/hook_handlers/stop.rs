@@ -246,7 +246,7 @@ async fn hosted_answer(
     };
     let current = journal::upload::state(&dir).unwrap_or_default();
     let turn = current.turn;
-    let observed = |answer: Answer, result: &'static str| {
+    let observed = |answer: Answer, result: &'static str, call: Option<journal::CallTimes>| {
         if !journal::enabled() {
             return answer;
         }
@@ -261,11 +261,12 @@ async fn hosted_answer(
                 result,
                 wait,
                 answer::process_started().elapsed(),
+                call,
             );
         });
         answer.recording_all([record])
     };
-    let skip = |why| observed(empty_answer(), why);
+    let skip = |why| observed(empty_answer(), why, None);
     let (cache, cfg) = match loaded {
         Ok(value) => value,
         Err(reason) => return skip(reason),
@@ -301,32 +302,42 @@ async fn hosted_answer(
     if Instant::now() >= until {
         return skip("budget_expired");
     }
+    let checkout_started = Instant::now();
+    let mut request_start = None;
     let reply = tokio::time::timeout_at(until.into(), async {
-        let tree = tokio::time::timeout(
-            tree_budget(until.saturating_duration_since(Instant::now())),
+        let snapshot = tokio::time::timeout(
+            checkout_budget(
+                until.saturating_duration_since(Instant::now()),
+                active,
+                &current,
+            ),
             mcp_client::checkout_snapshot::compute_target_tree(Path::new(cwd)),
         )
-        .await
-        .ok()
-        .flatten();
+        .await;
+        request_start = Some((Instant::now(), snapshot.is_err()));
         let body = StopBody {
             client: super::hook_rules::client(&cfg),
             session_key: key,
             turn,
             message: &message,
             stop_hook_active: active,
-            tree,
+            tree: snapshot.ok().flatten(),
             repo_key: cache.repo_key,
             entries,
         };
         stop_call(rules, body, until.saturating_duration_since(Instant::now())).await
     })
     .await;
+    let call = request_start.map(|(at, checkout_timeout)| journal::CallTimes {
+        checkout_ms: at.duration_since(checkout_started).as_millis(),
+        checkout_timeout,
+        request_ms: at.elapsed().as_millis(),
+    });
     let reply = match reply {
         Ok(Some(reply)) => reply,
-        Err(_) => return skip("timeout"),
-        Ok(None) if Instant::now() >= until => return skip("timeout"),
-        Ok(None) => return skip("error"),
+        Err(_) => return observed(empty_answer(), "timeout", call),
+        Ok(None) if Instant::now() >= until => return observed(empty_answer(), "timeout", call),
+        Ok(None) => return observed(empty_answer(), "error", call),
     };
     let mut result = "allowed";
     let mut output = HookOutput::empty();
@@ -338,7 +349,8 @@ async fn hosted_answer(
                 0 => 2,
                 n => n,
             };
-            if let Some(count) = journal::block_record(&dir, turn, active, limit) {
+            let timed_out = call.is_some_and(|t| t.checkout_timeout);
+            if let Some(count) = journal::block_record(&dir, turn, active, limit, timed_out) {
                 output = HookOutput::block(reason);
                 result = "blocked";
                 record = Some(Arc::new(move || {
@@ -352,7 +364,7 @@ async fn hosted_answer(
     let Ok(line) = super::stdout_json_line(&output) else {
         return skip("error");
     };
-    observed(Answer::new(line), result).recording_all(record)
+    observed(Answer::new(line), result, call).recording_all(record)
 }
 
 /// A large checkout can exhaust a short deadline before the server replies.
@@ -360,6 +372,17 @@ async fn hosted_answer(
 /// read still omits the tree instead of substituting an older checkout.
 fn tree_budget(remaining: Duration) -> Duration {
     (remaining / 4).min(Duration::from_millis(300))
+}
+
+fn checkout_budget(remaining: Duration, active: bool, state: &journal::JournalState) -> Duration {
+    let budget = tree_budget(remaining);
+    // When this turn already exhausted its checkout read, allow a new
+    // fast snapshot and reserve more of the same deadline for the reply.
+    if active && state.stop_blocks > 0 && state.stop_tree_timed_out {
+        budget.min(Duration::from_millis(50))
+    } else {
+        budget
+    }
 }
 
 /// The default answer.
@@ -388,6 +411,27 @@ mod tests {
         assert_eq!(tree_budget(ms(200)), ms(50));
         assert_eq!(tree_budget(ms(0)), ms(0));
         assert_eq!(tree_budget(ms(2000)), ms(300));
+    }
+
+    #[test]
+    fn only_a_retry_of_a_printed_block_whose_checkout_timed_out_gets_a_shorter_read() {
+        let ms = Duration::from_millis;
+        let dir = tempfile::tempdir().unwrap();
+        let printed = journal::block_record(dir.path(), 0, false, 2, true).unwrap();
+        let pending = journal::upload::state(dir.path()).unwrap();
+        assert_eq!(checkout_budget(ms(600), true, &pending), ms(150));
+        printed();
+        let mut after = journal::upload::state(dir.path()).unwrap();
+        assert_eq!(checkout_budget(ms(600), true, &after), ms(50));
+        assert_eq!(checkout_budget(ms(80), true, &after), ms(20));
+        assert_eq!(checkout_budget(ms(600), false, &after), ms(150));
+        journal::apply(&mut after, journal::Event::TurnEnded);
+        assert_eq!(checkout_budget(ms(600), true, &after), ms(150));
+        assert!(!after.stop_tree_timed_out);
+        let fast = tempfile::tempdir().unwrap();
+        journal::block_record(fast.path(), 0, false, 2, false).unwrap()();
+        let state = journal::upload::state(fast.path()).unwrap();
+        assert_eq!(checkout_budget(ms(600), true, &state), ms(150));
     }
 
     #[tokio::test]

@@ -97,6 +97,10 @@ pub(crate) struct JournalState {
     pub stop_blocks: u32,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stop_pending: bool,
+    /// Only the last printed block of this turn can shorten a retry's
+    /// checkout read. Never reuse a previous checkout as evidence.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stop_tree_timed_out: bool,
 }
 
 fn no_blocks(n: &u32) -> bool {
@@ -111,6 +115,7 @@ pub(super) fn block_record(
     turn: u32,
     active: bool,
     limit: u32,
+    tree_timed_out: bool,
 ) -> Option<super::answer::Record> {
     let path = dir.join(STATE_FILE);
     if path.try_exists().ok()? {
@@ -130,6 +135,7 @@ pub(super) fn block_record(
         with_locked_json_within(&path, LOCK_WAIT, |s: &mut JournalState| {
             if s.turn == turn && s.stop_pending {
                 s.stop_pending = false;
+                s.stop_tree_timed_out = tree_timed_out;
                 s.stop_blocks = if active {
                     s.stop_blocks.saturating_add(1)
                 } else {
@@ -302,6 +308,7 @@ pub(crate) fn apply(state: &mut JournalState, event: Event) -> JournalEntry {
             state.turn = state.turn.saturating_add(1);
             state.stop_blocks = 0;
             state.stop_pending = false;
+            state.stop_tree_timed_out = false;
             JournalEntry {
                 tool: TURN_ENDED.to_string(),
                 ..JournalEntry::default()
@@ -461,6 +468,14 @@ fn append(path: &Path, entry: &JournalEntry) {
     }
 }
 
+/// Local durations only. Never include the tree, destination or body.
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct CallTimes {
+    pub checkout_ms: u128,
+    pub checkout_timeout: bool,
+    pub request_ms: u128,
+}
+
 /// A small local-only log separate from the event stream. A missed write
 /// never changes a turn or a reply. Keep at most one previous generation.
 pub(super) fn stop_result(
@@ -469,6 +484,7 @@ pub(super) fn stop_result(
     result: &'static str,
     wait: Duration,
     elapsed: Duration,
+    call: Option<CallTimes>,
 ) {
     if std::fs::create_dir_all(dir).is_err() || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return;
@@ -496,7 +512,7 @@ pub(super) fn stop_result(
     if let Ok(mut file) = options.open(path) {
         let mut line = serde_json::json!({
             "at_ms": now_unix_ms(), "turn":turn,"result":result,
-            "wait_ms":wait.as_millis(),"elapsed_ms":elapsed.as_millis()
+            "wait_ms":wait.as_millis(),"elapsed_ms":elapsed.as_millis(),"call":call
         })
         .to_string();
         line.push('\n');

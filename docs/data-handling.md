@@ -682,9 +682,14 @@ kept for on or off by folder are listed under
   (the command, whether it succeeded, its exit status and how long the editor says it took), compaction and turn's
   end. Once it passes 2 MiB it is renamed `entries.1.jsonl`, replacing the one before. When both switches are on, `stop-results.jsonl` records
   the time, turn number, result (including skips, timeouts and whether a block was printed), time spent preparing
-  the answer and elapsed time to printing. At 128 KiB the file rotates once to `stop-results.1.jsonl`. These
-  files stay local. A workspace can also supply a command class for commands with a numeric result. The hook
-  checks the first 16 KiB of standard output locally for a quantity. Workspace patterns match only the command.
+  the answer and elapsed time to printing. For calls it also separates checkout time, whether that read timed
+  out, and time waiting for the response. At 128 KiB the file rotates once to `stop-results.1.jsonl`. These
+  files stay local. After a printed block, `state.json` remembers until the turn ends whether the checkout
+  read timed out. In that case a retry gives a fresh read at most 50 ms and omits the tree ID if unavailable.
+  A prompt can renew rules with an active Stop endpoint halfway through their lifetime. Tool hooks still read
+  the local copy, and expired rules remain unusable. A workspace can also supply a command class for commands
+  with a numeric result. The hook checks the first 16 KiB of standard output locally for a quantity.
+  Workspace patterns match only the command.
   Only the class name is kept, never the number or output. The optional journal upload sends only the event
   fields described above.
 

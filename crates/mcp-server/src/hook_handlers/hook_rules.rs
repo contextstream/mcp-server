@@ -34,12 +34,23 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    fn fresh(&self, now: u64) -> bool {
-        let ttl = match self.rules.ttl_secs {
+    fn ttl(&self) -> u64 {
+        match self.rules.ttl_secs {
             0 => 300,
             t => t,
-        };
-        now.checked_sub(self.written).is_some_and(|age| age < ttl)
+        }
+    }
+
+    fn fresh(&self, now: u64) -> bool {
+        now.checked_sub(self.written)
+            .is_some_and(|age| age < self.ttl())
+    }
+
+    fn covers_prompt(&self, now: u64) -> bool {
+        // Renew active rules in the background at a prompt in the second
+        // half of their lifetime. Never extend their actual expiry.
+        self.fresh(now)
+            && (self.rules.calls.stop.is_none() || self.fresh(now.saturating_add(self.ttl() / 2)))
     }
 }
 
@@ -106,12 +117,16 @@ pub(super) fn send_journal(key: &str) {
     }
 }
 
+fn ready_for_prompt(key: &str) -> bool {
+    load(key).is_some_and(|(entry, _)| entry.covers_prompt(journal::now_unix_ms() / 1000))
+}
+
 pub(super) fn on_prompt(input: &Value, cwd: &str) {
     if !enabled() {
         return;
     }
     if let Some(key) = common::host_session_key(input) {
-        if cached(&key).is_none() {
+        if !ready_for_prompt(&key) {
             spawn(FETCH_HOOK, &key, cwd);
         }
     }
@@ -168,7 +183,7 @@ pub(super) async fn run_fetch() -> anyhow::Result<()> {
 
 async fn refresh(input: Value) -> Option<()> {
     let key = common::host_session_key(&input)?;
-    if cached(&key).is_some() {
+    if ready_for_prompt(&key) {
         return None;
     }
     let cwd = common::extract_cwd(&input);
@@ -223,6 +238,26 @@ mod tests {
         entry.rules.ttl_secs = 1;
         assert!(entry.fresh(20));
         assert!(!entry.fresh(21));
+    }
+
+    #[test]
+    fn only_an_active_endpoint_renews_early_and_expiry_is_unchanged() {
+        let mut entry = Cache {
+            written: 20,
+            ..Default::default()
+        };
+        assert!(entry.covers_prompt(319));
+        entry.rules.calls.stop = Some(Default::default());
+        assert!(!entry.covers_prompt(19));
+        assert!(entry.covers_prompt(169));
+        assert!(!entry.covers_prompt(170));
+        assert!(entry.fresh(319));
+        assert!(!entry.fresh(320));
+        entry.rules.ttl_secs = 60;
+        assert!(entry.covers_prompt(49));
+        assert!(!entry.covers_prompt(50));
+        assert!(entry.fresh(79));
+        assert!(!entry.fresh(80));
     }
 
     #[test]

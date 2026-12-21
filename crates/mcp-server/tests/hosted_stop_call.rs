@@ -343,6 +343,7 @@ async fn a_late_input_leaves_no_time_for_a_hosted_call() {
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
     assert!(home.bodies.lock().unwrap().is_empty());
     assert_eq!(results(&home)[0]["result"], "budget_expired");
+    assert!(results(&home)[0]["call"].is_null());
 }
 
 fn results(home: &Home) -> Vec<Value> {
@@ -367,6 +368,11 @@ async fn local_results_separate_a_printed_block_from_suppression_and_an_allowed_
     for row in log {
         assert!(row["elapsed_ms"].is_u64());
         assert!(row["wait_ms"].is_u64());
+        let checkout = row["call"]["checkout_ms"].as_u64().unwrap();
+        let request = row["call"]["request_ms"].as_u64().unwrap();
+        assert!(checkout + request <= row["wait_ms"].as_u64().unwrap());
+        assert!(row["call"]["checkout_timeout"].is_boolean());
+        assert_eq!(row["call"].as_object().unwrap().len(), 3);
     }
     let allowed = Home::new(json!({"systemMessage":"Hello."})).await;
     allowed.stop(false).await;
@@ -378,6 +384,7 @@ async fn timeouts_errors_and_missing_rules_are_distinct_and_disabled_hooks_leave
     let slow = Home::with_reply(block(), StatusCode::OK, 800, 0).await;
     assert_eq!(slow.stop(false).await, json!({}));
     assert_eq!(results(&slow)[0]["result"], "timeout");
+    assert!(results(&slow)[0]["call"]["request_ms"].is_u64());
     let bad = Home::with_reply(block(), StatusCode::SERVICE_UNAVAILABLE, 0, 0).await;
     bad.stop(false).await;
     assert_eq!(results(&bad)[0]["result"], "error");

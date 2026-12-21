@@ -169,6 +169,34 @@ async fn a_prompt_fetches_rules_for_later_commands_in_this_session_only() {
 }
 
 #[tokio::test]
+async fn a_prompt_renews_an_active_pack_before_it_expires_but_leaves_disabled_packs_alone() {
+    let home = Home::new().await;
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    let path = home.dir().join("rules.json");
+    let mut cache: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cache["written"] = json!(cache["written"].as_u64().unwrap() - 180);
+    cache["rules"]["ttl_secs"] = json!(300);
+    std::fs::write(&path, cache.to_string()).unwrap();
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    assert_eq!(home.count(), 1);
+    cache["rules"]["calls"]["stop"] = json!({"url":format!("{}/stop",home.url),"budget_ms":600});
+    std::fs::write(&path, cache.to_string()).unwrap();
+    let prompt = json!({"hook_event_name":"UserPromptSubmit","prompt":"continue"});
+    home.hook("user-prompt-submit", "on", "example-key", prompt)
+        .await;
+    timeout(Duration::from_secs(4), async {
+        while home.count() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no early renewal for the next turn");
+    assert_eq!(home.count(), 2);
+}
+
+#[tokio::test]
 async fn only_unsent_entries_go_to_the_named_endpoint() {
     for with_url in [false, true] {
         let home = Home::with_upload(with_url).await;

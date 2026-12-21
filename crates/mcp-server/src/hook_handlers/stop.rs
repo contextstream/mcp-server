@@ -131,10 +131,13 @@ pub async fn handle() -> Result<()> {
     // And its last edits reach the index now, not at the next prompt,
     // with what the turn's shell commands changed that no earlier look
     // queued (ticket 0176c376).
-    super::dirty_drain::observe_shell_changes(&cwd, std::time::Duration::from_millis(3500), true)
-        .await;
+    let changes =
+        super::dirty_drain::observe_shell_changes(&cwd, Duration::from_millis(3500), true);
 
-    if config.is_configured() {
+    let save = async {
+        if !config.is_configured() {
+            return;
+        }
         let session_id = input
             .get("session_id")
             .and_then(|v| v.as_str())
@@ -187,10 +190,27 @@ pub async fn handle() -> Result<()> {
         };
 
         tokio::join!(checkpoint_fut, transcript_fut);
-    }
+    };
+    finish_records(response.is_some(), changes, save).await;
 
     answer::give(response.unwrap_or_else(empty_answer));
     Ok(())
+}
+
+/// After a hosted call, including a timeout, indexing and saving the
+/// checkpoint can run together. Both still finish before the hook gives
+/// its answer. Keep the original order on every other path.
+async fn finish_records(
+    hosted: bool,
+    changes: impl std::future::Future<Output = ()>,
+    save: impl std::future::Future<Output = ()>,
+) {
+    if hosted {
+        tokio::join!(changes, save);
+    } else {
+        changes.await;
+        save.await;
+    }
 }
 
 /// Only Claude Code understands this Stop response. The local tree read
@@ -261,7 +281,12 @@ async fn hosted_answer(
         stop_call(rules, body, until.saturating_duration_since(Instant::now())).await
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten();
+    // None from this function means the hook skipped the call entirely.
+    let Some(reply) = reply else {
+        return Some(empty_answer());
+    };
     let mut output = HookOutput::empty();
     let mut record = None;
     if reply.decision.as_deref() == Some("block") {
@@ -301,6 +326,24 @@ fn cap_assistant_message(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_checkpoint_can_start_while_indexing_after_a_hosted_call() {
+        for hosted in [false, true] {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let saves = std::cell::Cell::new(0);
+            let work = finish_records(hosted, async { wait.await.unwrap() }, async {
+                saves.set(saves.get() + 1)
+            });
+            tokio::pin!(work);
+
+            assert!(futures::poll!(&mut work).is_pending());
+            assert_eq!(saves.get(), u32::from(hosted));
+            release.send(()).unwrap();
+            work.await;
+            assert_eq!(saves.get(), 1);
+        }
+    }
 
     #[test]
     fn the_stop_hooks_deadline_stays_inside_each_clients_limit() {

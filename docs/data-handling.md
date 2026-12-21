@@ -713,7 +713,8 @@ kept for on or off by folder are listed under
   end. Once it passes 2 MiB it is renamed `entries.1.jsonl`, replacing the one before. When both switches are on, `stop-results.jsonl` records
   the time, turn number, result (including skips, timeouts and whether a block was printed), time spent preparing
   the answer and elapsed time to printing. For calls it also separates checkout time, whether that read timed
-  out, and time waiting for the response. At 128 KiB the file rotates once to `stop-results.1.jsonl`. These
+  out, and time waiting for the response, and keeps the id the server gave the request, when its answer named a
+  plain one. At 128 KiB the file rotates once to `stop-results.1.jsonl`. These
   files stay local. After a printed block, `state.json` remembers until the turn ends whether the checkout
   read timed out. In that case a retry gives a fresh read at most 50 ms and omits the tree ID if unavailable.
   A prompt can renew rules with an active Stop endpoint halfway through their lifetime. Tool hooks still read

@@ -483,6 +483,9 @@ pub(super) struct CallTimes {
 
 /// A small local-only log separate from the event stream. A missed write
 /// never changes a turn or a reply. Keep at most one previous generation.
+/// `request_id` is the server's own id for the call, when it answered with a
+/// plain one: with it, what was printed here can be matched with what the
+/// server decided.
 pub(super) fn stop_result(
     dir: &Path,
     turn: u32,
@@ -490,6 +493,7 @@ pub(super) fn stop_result(
     wait: Duration,
     elapsed: Duration,
     call: Option<CallTimes>,
+    request_id: Option<&str>,
 ) {
     if std::fs::create_dir_all(dir).is_err() || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return;
@@ -515,11 +519,14 @@ pub(super) fn stop_result(
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     if let Ok(mut file) = options.open(path) {
-        let mut line = serde_json::json!({
+        let mut row = serde_json::json!({
             "at_ms": now_unix_ms(), "turn":turn,"result":result,
             "wait_ms":wait.as_millis(),"elapsed_ms":elapsed.as_millis(),"call":call
-        })
-        .to_string();
+        });
+        if let Some(id) = request_id {
+            row["request_id"] = id.into();
+        }
+        let mut line = row.to_string();
         line.push('\n');
         let _ = file.write_all(line.as_bytes());
     }

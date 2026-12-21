@@ -161,15 +161,33 @@ pub struct Client<'a> {
     pub timeout: Duration,
 }
 
+/// The id the server gave a request, as its answer names it. Only a plain id
+/// is taken, since it is written to a file on this machine: at most 64
+/// letters, digits, `-` and `_`.
+pub fn request_id(answer: &reqwest::Response) -> Option<String> {
+    let id = answer.headers().get("x-request-id")?.to_str().ok()?;
+    ((1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+    .then(|| id.to_owned())
+}
+
 impl Client<'_> {
+    /// The answer to a request the server took.
     pub async fn post(&self, url: &str, body: &impl Serialize) -> Option<reqwest::Response> {
-        let response = self
-            .request(reqwest::Method::POST, url)?
+        self.answer(url, body)
+            .await
+            .filter(|answer| answer.status().is_success())
+    }
+
+    /// The server's answer, whatever its status.
+    pub async fn answer(&self, url: &str, body: &impl Serialize) -> Option<reqwest::Response> {
+        self.request(reqwest::Method::POST, url)?
             .json(body)
             .send()
             .await
-            .ok()?;
-        response.status().is_success().then_some(response)
+            .ok()
     }
 
     fn request(

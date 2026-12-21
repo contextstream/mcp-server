@@ -248,7 +248,10 @@ async fn hosted_answer(
     };
     let current = journal::upload::state(&dir).unwrap_or_default();
     let turn = current.turn;
-    let observed = |answer: Answer, result: &'static str, call: Option<journal::CallTimes>| {
+    let observed = |answer: Answer,
+                    result: &'static str,
+                    call: Option<journal::CallTimes>,
+                    request_id: Option<String>| {
         if !journal::enabled() {
             return answer;
         }
@@ -264,11 +267,12 @@ async fn hosted_answer(
                 wait,
                 answer::process_started().elapsed(),
                 call,
+                request_id.as_deref(),
             );
         });
         answer.recording_all([record])
     };
-    let skip = |why| observed(empty_answer(), why, None);
+    let skip = |why| observed(empty_answer(), why, None, None);
     let (cache, cfg) = match loaded {
         Ok(value) => value,
         Err(reason) => return skip(reason),
@@ -306,6 +310,7 @@ async fn hosted_answer(
     }
     let checkout_started = Instant::now();
     let mut request_start = None;
+    let mut request_id = None;
     let reply = tokio::time::timeout_at(until.into(), async {
         let snapshot = tokio::time::timeout(
             checkout_budget(
@@ -327,7 +332,8 @@ async fn hosted_answer(
             repo_key: cache.repo_key,
             entries,
         };
-        stop_call(rules, body, until.saturating_duration_since(Instant::now())).await
+        let left = until.saturating_duration_since(Instant::now());
+        stop_call(rules, body, left, &mut request_id).await
     })
     .await;
     let call = request_start.map(|(at, checkout_timeout)| journal::CallTimes {
@@ -337,9 +343,11 @@ async fn hosted_answer(
     });
     let reply = match reply {
         Ok(Some(reply)) => reply,
-        Err(_) => return observed(empty_answer(), "timeout", call),
-        Ok(None) if Instant::now() >= until => return observed(empty_answer(), "timeout", call),
-        Ok(None) => return observed(empty_answer(), "error", call),
+        Err(_) => return observed(empty_answer(), "timeout", call, request_id),
+        Ok(None) if Instant::now() >= until => {
+            return observed(empty_answer(), "timeout", call, request_id)
+        }
+        Ok(None) => return observed(empty_answer(), "error", call, request_id),
     };
     let mut result = "allowed";
     let mut output = HookOutput::empty();
@@ -366,7 +374,7 @@ async fn hosted_answer(
     let Ok(line) = super::stdout_json_line(&output) else {
         return skip("error");
     };
-    observed(Answer::new(line), result, call).recording_all(record)
+    observed(Answer::new(line), result, call, request_id).recording_all(record)
 }
 
 /// A large checkout can exhaust a short deadline before the server replies.

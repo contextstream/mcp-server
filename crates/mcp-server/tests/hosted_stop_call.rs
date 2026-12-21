@@ -1,5 +1,5 @@
 use axum::{
-    http::{StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -35,6 +35,17 @@ impl Home {
     }
 
     async fn with_reply(answer: Value, status: StatusCode, timing: Timing, limit: u32) -> Self {
+        Self::with_request_id(answer, status, timing, limit, None).await
+    }
+
+    /// [`Self::with_reply`], with the id the server gives each request.
+    async fn with_request_id(
+        answer: Value,
+        status: StatusCode,
+        timing: Timing,
+        limit: u32,
+        request_id: Option<&str>,
+    ) -> Self {
         // The budget starts at process launch, before stdin, checkout and HTTP.
         // Only the late-input case should expire before a request is sent.
         let (budget_ms, delay_ms) = match timing {
@@ -43,6 +54,10 @@ impl Home {
             #[cfg(target_os = "linux")]
             Timing::LateInput => (200, 0),
         };
+        let mut headers = HeaderMap::new();
+        if let Some(id) = request_id {
+            headers.insert("x-request-id", HeaderValue::from_str(id).unwrap());
+        }
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -54,9 +69,10 @@ impl Home {
             let rules = rules.clone();
             let reply = answer.clone();
             let seen = seen.clone();
+            let headers = headers.clone();
             async move {
                 if uri.path().ends_with("/mcp/hook-rules") {
-                    (StatusCode::OK, Json(rules))
+                    (StatusCode::OK, HeaderMap::new(), Json(rules))
                 } else if uri.path() == "/echo" {
                     seen.lock()
                         .unwrap()
@@ -64,9 +80,9 @@ impl Home {
                     if delay_ms > 0 {
                         sleep(Duration::from_millis(delay_ms)).await;
                     }
-                    (status, Json(reply))
+                    (status, headers, Json(reply))
                 } else {
-                    (StatusCode::OK, Json(json!({"data":{}})))
+                    (StatusCode::OK, HeaderMap::new(), Json(json!({"data":{}})))
                 }
             }
         });
@@ -417,6 +433,70 @@ async fn timeouts_errors_and_missing_rules_are_distinct_and_disabled_hooks_leave
     std::fs::remove_file(home.dir().join("rules.json")).unwrap();
     home.stop(false).await;
     assert_eq!(results(&home)[0]["result"], "no_rules");
+}
+
+/// What was printed can be matched with what the server decided: the server's
+/// own id for the request is kept with the local result, also of an answer
+/// that decided nothing here.
+#[tokio::test]
+async fn the_servers_id_for_the_request_is_kept_with_the_local_result() {
+    let id = "11111111-2222-4333-8444-555555555555";
+    for (answer, status, result) in [
+        (block(), StatusCode::OK, "blocked"),
+        (json!({}), StatusCode::OK, "allowed"),
+        (block(), StatusCode::SERVICE_UNAVAILABLE, "error"),
+    ] {
+        let home = Home::with_request_id(answer, status, Timing::Normal, 0, Some(id)).await;
+        home.stop(false).await;
+        let log = results(&home);
+        assert_eq!(log[0]["result"], result);
+        assert_eq!(log[0]["request_id"], id, "{result}");
+        // It stays here: the request had none, and a later one names none.
+        home.stop(false).await;
+        for body in home.bodies.lock().unwrap().iter() {
+            assert!(!body.to_string().contains(id) && body.get("request_id").is_none());
+        }
+    }
+    // No answer in time: there is no id to keep. Nor is there one of a call
+    // that was not made.
+    let slow = Home::with_request_id(block(), StatusCode::OK, Timing::SlowReply, 0, Some(id)).await;
+    slow.stop(false).await;
+    std::fs::remove_file(slow.dir().join("rules.json")).unwrap();
+    slow.stop(false).await;
+    for (row, result) in results(&slow).iter().zip(["timeout", "no_rules"]) {
+        assert_eq!(row["result"], result);
+        assert!(row.get("request_id").is_none(), "{row}");
+    }
+}
+
+/// Only a plain id is written. Anything else a header can hold is left out,
+/// and the line is then the one it always was.
+#[tokio::test]
+async fn a_request_id_that_is_not_a_plain_one_is_left_out_of_the_local_result() {
+    let long = "a".repeat(65);
+    for id in [
+        "",
+        "   ",
+        "a b",
+        "a\"b",
+        "../a",
+        "a;b",
+        "a\tb",
+        long.as_str(),
+    ] {
+        let home =
+            Home::with_request_id(json!({}), StatusCode::OK, Timing::Normal, 0, Some(id)).await;
+        home.stop(false).await;
+        let row = &results(&home)[0];
+        assert_eq!(row["result"], "allowed", "{id:?}");
+        let mut keys: Vec<&String> = row.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["at_ms", "call", "elapsed_ms", "result", "turn", "wait_ms"],
+            "{id:?}"
+        );
+    }
 }
 
 #[tokio::test]

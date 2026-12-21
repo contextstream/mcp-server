@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.185
+
+- **Background transcript upload.** The prompt and Stop hooks save messages locally and send them in the background, so a slow transcript upload no longer delays the next turn.
+
 ## 1.0.184
 
 - **Faster hooks in long sessions.** The prompt and Stop hooks now read only what was added to the session file since their last run, keeping them fast as sessions grow.

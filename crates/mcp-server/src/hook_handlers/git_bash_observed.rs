@@ -225,7 +225,13 @@ pub async fn handle() -> Result<()> {
     // shell command, failed ones too, so its commands are not journalled.
     if !super::input_is_cursor(&input) && !command.trim().is_empty() {
         if let Some(session) = common::host_session_key(&input) {
-            super::journal::record(
+            let stdout = input
+                .get("tool_response")
+                .filter(|r| r.get("interrupted").and_then(Value::as_bool) != Some(true))
+                .and_then(|r| r.get("stdout"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            super::journal::record_with_stdout(
                 &session,
                 super::journal::Event::Shell {
                     tool: input
@@ -238,6 +244,7 @@ pub async fn handle() -> Result<()> {
                     exit_code: Some(0),
                     duration_ms: super::journal::duration_ms(&input),
                 },
+                stdout,
             );
         }
     }

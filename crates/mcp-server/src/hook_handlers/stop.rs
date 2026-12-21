@@ -124,10 +124,27 @@ pub async fn handle() -> Result<()> {
             super::coaching_turn::remember_reply_within(session, reply, COACHING_LOCK_WAIT);
         }
     }
-    let response = hosted_answer(&input, &cwd, host_session.as_deref(), deadline, blocked).await;
-    if let Some(ready) = &response {
+    // Resolve once. Only an eligible call may overlap the existing work.
+    let hosted = host_session
+        .as_deref()
+        .filter(|_| {
+            input.get("hook_event_name").and_then(Value::as_str) == Some("Stop")
+                && !super::input_is_codex(&input)
+                && !super::input_is_cursor(&input)
+                && super::host::named_host().is_none()
+                && super::hook_rules::enabled()
+        })
+        .map(|key| (key, super::hook_rules::load_checked(key)));
+    let overlap = matches!(&hosted, Some((_, Ok((cache, _)))) if cache.rules.calls.stop.is_some());
+    let prepare = async {
+        let ready = if let (Some((key, rules)), Some(deadline)) = (hosted, deadline) {
+            hosted_answer(&input, &cwd, key, deadline, blocked, rules).await
+        } else {
+            empty_answer()
+        };
         answer::publish(ready.clone());
-    }
+        ready
+    };
     // And its last edits reach the index now, not at the next prompt,
     // with what the turn's shell commands changed that no earlier look
     // queued (ticket 0176c376).
@@ -191,15 +208,15 @@ pub async fn handle() -> Result<()> {
 
         tokio::join!(checkpoint_fut, transcript_fut);
     };
-    finish_records(response.is_some(), changes, save).await;
-
-    answer::give(response.unwrap_or_else(empty_answer));
+    // Start the bounded call first. An unrelated slow checkpoint should
+    // not consume its budget, nor should these waits add up on a fast call.
+    let (response, ()) = tokio::join!(biased; prepare, finish_records(overlap, changes, save));
+    answer::give(response);
     Ok(())
 }
 
-/// After a hosted call, including a timeout, indexing and saving the
-/// checkpoint can run together. Both still finish before the hook gives
-/// its answer. Keep the original order on every other path.
+/// Indexing and saving may run together with the hosted call. Keep the
+/// original ordering when there is no eligible endpoint.
 async fn finish_records(
     hosted: bool,
     changes: impl std::future::Future<Output = ()>,
@@ -218,36 +235,60 @@ async fn finish_records(
 async fn hosted_answer(
     input: &Value,
     cwd: &str,
-    session: Option<&str>,
-    deadline: Option<Instant>,
+    key: &str,
+    deadline: Instant,
     blocked: Arc<AtomicBool>,
-) -> Option<Answer> {
-    if input.get("hook_event_name").and_then(Value::as_str) != Some("Stop")
-        || super::input_is_codex(input)
-        || super::input_is_cursor(input)
-        || super::host::named_host().is_some()
-    {
-        return None;
-    }
-    let key = session?;
-    let (cache, cfg) = super::hook_rules::load(key)?;
+    loaded: Result<(super::hook_rules::Cache, ApiConfig), &'static str>,
+) -> Answer {
+    let started = Instant::now();
+    let Some(dir) = journal::session_dir(key) else {
+        return empty_answer();
+    };
+    let current = journal::upload::state(&dir).unwrap_or_default();
+    let turn = current.turn;
+    let observed = |answer: Answer, result: &'static str| {
+        if !journal::enabled() {
+            return answer;
+        }
+        let dir = dir.clone();
+        let wait = started.elapsed();
+        // Records run for the version actually flushed to stdout, once.
+        // No result file is read or sent as part of the journal upload.
+        let record: answer::Record = Arc::new(move || {
+            journal::stop_result(
+                &dir,
+                turn,
+                result,
+                wait,
+                answer::process_started().elapsed(),
+            );
+        });
+        answer.recording_all([record])
+    };
+    let skip = |why| observed(empty_answer(), why);
+    let (cache, cfg) = match loaded {
+        Ok(value) => value,
+        Err(reason) => return skip(reason),
+    };
     let rules = &cache.rules;
-    let wait = Duration::from_millis(rules.calls.stop.as_ref()?.budget_ms.min(2000));
-    // Use the hook's clock throughout. A late input or a slow startup
-    // must not restart the optional budget before the tree and HTTP call.
-    let until = deadline?.min(answer::process_started() + wait);
+    let Some(call) = rules.calls.stop.as_ref() else {
+        return skip("no_endpoint");
+    };
+    let wait = Duration::from_millis(call.budget_ms.min(2000));
+    let until = deadline.min(answer::process_started() + wait);
     if Instant::now() >= until {
-        return None;
+        return skip("budget_expired");
     }
     let active = input
         .get("stop_hook_active")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let dir = journal::session_dir(key)?;
-    let current = journal::upload::state(&dir).unwrap_or_default();
-    let turn = current.turn;
     let entries = if journal::enabled() {
-        journal::upload::turn_entries(&dir, key, cache.after_seq, &current)?
+        let Some(snapshot) = journal::upload::turn_entries(&dir, key, cache.after_seq, &current)
+        else {
+            return skip("journal_error");
+        };
+        snapshot
     } else {
         Vec::new()
     };
@@ -258,7 +299,7 @@ async fn hosted_answer(
             .unwrap_or_default(),
     );
     if Instant::now() >= until {
-        return None;
+        return skip("budget_expired");
     }
     let reply = tokio::time::timeout_at(until.into(), async {
         let tree = tokio::time::timeout(
@@ -280,16 +321,18 @@ async fn hosted_answer(
         };
         stop_call(rules, body, until.saturating_duration_since(Instant::now())).await
     })
-    .await
-    .ok()
-    .flatten();
-    // None from this function means the hook skipped the call entirely.
-    let Some(reply) = reply else {
-        return Some(empty_answer());
+    .await;
+    let reply = match reply {
+        Ok(Some(reply)) => reply,
+        Err(_) => return skip("timeout"),
+        Ok(None) if Instant::now() >= until => return skip("timeout"),
+        Ok(None) => return skip("error"),
     };
+    let mut result = "allowed";
     let mut output = HookOutput::empty();
     let mut record = None;
     if reply.decision.as_deref() == Some("block") {
+        result = "suppressed";
         if let Some(reason) = reply.reason.filter(|r| !r.trim().is_empty()) {
             let limit = match rules.budgets.stop_blocks_per_turn {
                 0 => 2,
@@ -297,6 +340,7 @@ async fn hosted_answer(
             };
             if let Some(count) = journal::block_record(&dir, turn, active, limit) {
                 output = HookOutput::block(reason);
+                result = "blocked";
                 record = Some(Arc::new(move || {
                     blocked.store(true, Ordering::Release);
                     count();
@@ -305,7 +349,10 @@ async fn hosted_answer(
         }
     }
     output.system_message = reply.system_message;
-    Some(Answer::new(super::stdout_json_line(&output).ok()?).recording_all(record))
+    let Ok(line) = super::stdout_json_line(&output) else {
+        return skip("error");
+    };
+    observed(Answer::new(line), result).recording_all(record)
 }
 
 /// A large checkout can exhaust a short deadline before the server replies.

@@ -18,7 +18,7 @@ fn enabled_by(value: Option<&str>) -> bool {
     journal::switch(value).unwrap_or(HOOK_RULES_DEFAULT)
 }
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     enabled_by(std::env::var("CONTEXTSTREAM_HOOK_RULES").ok().as_deref())
 }
 
@@ -78,18 +78,24 @@ pub(super) fn load(session_key: &str) -> Option<(Cache, common::ApiConfig)> {
     if !enabled() {
         return None;
     }
-    let mut entry = read(session_key)?;
-    if !entry.fresh(journal::now_unix_ms() / 1000)
-        || folder::session_for(&entry.cwd)? != session_key
-    {
-        return None;
+    load_checked(session_key).ok()
+}
+
+/// Static local diagnostics only. Do not record the caller or destination.
+pub(super) fn load_checked(session_key: &str) -> Result<(Cache, common::ApiConfig), &'static str> {
+    let mut entry = read(session_key).ok_or("no_rules")?;
+    if !entry.fresh(journal::now_unix_ms() / 1000) {
+        return Err("expired");
+    }
+    if folder::session_for(&entry.cwd).as_deref() != Some(session_key) {
+        return Err("session_changed");
     }
     let cfg = common::load_config(&entry.cwd);
     if entry.scope != scope(session_key, &cfg) {
-        return None;
+        return Err("scope_changed");
     }
-    entry.rules = entry.rules.checked(&cfg.api_url)?;
-    Some((entry, cfg))
+    entry.rules = entry.rules.checked(&cfg.api_url).ok_or("invalid_rules")?;
+    Ok((entry, cfg))
 }
 
 pub(super) fn send_journal(key: &str) {

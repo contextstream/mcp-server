@@ -12,6 +12,10 @@ pub struct HookRules {
     pub version: u32,
     pub ttl_secs: u64,
     pub classes: Vec<CommandClass>,
+    /// Optional fallback. Its patterns only see the command line. An old
+    /// client ignores this field instead of matching without the condition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub numeric_output_class: Option<CommandClass>,
     pub rules: Vec<serde_json::Value>,
     pub calls: Calls,
     pub budgets: Budgets,
@@ -123,6 +127,30 @@ impl HookRules {
             .find(|c| c.compile().is_some_and(|r| r.is_match(command)))
             .map(|c| c.id.as_str())
     }
+
+    /// A fixed local predicate checks a bounded prefix of standard output.
+    /// Neither the text nor a number is copied into the returned class.
+    /// In particular, workspace patterns never run on the output.
+    pub fn class_with_stdout(&self, command: &str, stdout: &str) -> Option<&str> {
+        if let Some(id) = self.class_of(command) {
+            return Some(id);
+        }
+        let class = self.numeric_output_class.as_ref()?;
+        if stdout.is_empty() || !class.compile()?.is_match(command) {
+            return None;
+        }
+        static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"(?im-u)(?:^[ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*$|",
+                r"\b(?:count|total|size|duration|latency|elapsed|rows|bytes|items|errors|requests|p[0-9]{2})\b",
+                r#"[ "'\t:=]+[0-9]+|"#,
+                r"\b[0-9]+(?:\.[0-9]+)?[ \t]*(?:%|(?:ns|us|ms|s|minutes?|seconds?|bytes?|",
+                r"[kmgt]i?b|rows?|files?|items?|requests?|errors?|passed|failed)\b))"
+            )).expect("fixed numeric output syntax")
+        });
+        let sample = &stdout[..stdout.floor_char_boundary(16 * 1024)];
+        QUANTITY.is_match(sample).then_some(class.id.as_str())
+    }
 }
 
 pub struct Client<'a> {
@@ -232,6 +260,25 @@ mod tests {
                 .calls
                 .stop
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn output_condition_is_optional_and_never_runs_remote_patterns_on_output() {
+        let input = json!({"numeric_output_class":{"id":"q","patterns":["^show data$"]}});
+        let r = rules(input);
+        for value in ["", "show data", "job 123", "version 1.3.5", "a file"] {
+            assert_eq!(r.class_with_stdout("show data", value), None);
+        }
+        for value in ["3.8 ms", "12.4%", "total: 456", "size = 123 MiB", "45"] {
+            assert_eq!(r.class_with_stdout("show data", value), Some("q"));
+            assert_eq!(r.class_with_stdout("other", value), None);
+        }
+        let long = format!("{}🍀 15 ms", "a".repeat(16383));
+        assert_eq!(r.class_with_stdout("show data", &long), None);
+        assert_eq!(
+            rules(json!({})).class_with_stdout("show data", "21 ms"),
+            None
         );
     }
 

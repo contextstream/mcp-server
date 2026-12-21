@@ -194,3 +194,45 @@ async fn only_unsent_entries_go_to_the_named_endpoint() {
         assert_eq!(state["sent_seq"], 25);
     }
 }
+
+#[tokio::test]
+async fn only_the_class_of_a_numeric_result_is_kept_and_sent() {
+    let home = Home::with_upload(true).await;
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    let path = home.dir().join("rules.json");
+    let mut cache: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cache["rules"]["numeric_output_class"] = json!({"id":"quantity","patterns":["^show "]});
+    std::fs::write(&path, cache.to_string()).unwrap();
+    let cases = [
+        ("show sample", "private 381379.3756 ms", Some("quantity")),
+        (
+            "show sample",
+            "private count: 381379.3756",
+            Some("quantity"),
+        ),
+        ("show sample", "private job 381379.3756 started", None),
+        ("show sample", "", None),
+        ("other", "private 381379.3756 ms", None),
+        ("echo value", "private 381379.3756 ms", Some("t")),
+    ];
+    for (cmd, output, _) in cases {
+        home.hook("git-bash-observed","on","example-key",json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":cmd},"tool_response":{"stdout":output,"stderr":"private 381379.3756 ms","interrupted":false}})).await;
+    }
+    home.hook("journal-send", "on", "example-key", json!({}))
+        .await;
+    let entries = std::fs::read_to_string(home.dir().join("entries.jsonl")).unwrap();
+    let bodies = home.bodies.lock().unwrap();
+    let sent = &bodies[0]["entries"];
+    assert_eq!(sent.as_array().unwrap().len(), cases.len());
+    for (i, (_, _, expected)) in cases.iter().enumerate() {
+        assert_eq!(sent[i]["class"].as_str(), *expected, "row {i}");
+    }
+    for data in [
+        entries,
+        sent.to_string(),
+        std::fs::read_to_string(home.dir().join("state.json")).unwrap(),
+    ] {
+        assert!(!data.contains("381379.3756") && !data.contains("private"));
+    }
+}

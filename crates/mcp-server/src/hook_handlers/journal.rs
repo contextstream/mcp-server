@@ -348,11 +348,16 @@ pub(super) fn switch(value: Option<&str>) -> Option<bool> {
 /// when another hook holds the session's state longer than 50 ms. Never
 /// fails: what it cannot write is not written.
 pub(crate) fn record(session_key: &str, event: Event) {
+    record_with_stdout(session_key, event, "");
+}
+
+pub(super) fn record_with_stdout(session_key: &str, event: Event, stdout: &str) {
     record_where(
         std::env::var(SESSION_JOURNAL_ENV).ok().as_deref(),
         state_dir,
         session_key,
         event,
+        stdout,
     );
 }
 
@@ -363,14 +368,19 @@ fn record_where(
     root: impl FnOnce() -> Option<PathBuf>,
     session_key: &str,
     event: Event,
+    stdout: &str,
 ) -> bool {
     if !enabled_by(switch_value) {
         return false;
     }
     let class = match &event {
-        Event::Shell { command, .. } => super::hook_rules::cached(session_key)
-            .filter(|rules| !rules.classes.is_empty())
-            .map(|rules| rules.class_of(command).map(str::to_owned)),
+        Event::Shell { command, ok, .. } => super::hook_rules::cached(session_key)
+            .filter(|rules| !rules.classes.is_empty() || rules.numeric_output_class.is_some())
+            .map(|rules| {
+                rules
+                    .class_with_stdout(command, if *ok { stdout } else { "" })
+                    .map(str::to_owned)
+            }),
         _ => None,
     };
     let stopped = matches!(event, Event::TurnEnded);
@@ -448,6 +458,49 @@ fn append(path: &Path, entry: &JournalEntry) {
     }
     if let Ok(mut file) = options.open(path) {
         let _ = file.write_all(&line);
+    }
+}
+
+/// A small local-only log separate from the event stream. A missed write
+/// never changes a turn or a reply. Keep at most one previous generation.
+pub(super) fn stop_result(
+    dir: &Path,
+    turn: u32,
+    result: &'static str,
+    wait: Duration,
+    elapsed: Duration,
+) {
+    if std::fs::create_dir_all(dir).is_err() || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let path = dir.join("stop-results.jsonl");
+    if let Ok(m) = path.symlink_metadata() {
+        if !m.is_file() {
+            return;
+        }
+        if m.len() >= 128 * 1024
+            && std::fs::rename(&path, dir.join("stop-results.1.jsonl")).is_err()
+        {
+            return;
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let mut line = serde_json::json!({
+            "at_ms": now_unix_ms(), "turn":turn,"result":result,
+            "wait_ms":wait.as_millis(),"elapsed_ms":elapsed.as_millis()
+        })
+        .to_string();
+        line.push('\n');
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -692,6 +745,7 @@ mod tests {
                 },
                 SESSION,
                 read(LIB),
+                "",
             );
             assert!(!written, "{value:?}");
             assert!(!asked_where, "{value:?}: the switch is read first");
@@ -706,7 +760,8 @@ mod tests {
             Some("on"),
             || Some(root.clone()),
             SESSION,
-            read(LIB)
+            read(LIB),
+            ""
         ));
         let dir = root
             .join(JOURNAL_DIR)

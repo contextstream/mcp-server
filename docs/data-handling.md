@@ -680,7 +680,13 @@ kept for on or off by folder are listed under
   each failing command, by a digest, how many times it failed since it last succeeded. `entries.jsonl` holds one line,
   with its time and the tool's name, for each file read (the file's path), edit (its path and SHA-256), shell command
   (the command, whether it succeeded, its exit status and how long the editor says it took), compaction and turn's
-  end. Once it passes 2 MiB it is renamed `entries.1.jsonl`, replacing the one before. Nothing in the journal is sent.
+  end. Once it passes 2 MiB it is renamed `entries.1.jsonl`, replacing the one before. When both switches are on, `stop-results.jsonl` records
+  the time, turn number, result (including skips, timeouts and whether a block was printed), time spent preparing
+  the answer and elapsed time to printing. At 128 KiB the file rotates once to `stop-results.1.jsonl`. These
+  files stay local. A workspace can also supply a command class for commands with a numeric result. The hook
+  checks the first 16 KiB of standard output locally for a quantity. Workspace patterns match only the command.
+  Only the class name is kept, never the number or output. The optional journal upload sends only the event
+  fields described above.
 
 ## Deletion and unbinding
 

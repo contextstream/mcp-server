@@ -342,4 +342,93 @@ async fn a_late_input_leaves_no_time_for_a_hosted_call() {
         .await;
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
     assert!(home.bodies.lock().unwrap().is_empty());
+    assert_eq!(results(&home)[0]["result"], "budget_expired");
+}
+
+fn results(home: &Home) -> Vec<Value> {
+    let log = std::fs::read_to_string(home.dir().join("stop-results.jsonl")).unwrap();
+    assert!(!log.contains("Ready.") && !log.contains("Please wait.") && !log.contains("example"));
+    log.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn local_results_separate_a_printed_block_from_suppression_and_an_allowed_turn() {
+    let home = Home::with_reply(block(), StatusCode::OK, 0, 1).await;
+    assert_eq!(home.stop(false).await, block());
+    assert_eq!(home.stop(true).await, json!({}));
+    let log = results(&home);
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["turn"], 0);
+    assert_eq!(log[0]["result"], "blocked");
+    assert_eq!(log[1]["turn"], 0);
+    assert_eq!(log[1]["result"], "suppressed");
+    for row in log {
+        assert!(row["elapsed_ms"].is_u64());
+        assert!(row["wait_ms"].is_u64());
+    }
+    let allowed = Home::new(json!({"systemMessage":"Hello."})).await;
+    allowed.stop(false).await;
+    assert_eq!(results(&allowed)[0]["result"], "allowed");
+}
+
+#[tokio::test]
+async fn timeouts_errors_and_missing_rules_are_distinct_and_disabled_hooks_leave_no_log() {
+    let slow = Home::with_reply(block(), StatusCode::OK, 800, 0).await;
+    assert_eq!(slow.stop(false).await, json!({}));
+    assert_eq!(results(&slow)[0]["result"], "timeout");
+    let bad = Home::with_reply(block(), StatusCode::SERVICE_UNAVAILABLE, 0, 0).await;
+    bad.stop(false).await;
+    assert_eq!(results(&bad)[0]["result"], "error");
+    let home = Home::new(block()).await;
+    home.hook("stop", "off", stop(false)).await;
+    assert!(!home.dir().join("stop-results.jsonl").exists());
+    std::fs::remove_file(home.dir().join("rules.json")).unwrap();
+    home.stop(false).await;
+    assert_eq!(results(&home)[0]["result"], "no_rules");
+}
+
+#[tokio::test]
+async fn a_skipped_call_records_why_and_cannot_leak_into_a_later_request() {
+    let home = Home::new(block()).await;
+    let path = home.dir().join("rules.json");
+    let original: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (why, field, value) in [
+        ("expired", "/written", json!(0)),
+        ("scope_changed", "/scope", json!("different")),
+        ("no_endpoint", "/rules/calls/stop", Value::Null),
+    ] {
+        let mut cache = original.clone();
+        *cache.pointer_mut(field).unwrap() = value;
+        std::fs::write(&path, cache.to_string()).unwrap();
+        assert_eq!(home.stop(false).await, json!({}));
+        assert_eq!(results(&home).last().unwrap()["result"], why);
+    }
+    assert!(home.bodies.lock().unwrap().is_empty());
+    std::fs::write(&path, original.to_string()).unwrap();
+    assert_eq!(home.stop(false).await, block());
+    let bodies = home.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let wire = bodies[0].to_string();
+    assert!(!wire.contains("result") && !wire.contains("expired") && !wire.contains("wait_ms"));
+}
+
+#[tokio::test]
+async fn an_absent_cache_before_the_first_tool_still_records_the_skip() {
+    let home = Home::new(block()).await;
+    std::fs::remove_dir_all(home.dir()).unwrap();
+    assert_eq!(home.stop(false).await, json!({}));
+    assert_eq!(results(&home)[0]["result"], "no_rules");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unwritable_results_file_does_not_change_the_answer() {
+    let home = Home::new(block()).await;
+    let target = home.root.path().join("untouched");
+    std::fs::write(&target, "test").unwrap();
+    std::os::unix::fs::symlink(&target, home.dir().join("stop-results.jsonl")).unwrap();
+    assert_eq!(home.stop(false).await, block());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "test");
 }

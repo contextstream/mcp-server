@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.186
+
+- **Hosted Stop calls.** The hook now reserves time for the response when Git is slow. It sends the exact checkout ID when available and omits it when the lookup times out. The overall deadline stays the same.
+
 ## 1.0.185
 
 - **Background transcript upload.** The prompt and Stop hooks save messages locally and send them in the background, so a slow transcript upload no longer delays the next turn.

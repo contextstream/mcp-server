@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.190
+
+- **Shell results.** An interruption, an explicit failure or a nonzero exit code now prevents a successful command entry even when the host reports the result through a success hook.
+
 ## 1.0.189
 
 - **Stop hooks.** Hosted calls can run alongside checkpoint and indexing work within the existing deadline. With workspace rules and the local journal enabled, the journal records the time and outcome of each Stop, including skipped calls and whether a block was printed.

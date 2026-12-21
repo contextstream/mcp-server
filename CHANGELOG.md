@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.184
+
+- **Faster hooks in long sessions.** The prompt and Stop hooks now read only what was added to the session file since their last run, keeping them fast as sessions grow.
+- **Session files with invalid text.** A line that is not valid UTF-8 no longer hides later setup or file edits from the hooks.
+
 ## 1.0.183
 
 - **Hosted Stop calls.** After a hosted call, the Stop hook saves its checkpoint while checking for file changes. It still waits for both tasks to finish before returning.

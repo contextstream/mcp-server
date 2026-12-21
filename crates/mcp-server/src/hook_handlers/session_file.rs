@@ -51,7 +51,7 @@ const HARNESS_TAGS: [&str; 7] = [
 struct Turn {
     reply: Vec<String>,
     edits: Vec<&'static str>,
-    timestamp: String,
+    timestamp: Option<String>,
 }
 
 impl Turn {
@@ -156,22 +156,23 @@ pub(crate) fn parse_session_file(transcript_path: &str) -> SessionFile {
                     .flatten()
             })
             .unwrap_or("");
+        // One invalid time would reject the entire save. Preserve the host's
+        // exact spelling when valid and send null when the time is unknown.
         let timestamp = entry
             .get("timestamp")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
-        if matches!(msg_type, "user" | "assistant" | "tool_use" | "tool_result") {
-            if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&timestamp) {
+            .and_then(Value::as_str)
+            .filter(|_| matches!(msg_type, "user" | "assistant" | "tool_use" | "tool_result"))
+            .and_then(|raw| {
+                let ts = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
                 if first_timestamp.is_none_or(|first| ts < first) {
                     first_timestamp = Some(ts);
-                    stats.started_at = timestamp.clone();
+                    stats.started_at = raw.to_owned();
                 }
                 if last_timestamp.is_none_or(|last| ts > last) {
                     last_timestamp = Some(ts);
                 }
-            }
-        }
+                Some(raw)
+            });
 
         // Claude Code nests the content in `message`; older flat lines carry it at the top.
         let content = entry
@@ -223,7 +224,9 @@ pub(crate) fn parse_session_file(transcript_path: &str) -> SessionFile {
                     }
                     _ => {}
                 }
-                turn.timestamp = timestamp;
+                if let Some(raw) = timestamp {
+                    turn.timestamp = Some(raw.to_owned());
+                }
             }
             "tool_use" => {
                 let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
@@ -313,6 +316,32 @@ mod tests {
         let text: Vec<String> = lines.iter().map(Value::to_string).collect();
         std::fs::write(&path, text.join("\n")).unwrap();
         parse_session_file(path.to_str().unwrap())
+    }
+
+    #[test]
+    fn missing_host_times_do_not_invalidate_the_whole_session() {
+        #[derive(serde::Deserialize)]
+        struct Message {
+            timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        }
+
+        let stats = parse(&[
+            serde_json::json!({"type":"user","content":"First"}),
+            serde_json::json!({"type":"tool_use","name":"Edit"}),
+            serde_json::json!({"type":"user","content":"Second","timestamp":"invalid"}),
+            serde_json::json!({"type":"assistant","content":"Done","timestamp":""}),
+            serde_json::json!({"role":"user","content":"Third","timestamp":"2026-01-01T03:00:00+03:00"}),
+            serde_json::json!({"type":"assistant","content":"Ok","timestamp":"2026-01-01T00:00:03Z"}),
+        ]);
+        let messages: Vec<Message> =
+            serde_json::from_value(serde_json::json!(stats.messages)).unwrap();
+        assert_eq!(messages.len(), 6);
+        assert!(messages[..4].iter().all(|m| m.timestamp.is_none()));
+        assert!(messages[4..].iter().all(|m| m.timestamp.is_some()));
+        assert_eq!(stats.messages[1]["content"], EDITS_ONLY_REPLY);
+        assert_eq!(stats.messages[4]["timestamp"], "2026-01-01T03:00:00+03:00");
+        assert_eq!(stats.started_at, "2026-01-01T03:00:00+03:00");
+        assert_eq!(stats.duration_seconds, 3);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 - **Stop retries.** When a checkout read timed out before a printed block, a retry on the same turn gives a fresh read up to 50 ms. This leaves more time for the reply. Local results separate checkout and request time.
 - **Workspace hook rules.** Prompts can renew active rules in the background halfway through their lifetime. Expired rules remain inactive.
+- **Graph impact.** `graph_read` and `graph` now accept `changed_files` for `impact`. Results follow input order and identify any failed paths while keeping the successful results.
 
 ## 1.0.191
 

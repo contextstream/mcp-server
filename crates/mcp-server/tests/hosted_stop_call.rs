@@ -16,6 +16,13 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+enum Timing {
+    Normal,
+    SlowReply,
+    #[cfg(target_os = "linux")]
+    LateInput,
+}
+
 struct Home {
     root: tempfile::TempDir,
     url: String,
@@ -24,16 +31,24 @@ struct Home {
 
 impl Home {
     async fn new(answer: Value) -> Self {
-        Self::with_reply(answer, StatusCode::OK, 0, 0).await
+        Self::with_reply(answer, StatusCode::OK, Timing::Normal, 0).await
     }
 
-    async fn with_reply(answer: Value, status: StatusCode, delay_ms: u64, limit: u32) -> Self {
+    async fn with_reply(answer: Value, status: StatusCode, timing: Timing, limit: u32) -> Self {
+        // The budget starts at process launch, before stdin, checkout and HTTP.
+        // Only the late-input case should expire before a request is sent.
+        let (budget_ms, delay_ms) = match timing {
+            Timing::Normal => (2000, 0),
+            Timing::SlowReply => (1000, 3000),
+            #[cfg(target_os = "linux")]
+            Timing::LateInput => (200, 0),
+        };
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let seen = bodies.clone();
         let rules = json!({"version":1,"calls":{"stop":{"url":format!("{url}/echo"),
-            "budget_ms":if delay_ms == 0 { 2000 } else { 200 },"detail":"labels"}},
+            "budget_ms":budget_ms,"detail":"labels"}},
             "budgets":{"stop_blocks_per_turn":limit}});
         let app = Router::new().fallback(move |uri: Uri, body: axum::body::Bytes| {
             let rules = rules.clone();
@@ -173,11 +188,19 @@ async fn a_block_without_a_reason_is_not_printed() {
 
 #[tokio::test]
 async fn a_slow_endpoint_leaves_the_empty_answer_within_the_budget() {
-    let home = Home::with_reply(block(), StatusCode::OK, 3000, 0).await;
+    let home = Home::with_reply(block(), StatusCode::OK, Timing::SlowReply, 0).await;
     let start = Instant::now();
-    assert_eq!(home.stop(false).await, json!({}));
+    // Simulate a busy host consuming more than the late-input fixture allows.
+    let reply = home
+        .hook_after("stop", "on", stop(false), Duration::from_millis(300))
+        .await;
+    assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap(), json!({}));
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(home.bodies.lock().unwrap().len(), 1);
+    let records = results(&home);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["result"], "timeout");
+    assert!(records[0]["call"]["request_ms"].is_u64());
 }
 
 #[tokio::test]
@@ -222,14 +245,14 @@ async fn other_clients_leave_the_endpoint_alone() {
 async fn a_custom_limit_keeps_the_message_on_the_last_reply() {
     let mut reply = block();
     reply["systemMessage"] = json!("Received.");
-    let home = Home::with_reply(reply.clone(), StatusCode::OK, 0, 1).await;
+    let home = Home::with_reply(reply.clone(), StatusCode::OK, Timing::Normal, 1).await;
     assert_eq!(home.stop(false).await, reply);
     assert_eq!(home.stop(true).await, json!({"systemMessage":"Received."}));
 }
 
 #[tokio::test]
 async fn an_error_status_cannot_block() {
-    let home = Home::with_reply(block(), StatusCode::SERVICE_UNAVAILABLE, 0, 0).await;
+    let home = Home::with_reply(block(), StatusCode::SERVICE_UNAVAILABLE, Timing::Normal, 0).await;
     assert_eq!(home.stop(false).await, json!({}));
     assert_eq!(home.bodies.lock().unwrap().len(), 1);
 }
@@ -336,7 +359,7 @@ async fn a_short_turn_keeps_its_entries_across_rotation() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_late_input_leaves_no_time_for_a_hosted_call() {
-    let home = Home::with_reply(block(), StatusCode::OK, 1, 0).await;
+    let home = Home::with_reply(block(), StatusCode::OK, Timing::LateInput, 0).await;
     let bytes = home
         .hook_after("stop", "on", stop(false), Duration::from_millis(350))
         .await;
@@ -356,7 +379,7 @@ fn results(home: &Home) -> Vec<Value> {
 
 #[tokio::test]
 async fn local_results_separate_a_printed_block_from_suppression_and_an_allowed_turn() {
-    let home = Home::with_reply(block(), StatusCode::OK, 0, 1).await;
+    let home = Home::with_reply(block(), StatusCode::OK, Timing::Normal, 1).await;
     assert_eq!(home.stop(false).await, block());
     assert_eq!(home.stop(true).await, json!({}));
     let log = results(&home);
@@ -381,11 +404,11 @@ async fn local_results_separate_a_printed_block_from_suppression_and_an_allowed_
 
 #[tokio::test]
 async fn timeouts_errors_and_missing_rules_are_distinct_and_disabled_hooks_leave_no_log() {
-    let slow = Home::with_reply(block(), StatusCode::OK, 800, 0).await;
+    let slow = Home::with_reply(block(), StatusCode::OK, Timing::SlowReply, 0).await;
     assert_eq!(slow.stop(false).await, json!({}));
     assert_eq!(results(&slow)[0]["result"], "timeout");
     assert!(results(&slow)[0]["call"]["request_ms"].is_u64());
-    let bad = Home::with_reply(block(), StatusCode::SERVICE_UNAVAILABLE, 0, 0).await;
+    let bad = Home::with_reply(block(), StatusCode::SERVICE_UNAVAILABLE, Timing::Normal, 0).await;
     bad.stop(false).await;
     assert_eq!(results(&bad)[0]["result"], "error");
     let home = Home::new(block()).await;

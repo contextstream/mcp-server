@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.198
+
+- **Messages between your agents.** The `coordination` tool can list your agents on all your machines (`agents`), give one a title or a role (`set_title`), and send a message to one agent, to a role or to all of them (`send`). `route_preview` shows who would get a message before you send it, and `messages` shows messages with their replies. A notice counts as delivered only once it has been shown, so one that never reached the agent is offered again.
+- **Team coordination, off by default.** A workspace owner or admin can turn it on with `coordination(action="settings")`, and each person chooses there what teammates see of their agents. Teammates never see each other's conversations.
+- **What these messages need sent.** The hooks, the local server and the headers for Claude Code's hosted connection now say which machine and agent a request comes from: a random machine ID, the operating system and a name for the machine. The name is the one you set in `CONTEXTSTREAM_DEVICE_NAME`, or else a neutral one such as "Linux 550e"; the hostname is not sent. `CONTEXTSTREAM_AGENT_TITLE` gives an agent a title with spaces. `docs/data-handling.md` lists every field.
+- **Conversations that can't be saved.** When your account can't save to the workspace or project a folder uses, the prompt hook now says so, and reminds you after a week if nothing has changed. The session keeps its latest 64 messages on your machine and sends them with its next prompt once your account is let in. A session left alone for a day drops them. Before, each message was dropped at once and nobody was told.
+- **Shorter transcript searches.** `search_transcripts` no longer returns each matching conversation in full, which could come to several megabytes. Each match has its title, ID, dates, message count and a quote. `get_transcript` reads one conversation.
+
 ## 1.0.197
 
 - **Sync after a project is deleted.** When a project was deleted, or your access to it ended, while files from a folder were still being indexed, the sync client could keep asking about those files every two seconds and never stop. It now waits at most two minutes for indexing work the server no longer has. If the project still exists, the files are sent again. If it doesn't, the folder is tried again only every 10 to 30 minutes.

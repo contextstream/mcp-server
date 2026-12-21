@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.196
+
+- **Faster shell commands.** The hook that decides whether a shell command can run remotely now prepares each command pattern once per line, not again for every part of the line. It keeps up to 32 patterns this way. In a test of that step alone, with 30 patterns, a plain command took about 10 ms instead of 40 ms, and a line of four commands about 10 ms instead of 100 ms. Which commands run remotely is unchanged.
+
 ## 1.0.195
 
 - **Session end without a session file.** When the session file is missing or unreadable, the session-end save sends the final reply with no start time instead of an empty one, so the save is no longer rejected. That reply is scrubbed and capped like other saved messages.

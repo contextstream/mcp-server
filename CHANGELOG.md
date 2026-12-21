@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.195
+
+- **Session end without a session file.** When the session file is missing or unreadable, the session-end save sends the final reply with no start time instead of an empty one, so the save is no longer rejected. That reply is scrubbed and capped like other saved messages.
+
 ## 1.0.194
 
 - **Session saves.** When some messages in a session have no time, the session-end and pre-compact saves send them without one instead of an empty value, so the whole save is no longer rejected.

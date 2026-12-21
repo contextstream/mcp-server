@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.192
+
+- **Stop retries.** When a checkout read timed out before a printed block, a retry on the same turn gives a fresh read up to 50 ms. This leaves more time for the reply. Local results separate checkout and request time.
+- **Workspace hook rules.** Prompts can renew active rules in the background halfway through their lifetime. Expired rules remain inactive.
+
 ## 1.0.191
 
 - **Saving messages.** The prompt and Stop hooks now ask the server for a minimal reply when they save transcript messages, so each save sends less data back. Servers that do not support this keep replying as before.

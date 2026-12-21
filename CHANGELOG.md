@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.194
+
+- **Session saves.** When some messages in a session have no time, the session-end and pre-compact saves send them without one instead of an empty value, so the whole save is no longer rejected.
+
 ## 1.0.193
 
 - **Remote checks in every folder.** When the hosted-tools catalog lists no tools for one folder's workspace, only that folder's run uses the empty list. The hints file every folder shares keeps the account's own list, read without a workspace. Before, one folder bound to a workspace the key could not read turned remote checks off in every folder on the machine until the list was read again.

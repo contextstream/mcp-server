@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.187
+
+- **Remote checks stay on through a refused or unreachable catalog.** When the hosted-tools catalog answers 401 or 403, or cannot be reached, the list read before for the same caller stands and is asked again later, so commands keep running remotely instead of falling back to the local machine. A refusal never clears the saved command hints.
+
 ## 1.0.186
 
 - **Hosted Stop calls.** The hook now reserves time for the response when Git is slow. It sends the exact checkout ID when available and omits it when the lookup times out. The overall deadline stays the same.

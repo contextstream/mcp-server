@@ -203,7 +203,7 @@ pub fn normalize_device_id(raw: &str) -> Option<String> {
     .then(|| trimmed.to_string())
 }
 
-/// Normalize a human-readable device name (hostname or custom label, up to 64 chars).
+/// Normalize a human-readable device name (up to 64 chars).
 pub fn normalize_device_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -225,44 +225,37 @@ pub fn normalize_device_os(raw: &str) -> Option<String> {
     .then_some(trimmed)
 }
 
-/// This machine's human-readable device name (`CONTEXTSTREAM_DEVICE_NAME` override,
-/// else the host's short hostname). Only for local processes (stdio/hooks/watch).
+/// What this machine is called in coordination: the name the person gave it
+/// (`CONTEXTSTREAM_DEVICE_NAME`), else its system and the first four
+/// characters of its random machine ID (`Linux 7680`), so that a person with
+/// two machines can tell them apart. Never the hostname, which can name a
+/// person or a company: docs/data-handling.md says it is not sent. Only for
+/// local processes (stdio/hooks/watch).
 pub fn local_device_name() -> Option<String> {
-    if let Ok(explicit) = std::env::var("CONTEXTSTREAM_DEVICE_NAME") {
-        if let Some(name) = normalize_device_name(&explicit) {
-            return Some(name);
-        }
+    device_name_from(
+        std::env::var("CONTEXTSTREAM_DEVICE_NAME").ok().as_deref(),
+        crate::ContextStreamClient::local_machine_id().as_deref(),
+        local_device_os(),
+    )
+}
+
+fn device_name_from(chosen: Option<&str>, machine_id: Option<&str>, os: &str) -> Option<String> {
+    if let Some(name) = chosen.and_then(normalize_device_name) {
+        return Some(name);
     }
-    let host = local_hostname()?;
-    let short = host.split('.').next().unwrap_or(&host);
-    normalize_device_name(short)
+    let system = match os {
+        "linux" => "Linux",
+        "macos" => "Mac",
+        "windows" => "Windows",
+        other => other,
+    };
+    let start: String = machine_id?.chars().take(4).collect();
+    normalize_device_name(&format!("{system} {start}"))
 }
 
 /// This machine's operating system name (`linux`, `macos`, `windows`, ...).
 pub fn local_device_os() -> &'static str {
     std::env::consts::OS
-}
-
-#[cfg(unix)]
-fn local_hostname() -> Option<String> {
-    let mut buffer = [0u8; 256];
-    // SAFETY: `buffer` is valid for its full length and `gethostname` writes
-    // at most `buffer.len()` bytes.
-    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
-    if status != 0 {
-        return std::env::var("HOSTNAME").ok();
-    }
-    let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-    String::from_utf8(buffer[..end].to_vec())
-        .ok()
-        .or_else(|| std::env::var("HOSTNAME").ok())
-}
-
-#[cfg(not(unix))]
-fn local_hostname() -> Option<String> {
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .or_else(|| std::env::var("HOSTNAME").ok())
 }
 
 /// This process's slug handle: `CONTEXTSTREAM_AGENT_NAME` (or `AGENT_NAME`), else
@@ -427,8 +420,8 @@ pub struct CallerAgentIdentity {
 }
 
 /// Resolve the caller's agent + device identity safely for the active transport.
-/// On HTTP (`is_http == true`), the gateway process's own environment, hostname,
-/// and machine-id are NEVER read.
+/// On HTTP (`is_http == true`), the gateway process's own environment and
+/// machine-id are NEVER read.
 pub fn resolve_caller_identity(
     is_http: bool,
     folder: Option<&str>,
@@ -595,6 +588,34 @@ mod tests {
             Some("cc-qa")
         );
         assert_eq!(normalize_agent_title("bad\ntitle"), None);
+    }
+
+    /// The hostname is not a part of it: neither when the person chose a name
+    /// nor when they did not.
+    #[test]
+    fn a_device_is_called_what_its_person_chose_else_a_neutral_name() {
+        let id = Some("550e8400-e29b-41d4-a716-446655440000");
+        for (chosen, id, os, name) in [
+            (
+                Some("  Office   desktop "),
+                id,
+                "linux",
+                Some("Office desktop"),
+            ),
+            (
+                Some("Office desktop"),
+                None,
+                "linux",
+                Some("Office desktop"),
+            ),
+            (None, id, "linux", Some("Linux 550e")),
+            (Some("   "), id, "macos", Some("Mac 550e")),
+            (Some("bad\nname"), id, "windows", Some("Windows 550e")),
+            (None, id, "freebsd", Some("freebsd 550e")),
+            (None, None, "linux", None),
+        ] {
+            assert_eq!(device_name_from(chosen, id, os).as_deref(), name);
+        }
     }
 
     #[test]

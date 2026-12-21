@@ -1521,6 +1521,10 @@ mod tests {
                 "mid_run_notices::BACKGROUND_POLL_HOOK",
                 mid_run_notices::BACKGROUND_POLL_HOOK,
             ),
+            (
+                "mid_run_notices::BACKGROUND_CONFIRM_HOOK",
+                mid_run_notices::BACKGROUND_CONFIRM_HOOK,
+            ),
             ("run_progress::BEAT_HOOK", run_progress::BEAT_HOOK),
             ("prewarm::PREPARE_HOOK", prewarm::PREPARE_HOOK),
             ("compliance::SEND_HOOK", compliance::SEND_HOOK),

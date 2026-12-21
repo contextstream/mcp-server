@@ -110,6 +110,9 @@ async fn report_coordination_offline(
     cwd: &str,
     fallback_session_id: &str,
 ) {
+    if !super::mid_run_notices::mid_run_notices_enabled() {
+        return;
+    }
     let host_sid = super::common::host_session_key(input);
     let api_sid = host_sid
         .as_deref()

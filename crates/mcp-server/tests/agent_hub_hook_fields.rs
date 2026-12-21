@@ -250,17 +250,36 @@ fn the_prompt_hook_body_holds_these_keys_and_no_others() {
     assert_eq!(
         keys,
         [
+            "consume_notices",
+            "device_id",
+            "device_name",
+            "device_os",
             "editor",
             "folder_path",
             "git_branch",
+            "harness",
             "hook_type",
+            "host_session_id",
             "project_id",
+            "repo_name",
             "session_id",
             "task_summary",
+            "transport",
             "workspace_id",
         ],
         "{body:#}"
     );
+    // The machine is its random ID and a neutral name made of it: the
+    // hostname does not leave.
+    let device_id = body["device_id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(device_id).is_ok(), "{body:#}");
+    let device_name = body["device_name"].as_str().unwrap();
+    let (system, start) = device_name.rsplit_once(' ').unwrap();
+    assert!(
+        ["Linux", "Mac", "Windows"].contains(&system),
+        "{device_name}"
+    );
+    assert_eq!(start, &device_id[..4], "{device_name}");
 }
 
 /// Git capture off is the switch docs/data-handling.md gives for branch

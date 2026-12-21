@@ -1,18 +1,23 @@
-//! `contextstream-mcp hook mcp-headers`: the header that names one connection.
+//! `contextstream-mcp hook mcp-headers`: the headers that name one connection.
 //!
 //! Claude Code speaks the stateless MCP contract, so the hosted gateway
 //! cannot tell two of a person's sessions apart: in live progress every
 //! session of one API key was one agent. Claude Code runs a command when it
 //! connects to a remote server and adds the headers that command prints
-//! (`headersHelper`); setup writes this command there. It prints one header,
-//! [`mcp_client::client_session::HEADER`], with a random id: nothing of the
-//! machine, the person, the folder or the key is in it. Where the machine
-//! turned signs of life on (`CONTEXTSTREAM_RUN_PROGRESS_SIGNS=on`, off as
-//! shipped) and the session names its agent the way a local server reads it
-//! (`CONTEXTSTREAM_AGENT_NAME` or `AGENT_NAME`, else a session folder named
-//! `agent-<name>`), it also prints [`mcp_client::agent_handle::HEADER`] with
-//! that name, so the hosted server reports the session's runs under it.
-//! Otherwise nothing more is sent, as before.
+//! (`headersHelper`); setup writes this command there. It prints
+//! [`mcp_client::client_session::HEADER`] with a random id: nothing of the
+//! machine, the person, the folder or the key is in it. For coordination
+//! between a person's agents on several machines it also prints which machine
+//! this is (`mcp_client::agent_handle::HEADER_DEVICE_ID`, `HEADER_DEVICE_NAME`
+//! and `HEADER_DEVICE_OS`): its random ID, the name the person gave it or a
+//! neutral one (`mcp_client::agent_handle::local_device_name`), and its
+//! operating system. The hostname is never sent. Where the session names its
+//! agent the way a local server reads it (`CONTEXTSTREAM_AGENT_NAME` or
+//! `AGENT_NAME`, else a session folder named `agent-<name>`), it prints
+//! [`mcp_client::agent_handle::HEADER`] with that name and `HEADER_TITLE` with
+//! its title (`CONTEXTSTREAM_AGENT_TITLE`, else the name), so the hosted
+//! server reports the session's runs and messages under it. What is sent is
+//! said in docs/data-handling.md.
 //!
 //! Claude Code runs the command again whenever it connects again. It names
 //! the session's own process to the command by its messaging socket

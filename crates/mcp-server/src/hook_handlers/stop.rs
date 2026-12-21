@@ -394,6 +394,9 @@ fn empty_answer() -> Answer {
 
 /// Best-effort presence transition to `idle` when the turn ends.
 async fn report_coordination_idle(config: &ApiConfig, input: &Value, cwd: &str) {
+    if !super::mid_run_notices::mid_run_notices_enabled() {
+        return;
+    }
     let host_sid = host_session_key(input);
     let api_sid = host_sid
         .as_deref()

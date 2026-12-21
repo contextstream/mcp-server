@@ -1462,6 +1462,9 @@ fn headers(machine: &Machine, cwd: &Path, env: &[(&str, &str)]) -> (Ran, Duratio
 fn the_connect_time_command_says_on_or_off_and_nothing_of_the_folder() {
     const ACTIVE: &str = "x-contextstream-active";
     const SESSION: &str = "X-ContextStream-Client-Session";
+    const DEVICE_ID: &str = "X-ContextStream-Device-Id";
+    const DEVICE_NAME: &str = "X-ContextStream-Device-Name";
+    const DEVICE_OS: &str = "X-ContextStream-Device-Os";
     let machine = Machine::new().projects_only();
     let progress_off = [("CONTEXTSTREAM_RUN_PROGRESS", "off")];
     let no_env: [(&str, &str); 0] = [];
@@ -1481,8 +1484,17 @@ fn the_connect_time_command_says_on_or_off_and_nothing_of_the_folder() {
             let fields = body.as_object().expect("one JSON object");
             assert_eq!(fields[ACTIVE], state, "{}: {body}", cwd.display());
             if state == "on" && progress {
-                assert_eq!(fields.len(), 2, "{body}");
+                assert_eq!(fields.len(), 5, "{body}");
                 assert_eq!(fields[SESSION].as_str().unwrap().len(), 32, "{body}");
+                // The machine is its random ID, its system, and a neutral
+                // name made of the two: not its hostname.
+                let device_id = fields[DEVICE_ID].as_str().unwrap();
+                assert!(uuid::Uuid::parse_str(device_id).is_ok(), "{body}");
+                assert_eq!(fields[DEVICE_OS], std::env::consts::OS, "{body}");
+                let device_name = fields[DEVICE_NAME].as_str().unwrap();
+                let (system, start) = device_name.rsplit_once(' ').unwrap();
+                assert!(["Linux", "Mac", "Windows"].contains(&system), "{body}");
+                assert_eq!(start, &device_id[..4], "{body}");
             } else {
                 // Off, or live progress turned off: this header alone.
                 assert_eq!(

@@ -3,6 +3,7 @@
 //! quality_freshness, quality_snapshot, contradictions.
 
 use async_trait::async_trait;
+use futures::{stream, StreamExt};
 use mcp_client::{
     CallPathParams, ContextStreamClient, GraphDependenciesParams, GraphImpactParams,
     GraphRelatedParams, GraphTarget,
@@ -878,7 +879,7 @@ pub struct GraphInput {
     pub direction: Option<String>,
     pub include_code: Option<bool>,
     pub include_linked_workspaces: Option<bool>,
-    // PR Graph Brief fields
+    // File lists for impact and PR Graph Brief
     pub changed_files: Option<Vec<String>>,
     pub pull_number: Option<i64>,
     // Contradiction & code-drift resolution fields (resolve_contradiction, resolve_drift)
@@ -890,6 +891,31 @@ pub struct GraphInput {
 }
 
 impl GraphInput {
+    /// The two existing single-target forms take precedence. Treat each list
+    /// entry as a path (including spaces) and keep the caller's first occurrence.
+    fn take_impact_files(&mut self) -> Vec<String> {
+        if !self.action.eq_ignore_ascii_case("impact")
+            || self
+                .target_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .file_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Vec::new();
+        }
+        let files = self.changed_files.take().unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        files
+            .iter()
+            .map(|s| s.trim())
+            .filter(|path| !path.is_empty() && seen.insert(*path))
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn into_impact(self) -> Result<GraphImpactInput> {
         // A path can start with a capital letter, which would otherwise infer a type.
         let (target_id, target_type) = match self.target_id.filter(|id| !id.trim().is_empty()) {
@@ -899,7 +925,10 @@ impl GraphInput {
                     .file_path
                     .filter(|path| !path.trim().is_empty())
                     .ok_or_else(|| {
-                        Error::Validation("impact requires target_id or file_path".to_string())
+                        Error::Validation(
+                            "impact requires target_id, file_path or nonempty changed_files"
+                                .to_string(),
+                        )
                     })?;
                 (
                     path,
@@ -2019,9 +2048,7 @@ fn freshness_recommendations(result: &Value) -> Vec<String> {
 }
 
 impl GraphTool {
-    async fn execute_action(&self, input: Value) -> Result<ToolResult> {
-        let input: GraphInput =
-            serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
+    async fn execute_action(&self, input: GraphInput) -> Result<ToolResult> {
         // An unknown target_type was read as a function and answered "Found 0
         // dependencies … for banana" (#374).
         if let Some(target_type) = input.target_type.as_deref() {
@@ -3784,16 +3811,10 @@ impl GraphTool {
     }
 }
 
-#[async_trait]
-impl ToolHandler for GraphTool {
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let action = input
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let raw_id = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_string);
-        let (raw_workspace, raw_project) = (raw_id("workspace_id"), raw_id("project_id"));
+impl GraphTool {
+    async fn execute_one(&self, input: GraphInput) -> Result<ToolResult> {
+        let action = input.action.to_ascii_lowercase();
+        let (raw_workspace, raw_project) = (input.workspace_id.clone(), input.project_id.clone());
         let is_analysis = GRAPH_ANALYSES.contains(&action.as_str());
         let result = match self.execute_action(input).await {
             Ok(result) => result,
@@ -3860,6 +3881,83 @@ impl ToolHandler for GraphTool {
                 graph_not_built_text(&state)
             };
         Ok(ToolResult::with_structured(text, structured))
+    }
+
+    /// Reuse the complete single-file read, including graph readiness checks
+    /// and caller-scoped caching. Poll in this task to retain the reader identity.
+    async fn impact_files(&self, input: GraphInput, paths: Vec<String>) -> Result<ToolResult> {
+        let total = paths.len();
+        // Match the graph API's changed-file ceiling. Never truncate a batch.
+        if total > 120 {
+            return Err(Error::Validation("impact accepts up to 120 distinct files per call. Split changed_files into smaller groups.".into()));
+        }
+        let mut reads = stream::iter(paths)
+            .map(|path| {
+                let mut request = input.clone();
+                request.file_path = Some(path.clone());
+                async move { (path, self.execute_one(request).await) }
+            })
+            .buffered(4);
+        let mut sections = Vec::with_capacity(total);
+        let mut impacts = Vec::with_capacity(total);
+        let mut failed = 0;
+        let mut first_error = None;
+        while let Some((path, outcome)) = reads.next().await {
+            match outcome {
+                Ok(result) => {
+                    let body = result
+                        .content
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            mcp_types::tool::ContentItem::Text { text } => Some(text),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    // Normal impact text already names the path. Graph readiness
+                    // notices do not, so label those when several files share one.
+                    sections.push(if body.contains(&path) {
+                        body
+                    } else {
+                        format!("{path}\n{body}")
+                    });
+                    impacts.push(json!({"file_path": path, "impact": result.structured_content}));
+                }
+                Err(error) => {
+                    failed += 1;
+                    sections.push(format!("{path}\nImpact unavailable: {error}"));
+                    impacts.push(json!({"file_path": path, "error": error.to_string()}));
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        // Preserve the normal error (e.g. authentication) when nothing succeeded.
+        if let Some(error) = first_error.filter(|_| failed == total) {
+            return Err(error);
+        }
+        Ok(ToolResult::with_structured(
+            format!(
+                "Impact for {total} files ({failed} failed)\n\n{}",
+                sections.join("\n\n")
+            ),
+            json!({"impacts": impacts, "failed": failed}),
+        ))
+    }
+}
+
+#[async_trait]
+impl ToolHandler for GraphTool {
+    async fn execute(&self, input: Value) -> Result<ToolResult> {
+        let mut input: GraphInput =
+            serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
+        let mut files = input.take_impact_files();
+        if files.len() > 1 {
+            return self.impact_files(input, files).await;
+        }
+        if let Some(file) = files.pop() {
+            input.file_path = Some(file);
+        }
+        self.execute_one(input).await
     }
 
     fn metadata(&self) -> &ToolMetadata {
@@ -3972,7 +4070,7 @@ impl ToolHandler for GraphTool {
             )
             .string(
                 "element_name",
-                "Impact name (default target_id or file_path)",
+                "Impact name (default: target)",
                 false,
             )
             .string(
@@ -4052,7 +4150,7 @@ impl ToolHandler for GraphTool {
             .string("direction", "Traversal direction for universal_impact: downstream, upstream, or both", false)
             .boolean("include_code", "Bridge into code graph callers & cross-service edges (universal_impact)", false)
             .boolean("include_linked_workspaces", "Include ACL-checked linked workspaces (universal_impact)", false)
-            .array("changed_files", "Repository-relative changed file paths (pr_brief)", "string", false)
+            .array("changed_files", "Repo paths (impact/pr_brief, max 120)", "string", false)
             .integer("pull_number", "Optional pull request number for header metadata (pr_brief)", false)
             .uuid("relation_id", "Contradiction relation UUID (resolve_contradiction)", false)
             .string("resolution", "Contradiction resolution: supersede_older, supersede_newer, or dismiss (resolve_contradiction); resolve or dismiss (resolve_drift)", false)

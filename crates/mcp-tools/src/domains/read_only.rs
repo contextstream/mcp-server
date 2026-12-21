@@ -142,8 +142,8 @@ pub const READ_ONLY_TWINS: &[ReadOnlyTwin] = &[
                       without changing anything: dependencies, impact, usages, call_path, related, \
                       path, decisions, contradictions, cached code_drift, quality metrics, \
                       lineage, meeting_brief, universal_impact, entity_search, cross_project, \
-                      health_digest, pr_brief and hotspots. For impact, pass file_path for a file \
-                      or target_id for a file or symbol. Use this for every read; use `graph` \
+                      health_digest, pr_brief and hotspots. Impact takes target_id (symbol or file), \
+                      file_path or changed_files. Use this for every read; use `graph` \
                       only for writes (ingest, quality_snapshot, resolve_contradiction, resolve_drift, entity_upsert, relation_upsert, \
                       event_ingest, install_domain_pack, outbox ops or code_drift refresh=true).",
         actions: &[
@@ -733,6 +733,11 @@ mod tests {
         tool.execute(json!({"action": "impact", "target_id": "src/lib.rs"}))
             .await
             .expect("impact read runs");
+        let batch = json!({"action": "impact", "changed_files": ["src/lib.rs", "src/test.rs"]});
+        tool.execute(batch.clone())
+            .await
+            .expect("multi-file impact");
+        assert_eq!(inner.calls.lock().unwrap().last(), Some(&batch));
         tool.execute(json!({"action": "code_drift"}))
             .await
             .expect("cached code_drift read runs");
@@ -786,6 +791,6 @@ mod tests {
             "{refresh_err}"
         );
 
-        assert_eq!(inner.calls.lock().unwrap().len(), 10);
+        assert_eq!(inner.calls.lock().unwrap().len(), 11);
     }
 }

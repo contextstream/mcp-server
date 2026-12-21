@@ -414,13 +414,27 @@ mod validation_tests {
         for input in [
             json!({"action": "impact"}),
             json!({"action": "impact", "target_id": " ", "file_path": "\t"}),
+            json!({"action": "impact", "changed_files": []}),
+            json!({"action": "impact", "changed_files": [" ", "\t"]}),
         ] {
             let error = tool.execute(input).await.unwrap_err().to_string();
             assert!(
-                error.contains("target_id") && error.contains("file_path"),
+                error.contains("target_id")
+                    && error.contains("file_path")
+                    && error.contains("changed_files"),
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn impact_rejects_an_oversized_list_before_any_reads() {
+        let files: Vec<_> = (0..121).map(|n| format!("src/f{n}.rs")).collect();
+        let error = GraphTool::new(create_mock_client())
+            .execute(json!({"action": "impact", "changed_files": files}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("120 distinct files"));
     }
 
     #[tokio::test]
@@ -1674,7 +1688,7 @@ mod resolve_drift_status_tests {
     const GRAPH_TOKEN_BUDGET: usize = 1_860;
 }
 
-/// The callers (`usages`) action against an API that answers as the real
+/// Impact and callers against a recording API. For `usages` it answers as the real
 /// route does: at most `limit` rows (25 when none is sent, clamped to
 /// 1..=100), and a `total_count` that is only the number of rows returned.
 /// Each row carries the using element's id, file, name and node type, the
@@ -1692,13 +1706,11 @@ mod usages_limit_tests {
     const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
     const PROJECT: &str = "33333333-3333-4333-8333-333333333333";
 
-    /// Asks the graph tool for the usages of a function with `callers`
-    /// callers. Returns the answer's text, its structured content and the
-    /// bodies of the usages requests.
-    async fn usages(callers: usize, extra: Value) -> (String, Value, Vec<Value>) {
+    /// Run a graph read against a recording API. Only the usages fixture needs a caller count.
+    async fn graph_read(callers: usize, mut args: Value) -> (String, Value, Vec<Value>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind usages listener");
+            .expect("bind graph listener");
         let addr = listener.local_addr().expect("listener addr");
         let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = seen.clone();
@@ -1732,6 +1744,7 @@ mod usages_limit_tests {
                         }
                     };
                     let request_line = head.lines().next().unwrap_or_default();
+                    let mut status = "200 OK";
                     let reply = if request_line.contains("/graph/usages") {
                         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         let limit = body["limit"].as_i64().unwrap_or(25).clamp(1, 100) as usize;
@@ -1753,6 +1766,16 @@ mod usages_limit_tests {
                             })
                             .collect();
                         json!({"total_count": rows.len(), "usages": rows})
+                    } else if request_line.contains("/graph/impact-analysis") {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        let id = body["target_id"].clone();
+                        recorded.lock().unwrap().push(body);
+                        if id == "missing.rs" {
+                            status = "404 Not Found";
+                            json!({"success": false, "error": {"code": "NOT_FOUND", "message": "No such target"}})
+                        } else {
+                            json!({"target_id": id, "directly_affected": 2, "risk_level": "medium"})
+                        }
                     } else if request_line.contains(&format!("/projects/{PROJECT}")) {
                         json!({"id": PROJECT, "name": "p", "workspace_id": WORKSPACE})
                     } else {
@@ -1760,7 +1783,7 @@ mod usages_limit_tests {
                     }
                     .to_string();
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                         reply.len()
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -1772,19 +1795,11 @@ mod usages_limit_tests {
         config.api_url = format!("http://{addr}");
         config.api_key = Some("test-key".to_string());
         let tool = GraphTool::new(ContextStreamClient::new(config));
-        let mut args = json!({
-            "action": "usages",
-            "target_id": "ManyCallersFn",
-            "target_type": "function",
-            "workspace_id": WORKSPACE,
-            "project_id": PROJECT,
-        });
-        for (key, value) in extra.as_object().expect("extra arguments").clone() {
-            args[key] = value;
-        }
-        let outcome = within_real_time(Duration::from_secs(60), "graph usages", tool.execute(args))
+        args["workspace_id"] = json!(WORKSPACE);
+        args["project_id"] = json!(PROJECT);
+        let outcome = within_real_time(Duration::from_secs(60), "graph read", tool.execute(args))
             .await
-            .expect("the usages answer");
+            .expect("the graph answer");
         server.abort();
         let text = outcome
             .content
@@ -1798,6 +1813,86 @@ mod usages_limit_tests {
         let structured = outcome.structured_content.clone().unwrap_or(Value::Null);
         let bodies = seen.lock().unwrap().clone();
         (text, structured, bodies)
+    }
+
+    async fn usages(callers: usize, extra: Value) -> (String, Value, Vec<Value>) {
+        let mut args = json!({
+            "action": "usages", "target_id": "ManyCallersFn", "target_type": "function",
+        });
+        for (key, value) in extra.as_object().expect("extra arguments").clone() {
+            args[key] = value;
+        }
+        graph_read(callers, args).await
+    }
+
+    #[tokio::test]
+    async fn impact_changed_files_reads_each_distinct_module_in_order() {
+        let files = [
+            "src/gateway.rs",
+            "src/actions.rs",
+            "Agents.rs",
+            "src/domain tests.rs",
+        ];
+        let (text, data, requests) = graph_read(
+            0,
+            json!({
+                "action": "impact", "target_id": " ", "file_path": "", "change_type": "delete",
+                "changed_files": [" src/gateway.rs ", "", files[1], files[2], files[0], files[3]]
+            }),
+        )
+        .await;
+        assert_eq!(requests.len(), files.len());
+        let mut rest = text.as_str();
+        for (i, path) in files.iter().enumerate() {
+            rest = rest.split_once(path).expect("file in order").1;
+            let request = requests.iter().find(|r| r["target_id"] == *path).unwrap();
+            assert_eq!(request["workspace_id"], WORKSPACE);
+            assert_eq!(request["project_id"], PROJECT);
+            assert_eq!(request["target"], json!({"type":"module", "id":path}));
+            assert_eq!(request["element_name"], *path);
+            assert_eq!(request["change_type"], "delete");
+            assert_eq!(data["impacts"][i]["file_path"], *path);
+            assert_eq!(data["impacts"][i]["impact"]["target_id"], *path);
+        }
+    }
+
+    #[tokio::test]
+    async fn impact_changed_files_reports_the_failed_path_and_keeps_its_neighbors() {
+        let (text, data, requests) = graph_read(
+            0,
+            json!({"action":"impact", "changed_files":["a.rs", "missing.rs", "b.rs"]}),
+        )
+        .await;
+        assert_eq!(requests.len(), 3);
+        assert!(text.contains("missing.rs\nImpact unavailable"));
+        assert_eq!(data["failed"], 1);
+        assert_eq!(data["impacts"][0]["impact"]["target_id"], "a.rs");
+        assert!(data["impacts"][1]["error"].is_string());
+        assert_eq!(data["impacts"][2]["impact"]["target_id"], "b.rs");
+    }
+
+    #[tokio::test]
+    async fn impact_changed_files_keeps_single_result_and_explicit_target_precedence() {
+        for (extra, expected) in [
+            (json!({"changed_files": ["One.rs", " One.rs "] }), "One.rs"),
+            (
+                json!({"file_path": "src/file.rs", "changed_files": ["a", "b"]}),
+                "src/file.rs",
+            ),
+            (
+                json!({"target_id": "run", "file_path": "file", "changed_files": ["a", "b"]}),
+                "run",
+            ),
+        ] {
+            let mut args = extra;
+            args["action"] = json!("impact");
+            let (text, data, requests) = graph_read(0, args).await;
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["target_id"], expected);
+            assert_eq!(data["target_id"], expected);
+            assert!(data.get("impacts").is_none());
+            assert!(text.contains(expected));
+        }
     }
 
     /// A function with 120 callers: the action asks for the API's maximum

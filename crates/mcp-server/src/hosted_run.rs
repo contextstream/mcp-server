@@ -179,6 +179,52 @@ pub async fn run(tool: Option<String>, command: String) -> i32 {
     run_with_verbosity(tool, command, false).await
 }
 
+/// The command line of the words typed after `run --`. One word is a shell command line, read as it is. Several are the
+/// words of one command, which the person's shell already took apart, so each keeps its text: a word the shell would
+/// read something into (a space, a `|`, a `(`, a `$`) is quoted again. Joined bare, `run -- go test -run '^(A|B)$' ./x`
+/// was a syntax error. A leading `NAME=value` stays an assignment. On Windows, where the line runs here with cmd, the
+/// words are joined as they are.
+pub fn command_line(words: &[String]) -> String {
+    if words.len() < 2 || cfg!(windows) {
+        return words.join(" ");
+    }
+    let mut before_program = true;
+    words
+        .iter()
+        .map(|word| {
+            let assigned = word
+                .split_once('=')
+                .filter(|(name, _)| before_program && is_variable_name(name));
+            match assigned {
+                Some((name, value)) => format!("{name}={}", quoted_if_needed(value)),
+                None => {
+                    before_program = false;
+                    quoted_if_needed(word)
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_variable_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `word` as one word of a POSIX shell's line: as it is when the shell reads nothing into it.
+fn quoted_if_needed(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_@%+=:,./-".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        command_hints::shell_quote(word)
+    }
+}
+
 /// Run the command, reporting the API's call ID when verbose.
 pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: bool) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -934,10 +980,19 @@ fn refusal_reason(frame: &Value) -> String {
 }
 
 /// What the host says when a run's failure was its own (mcd's `environment` on the result): its detail, else its code.
-/// None when the host names a program it lacks that this machine lacks too ([`missing_here_too`]).
+/// None when the host names a program it lacks that this machine lacks too ([`missing_here_too`]), and when a run
+/// that passed names a variable that is not set here either ([`unset_here_too`]).
 fn host_fault(frame: &Value) -> Option<String> {
     let cause = frame.get("environment").filter(|cause| cause.is_object())?;
     if missing_here_too(cause, std::env::var_os("PATH").as_deref()) {
+        return None;
+    }
+    let passed = frame.get("exit").and_then(Value::as_i64) == Some(0);
+    if passed
+        && unset_here_too(cause, |name| {
+            std::env::current_dir().map_or(true, |folder| may_be_set_here(name, &folder))
+        })
+    {
         return None;
     }
     let reason = ["detail", "refused_code"].into_iter().find_map(|key| {
@@ -976,6 +1031,86 @@ fn missing_here_too(cause: &Value, path_var: Option<&std::ffi::OsStr>) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
     plain && path_var.is_some() && !installed_here(name, path_var)
+}
+
+/// Whether the host's cause is a variable it has not set (`env_var_needed`, "the run reads <NAME>, which the session
+/// sets and the host doesn't") that is not set here either, as `may_be_set` says. The host is never told which
+/// variables a session has, so it says this of every line of the output that calls one not set, and `go test -v`
+/// prints such a line for each test it skips for want of an opt-in variable. A run that passed would skip the same
+/// tests here, so its result stands.
+fn unset_here_too(cause: &Value, may_be_set: impl Fn(&str) -> bool) -> bool {
+    if cause.get("refused_code").and_then(Value::as_str) != Some("env_var_needed") {
+        return false;
+    }
+    let Some(name) = cause
+        .get("detail")
+        .and_then(Value::as_str)
+        .and_then(|detail| detail.strip_prefix("the run reads "))
+        .and_then(|rest| rest.strip_suffix(", which the session sets and the host doesn't"))
+    else {
+        return false;
+    };
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    plain && !may_be_set(name)
+}
+
+/// The largest `.env` file read for a variable's name.
+const MAX_ENV_FILE_BYTES: u64 = 256 * 1024;
+
+/// Whether a command run in `folder` may have the variable `name`: this process has it, or a `.env` file in `folder`
+/// or a folder above it, up to the top of the repository, names it. Test tools load those files themselves, and the
+/// host has only the ones git tracks. They are read on this machine only: nothing of them is sent or shown.
+fn may_be_set_here(name: &str, folder: &Path) -> bool {
+    if std::env::var_os(name).is_some() {
+        return true;
+    }
+    for folder in folder.ancestors() {
+        if an_env_file_names(folder, name) {
+            return true;
+        }
+        if folder.join(".git").exists() {
+            break;
+        }
+    }
+    false
+}
+
+/// Whether a `.env` file of `folder` (`.env`, `.env.local`, `.envrc`; not an example of one) gives `name` a value. One
+/// that cannot be read, or is too large to be one, is taken as naming it.
+fn an_env_file_names(folder: &Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        let an_example = [".example", ".sample", ".template", ".dist"]
+            .iter()
+            .any(|end| file.ends_with(end));
+        if !file.starts_with(".env") || an_example || !entry.path().is_file() {
+            return false;
+        }
+        let small = entry
+            .path()
+            .metadata()
+            .is_ok_and(|about| about.len() <= MAX_ENV_FILE_BYTES);
+        let Some(text) = small
+            .then(|| std::fs::read_to_string(entry.path()).ok())
+            .flatten()
+        else {
+            return true;
+        };
+        text.lines().any(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("export ")
+                .map_or(line, str::trim_start)
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        })
+    })
 }
 
 /// What the service's `result` frame (or the reason there is none) comes to, and whether output was already written.
@@ -2105,6 +2240,112 @@ mod tests {
             &named("no-such-command-here-x is not on the host"),
             None
         ));
+    }
+
+    /// A run that passed printed that a variable is not set (a test it skipped), and it is not set here either: the
+    /// pass stands, and the command does not run a second time here.
+    #[test]
+    fn a_pass_stands_when_the_variable_it_names_is_not_set_here_either() {
+        let named = |name: &str, exit: i64| {
+            json!({"ran": true, "exit": exit, "seconds": 383.3, "environment": {
+                "refused_code": "env_var_needed", "refused_class": "repo", "stage": "after the run",
+                "detail": format!("the run reads {name}, which the session sets and the host doesn't")}})
+        };
+        const NOT_SET: &str = "CONTEXTSTREAM_NOT_SET_IN_ANY_TEST";
+        match outcome(Ok(named(NOT_SET, 0)), true) {
+            Remote::Ran(0, line, Some(_)) => assert!(line.starts_with("[ran remotely"), "{line}"),
+            other => panic!("{other:?}"),
+        }
+        // Set here: the tests it skipped may run here, so it runs here, and the line is true.
+        match outcome(Ok(named("PATH", 0)), true) {
+            Remote::Here(Some(Declined { reason, .. })) => {
+                assert!(
+                    reason.contains("the run reads PATH, which the session sets"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // A run that failed runs here as before, set here or not.
+        for name in [NOT_SET, "PATH"] {
+            let failed = outcome(Ok(named(name, 1)), true);
+            assert!(matches!(failed, Remote::Here(Some(_))), "{failed:?}");
+        }
+        // A name the host could not give, or another cause: the host's word as before.
+        let unset = |_: &str| false;
+        assert!(unset_here_too(&named(NOT_SET, 0)["environment"], unset));
+        assert!(!unset_here_too(&named("?", 0)["environment"], unset));
+        assert!(!unset_here_too(
+            &json!({"refused_code": "service_needed", "detail": named(NOT_SET, 0)["environment"]["detail"]}),
+            unset
+        ));
+        assert!(!unset_here_too(
+            &json!({"refused_code": "env_var_needed"}),
+            unset
+        ));
+    }
+
+    /// A `.env` file beside the command, or above it in its repository, may set the variable for the test tool.
+    #[test]
+    fn a_variable_a_dotenv_file_names_may_be_set_here() {
+        const NAME: &str = "CONTEXTSTREAM_NOT_SET_IN_ANY_TEST";
+        let outside = tempfile::tempdir().unwrap();
+        let top = outside.path().join("repo");
+        let deep = top.join("packages/api");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir(top.join(".git")).unwrap();
+        let write = |folder: &Path, file: &str, text: &str| {
+            std::fs::write(folder.join(file), text).unwrap();
+        };
+        assert!(!may_be_set_here(NAME, &deep));
+        // Above the repository, an example, a comment, another name that begins the same: none sets it.
+        write(outside.path(), ".env", &format!("{NAME}=1\n"));
+        write(&deep, ".env.example", &format!("{NAME}=1\n"));
+        write(&deep, ".env", &format!("# {NAME}=1\n{NAME}_TOO=1\n"));
+        assert!(!may_be_set_here(NAME, &deep));
+        for (folder, file, text) in [
+            (&deep, ".env.local", format!("A=1\n{NAME}=postgres://x\n")),
+            (&top, ".envrc", format!("  export  {NAME}=1\n")),
+            (&top, ".env", format!("{NAME} = \"1\"\n")),
+        ] {
+            write(folder, file, &text);
+            assert!(may_be_set_here(NAME, &deep), "{file}: {text}");
+            std::fs::remove_file(folder.join(file)).unwrap();
+            assert!(!may_be_set_here(NAME, &deep), "{file} is gone");
+        }
+        // One too large to be read is taken as naming it.
+        write(
+            &top,
+            ".env.test",
+            &"x".repeat(MAX_ENV_FILE_BYTES as usize + 1),
+        );
+        assert!(may_be_set_here(NAME, &deep));
+    }
+
+    /// Several words after `run --` are one command's words, each with its text; one word is a shell line.
+    #[test]
+    #[cfg(not(windows))]
+    fn the_words_after_run_keep_their_text() {
+        let line =
+            |words: &[&str]| command_line(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            line(&["go", "test", "-run", "^(TestA|TestB)$", "./internal/x"]),
+            "go test -run '^(TestA|TestB)$' ./internal/x"
+        );
+        // Nothing the shell reads anything into: the line is the words, as before.
+        assert_eq!(
+            line(&["cargo", "test", "-p", "api", "--", "--nocapture", "a::b"]),
+            "cargo test -p api -- --nocapture a::b"
+        );
+        // One word is a line of the shell's, as the hook passes it.
+        assert_eq!(
+            line(&["cd x && npm test | tail -5"]),
+            "cd x && npm test | tail -5"
+        );
+        assert_eq!(
+            line(&["FOO=a b", "BAR=1", "npm", "test", "X=a b", "it's", ""]),
+            "FOO='a b' BAR=1 npm test 'X=a b' 'it'\\''s' ''"
+        );
     }
 
     #[test]

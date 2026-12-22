@@ -96,6 +96,12 @@ CPU count, whether the process runs as root, the time zone and up to 32 tool
 versions. `CONTEXTSTREAM_HOSTED_ENV=off` removes that description and skips
 the probes. Forwarding requested environment variables uses its own filter.
 
+When a remote run that passed printed that a variable is not set, `run` looks
+for that name in its own environment and in the `.env` files of the command's
+folder and the folders above it in the repository. If the name is there, the
+command runs again on this machine, where a test skipped remotely may run.
+Nothing of that look is sent or printed.
+
 The standard request can ask for `NODE_OPTIONS`, `NODE_ENV`, `TZ`, `LANG`,
 `LC_ALL`, `LC_COLLATE`, `LC_MESSAGES`, `LC_NUMERIC`, `LC_TIME`, `LC_MONETARY`,
 `CI`, `FORCE_COLOR`, `NO_COLOR`, `TERM`, `COLUMNS`, `RUST_BACKTRACE`,

@@ -356,7 +356,7 @@ enum Commands {
         #[arg(long)]
         tests_here: bool,
 
-        /// The command (a single quoted word is read as a shell command line)
+        /// The command (a single quoted word is read as a shell command line; several are the words of one command)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
@@ -1216,7 +1216,7 @@ fn main() -> Result<()> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let command = command.join(" ");
+            let command = mcp_server::hosted_run::command_line(&command);
             let status = if tests_here {
                 runtime.block_on(mcp_server::hosted_run::run_tests_here(
                     tool,

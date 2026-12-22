@@ -168,6 +168,9 @@ Use a local MCP connection to run `check` or `verify` against your checkout.
 You can also run a supported command with `contextstream-mcp run -- <command>`
 from the checkout, including when your editor uses the hosted MCP connection.
 Claude Code's managed Bash hook can route matching shell commands this way.
+Several words after `--` are the words of one command and keep their text. To
+use a pipe, `&&` or another shell operator, put the whole line in quotes:
+`contextstream-mcp run -- 'npm run lint && npm test'`.
 
 If the connection breaks while a check runs remotely, `run` prints
 `contextstream: the connection to the remote run broke; joining the run again`

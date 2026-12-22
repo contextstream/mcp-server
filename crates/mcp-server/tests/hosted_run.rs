@@ -1066,6 +1066,63 @@ async fn a_queued_check_that_falls_back_here_waits_for_its_slot_and_runs_once() 
     }
 }
 
+/// A pass the host calls its own fault, because a test it skipped printed that a variable is not set: with that
+/// variable not set here either the pass stands; with it set here the skipped test may run, so the command runs here.
+#[tokio::test]
+async fn a_pass_stands_unless_the_variable_it_names_is_set_here() {
+    const NAME: &str = "CONTEXTSTREAM_TEST_LARGE_FIXTURE";
+    for (set, status, stdout) in [
+        (false, 0, "remote-output"),
+        (true, 7, "remote-outputlocal-output"),
+    ] {
+        let pass = json!({"type": "result", "ran": true, "exit": 0, "seconds": 383.3, "environment": {
+            "refused_code": "env_var_needed", "refused_class": "repo",
+            "detail": format!("the run reads {NAME}, which the session sets and the host doesn't")}});
+        let (worker_url, _) = scripted_worker(vec![vec![
+            accepted(),
+            output("remote-output"),
+            json_frame(pass),
+        ]])
+        .await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        let (path, _) = queue_wrapper(&cli);
+        let mut command = cli.run_command(&["--tool", "check"], QUEUED);
+        command
+            .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot");
+        if set {
+            command.env(NAME, "1");
+        }
+        let ran = command.output().await.unwrap();
+        assert_eq!(ran.status.code(), Some(status), "{ran:?}");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), stdout, "{ran:?}");
+        assert_eq!(*sent.lock().unwrap(), [CHECK]);
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(said.contains("[ran remotely: 383.3 s]"), !set, "{said}");
+        assert_eq!(said.contains("the host's fault"), set, "{said}");
+    }
+}
+
+/// The words typed after `run --` reach the command as they were typed.
+#[tokio::test]
+async fn several_words_are_one_command_with_its_words() {
+    let (worker_url, _) = scripted_worker(vec![]).await;
+    let (api, _) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let ran = cli
+        .run_command(&["--tool", "none"], "printf")
+        .args(["%s|", "^(A|B)$", "two words", "$HOME", "it's", ""])
+        .output()
+        .await
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "^(A|B)$|two words|$HOME|it's||"
+    );
+}
+
 // ---- A run whose stream breaks is joined again; a run that is stopped is closed ---------------
 
 /// What a scripted worker does with a socket once it has the hello and the pack.

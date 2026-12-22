@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.199
+
+- **Remote checks that pass are not run twice.** When a remote test run passed but printed that an environment variable is not set, `contextstream-mcp run` started the same tests again on your machine. It now looks for that variable in your environment and in the `.env` files of the command's folder and the folders above it in the repository. If it isn't there, the remote result stands, because the same tests would be skipped on your machine too.
+- **Quotes after `run --`.** A command such as `contextstream-mcp run -- go test -run '^(A|B)$'` ended in a shell syntax error. The words after `--` now keep their text. To use a pipe or `&&`, put the whole line in quotes.
+
 ## 1.0.198
 
 - **Messages between your agents.** The `coordination` tool can list your agents on all your machines (`agents`), give one a title or a role (`set_title`), and send a message to one agent, to a role or to all of them (`send`). `route_preview` shows who would get a message before you send it, and `messages` shows messages with their replies. A notice counts as delivered only once it has been shown, so one that never reached the agent is offered again.

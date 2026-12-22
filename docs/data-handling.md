@@ -581,8 +581,9 @@ one that is only held.
   if it is lost nothing sends it again.
 - **Not for a pointer:** a notice that something waits returns no words, so nothing is sent for one. The hooks and
   `await-answer`, which only point, never send it.
-- **Only where it is asked for:** an API that does not list `inserted` is sent nothing. One that lists it and answers
-  the first one with 404 is not sent another by the same server process.
+- **Only where it is asked for:** each claim's answer says anew whether the API asks. Where it does not list
+  `inserted`, nothing is sent for that delivery. Where it does and the API then answers with an error, such as a 404,
+  it is not sent again for that delivery, and later ones are not affected.
 
 ## The session header (Claude Code)
 

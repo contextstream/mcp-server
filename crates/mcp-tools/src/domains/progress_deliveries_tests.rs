@@ -958,6 +958,7 @@ async fn whatever_comes_of_the_word_the_answer_is_the_same_and_it_is_not_sent_ag
     for (status, code) in [
         (200, ""),
         (401, "unauthorized"),
+        (404, "not_found"),
         (409, "not_claimed"),
         (422, "invalid"),
         (429, "too_many_requests"),
@@ -1016,9 +1017,10 @@ async fn an_answer_that_only_points_at_a_message_is_not_told_of() {
 }
 
 #[tokio::test]
-async fn an_api_without_the_route_is_asked_once() {
-    // Two messages in one answer, and a third one later. The first word is
-    // answered as any path the API does not have is.
+async fn a_404_is_about_its_own_message_and_later_words_are_told_of() {
+    // The first message is gone when its words are told of, or an API that is
+    // being updated answers from a part of it that has no such route yet. Each
+    // claim's answer says anew whether the API asks.
     let f = Fixture::new();
     let first = f.message();
     let (second_id, second) = another_message(&f);
@@ -1026,12 +1028,13 @@ async fn an_api_without_the_route_is_asked_once() {
     let api = Api::start_in_turn(vec![
         f.recorded("working"),
         read_run(&f),
-        offered(vec![first.clone(), second.clone()]),
-        offered(vec![third.clone()]),
+        offered(vec![first.clone()]),
+        offered(vec![second.clone(), third.clone()]),
         (claim_route(f.delivery), 200, held_and_asks(&first, TOKEN)),
         (claim_route(second_id), 200, held_and_asks(&second, TOKEN)),
         (claim_route(third_id), 200, held_and_asks(&third, TOKEN)),
         (INSERTED, 404, json!({})),
+        (INSERTED, 200, json!({})),
     ])
     .await;
     let tool = f.tool(&api);
@@ -1039,44 +1042,25 @@ async fn an_api_without_the_route_is_asked_once() {
         .report_then_collect(json!({"step": "Running the tests"}))
         .await
         .expect("report");
-    assert_eq!(text_of(&shown).matches("[PERSON MESSAGE]").count(), 2);
+    assert_eq!(text_of(&shown).matches("[PERSON MESSAGE]").count(), 1);
     assert_eq!(told(&api, 1).await.len(), 1);
     let later = tool
         .execute(json!({"action": "get", "run_id": f.run}))
         .await
         .expect("get");
-    assert!(
-        text_of(&later).contains(&third_id.to_string()),
-        "{}",
-        text_of(&later)
-    );
-    assert_eq!(told(&api, 1).await.len(), 1);
-}
-
-#[tokio::test]
-async fn an_api_that_has_the_route_is_told_on_after_a_message_it_no_longer_knows() {
-    let f = Fixture::new();
-    let first = f.message();
-    let (second_id, second) = another_message(&f);
-    let (third_id, third) = another_message(&f);
-    let api = Api::start_in_turn(vec![
-        f.recorded("working"),
-        offered(vec![first.clone(), second.clone(), third.clone()]),
-        (claim_route(f.delivery), 200, held_and_asks(&first, TOKEN)),
-        (claim_route(second_id), 200, held_and_asks(&second, TOKEN)),
-        (claim_route(third_id), 200, held_and_asks(&third, TOKEN)),
-        (INSERTED, 200, json!({})),
-        (INSERTED, 404, json!({})),
-        (INSERTED, 200, json!({})),
-    ])
-    .await;
-    let shown = f
-        .tool(&api)
-        .report_then_collect(json!({"step": "Running the tests"}))
+    assert_eq!(text_of(&later).matches("[PERSON MESSAGE]").count(), 2);
+    // One word for each message, and none for the first a second time.
+    let mut told_of: Vec<String> = told(&api, 3)
         .await
-        .expect("report");
-    assert_eq!(text_of(&shown).matches("[PERSON MESSAGE]").count(), 3);
-    assert_eq!(told(&api, 3).await.len(), 3);
+        .into_iter()
+        .map(|receipt| receipt.target)
+        .collect();
+    let mut each: Vec<String> = [f.delivery, second_id, third_id]
+        .map(|id| format!("/api/v1/decision-requests/deliveries/{id}/inserted"))
+        .to_vec();
+    told_of.sort();
+    each.sort();
+    assert_eq!(told_of, each);
 }
 
 #[tokio::test]

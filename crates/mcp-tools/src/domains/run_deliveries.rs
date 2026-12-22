@@ -934,55 +934,26 @@ pub(crate) struct Returned {
     token: ClaimToken,
 }
 
-/// Whether an API, by its address, has the route [`tell_returned`] uses:
-/// `None` until an answer said so.
-type Route = Arc<tokio::sync::Mutex<Option<bool>>>;
-
-fn returned_route(api: &str) -> Route {
-    static ROUTES: std::sync::LazyLock<Mutex<HashMap<String, Route>>> =
-        std::sync::LazyLock::new(Default::default);
-    let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
-    routes.entry(api.to_string()).or_default().clone()
-}
-
 /// Tell the API that the words of `returned` are in a tool's result: called
 /// once that result is composed, for the deliveries whose claim asked for it.
-/// A task of its own sends each word once. Nothing waits for it, and what
-/// comes of it is said nowhere: without it the API still knows that the
-/// delivery is claimed, and no more.
 ///
-/// An API that offered the route and answers the first word with a 404 has
-/// none, and this process does not ask it again: until one is answered they go
-/// out one at a time. Once it has taken one, a 404 is about that delivery
-/// alone, and nobody's word waits for another's.
+/// Each word is sent once and by a task of its own. The tool's answer does not
+/// wait for it, and no word waits for another's answer: the request carries no
+/// time, so when it arrives is all that says when the words were handed over.
+/// What comes of it is said nowhere, since without it the API still knows that
+/// the delivery is claimed, and no more. A 404 is about that delivery alone.
+/// Whether the API has the route is for each claim's answer to say
+/// ([`Delivery::reports_inserted`]); one that does not say so is sent nothing.
 pub(super) fn tell_returned(client: &ContextStreamClient, returned: Vec<Returned>) {
-    if returned.is_empty() {
-        return;
-    }
-    let client = client.clone();
-    mcp_client::spawn_with_task_context(async move {
-        let route = returned_route(&client.config().await.api_url);
-        for Returned { id, run, token } in returned {
-            let has_route = route.lock().await;
-            let first = match *has_route {
-                Some(false) => return,
-                Some(true) => None,
-                None => Some(has_route),
-            };
-            let said = client.delivery_inserted(id, run, &token).await;
-            if let Err(error) = &said {
-                let tag = error_tag(error);
+    for Returned { id, run, token } in returned {
+        let client = client.clone();
+        mcp_client::spawn_with_task_context(async move {
+            if let Err(error) = client.delivery_inserted(id, run, &token).await {
+                let tag = error_tag(&error);
                 tracing::debug!("run delivery {id} not told of as returned: {tag}");
             }
-            if let Some(mut has_route) = first {
-                *has_route = match said {
-                    Ok(()) => Some(true),
-                    Err(error) if is_not_there(&error) => Some(false),
-                    Err(_) => None,
-                };
-            }
-        }
-    });
+        });
+    }
 }
 
 impl Offered {
@@ -2152,12 +2123,14 @@ mod tests {
         assert_eq!(api.requests().len(), 1);
     }
 
+    /// The request carries no time, so its arrival is what says when the words
+    /// were handed over: one that waited for another's answer would come late.
     #[tokio::test]
-    async fn answers_that_end_together_ask_an_api_without_the_route_once() {
+    async fn no_word_waits_for_the_answer_to_another() {
         const ROUTE: &str = "POST /inserted";
-        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let answers = Arc::new(tokio::sync::Semaphore::new(1));
         let api = crate::domains::plan_loops_tests::Api::start_gated(
-            vec![(ROUTE, 404, json!({}))],
+            vec![(ROUTE, 200, json!({}))],
             false,
             None,
             None,
@@ -2169,27 +2142,31 @@ mod tests {
             Uuid::new_v4(),
             None,
         );
-        for _ in 0..3 {
-            tell_returned(
-                &client,
-                vec![Returned {
-                    id: Uuid::new_v4(),
-                    run: Uuid::new_v4(),
-                    token: ClaimToken::new("held").unwrap(),
-                }],
-            );
-        }
-        // The first is on its way and has no answer: the others wait to hear
-        // whether there is a route at all.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while api.requests().is_empty() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(api.requests().len(), 1);
+        let word = || Returned {
+            id: Uuid::new_v4(),
+            run: Uuid::new_v4(),
+            token: ClaimToken::new("held").unwrap(),
+        };
+        // How many reached the API, once there are `count`: a minute at most.
+        let arrived = async |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while api.requests().len() < count && Instant::now() < deadline {
+                // A moment of real time: the runtime's clock is stopped below.
+                let moment = || std::thread::sleep(Duration::from_millis(5));
+                let _ = tokio::task::spawn_blocking(moment).await;
+            }
+            api.requests().len()
+        };
+        // The API takes one and then answers none, and no time limit ends a
+        // wait for it: two words of one tool's answer, and one of another's.
+        tell_returned(&client, vec![word()]);
+        assert_eq!(arrived(1).await, 1);
+        let clock = crate::testing::FrozenClock::stop();
+        tell_returned(&client, vec![word(), word()]);
+        tell_returned(&client, vec![word()]);
+        assert_eq!(arrived(4).await, 4);
+        drop(clock);
         answers.add_permits(3);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(api.requests().len(), 1);
     }
 
     #[test]

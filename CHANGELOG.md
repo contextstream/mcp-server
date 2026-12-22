@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.201
+
+- **Session journal.** A command whose end the hook did not see is now recorded without a result: one that still runs in the background, ends in `&`, was interrupted, or never ran because a `cd` before it failed. Before, it was recorded as passed or as failed.
+- **Workspace hook rules.** The rules now hold in every folder of the checkout they were fetched for. Before, they stopped working after a `cd` into another folder. When a workspace's rules ask for it, the journal upload also says which runs the session reported and how each command of a line ended, and it can go out every few seconds instead of once a turn. The upload holds each command's class, result and hash, never the command line itself. The journal and the rules are off unless you turn them on. `docs/data-handling.md` lists every field.
+- **Open requirements.** `progress(action="get")` lists what is still open of what a person asked of a run, when the server has such a list.
+
 ## 1.0.200
 
 - **Remote checks after a broken connection.** When the connection to a remote check broke and its machine did not answer the first time the client came back, the client gave the run up and started it again, although it was still running. It now keeps trying for up to 45 seconds and picks up the same run.

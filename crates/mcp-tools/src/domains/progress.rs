@@ -719,6 +719,25 @@ impl ProgressTool {
             return Ok(
                 match self.client.get_run_progress(workspace_id, run_id).await {
                     Ok(mut view) => {
+                        // Said to the session whose run it is, and before the
+                        // deliveries are taken: nothing is awaited after that.
+                        let still_asked = match super::run_requirements::lines(&view) {
+                            Some(lines)
+                                if self
+                                    .is_own_run(
+                                        workspace_id,
+                                        run_id,
+                                        is_http,
+                                        &view,
+                                        input.run_key.as_deref(),
+                                        ticket_id,
+                                    )
+                                    .await =>
+                            {
+                                Some(lines)
+                            }
+                            _ => None,
+                        };
                         let offered = if run_has_ended(&view) {
                             Offered::default()
                         } else {
@@ -732,8 +751,18 @@ impl ProgressTool {
                             )
                             .await
                         };
-                        let text = format!("{}{}", run_text(&view), offered.text());
+                        let mut text = run_text(&view);
+                        if let Some(lines) = &still_asked {
+                            text.push('\n');
+                            text.push_str(lines);
+                        }
+                        text.push_str(&offered.text());
                         if let Some(fields) = view.as_object_mut() {
+                            // A client that shows the structured answer reads
+                            // the same lines there.
+                            if let Some(lines) = still_asked {
+                                fields.insert("requirements_notice".into(), json!(lines));
+                            }
                             if let Some(notice) = offered.notice {
                                 fields.insert("delivery_notice".into(), json!(notice));
                             }
@@ -828,6 +857,36 @@ impl ProgressTool {
             },
             workspace,
         })
+    }
+
+    /// Whether the run is this session's own, as far as this side can show it:
+    /// this process reported it, its id is the one a key of the session gives
+    /// ([`derives_own_run`]), or the session's own record names it as reported.
+    /// The API is not asked and nothing is written to find out.
+    async fn is_own_run(
+        &self,
+        workspace_id: Uuid,
+        run_id: Uuid,
+        is_http: bool,
+        view: &Value,
+        run_key: Option<&str>,
+        ticket_id: Option<Uuid>,
+    ) -> bool {
+        let reported_here = !is_http
+            && lock(&self.runs).values().any(|memo| {
+                memo.run_id
+                    .as_deref()
+                    .is_some_and(|id| Uuid::parse_str(id) == Ok(run_id))
+            });
+        if reported_here || derives_own_run(workspace_id, run_id, is_http, view, run_key, ticket_id)
+        {
+            return true;
+        }
+        self.delivery_owner(workspace_id, is_http)
+            .await
+            .is_some_and(|owner| {
+                self.deliveries.saw_report(&owner, run_id) || owner.reported(run_id)
+            })
     }
 
     async fn offered_to_own_run(

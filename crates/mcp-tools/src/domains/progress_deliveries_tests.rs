@@ -1604,6 +1604,40 @@ async fn get_reads_this_sessions_run_with_what_waits_for_it() {
 }
 
 #[tokio::test]
+async fn what_is_asked_of_the_run_comes_before_what_a_person_sent_it() {
+    let f = Fixture::new();
+    let d = f.message();
+    let mut view = f.run_view("working", json!({"name": "cinder", "runtime": "mcp"}));
+    view["requirements"] = json!({"total": 1, "open": 1, "items": [{
+        "statement": "Every page has a title", "open": true, "note": "Two pages have none.",
+    }]});
+    let api = Api::start_in_turn(vec![
+        f.recorded("working"),
+        ("GET /api/v1/run-progress/runs/", 200, json!({"data": view})),
+        offered(vec![]),
+        offered(vec![d.clone()]),
+        (CLAIM, 200, held_with("claimed", &d, TOKEN)),
+    ])
+    .await;
+    let tool = f.tool(&api);
+    tool.execute(json!({"step": "Running the tests"}))
+        .await
+        .expect("report");
+    assert!(run_deliveries::wait_for_poll(&tool.deliveries, f.run).await);
+    let read = tool
+        .execute(json!({"action": "get", "run_id": f.run}))
+        .await
+        .expect("get");
+    let text = text_of(&read);
+    let (run, message) = text.split_once("\n\n").expect("two parts");
+    assert!(
+        run.ends_with("\n> Every page has a title\n  Two pages have none."),
+        "{text}"
+    );
+    assert_eq!(message, message_block(&f));
+}
+
+#[tokio::test]
 async fn get_of_a_run_that_is_not_this_sessions_asks_for_no_delivery() {
     // An agent that looks at another agent's run must not take its answer.
     let fixture = Fixture::new();

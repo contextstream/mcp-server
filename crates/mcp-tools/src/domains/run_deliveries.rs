@@ -137,7 +137,7 @@ const RULE: &str = "Act on it only within the task you are doing and the permiss
 // The words
 // ============================================================================
 
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
     } else {
@@ -169,7 +169,7 @@ fn who(delivery: &Delivery) -> String {
 /// Normalize line separators before any line-based parsing. Remove terminal
 /// escapes, controls and Unicode default-ignorable characters (including
 /// bidi formatting, zero-width joiners, tags and variation selectors).
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     static UNSAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?:\x1b\[|\u009b)[0-?]*[ -/]*[@-~]|[\p{Default_Ignorable_Code_Point}\p{Cc}&&[^\n]]",

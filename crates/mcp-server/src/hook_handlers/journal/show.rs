@@ -1,6 +1,7 @@
 //! Read a local session journal without taking a writer's lock or creating files.
 use super::{
-    session_dir_in, state_dir, JournalEntry, Kind, ENTRIES_FILE, JOURNAL_DIR, OLDER_ENTRIES_FILE,
+    is_folder_name, session_dir_in, state_dir, JournalEntry, Kind, ENTRIES_FILE, JOURNAL_DIR,
+    OLDER_ENTRIES_FILE,
 };
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -9,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const FILES: [&str; 2] = [OLDER_ENTRIES_FILE, ENTRIES_FILE];
-const NO_JOURNAL: &str =
-    "No session journal found. Set CONTEXTSTREAM_SESSION_JOURNAL=on to keep one.";
+const NO_JOURNAL: &str = "No session journal found. The hooks keep one while \
+     CONTEXTSTREAM_SESSION_JOURNAL=on, and a session's journal is removed after 7 days without a write.";
 
 /// Read either the requested session or the last one the hooks wrote to.
 pub fn show_session_journal(
@@ -54,7 +55,8 @@ pub fn show_session_journal(
     Ok(())
 }
 
-fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
+/// What is at `path`, unless it is a link.
+pub(super) fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
     let meta = path.symlink_metadata().ok()?;
     #[cfg(windows)]
     {
@@ -82,11 +84,15 @@ fn updated(dir: &Path) -> Option<SystemTime> {
         .max()
 }
 
-fn select_session(root: &Path, session: Option<&str>) -> Option<PathBuf> {
+/// The folder under `root` that holds the sessions' folders, when neither of
+/// the two is a link.
+pub(super) fn journal_folder(root: &Path) -> Option<PathBuf> {
     let journal = root.join(JOURNAL_DIR);
-    if !plain_metadata(root)?.is_dir() || !plain_metadata(&journal)?.is_dir() {
-        return None;
-    }
+    (plain_metadata(root)?.is_dir() && plain_metadata(&journal)?.is_dir()).then_some(journal)
+}
+
+fn select_session(root: &Path, session: Option<&str>) -> Option<PathBuf> {
+    let journal = journal_folder(root)?;
     if let Some(key) = session {
         let dir = session_dir_in(root, key);
         return updated(&dir).map(|_| dir);
@@ -95,9 +101,7 @@ fn select_session(root: &Path, session: Option<&str>) -> Option<PathBuf> {
         .ok()?
         .filter_map(Result::ok)
         .filter_map(|item| {
-            let name = item.file_name();
-            let name = name.to_str()?;
-            if name.len() != 64 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+            if !is_folder_name(item.file_name().to_str()?) {
                 return None;
             }
             let dir = item.path();

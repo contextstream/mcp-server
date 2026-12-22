@@ -83,10 +83,14 @@ impl Home {
     }
 
     fn dir(&self) -> PathBuf {
+        self.dir_of(SESSION)
+    }
+
+    fn dir_of(&self, session: &str) -> PathBuf {
         self.root
             .path()
             .join(".contextstream/journal")
-            .join(hex::encode(Sha256::digest(format!("session:{SESSION}"))))
+            .join(hex::encode(Sha256::digest(format!("session:{session}"))))
     }
 
     fn count(&self) -> usize {
@@ -99,7 +103,9 @@ impl Home {
     }
 
     async fn hook(&self, name: &str, switch: &str, key: &str, mut input: Value) {
-        input["session_id"] = json!(SESSION);
+        if input["session_id"].is_null() {
+            input["session_id"] = json!(SESSION);
+        }
         let cwd = input["cwd"].take();
         input["cwd"] = if cwd.is_null() {
             json!(self.root.path())
@@ -345,6 +351,172 @@ async fn a_session_goes_on_in_another_folder_of_its_checkout() {
     home.hook("journal-send", "on", "example-key", json!({"cwd":web}))
         .await;
     assert_eq!(home.bodies.lock().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+impl Home {
+    /// A server that takes the entries and is asked at each turn's end.
+    async fn with_stop_calls() -> Self {
+        Self::with_calls(|url| {
+            let url = format!("{url}/echo");
+            json!({"upload":{"url":url},"stop":{"url":url,"budget_ms":2000}})
+        })
+        .await
+    }
+
+    /// Turns of `session`, each with a command, until all they left is sent.
+    async fn turns(&self, session: &str, count: usize) {
+        for _ in 0..count {
+            for (name, mut input) in [
+                ("hook-rules-fetch", json!({})),
+                (
+                    "git-bash-observed",
+                    json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+                        "tool_input":{"command":"echo one"},
+                        "tool_response":{"stdout":"one","interrupted":false}}),
+                ),
+                (
+                    "stop",
+                    json!({"hook_event_name":"Stop","stop_hook_active":false,
+                        "last_assistant_message":"Ready.","transcripts_enabled":false}),
+                ),
+            ] {
+                input["session_id"] = json!(session);
+                self.hook(name, "on", "example-key", input).await;
+            }
+        }
+        let state = self.dir_of(session).join("state.json");
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let state: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+                if state["sent_seq"] == state["seq"] {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("entries wait");
+    }
+
+    /// The number of each turn of `session` whose end the server was asked
+    /// about. It knows a turn by its number, and can tell what was done in it
+    /// when the call names every entry that was sent under that number.
+    fn turn_numbers(&self, session: &str) -> Vec<u64> {
+        let bodies = self.bodies.lock().unwrap();
+        let ids = |body: &Value, turn: &Value| -> Vec<Value> {
+            let entries = body["entries"].as_array().unwrap().iter();
+            let of_turn = entries.filter(|entry| entry["turn"] == *turn);
+            of_turn.map(|entry| entry["event_id"].clone()).collect()
+        };
+        let (calls, uploads): (Vec<&Value>, Vec<&Value>) = bodies
+            .iter()
+            .filter(|body| body["session_key"] == session)
+            .partition(|body| body.get("turn").is_some());
+        let mut numbers = Vec::new();
+        for call in calls {
+            let turn = &call["turn"];
+            let sent: Vec<Value> = uploads.iter().flat_map(|body| ids(body, turn)).collect();
+            assert!(!sent.is_empty());
+            assert_eq!(ids(call, turn), sent, "the call at the end of turn {turn}");
+            numbers.push(turn.as_u64().unwrap());
+        }
+        numbers
+    }
+
+    /// Whether the entries of `session` were removed with the rest.
+    fn cleared(&self, session: &str) -> bool {
+        !self.dir_of(session).join("entries.jsonl").exists()
+    }
+
+    /// Have the folder of `session` last written to eight days ago.
+    fn age(&self, session: &str) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        let dir = self.dir_of(session);
+        let held = std::fs::read_dir(&dir).unwrap();
+        for path in held.map(|entry| entry.unwrap().path()).chain([dir.clone()]) {
+            let file = std::fs::File::open(path).unwrap();
+            file.set_modified(old).unwrap();
+        }
+    }
+}
+
+/// Once nothing was written to a session's folder for a week, all it holds is
+/// removed but the session's numbers. A session that goes on after that, also
+/// where the removal was cut short, gives no turn a number under which entries
+/// of another were sent.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_whose_folder_was_cleared_goes_on_with_a_new_turn() {
+    // In the order they go.
+    const REMOVED: [&str; 3] = ["rules.json", "entries.jsonl", "stop-results.jsonl"];
+    let home = Home::with_stop_calls().await;
+    let dir = home.dir();
+    for cut_after in 0..=REMOVED.len() {
+        home.turns(SESSION, 2).await;
+        let held = REMOVED.map(|name| std::fs::read(dir.join(name)).unwrap());
+        timeout(Duration::from_secs(20), async {
+            // A sender that has not ended yet keeps the folder as it is.
+            while !home.cleared(SESSION) {
+                home.age(SESSION);
+                let job = json!({"own_journal":"another"});
+                home.hook("journal-sweep", "on", "example-key", job).await;
+            }
+        })
+        .await
+        .expect("the folder stays");
+        for (n, (name, bytes)) in REMOVED.iter().zip(held).enumerate() {
+            assert!(!dir.join(name).exists(), "{name}");
+            if n >= cut_after {
+                std::fs::write(dir.join(name), bytes).unwrap();
+            }
+        }
+    }
+    home.turns(SESSION, 2).await;
+    // Each removal passes one number over: that of the entry that ended the
+    // turn before it, which no later call can name.
+    assert_eq!(
+        home.turn_numbers(SESSION),
+        [0, 1, 3, 4, 6, 7, 9, 10, 12, 13]
+    );
+}
+
+/// The look that one session's start begins leaves that session's folder alone
+/// and not the other's, and each of the two can begin one.
+#[cfg(unix)]
+#[tokio::test]
+async fn two_sessions_that_start_together_after_a_week_both_go_on() {
+    let home = Home::with_stop_calls().await;
+    let both = ["one", "two"];
+    for session in both {
+        home.turns(session, 2).await;
+    }
+    let start = |session: &str| {
+        let input =
+            json!({"session_id":session,"hook_event_name":"SessionStart","source":"resume"});
+        home.hook("session-start", "on", "example-key", input)
+    };
+    timeout(Duration::from_secs(20), async {
+        // A sender that has not ended yet keeps its session's folder as it is.
+        while !both.iter().any(|session| home.cleared(session)) {
+            both.iter().for_each(|session| home.age(session));
+            let _ = std::fs::remove_file(home.dir().with_file_name("swept"));
+            tokio::join!(start(both[0]), start(both[1]));
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("both folders stay");
+    let mut went_on = Vec::new();
+    for session in both {
+        home.turns(session, 2).await;
+        went_on.push(home.turn_numbers(session));
+    }
+    let (whole, cleared) = ([0, 1, 2, 3], [0, 1, 3, 4]);
+    assert!(went_on.iter().any(|turns| *turns == cleared), "{went_on:?}");
+    for turns in went_on {
+        assert!(turns == whole || turns == cleared, "{turns:?}");
+    }
 }
 
 /// What each command of a line was is said to a server that takes it, and to

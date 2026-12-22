@@ -7,7 +7,7 @@ use crate::hook_handlers::{
     common, durable_capture::with_locked_json_within, hook_rules, read_stdin_json,
 };
 use mcp_client::hook_rules::{Client, HookRules, Lines, Part};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -17,6 +17,8 @@ use std::{
 };
 
 pub(crate) const SEND_HOOK: &str = "journal-send";
+/// The file the session's one sender holds, in the session's folder.
+pub(super) const SEND_LOCK: &str = "send.lock";
 pub(crate) const BATCH: usize = 200;
 /// How often what the server did not take is sent, at the pace it asked for.
 const TRIES: u32 = 6;
@@ -75,6 +77,11 @@ impl UploadEntry {
 }
 
 pub(crate) fn state(dir: &Path) -> Option<JournalState> {
+    read_state(dir)
+}
+
+/// The session's state in `dir`, when it is a file and a `T`.
+pub(super) fn read_state<T: DeserializeOwned>(dir: &Path) -> Option<T> {
     serde_json::from_reader(BufReader::new(open_entries(&dir.join(STATE_FILE)).ok()??)).ok()
 }
 
@@ -177,7 +184,7 @@ fn send_lock(dir: &Path) -> Option<File> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("send.lock"))
+        .open(dir.join(SEND_LOCK))
         .ok()?;
     fs2::FileExt::try_lock_exclusive(&lock).ok()?;
     Some(lock)

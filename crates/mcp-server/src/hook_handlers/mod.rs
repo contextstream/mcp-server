@@ -782,6 +782,7 @@ pub const HOOKS: &[(&str, OffAnswer)] = &[
     ("codex-notify", OffAnswer::Silent),
     (hook_rules::FETCH_HOOK, OffAnswer::Silent),
     (journal::upload::SEND_HOOK, OffAnswer::Silent),
+    (journal::sweep::SWEEP_HOOK, OffAnswer::Silent),
     (mid_run_notices::BACKGROUND_POLL_HOOK, OffAnswer::Silent),
     (mid_run_notices::BACKGROUND_CONFIRM_HOOK, OffAnswer::Silent),
     (prewarm::PREPARE_HOOK, OffAnswer::Silent),
@@ -968,13 +969,19 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
     // may have it filled in from its editors' entries.
     common::allow_machine_workspace_fill_in();
     let answered = run_handler(name).await;
-    // Once a day, the hook of a session start or a prompt that the copy the
-    // editor runs answers starts that copy's background update, and waits
-    // for nothing (`crate::helper_update`).
     if crate::helper_update::starts_an_update(name) {
-        crate::helper_update::start_if_due();
+        start_daily_work(hook_folder.input.as_ref().unwrap_or(&Value::Null));
     }
     answered
+}
+
+/// What the hook of a session start or a prompt starts once a day, after its
+/// answer, and waits for nothing: the background update of the copy the
+/// editor runs, when that copy answered (`crate::helper_update`), and the
+/// removal of old session journals ([`journal::sweep`]).
+fn start_daily_work(input: &Value) {
+    crate::helper_update::start_if_due();
+    journal::sweep::start_if_due(input);
 }
 
 /// What the client of a session start can be told
@@ -1205,6 +1212,8 @@ async fn run_handler(name: &str) -> Result<()> {
         // Detached mid-run notice poll started by a tool-call hook.
         hook_rules::FETCH_HOOK => hook_rules::run_fetch().await,
         journal::upload::SEND_HOOK => journal::upload::run().await,
+        // Detached removal of old session journals.
+        journal::sweep::SWEEP_HOOK => journal::sweep::run(),
         mid_run_notices::BACKGROUND_POLL_HOOK => mid_run_notices::run_background_poll().await,
         // Detached two-phase `delivered` confirmation worker.
         mid_run_notices::BACKGROUND_CONFIRM_HOOK => mid_run_notices::run_background_confirm().await,
@@ -1517,6 +1526,7 @@ mod tests {
             ),
             ("hook_rules::FETCH_HOOK", hook_rules::FETCH_HOOK),
             ("journal::upload::SEND_HOOK", journal::upload::SEND_HOOK),
+            ("journal::sweep::SWEEP_HOOK", journal::sweep::SWEEP_HOOK),
             (
                 "mid_run_notices::BACKGROUND_POLL_HOOK",
                 mid_run_notices::BACKGROUND_POLL_HOOK,

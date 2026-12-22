@@ -307,7 +307,7 @@ sync your local checkout.
 contextstream-mcp setup --dry-run
 contextstream-mcp doctor
 contextstream-mcp doctor --repair
-contextstream-mcp journal show   # read the most recent local journal if recording was enabled
+contextstream-mcp journal show   # read the most recent local journal if recording was enabled (removed after 7 days without a write)
 ```
 
 ### Scripted and CI setup

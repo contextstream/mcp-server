@@ -416,7 +416,7 @@ pub(super) async fn run(host: HookHost, event: HostEvent) -> Result<()> {
         HostEvent::Prompt => super::user_prompt_submit::handle().await,
     };
     // As for every client's session start and prompt (`super::dispatch_hook`).
-    crate::helper_update::start_if_due();
+    super::start_daily_work(&input);
     if let Err(error) = result {
         eprintln!("ContextStream {} hook: {error}", host.hook_name(event));
         if claim_the_answer() {

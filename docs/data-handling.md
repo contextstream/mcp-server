@@ -29,9 +29,9 @@ wizard summarizes its data controls before writing configuration.
 | Session header (Claude Code, hosted server) | on where setup wrote Claude Code's hosted entry | Headers that `contextstream-mcp hook mcp-headers` prints when Claude Code connects (its `headersHelper`), sent on every request of that session whatever the workspace. `X-ContextStream-Client-Session` holds a random id, never derived from a hostname, username, path, key or the editor's session id. From 1.0.198 `X-ContextStream-Device-Id`, `X-ContextStream-Device-Name` and `X-ContextStream-Device-Os` say which machine it is (a random ID, the name you gave it or a neutral one, and its operating system; never the hostname), and `X-ContextStream-Agent-Name` and `X-ContextStream-Agent-Title` name your agent where you named it. See [The session header](#the-session-header-claude-code) | `CONTEXTSTREAM_RUN_PROGRESS=off` (the command then prints none of these headers) |
 | Local Git capture | on | Event type; commit SHA/time; branch/ref names; aggregate additions, deletions and files changed; first-line commit subject bounded to 256 characters and redacted; opaque `checkout-v1:<uuid>`; canonical credential-free repository remote; optional session/agent label | `CONTEXTSTREAM_GIT_CAPTURE=off`, or set `.contextstream/config.json` `git_capture.enabled=false`; restrict `git_capture.events`. Either also keeps the branch name out of the prompt hook's and the mid-run poll's requests |
 | On or off by folder | `everywhere` on a machine set up before (unless the account chose); the first setup on a machine asks, offering the account's choice, else `projects` | In a folder where ContextStream is off, nothing from the hooks, the sync bridge, Git capture, the local server or the relay. Claude Code's connect command and the relay send `x-contextstream-active` (`on` or `off`, never a path). The account's choice (`GET /api/v1/users/me/active`) and, under `projects`, the project listing are read with no folder. See [Folders where ContextStream is off](#folders-where-contextstream-is-off) | `contextstream-mcp configure --active everywhere` or `projects`; `contextstream-mcp off` and `on`; `CONTEXTSTREAM_ACTIVE`; `"active": false` in a checkout's `.contextstream/config.json`; `contextstream-mcp configure --offers off`. `CONTEXTSTREAM_ACTIVE_ACCOUNT_REFRESH=off` stops the two reads |
-| Session journal | Off | The journal stays local. The optional upload below sends only selected fields | `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on. Delete `~/.contextstream/journal` to clear it |
+| Session journal | Off | The journal stays local. The optional upload below sends only selected fields | `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on. What a session's folder holds is removed once nothing was written to it for 7 days, and the session's counts 180 days later ([Local state](#local-state) says when). Delete `~/.contextstream/journal` to clear it at once |
 | Journal upload | Off | The session ID, the repository key, and the workspace and project IDs when known. For each tool call: its time, turn and place in the session, an ID made from that place and time, how many edits and compactions came before it, its kind, command class, success, exit status, duration and a hash of the command. Only where the hook rules take it, also what a line of several commands ran: for each command that has a class (at most eight), its class, its success where the line's exit status says so, and a hash of the command with the folder it was run in. The line is read on this machine. A command that the editor keeps running in the background, or that ends in `&`, is sent without the success, the status and the duration, unless the editor says that it failed: its call returned before it ended. So is one that was interrupted, or that a failed `cd` kept from running. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)). Sent at a turn's end or once 20 entries wait; where the hook rules say how many seconds an entry may wait (at least 5), at that pace while the session makes tool calls, and then an upload that the server did not take is tried up to six times in a row. Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
-| Workspace hook rules | Off | The session ID, the repository key, and the workspace and project IDs when known, to fetch the rules for this session | `CONTEXTSTREAM_HOOK_RULES=on` |
+| Workspace hook rules | Off | The session ID, the repository key, and the workspace and project IDs when known, to fetch the rules for this session | `CONTEXTSTREAM_HOOK_RULES=on`. The rules are kept in the session's journal folder and are removed once nothing was written to it for 7 days |
 | Hosted hook call at stop | Off | The session ID, the repository key, the workspace and project IDs when known, the turn number, whether an earlier answer kept the turn going, the agent's final reply for the turn, the turn's journal entries without paths or commands, and the checkout's tree ID. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)) | Only when workspace hook rules are on and name a stop endpoint |
 
 ## Remote checks and verification
@@ -492,7 +492,8 @@ most eight, the ones it reported last, a finished one included.
   earlier runs there. One that the call, its answer or the session's `init` places in another workspace than the
   folder's is not named at all.
 - **Local state:** where hook rules are on, the ids are kept in the session's folder under `~/.contextstream/journal`
-  (`state.json`), with a digest of that account and workspace, and with or without the journal.
+  (`state.json`), with a digest of that account and workspace, and with or without the journal. They are removed once
+  nothing was written to that folder for 7 days ([Local state](#local-state) says when).
 - **Controls:** `CONTEXTSTREAM_HOOK_RULES` unset or `off`, which is the default, sends neither request and keeps no id.
 
 ## What a person sends a run
@@ -769,6 +770,21 @@ kept for on or off by folder are listed under
   Workspace patterns match only the command.
   Only the class name is kept, never the number or output. The optional journal upload and the hosted hook call
   at stop send only what their rows under [Defaults](#defaults) list.
+- **How long the journal is kept:** once nothing was written to a session's folder for 7 days, all it holds is removed,
+  the hook rules fetched for the session (`rules.json`) included. This also holds where the journal is switched off
+  now. Only the session's counts stay, for 180 days more, so that a session that goes on does not use a number twice.
+  `state.json` then holds six numbers (the version of its format, the last entry, the last entry sent, turns,
+  compactions and edits) and no command, path or name. The empty lock files stay beside it, and the folder is still
+  named by the digest of the editor's session id. The folder of a session that counted nothing is removed whole.
+- **When old journals are looked for:** at most once a day, when a session starts or you send a message in a folder
+  where ContextStream is on. So they can stay for longer than 7 days. The look spares the session it starts with,
+  however old its folder is. Another session that is still open but wrote nothing for 7 days loses its entries, and
+  those that were not uploaded by then are not sent. In the same way, sessions that start together can still remove
+  each other's old entries. Nothing is removed through a link, so where `~/.contextstream` itself is one, all of it
+  stays. The file `swept` beside the folders holds the time of the last look. Other local files are not part of this.
+- **Where they are never looked for:** where ContextStream's hooks do not run at a session's start or with a message.
+  The hooks are not installed there, or are off (`CONTEXTSTREAM_HOOK_ENABLED=false`), or ContextStream is off in each
+  folder you work in. Then, or to clear the journal at once, delete `~/.contextstream/journal`.
 
 ## Deletion and unbinding
 

@@ -3,7 +3,7 @@
 //! `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on.
 //!
 //! Each session has a folder of its own, `~/.contextstream/journal/<digest>/`,
-//! named by the SHA-256 of `session:` and the client's session id, with two
+//! named by the SHA-256 of `session:` and the client's session id, with these
 //! files:
 //! - `state.json` ([`JournalState`]): the session's counters (entries, turns
 //!   ended, compactions, edits); for each file read or edited, when it was
@@ -14,6 +14,15 @@
 //!   shell command, and for each turn's end and compaction. Once it has
 //!   passed 2 MiB it is renamed `entries.1.jsonl`, replacing the one before,
 //!   and a new one is started.
+//! - `stop-results.jsonl`: what came of each hosted hook call at a turn's end
+//!   ([`stop_result`]).
+//! - `rules.json`: the workspace hook rules fetched for the session, which are
+//!   kept here with the journal off as well ([`super::hook_rules`]).
+//! - `state.lock` and `send.lock`: held by a hook that changes the state, and
+//!   by the process that sends the entries ([`upload`]).
+//!
+//! Once nothing was written to a folder for 7 days, all it holds is removed
+//! but the session's counters, which stay for 180 days more ([`sweep`]).
 //!
 //! The hooks record what they see: a file about to be read (`pre_tool_use`),
 //! a successful edit (`post_tool_use`), a shell command that succeeded or
@@ -24,6 +33,7 @@
 //! never fails a hook, and it changes nothing a hook prints.
 
 mod show;
+pub(crate) mod sweep;
 pub(crate) mod upload;
 pub use show::show_session_journal;
 
@@ -47,12 +57,16 @@ pub(crate) const SESSION_JOURNAL_DEFAULT: bool = false;
 /// Overrides [`SESSION_JOURNAL_DEFAULT`] on this machine.
 const SESSION_JOURNAL_ENV: &str = "CONTEXTSTREAM_SESSION_JOURNAL";
 
-/// The folder under `~/.contextstream` that holds one folder per session.
+/// The folder under `~/.contextstream` that holds one folder per session, and
+/// the time the old ones were last looked for ([`sweep`]).
 const JOURNAL_DIR: &str = "journal";
 const STATE_FILE: &str = "state.json";
 const ENTRIES_FILE: &str = "entries.jsonl";
 /// Where `entries.jsonl` goes once it has passed [`MAX_ENTRIES_BYTES`].
 const OLDER_ENTRIES_FILE: &str = "entries.1.jsonl";
+/// What [`stop_result`] writes, and where that goes once it is full.
+const STOP_RESULTS_FILE: &str = "stop-results.jsonl";
+const OLDER_STOP_RESULTS_FILE: &str = "stop-results.1.jsonl";
 /// `entries.jsonl` past this size is set aside and a new one started.
 const MAX_ENTRIES_BYTES: u64 = 2 * 1024 * 1024;
 /// An edited file larger than this is recorded without its SHA-256.
@@ -467,8 +481,17 @@ pub(super) fn session_dir(session_key: &str) -> Option<PathBuf> {
 
 /// The session's folder under `root`.
 fn session_dir_in(root: &Path, session_key: &str) -> PathBuf {
-    root.join(JOURNAL_DIR)
-        .join(sha256_hex(format!("session:{session_key}").as_bytes()))
+    root.join(JOURNAL_DIR).join(folder_name(session_key))
+}
+
+/// The name of the session's folder.
+fn folder_name(session_key: &str) -> String {
+    sha256_hex(format!("session:{session_key}").as_bytes())
+}
+
+/// Whether `name` can be the name of a session's folder ([`folder_name`]).
+fn is_folder_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Apply `event` to the state in `dir` and add its entry, waiting at most
@@ -551,13 +574,13 @@ pub(super) fn stop_result(
     if std::fs::create_dir_all(dir).is_err() || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return;
     }
-    let path = dir.join("stop-results.jsonl");
+    let path = dir.join(STOP_RESULTS_FILE);
     if let Ok(m) = path.symlink_metadata() {
         if !m.is_file() {
             return;
         }
         if m.len() >= 128 * 1024
-            && std::fs::rename(&path, dir.join("stop-results.1.jsonl")).is_err()
+            && std::fs::rename(&path, dir.join(OLDER_STOP_RESULTS_FILE)).is_err()
         {
             return;
         }

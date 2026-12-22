@@ -13,6 +13,8 @@ use std::{
 
 pub(crate) const HOOK_RULES_DEFAULT: bool = false;
 pub(crate) const FETCH_HOOK: &str = "hook-rules-fetch";
+/// The fetched rules, in the session's folder ([`journal::session_dir`]).
+pub(super) const RULES_FILE: &str = "rules.json";
 
 fn enabled_by(value: Option<&str>) -> bool {
     journal::switch(value).unwrap_or(HOOK_RULES_DEFAULT)
@@ -131,7 +133,7 @@ pub(super) fn note_run(key: &str, cwd: &str, run: uuid::Uuid, workspace: Option<
 }
 
 fn path(key: &str) -> Option<PathBuf> {
-    Some(journal::session_dir(key)?.join("rules.json"))
+    Some(journal::session_dir(key)?.join(RULES_FILE))
 }
 
 pub(crate) fn cached(session_key: &str) -> Option<HookRules> {

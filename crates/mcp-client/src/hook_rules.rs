@@ -1,7 +1,9 @@
 //! Session-scoped workspace hook settings. Only the configured API can receive a call.
+use crate::shell_line;
 use reqwest::{redirect::Policy, Url};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::Duration};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
 
 const HOOK_RULES_PATH: &str = "/mcp/hook-rules";
 pub const MAX_BYTES: usize = 1 << 20;
@@ -93,104 +95,121 @@ fn same_api(api: &Url, value: &str) -> Option<Url> {
     .then_some(url)
 }
 
-/// How a command's line goes on after the part that its class names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Then {
-    /// With `&&` and nothing else: what follows runs only if that part
-    /// succeeded.
-    And,
-    /// With anything else: the line's exit status is not that part's own.
-    More,
+/// Up to this length the small engine reads a command. It is ready ten times
+/// sooner than the other one, and a hook after a command waits for little else.
+/// For each character it then takes longer.
+const SHORT: usize = 4 * 1024;
+
+/// How many commands of one line are told of.
+const MOST_PARTS: usize = 8;
+
+/// One command of a line, as a request tells of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Part {
+    pub class: String,
+    /// How it ended. `None`: the line's exit status does not say.
+    pub ok: Option<bool>,
+    /// The digest of the words of the command and of the folder it ran in, and
+    /// of a line that is no more than that.
+    pub command_sha256: String,
 }
 
-/// How `line` goes on after byte `from`, or `None` where it ends there. An
-/// operator inside a quoted argument is none, unless `from` is inside the same
-/// quotes: the quoted text is a line of its own then.
-fn goes_on(line: &str, from: usize) -> Option<Then> {
-    let bytes = line.as_bytes();
-    let something_after = |at: usize| {
-        let nothing = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'\'' | b'"');
-        !bytes[at..].iter().all(nothing)
-    };
-    let (mut quote, mut own, mut and) = (None, None, false);
-    let mut at = 0;
-    while at < bytes.len() {
-        if at <= from {
-            own = quote;
-        }
-        let (byte, next) = (bytes[at], bytes.get(at + 1));
-        if quote == Some(byte) {
-            quote = None;
-        } else if quote.is_none() && matches!(byte, b'\'' | b'"') {
-            quote = Some(byte);
-        } else if byte == b'\\' && quote != Some(b'\'') {
-            at += 1;
-        } else if at >= from && (quote.is_none() || quote == own) {
-            let before = at.checked_sub(1).map(|i| bytes[i]);
-            match byte {
-                b'&' if next == Some(&b'&') => {
-                    and = true;
-                    at += 1;
-                    while bytes.get(at + 1).is_some_and(u8::is_ascii_whitespace) {
-                        at += 1;
-                    }
-                }
-                // `2>&1`, `<&3` and `&> file` only say where a stream goes.
-                b'&' if matches!(before, Some(b'>' | b'<')) || next == Some(&b'>') => {}
-                b'&' | b'|' => return Some(Then::More),
-                b';' | b'\n' if something_after(at + 1) => return Some(Then::More),
-                b'#' if before.is_some_and(|b| b.is_ascii_whitespace()) => {
-                    while bytes.get(at + 1).is_some_and(|b| *b != b'\n') {
-                        at += 1;
-                    }
-                }
-                _ => {}
+/// Reads the lines of one request. The patterns are compiled once, when a line
+/// first needs them.
+pub struct Lines<'a> {
+    rules: &'a HookRules,
+    small: Option<Vec<Small>>,
+}
+
+/// The patterns of a class in the small engine, where it knows them all.
+type Small = Option<Vec<regex_lite::Regex>>;
+
+impl Lines<'_> {
+    fn class_of(&mut self, command: &str) -> Option<String> {
+        let classes = self.rules.classes.iter().take(32);
+        let small = self
+            .small
+            .get_or_insert_with(|| classes.clone().map(CommandClass::small).collect());
+        classes
+            .zip(small)
+            .find(|(class, small)| class.fits(small, command))
+            .map(|(class, _)| class.id.clone())
+    }
+
+    /// The commands of `line` that have a class, where that says more than what
+    /// is sent of the line as a whole: its `class`, if the rules still know it,
+    /// and how it ended (`ok`). An empty list says that none has one.
+    pub fn parts(
+        &mut self,
+        line: &str,
+        class: Option<&str>,
+        ok: Option<bool>,
+    ) -> Option<Vec<Part>> {
+        let rules = self.rules;
+        let known = |id: &&str| rules.classes.iter().any(|class| class.id == *id);
+        let by_its_output = |id: &&str| {
+            let numeric = rules.numeric_output_class.as_ref();
+            numeric.is_some_and(|class| class.id == *id)
+        };
+        let class = class.filter(known).filter(|id| !by_its_output(id));
+        let digest = |text: &str| hex::encode(Sha256::digest(text.as_bytes()));
+        let whole = |ok| Part {
+            class: class.unwrap_or_default().to_owned(),
+            ok,
+            command_sha256: digest(line),
+        };
+        let Some(commands) = shell_line::commands(line, ok) else {
+            // Whatever it was, nobody can tell what its status is about.
+            return class.map(|_| vec![whole(None)]);
+        };
+        let mut parts = Vec::new();
+        for command in commands {
+            if let Some(class) = self.class_of(&command.plain) {
+                parts.push(Part {
+                    class,
+                    ok: command.ok,
+                    command_sha256: digest(&format!("{}{}", command.folder, command.text)),
+                });
             }
         }
-        at += 1;
-    }
-    and.then_some(Then::And)
-}
-
-/// Says of the commands of one request how their lines go on. Each pattern is
-/// compiled once.
-pub struct Continuations<'a> {
-    rules: &'a HookRules,
-    compiled: HashMap<String, Vec<regex::Regex>>,
-}
-
-impl Continuations<'_> {
-    pub fn after(&mut self, class: &str, command: &str) -> Option<Then> {
-        let rules = self.rules;
-        let patterns = self.compiled.entry(class.to_owned()).or_insert_with(|| {
-            let of_class = rules.classes.iter().filter(|c| c.id == class);
-            of_class
-                .flat_map(|c| &c.patterns)
-                .filter_map(|p| {
-                    let sized = regex::RegexBuilder::new(p).size_limit(1 << 20).build();
-                    sized.ok()
-                })
-                .collect()
-        });
-        if patterns.is_empty() {
-            return None;
-        }
-        // One that fits no pattern now was named by rules that were replaced
-        // since, and which part of the line they named cannot be told.
-        patterns
-            .iter()
-            .find_map(|p| p.find(command))
-            .map_or(Some(Then::More), |part| goes_on(command, part.end()))
+        // What a status says is mostly of the last ones.
+        parts.drain(..parts.len().saturating_sub(MOST_PARTS));
+        let more = match &parts[..] {
+            [] => class.is_some(),
+            [only] => *only != whole(ok),
+            _ => true,
+        };
+        more.then_some(parts)
     }
 }
 
 impl CommandClass {
+    fn within_limits(&self) -> bool {
+        !self.id.is_empty()
+            && self.patterns.len() <= 64
+            && self.patterns.iter().all(|p| p.chars().count() <= 8192)
+    }
+
+    fn small(&self) -> Small {
+        let small = |pattern: &String| {
+            let mut builder = regex_lite::RegexBuilder::new(pattern);
+            builder.size_limit(1 << 20).build().ok()
+        };
+        let patterns = self.patterns.iter().map(small);
+        self.within_limits().then(|| patterns.collect())?
+    }
+
+    fn fits(&self, small: &Small, command: &str) -> bool {
+        match small {
+            Some(patterns) if command.len() <= SHORT => {
+                patterns.iter().any(|pattern| pattern.is_match(command))
+            }
+            _ => self.compile().is_some_and(|set| set.is_match(command)),
+        }
+    }
+
     fn compile(&self) -> Option<regex::RegexSet> {
-        if self.id.is_empty()
-            || self.patterns.len() > 64
-            || self.patterns.iter().any(|p| p.chars().count() > 8192)
-        {
+        if !self.within_limits() {
             return None;
         }
         regex::RegexSetBuilder::new(&self.patterns)
@@ -238,12 +257,12 @@ impl HookRules {
         self.takes("runs")
     }
 
-    /// What says how the commands of a request go on, or `None` where the
-    /// server takes no such part.
-    pub fn continuations(&self) -> Option<Continuations<'_>> {
-        self.takes("then").then(|| Continuations {
+    /// What reads the lines of a request, or `None` where the server takes
+    /// no more than one class for each.
+    pub fn lines(&self) -> Option<Lines<'_>> {
+        self.takes("parts").then_some(Lines {
             rules: self,
-            compiled: HashMap::new(),
+            small: None,
         })
     }
 
@@ -251,7 +270,10 @@ impl HookRules {
         self.classes
             .iter()
             .take(32)
-            .find(|c| c.compile().is_some_and(|r| r.is_match(command)))
+            .find(|class| {
+                let small = (command.len() <= SHORT).then(|| class.small()).flatten();
+                class.fits(&small, command)
+            })
             .map(|c| c.id.as_str())
     }
 
@@ -428,63 +450,141 @@ mod tests {
     }
 
     #[test]
-    fn a_line_says_how_it_goes_on_after_the_part_its_class_names() {
-        let rules = rules(json!({"takes":["then"],"classes":[
-            {"id":"t","patterns":[r"^(?:run -- ')?echo\b", r"^printf\b"]},
-            {"id":"whole","patterns":["^date$"]}]}));
-        let mut lines = rules.continuations().unwrap();
-        for command in [
-            "echo",
-            "echo one two",
-            "echo one > file 2>&1",
-            "echo one &> file",
-            "echo one <&3",
-            "echo one;",
-            "echo one \n",
-            r#"echo 'one | two; three' "four && five""#,
-            r"echo one\;two \| three",
-            "echo one # first; then | more",
-            "run -- 'echo one'",
-            "run -- 'echo one;'",
-            "printf one",
-        ] {
-            assert_eq!(lines.after("t", command), None, "{command}");
+    fn each_command_of_a_line_is_told_of_with_its_own_class_and_end() {
+        let rules = rules(json!({"takes":["parts"],
+            "numeric_output_class":{"id":"n","patterns":["^show "]},
+            "classes":[{"id":"t","patterns":[r"^check\b", r"^verify\b"]},
+                {"id":"b","patterns":["^make$"]},{"id":"n","patterns":["^count$"]}]}));
+        let mut lines = rules.lines().unwrap();
+        let mut told = |line: &str, class: Option<&str>, ok: bool| {
+            lines.parts(line, class, Some(ok)).map(|parts| {
+                let short = |part: Part| (part.class, part.ok);
+                parts.into_iter().map(short).collect::<Vec<_>>()
+            })
+        };
+        let part = |class: &str, ok: Option<bool>| (class.to_owned(), ok);
+        // One command says it all with the class it has.
+        for line in ["check", "check one 'a; b'", "cd web && check"] {
+            assert_eq!(told(line, Some("t"), true), None, "{line}");
         }
-        for command in [
-            "echo one && ls",
-            "echo one 2>&1 && ls && ls",
-            "echo one &&\n  ls",
-            "echo one \\\n && ls",
-            "run -- 'echo one && ls'",
-            "run -- 'echo one' && ls",
+        for (line, class) in [
+            ("ls", None),
+            ("ls | tail", None),
+            ("ls", Some("shell")),
+            // This class came from what the command printed.
+            ("show it | tail", Some("n")),
         ] {
-            assert_eq!(lines.after("t", command), Some(Then::And), "{command}");
+            assert_eq!(told(line, class, true), None, "{line}");
         }
-        for command in [
-            "echo one | tail",
-            "echo one 2>&1 | tail",
-            "echo one |& tail",
-            "echo one || true",
-            "echo one; ls",
-            "echo one\nls",
-            "echo one &",
-            "echo one & ls",
-            "echo one && ls; date",
-            "echo one && ls | tail",
-            r#"echo "one" | tail"#,
-            "run -- 'echo one | tail'",
-            "run -- 'echo one' | tail",
-            // It was named by rules that are gone.
-            "cat one",
+        for (line, class, well, badly) in [
+            (
+                "check && make",
+                Some("t"),
+                vec![part("t", Some(true)), part("b", Some(true))],
+                vec![part("t", None), part("b", None)],
+            ),
+            (
+                "ls -a && check && echo ok",
+                None,
+                vec![part("t", Some(true))],
+                vec![part("t", None)],
+            ),
+            (
+                "check | tail",
+                Some("t"),
+                vec![part("t", None)],
+                vec![part("t", None)],
+            ),
+            (
+                "cd web && check > out",
+                Some("t"),
+                vec![part("t", Some(true))],
+                vec![part("t", Some(false))],
+            ),
+            // The class was not this line's: it has no command of any.
+            ("ls; echo check", Some("t"), vec![], vec![]),
+            // Nobody can read it.
+            (
+                "check 'one",
+                Some("t"),
+                vec![part("t", None)],
+                vec![part("t", None)],
+            ),
+            // The rules had run out when it ran, and are there again.
+            (
+                "check",
+                Some("shell"),
+                vec![part("t", Some(true))],
+                vec![part("t", Some(false))],
+            ),
         ] {
-            assert_eq!(lines.after("t", command), Some(Then::More), "{command}");
+            assert_eq!(told(line, class, true), Some(well), "{line}");
+            assert_eq!(told(line, class, false), Some(badly), "{line}");
         }
-        assert_eq!(lines.after("whole", "date"), None);
-        assert_eq!(lines.after("another", "echo one | tail"), None);
-        let words = serde_json::to_value([Then::And, Then::More]).unwrap();
-        assert_eq!(words, json!(["and", "more"]));
+        let many = told(&"check;".repeat(40), Some("t"), true).unwrap();
+        assert_eq!(many.len(), MOST_PARTS);
+        assert_eq!(many.last(), Some(&part("t", Some(true))));
+        // The same command in the same folder has one digest, whatever stands beside it.
+        let digest = |line: &str| {
+            let mut lines = rules.lines().unwrap();
+            let parts = lines.parts(line, Some("shell"), None).unwrap();
+            parts
+                .into_iter()
+                .find(|p| p.class == "t")
+                .unwrap()
+                .command_sha256
+        };
+        let plain = digest("check a");
+        assert_eq!(plain, hex::encode(Sha256::digest(b"check a")));
+        for line in [
+            "make && check a; ls",
+            "check  a 2>&1",
+            "timeout 9 check a > out",
+        ] {
+            assert_eq!(plain, digest(line), "{line}");
+        }
+        assert_eq!(
+            digest("cd web && check a"),
+            digest("cd web && make && check a")
+        );
+        assert_ne!(plain, digest("cd web && check a"));
+        assert_ne!(plain, digest("check b"));
         let older = self::rules(json!({"takes":["runs"]}));
-        assert!(older.continuations().is_none());
+        assert!(older.lines().is_none());
+    }
+
+    #[test]
+    fn a_long_command_and_a_pattern_the_small_engine_does_not_know_are_read_all_the_same() {
+        let rules = rules(json!({"takes":["parts"],"classes":[
+            {"id":"t","patterns":[r"^check\b(?:[ \t]+[^\s'\x22]+)*[ \t]*$"]},
+            {"id":"u","patterns":[r"^\p{Lu}+$"]},
+            {"id":"broken","patterns":["("]}]}));
+        assert!(rules.classes[1].small().is_none());
+        let long = format!("check {}", "word ".repeat(2 * SHORT));
+        for (command, class) in [
+            ("check", Some("t")),
+            (&long, Some("t")),
+            ("check 'a'", None),
+            ("ÉTÉ", Some("u")),
+            ("été", None),
+        ] {
+            assert_eq!(rules.class_of(command), class);
+            assert_eq!(rules.lines().unwrap().class_of(command).as_deref(), class);
+        }
+    }
+
+    #[test]
+    fn a_part_holds_a_class_an_end_and_a_digest_and_no_text() {
+        let rules = rules(json!({"takes":["parts"],"classes":[{"id":"t","patterns":["^check"]}]}));
+        let parts = rules
+            .lines()
+            .unwrap()
+            .parts("check private && ls private", Some("t"), Some(true))
+            .unwrap();
+        let sent = serde_json::to_value(&parts[0]).unwrap();
+        assert_eq!(sent.as_object().unwrap().len(), 3);
+        assert_eq!((&sent["class"], &sent["ok"]), (&json!("t"), &json!(true)));
+        assert!(!sent.to_string().contains("private"));
     }
 
     #[test]

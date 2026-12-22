@@ -6,17 +6,22 @@ use super::{
 use crate::hook_handlers::{
     common, durable_capture::with_locked_json_within, hook_rules, read_stdin_json,
 };
-use mcp_client::hook_rules::{Continuations, HookRules, Then};
+use mcp_client::hook_rules::{Client, HookRules, Lines, Part};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader},
     path::Path,
+    time::Duration,
 };
 
 pub(crate) const SEND_HOOK: &str = "journal-send";
 pub(crate) const BATCH: usize = 200;
+/// How often what the server did not take is sent, at the pace it asked for.
+const TRIES: u32 = 6;
+/// Nobody waits for a sender.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
 pub(crate) struct UploadEntry {
@@ -28,7 +33,7 @@ pub(crate) struct UploadEntry {
     kind: &'static str,
     class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    then: Option<Then>,
+    parts: Option<Vec<Part>>,
     ok: Option<bool>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
@@ -37,9 +42,10 @@ pub(crate) struct UploadEntry {
 }
 
 impl UploadEntry {
-    /// `lines` says how a command goes on, where the server takes that.
-    fn new(key: &str, e: &JournalEntry, lines: &mut Option<Continuations>) -> Option<Self> {
-        let hash = Sha256::digest(format!("{key}:{}", e.seq));
+    /// `lines` reads what a command line ran, where the server takes that.
+    fn new(key: &str, e: &JournalEntry, lines: &mut Option<Lines>) -> Option<Self> {
+        // With its time: a journal that starts again counts from one again.
+        let hash = Sha256::digest(format!("{key}:{}:{}", e.seq, e.at_ms));
         let event_id = uuid::Builder::from_custom_bytes(hash[..16].try_into().ok()?).into_uuid();
         let kind = match e.kind {
             Kind::Read => "read",
@@ -55,10 +61,10 @@ impl UploadEntry {
             write_seq: e.write_seq,
             kind,
             class: e.class.clone(),
-            then: lines
+            parts: lines
                 .as_mut()
-                .zip(e.class.as_deref().zip(e.command.as_deref()))
-                .and_then(|(lines, (class, command))| lines.after(class, command)),
+                .zip(e.command.as_deref())
+                .and_then(|(lines, line)| lines.parts(line, e.class.as_deref(), e.ok)),
             ok: e.ok,
             exit_code: e.exit_code,
             duration_ms: e.duration_ms,
@@ -79,7 +85,7 @@ pub(crate) fn entries(
     through: u64,
     rules: &HookRules,
 ) -> Option<Vec<UploadEntry>> {
-    let mut lines = rules.continuations();
+    let mut lines = rules.lines();
     let mut result = Vec::new();
     let mut last = after;
     for name in [OLDER_ENTRIES_FILE, ENTRIES_FILE] {
@@ -87,7 +93,10 @@ pub(crate) fn entries(
             continue;
         };
         for line in BufReader::new(file).split(b'\n') {
-            let entry: JournalEntry = serde_json::from_slice(&line.ok()?).ok()?;
+            // Half a line, from a disk that was full, hides no other.
+            let Ok(entry) = serde_json::from_slice::<JournalEntry>(&line.ok()?) else {
+                continue;
+            };
             if entry.seq > through {
                 return Some(result);
             }
@@ -113,7 +122,7 @@ pub(crate) fn turn_entries(
     rules: &HookRules,
 ) -> Option<Vec<UploadEntry>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut lines = rules.continuations();
+    let mut lines = rules.lines();
     let mut result = Vec::new();
     let mut through = current.seq;
     'files: for name in [ENTRIES_FILE, OLDER_ENTRIES_FILE] {
@@ -129,7 +138,9 @@ pub(crate) fn turn_entries(
         let mut bytes = Vec::new();
         file.take(len - start).read_to_end(&mut bytes).ok()?;
         for line in bytes.rsplit(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            let entry: JournalEntry = serde_json::from_slice(line).ok()?;
+            let Ok(entry) = serde_json::from_slice::<JournalEntry>(line) else {
+                continue;
+            };
             if entry.seq > through {
                 continue;
             }
@@ -193,8 +204,10 @@ async fn send(key: &str) -> Option<()> {
 /// Send what waits, and what came while it was sent. Where the server says
 /// how long an entry may wait, stay for that long after each request and look
 /// again, so that one process sends for a session at work, and no more often.
-/// The last entry there was when nothing more waited.
+/// It then also tries again what the server did not take. The last entry there
+/// was when nothing more waited.
 async fn send_all(key: &str, dir: &Path) -> Option<u64> {
+    let mut tries = 0;
     loop {
         let (cache, cfg) = hook_rules::load(key)?;
         let call = cache.rules.calls.upload.as_ref()?;
@@ -208,22 +221,39 @@ async fn send_all(key: &str, dir: &Path) -> Option<u64> {
             return None;
         }
         let runs = cache.runs(key, &cfg, &current);
-        for batch in pending.chunks(BATCH) {
-            let mut body =
-                serde_json::json!({"session_key":key,"repo_key":cache.repo_key,"entries":batch});
-            if !runs.is_empty() {
-                body["runs"] = serde_json::json!(runs);
-            }
-            hook_rules::client(&cfg).post(&call.url, &body).await?;
-            let seq = batch.last()?.seq;
-            with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {
-                s.sent_seq = s.sent_seq.max(seq);
-            })?;
+        let mut about = serde_json::json!({"session_key":key,"repo_key":cache.repo_key});
+        if !runs.is_empty() {
+            about["runs"] = serde_json::json!(runs);
         }
-        if let Some(time) = call.every() {
-            tokio::time::sleep(time).await;
+        let client = Client {
+            timeout: SEND_TIMEOUT,
+            ..hook_rules::client(&cfg)
+        };
+        let sent = send_batches(&client, &call.url, about, &pending, dir).await;
+        tries = if sent.is_some() { 0 } else { tries + 1 };
+        match call.every() {
+            Some(time) if tries < TRIES => tokio::time::sleep(time).await,
+            _ => sent?,
         }
     }
+}
+
+async fn send_batches(
+    client: &Client<'_>,
+    url: &str,
+    mut body: serde_json::Value,
+    pending: &[UploadEntry],
+    dir: &Path,
+) -> Option<()> {
+    for batch in pending.chunks(BATCH) {
+        body["entries"] = serde_json::json!(batch);
+        client.post(url, &body).await?;
+        let seq = batch.last()?.seq;
+        with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {
+            s.sent_seq = s.sent_seq.max(seq);
+        })?;
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -247,6 +277,29 @@ mod tests {
         assert!(!value.to_string().contains("private"));
         assert_eq!(value, mapped("s"));
         assert_ne!(value["event_id"], mapped("another")["event_id"]);
+        let mut again = local.clone();
+        again.at_ms += 1;
+        let again = UploadEntry::new("s", &again, &mut None).unwrap();
+        assert_ne!(value["event_id"], json!(again.event_id));
         assert!(uuid::Uuid::parse_str(value["event_id"].as_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn half_a_line_hides_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |seq: u64| json!({"seq":seq,"turn":1,"kind":"edit"}).to_string();
+        let torn = format!("{}\n{}\n{}\n", line(1), &line(2)[..9], line(3));
+        std::fs::write(dir.path().join(ENTRIES_FILE), torn).unwrap();
+        let rules = HookRules::default();
+        let seqs = |found: Option<Vec<UploadEntry>>| -> Vec<u64> {
+            found.unwrap().iter().map(|entry| entry.seq).collect()
+        };
+        assert_eq!(seqs(entries(dir.path(), "s", 0, 3, &rules)), [1, 3]);
+        let now = JournalState {
+            seq: 3,
+            turn: 1,
+            ..JournalState::default()
+        };
+        assert_eq!(seqs(turn_entries(dir.path(), "s", 0, &now, &rules)), [1, 3]);
     }
 }

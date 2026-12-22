@@ -1,10 +1,16 @@
-use axum::{http::Uri, Json, Router};
+use axum::{
+    http::{StatusCode, Uri},
+    Json, Router,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -20,6 +26,8 @@ struct Home {
     url: String,
     requests: Arc<Mutex<Vec<Uri>>>,
     bodies: Arc<Mutex<Vec<Value>>>,
+    /// How many uploads the server refuses first.
+    refusals: Arc<AtomicUsize>,
 }
 
 impl Home {
@@ -45,16 +53,22 @@ impl Home {
         let seen = requests.clone();
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let received = bodies.clone();
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let refuse = refusals.clone();
         let calls = calls(&url);
         let app = Router::new().fallback(move |uri: Uri, body:axum::body::Bytes| {
             if uri.path()=="/echo" { received.lock().unwrap().push(serde_json::from_slice(&body).unwrap()); }
             let calls = calls.clone();
             seen.lock().unwrap().push(uri.clone());
+            let refused = uri.path() == "/echo"
+                && refuse.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
             async move {
-                if uri.path().ends_with("/mcp/hook-rules") {
-                    Json(json!({"version":1,"calls":calls,"classes":[{"id":"t","patterns":["^echo "]}]}))
+                if refused {
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                } else if uri.path().ends_with("/mcp/hook-rules") {
+                    Ok(Json(json!({"version":1,"calls":calls,"classes":[{"id":"t","patterns":["^echo "]}]})))
                 } else {
-                    Json(json!({"data":{}}))
+                    Ok(Json(json!({"data":{}})))
                 }
             }
         });
@@ -64,6 +78,7 @@ impl Home {
             url,
             requests,
             bodies,
+            refusals,
         }
     }
 
@@ -85,7 +100,12 @@ impl Home {
 
     async fn hook(&self, name: &str, switch: &str, key: &str, mut input: Value) {
         input["session_id"] = json!(SESSION);
-        input["cwd"] = json!(self.root.path());
+        let cwd = input["cwd"].take();
+        input["cwd"] = if cwd.is_null() {
+            json!(self.root.path())
+        } else {
+            cwd
+        };
         let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
             .args(["hook", name, "--contextstream-managed-hook=v1"])
             .env_clear()
@@ -272,13 +292,66 @@ async fn an_entry_waits_no_longer_than_the_server_says_and_no_request_follows_so
     arrived(2).await;
     assert!(first.elapsed() > Duration::from_secs(4));
     assert_eq!(sent(), [1, 2]);
+    // The server is away for a moment: the same process sends it again, at
+    // the same pace, and nobody has to ask.
+    home.refusals.store(1, Ordering::SeqCst);
+    home.hook("git-bash-observed", "on", "example-key", ran("echo four"))
+        .await;
+    arrived(4).await;
+    let bodies = home.bodies.lock().unwrap();
+    assert_eq!(bodies[2], bodies[3]);
 }
 
-/// Whether the exit status is that of the part its class names is said to a
-/// server that takes it, and to no other.
+/// A session's shell moves about in its checkout, and its rules hold there.
 #[tokio::test]
-async fn how_a_line_goes_on_is_told_only_where_the_rules_take_it() {
-    for (takes, told) in [(json!(["then"]), true), (json!([]), false)] {
+async fn a_session_goes_on_in_another_folder_of_its_checkout() {
+    let home = Home::with_upload(true).await;
+    let (web, other) = (home.root.path().join("web"), home.root.path().join("other"));
+    for folder in [
+        home.root.path().join(".git"),
+        web.clone(),
+        other.join(".git"),
+    ] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    let ran = |folder: &PathBuf| {
+        json!({"hook_event_name":"PostToolUse","tool_name":"Bash","cwd":folder,
+            "tool_input":{"command":"echo one"},"tool_response":{"stdout":"one","interrupted":false}})
+    };
+    for folder in [&web, &other] {
+        home.hook("git-bash-observed", "on", "example-key", ran(folder))
+            .await;
+    }
+    let read = |file: &str| std::fs::read_to_string(home.dir().join(file)).unwrap();
+    let classes: Vec<Value> = read("entries.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["class"].take())
+        .collect();
+    assert_eq!(
+        classes,
+        ["t", "shell"],
+        "another checkout has its own rules"
+    );
+    let after = || serde_json::from_str::<Value>(&read("rules.json")).unwrap()["after_seq"].take();
+    // The next prompt comes from there: what waits is still sent.
+    home.hook("hook-rules-fetch", "on", "example-key", json!({"cwd":web}))
+        .await;
+    assert_eq!(after(), 0);
+    home.hook("journal-send", "on", "example-key", json!({"cwd":other}))
+        .await;
+    assert!(home.bodies.lock().unwrap().is_empty());
+    home.hook("journal-send", "on", "example-key", json!({"cwd":web}))
+        .await;
+    assert_eq!(home.bodies.lock().unwrap().len(), 1);
+}
+
+/// What each command of a line was is said to a server that takes it, and to
+/// no other.
+#[tokio::test]
+async fn the_commands_of_a_line_are_told_only_where_the_rules_take_them() {
+    for (takes, told) in [(json!(["parts"]), true), (json!([]), false)] {
         let home = Home::with_upload(true).await;
         home.hook("hook-rules-fetch", "on", "example-key", json!({}))
             .await;
@@ -288,11 +361,11 @@ async fn how_a_line_goes_on_is_told_only_where_the_rules_take_it() {
         std::fs::write(&path, cache.to_string()).unwrap();
         let commands = [
             ("echo one", None),
-            ("echo one && ls", Some("and")),
-            ("echo one | tail", Some("more")),
+            ("ls && echo one", Some(json!([true]))),
+            ("echo one | tail", Some(json!([null]))),
             ("ls | tail", None),
         ];
-        for (command, _) in commands {
+        for (command, _) in &commands {
             home.hook(
                 "git-bash-observed",
                 "on",
@@ -307,9 +380,13 @@ async fn how_a_line_goes_on_is_told_only_where_the_rules_take_it() {
         let bodies = home.bodies.lock().unwrap();
         let sent = bodies[0]["entries"].as_array().unwrap();
         assert_eq!(sent.len(), commands.len());
-        for (entry, (command, then)) in sent.iter().zip(commands) {
-            let then = then.filter(|_| told);
-            assert_eq!(entry.get("then").and_then(Value::as_str), then, "{command}");
+        for (entry, (command, ended)) in sent.iter().zip(commands) {
+            let parts = entry.get("parts").map(|parts| {
+                let parts = parts.as_array().unwrap();
+                assert!(parts.iter().all(|part| part["class"] == "t"), "{command}");
+                json!(parts.iter().map(|part| &part["ok"]).collect::<Vec<_>>())
+            });
+            assert_eq!(parts, ended.filter(|_| told), "{command}");
         }
     }
 }
@@ -324,39 +401,46 @@ async fn explicit_failures_and_interruptions_cannot_record_a_successful_command(
     cache["rules"]["numeric_output_class"] = json!({"id":"quantity","patterns":["^show "]});
     std::fs::write(&path, cache.to_string()).unwrap();
     let cases = [
-        ("echo one", json!({}), true, Some("t"), Some(0)),
+        ("echo one", json!({}), Some(true), Some("t"), Some(0)),
         (
             "echo two",
             json!({"exit_code":7}),
-            false,
+            Some(false),
             Some("t"),
             Some(7),
         ),
         (
             "echo three",
             json!({"interrupted":true,"exit_code":0}),
-            false,
+            None,
             Some("t"),
             None,
         ),
         (
             "show sample",
             json!({"stdout":"private 10 ms","exit_code":1}),
-            false,
+            Some(false),
             None,
             Some(1),
         ),
         (
             "echo four",
             json!({"exitCode":"2"}),
-            false,
+            Some(false),
             Some("t"),
             Some(2),
         ),
         (
             "echo five",
             json!({"exit_code":0,"success":false}),
-            false,
+            Some(false),
+            Some("t"),
+            None,
+        ),
+        (
+            "echo six && cd web",
+            json!({"exit_code":1,"stderr":"bash: line 1: cd: web: No such file or directory"}),
+            None,
             Some("t"),
             None,
         ),
@@ -377,7 +461,7 @@ async fn explicit_failures_and_interruptions_cannot_record_a_successful_command(
     let sent = &bodies[0]["entries"];
     assert_eq!(sent.as_array().unwrap().len(), cases.len());
     for (i, (_, _, ok, class, code)) in cases.iter().enumerate() {
-        assert_eq!(sent[i]["ok"].as_bool(), Some(*ok), "row {i}");
+        assert_eq!(sent[i]["ok"].as_bool(), *ok, "row {i}");
         assert_eq!(sent[i]["class"].as_str(), *class, "row {i}");
         assert_eq!(sent[i]["exit_code"].as_i64(), *code, "row {i}");
     }
@@ -386,6 +470,43 @@ async fn explicit_failures_and_interruptions_cannot_record_a_successful_command(
         serde_json::from_slice(&std::fs::read(home.dir().join("state.json")).unwrap()).unwrap();
     assert_eq!(state["last_ok"]["t"]["seq"], 1);
     assert_eq!(state["last_ok"]["shell"]["seq"], 1);
+}
+
+/// A failed call says of the command it made only what became of the command.
+#[tokio::test]
+async fn a_command_that_was_stopped_or_never_ran_is_sent_without_a_result() {
+    let home = Home::with_upload(true).await;
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    let cases = [
+        ("Exit code 7\none failed", false, json!([false, 7, 41])),
+        ("Exit code 137\nstopped", true, json!([null, null, null])),
+        (
+            "Exit code 1\nbash: line 1: cd: web: No such file or directory",
+            false,
+            json!([null, null, null]),
+        ),
+    ];
+    for (error, stopped, _) in &cases {
+        home.hook(
+            "post-tool-use-failure",
+            "on",
+            "example-key",
+            json!({"hook_event_name":"PostToolUseFailure","tool_name":"Bash",
+                "tool_input":{"command":"cd web && echo one"},"error":error,"is_interrupt":stopped,
+                "duration_ms":41}),
+        )
+        .await;
+    }
+    home.hook("journal-send", "on", "example-key", json!({}))
+        .await;
+    let bodies = home.bodies.lock().unwrap();
+    let sent = bodies[0]["entries"].as_array().unwrap();
+    assert_eq!(sent.len(), cases.len());
+    for (entry, (error, _, ended)) in sent.iter().zip(&cases) {
+        let told = json!([entry["ok"], entry["exit_code"], entry["duration_ms"]]);
+        assert_eq!(&told, ended, "{error}");
+    }
 }
 
 /// What a command that still runs is sent as: that it ran, of which class, and

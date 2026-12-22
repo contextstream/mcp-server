@@ -396,7 +396,7 @@ fn a_command_that_still_runs_is_recorded_without_a_result() {
         // The shell itself put it there: the answer is that of a command that
         // succeeded, and came at once.
         bash("cargo test > t.log 2>&1 &", json!({}), json!({})),
-        // A background call that could not start has failed, and is no success.
+        // A background call that could not start.
         bash(
             "cargo test",
             json!({"run_in_background": true}),
@@ -410,11 +410,12 @@ fn a_command_that_still_runs_is_recorded_without_a_result() {
 
     let entries = machine.entries();
     assert_eq!(entries.len(), 6, "{entries:?}");
-    for (entry, command) in entries[1..5].iter().zip([
+    for (entry, command) in entries[1..].iter().zip([
         "cargo test",
         "cargo test",
         "cargo test",
         "cargo test > t.log 2>&1 &",
+        "cargo test",
     ]) {
         assert_eq!(entry["kind"], "shell");
         assert_eq!(entry["command"], command);
@@ -424,12 +425,11 @@ fn a_command_that_still_runs_is_recorded_without_a_result() {
             assert!(entry.get(unknown).is_none(), "{unknown}: {entry}");
         }
     }
-    assert_eq!(entries[5]["ok"], false);
     // No success of a command that has not ended, and the failure before it
     // still counts.
     let state = machine.state();
     assert_eq!(state["last_ok"], json!({}));
-    assert_eq!(state["failures"], json!({ sha256_hex(b"cargo test"): 2 }));
+    assert_eq!(state["failures"], json!({ sha256_hex(b"cargo test"): 1 }));
     let shown = show(&machine, &["--session", SESSION]);
     assert!(
         shown

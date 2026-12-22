@@ -30,6 +30,7 @@ use mcp_client::CaptureVcsLocalEventParams;
 use serde_json::Value;
 use std::path::Path;
 
+use super::post_tool_use_failure::never_got_there;
 use super::{common, git_common, read_stdin_json, write_stdout_json, HookOutput};
 
 /// Allow-listed git mutations parsed from a shell command.
@@ -241,14 +242,17 @@ fn ends_in_background(command: &str) -> bool {
 
 /// How the command ended: whether it succeeded, and its exit status.
 /// A successful PostToolUse may omit the exit status. An explicit failure
-/// or an interruption takes precedence over that default, even with code 0.
-/// Neither is known of a command that still runs: that its call came back says
-/// only that it was started.
-fn shell_outcome(input: &Value) -> (Option<bool>, Option<i32>) {
+/// takes precedence over that default, even with code 0. Neither is known of
+/// a command that was interrupted, that a failed `cd` kept from running, or that
+/// still runs: that its call came back says only that it was started.
+fn shell_outcome(input: &Value, command: &str) -> (Option<bool>, Option<i32>) {
     let response = &input["tool_response"];
-    let failed = response["interrupted"] == true
-        || response["success"] == false
-        || response["is_error"] == true;
+    let never_ran = || {
+        let said = ["stderr", "stdout", "output"].map(|field| response[field].as_str());
+        let mut said = said.into_iter().flatten();
+        said.any(|text| never_got_there(command, text))
+    };
+    let failed = response["success"] == false || response["is_error"] == true;
     for key in ["exit_code", "exitCode"] {
         let Some(value) = response.get(key) else {
             continue;
@@ -258,12 +262,16 @@ fn shell_outcome(input: &Value) -> (Option<bool>, Option<i32>) {
             .and_then(|n| i32::try_from(n).ok())
             .or_else(|| value.as_str()?.trim().parse().ok());
         if code != Some(0) {
-            return (Some(false), code);
+            return if never_ran() {
+                (None, None)
+            } else {
+                (Some(false), code)
+            };
         }
     }
     if failed {
         (Some(false), None)
-    } else if still_running(input) {
+    } else if response["interrupted"] == true || still_running(input) {
         (None, None)
     } else {
         (Some(true), Some(0))
@@ -277,7 +285,7 @@ pub async fn handle() -> Result<()> {
     super::check_timing::settle(&input);
     let command = extract_command(&input);
 
-    let (ok, exit_code) = shell_outcome(&input);
+    let (ok, exit_code) = shell_outcome(&input, &command);
     // Keep the existing host boundary. Cursor runs this hook for every
     // shell command and does not supply a reliable success signal here.
     if !super::input_is_cursor(&input) && !command.trim().is_empty() {
@@ -306,8 +314,12 @@ pub async fn handle() -> Result<()> {
     }
 
     let cwd = common::extract_cwd(&input);
+    // It succeeded, or still runs and can. One that was stopped or never ran
+    // changed nothing that could be tagged as this session's.
+    let in_background =
+        ok.is_none() && input["tool_response"]["interrupted"] != true && still_running(&input);
     let tag_session = async {
-        if ok == Some(false) || command.trim().is_empty() {
+        if !(ok == Some(true) || in_background) || command.trim().is_empty() {
             return;
         }
         let verbs = classify(&command);

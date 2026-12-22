@@ -247,6 +247,17 @@ pub(super) fn session_for(cwd: &str) -> Option<&'static str> {
     identity_for(cwd)?.session.as_deref()
 }
 
+/// The folder this hook was decided for, where it belongs to `session`.
+pub(super) fn of_session(session: &str) -> Option<&'static Path> {
+    let identity = DECIDED_FOR.get()?;
+    (identity.session.as_deref() == Some(session)).then_some(identity.folder.as_path())
+}
+
+/// The top folder of the checkout that holds `folder`, without asking git.
+pub(super) fn checkout_of(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|dir| dir.join(".git").exists())
+}
+
 /// Only the mapping verified against this checkout by the folder decision.
 pub(super) fn mapped_scope(cwd: &str) -> Option<(Option<String>, Option<String>)> {
     let (workspace, project) = identity_for(cwd)?.mapping.as_ref()?;

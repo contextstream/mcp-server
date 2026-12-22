@@ -59,14 +59,17 @@ pub async fn handle() -> Result<()> {
             input.get("tool_input").unwrap_or(&Value::Null),
         ),
     ) {
+        // Whether it is known how it ended. Where it is not, the entry has no
+        // success, no status and no duration.
+        let ended = input["is_interrupt"] != true && !never_got_there(command, &error_text);
         super::journal::record(
             &session,
             super::journal::Event::Shell {
                 tool: tool_name.to_string(),
                 command: command.to_string(),
-                ok: Some(false),
-                exit_code: extract_exit_code(&error_text.to_lowercase()),
-                duration_ms: super::journal::duration_ms(&input),
+                ok: ended.then_some(false),
+                exit_code: extract_exit_code(&error_text.to_lowercase()).filter(|_| ended),
+                duration_ms: super::journal::duration_ms(&input).filter(|_| ended),
             },
         );
     }
@@ -432,9 +435,28 @@ fn counters_path() -> PathBuf {
     PathBuf::from(FAILURE_COUNTERS_FILE)
 }
 
+/// Whether the shell says that it could not enter the folder that the rest of
+/// `command` was to run in: then the rest did not run, and nothing is known of
+/// it.
+pub(super) fn never_got_there(command: &str, said: &str) -> bool {
+    command.contains("cd ") && [" cd:", ":cd:"].iter().any(|cd| said.contains(cd))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_to_run_in_a_folder_that_is_not_there_did_not_run() {
+        let bash = "Exit code 1\n/bin/bash: line 1: cd: web: No such file or directory";
+        let zsh = "Exit code 1\n(eval):cd:1: no such file or directory: web";
+        assert!(never_got_there("cd web && npm test", bash));
+        assert!(never_got_there("(cd web && npm test)", zsh));
+        assert!(!never_got_there("npm test", bash));
+        for failed in ["1 test failed", "etcd: connection refused"] {
+            assert!(!never_got_there("cd web && npm test", failed));
+        }
+    }
 
     #[test]
     fn fingerprint_scrubs_paths_and_classes_token_limit() {

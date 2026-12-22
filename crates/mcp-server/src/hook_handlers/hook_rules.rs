@@ -41,6 +41,14 @@ impl Cache {
         }
     }
 
+    /// Whether `folder` is where these rules were fetched, or another folder
+    /// of the same checkout: a session's shell moves about in it.
+    fn covers(&self, folder: &Path) -> bool {
+        let here = Path::new(&self.cwd);
+        here == folder
+            || folder::checkout_of(folder).is_some_and(|top| folder::checkout_of(here) == Some(top))
+    }
+
     fn fresh(&self, now: u64) -> bool {
         now.checked_sub(self.written)
             .is_some_and(|age| age < self.ttl())
@@ -152,10 +160,10 @@ pub(super) fn load_checked(session_key: &str) -> Result<(Cache, common::ApiConfi
     if !entry.fresh(journal::now_unix_ms() / 1000) {
         return Err("expired");
     }
-    if folder::session_for(&entry.cwd) != Some(session_key) {
-        return Err("session_changed");
-    }
-    let cfg = common::load_config(&entry.cwd);
+    let folder = folder::of_session(session_key)
+        .filter(|folder| entry.covers(folder))
+        .ok_or("session_changed")?;
+    let cfg = common::load_config(&folder.to_string_lossy());
     if entry.scope != scope(session_key, &cfg) {
         return Err("scope_changed");
     }
@@ -252,7 +260,9 @@ async fn refresh(input: Value) -> Option<()> {
     let scope = scope(&key, &cfg);
     // A new caller or checkout must not inherit the previous one's backlog.
     let after_seq = read(&key)
-        .filter(|prev| prev.scope == scope && prev.cwd == cwd && prev.repo_key == repo_key)
+        .filter(|prev| {
+            prev.scope == scope && prev.covers(Path::new(&cwd)) && prev.repo_key == repo_key
+        })
         .map(|prev| prev.after_seq)
         .unwrap_or_else(|| {
             journal::session_dir(&key)

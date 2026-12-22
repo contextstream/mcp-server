@@ -45,6 +45,7 @@ pub mod rejected_files;
 pub mod remote_checks;
 pub mod retry;
 pub mod run_progress;
+mod shell_line;
 pub mod stage_timings;
 pub mod studio;
 pub mod ticket;

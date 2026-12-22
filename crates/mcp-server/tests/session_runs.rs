@@ -281,13 +281,13 @@ fn stop_call() -> Value {
         "last_assistant_message":"Ready.","transcripts_enabled":false})
 }
 
-/// The bytes both requests have always had.
-const STOP: &str = r#"{"session_key":"example","turn":0,"message":"Ready.","stop_hook_active":false,"tree":null,"repo_key":null,"entries":[{"event_id":"750677e9-b953-845b-a506-9d27a3775fbc","seq":1,"turn":0,"epoch":0,"write_seq":0,"kind":"edit","class":null,"ok":null,"exit_code":null,"duration_ms":null,"command_sha256":null,"at":"1970-01-01T00:00:01+00:00"}]}"#;
-const UPLOAD: &str = r#"{"entries":[{"at":"1970-01-01T00:00:01+00:00","class":null,"command_sha256":null,"duration_ms":null,"epoch":0,"event_id":"750677e9-b953-845b-a506-9d27a3775fbc","exit_code":null,"kind":"edit","ok":null,"seq":1,"turn":0,"write_seq":0}],"repo_key":null,"session_key":"example"}"#;
+/// The bytes of both requests to a server that takes nothing more.
+const STOP: &str = r#"{"session_key":"example","turn":0,"message":"Ready.","stop_hook_active":false,"tree":null,"repo_key":null,"entries":[{"event_id":"a8f9436d-9119-81aa-b7b7-86dcd4c4424f","seq":1,"turn":0,"epoch":0,"write_seq":0,"kind":"edit","class":null,"ok":null,"exit_code":null,"duration_ms":null,"command_sha256":null,"at":"1970-01-01T00:00:01+00:00"}]}"#;
+const UPLOAD: &str = r#"{"entries":[{"at":"1970-01-01T00:00:01+00:00","class":null,"command_sha256":null,"duration_ms":null,"epoch":0,"event_id":"a8f9436d-9119-81aa-b7b7-86dcd4c4424f","exit_code":null,"kind":"edit","ok":null,"seq":1,"turn":0,"write_seq":0}],"repo_key":null,"session_key":"example"}"#;
 
 /// A server that says nothing of what it takes, and one that names only parts
-/// this client does not know, get the bytes they always got, whatever the
-/// session reported.
+/// this client does not know, get the same bytes, whatever the session
+/// reported.
 #[tokio::test]
 async fn without_the_servers_word_every_request_is_byte_for_byte_as_it_was() {
     for takes in [

@@ -202,3 +202,41 @@ fn a_read_only_command_leaves_no_hint() {
     );
     assert!(sandbox.hint().is_none());
 }
+
+/// Such a command made no commit, so the one that is there is not its own. A
+/// command that still runs can make one, and is tagged as it always was.
+#[test]
+fn a_command_that_was_stopped_or_never_ran_leaves_no_hint() {
+    let missing = "bash: line 1: cd: web: No such file or directory";
+    for (command, response, tagged) in [
+        ("git commit -m x", json!({"interrupted": true}), false),
+        ("git commit -m x &", json!({"interrupted": true}), false),
+        (
+            "cd web && git commit -m x",
+            json!({"exit_code": 1, "stderr": missing}),
+            false,
+        ),
+        ("git commit -m x", json!({"exit_code": 1}), false),
+        ("git commit -m x &", json!({"stdout": ""}), true),
+        (
+            "git commit -m x",
+            json!({"backgroundTaskId": "task-1"}),
+            true,
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.record_init(("session_id", "host-claude-3"), "PostToolUse");
+        sandbox.run(
+            "git-bash-observed",
+            json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "host-claude-3",
+                "cwd": sandbox.repo,
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "tool_response": response,
+            }),
+        );
+        assert_eq!(sandbox.hint().is_some(), tagged, "{command} {response}");
+    }
+}

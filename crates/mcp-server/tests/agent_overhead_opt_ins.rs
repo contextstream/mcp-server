@@ -133,6 +133,25 @@ fn hook(
     (context, took)
 }
 
+/// How many requests the API has seen, once no new one has come for a while. A hook hands part of
+/// its work to a process of its own, and on a busy machine that process asks after the hook has
+/// ended: counted right away, its request would belong to whatever runs next.
+fn settled(seen: &Mutex<Vec<String>>) -> usize {
+    const QUIET: Duration = Duration::from_millis(1500);
+    let limit = Instant::now() + Duration::from_secs(60);
+    let mut count = seen.lock().unwrap().len();
+    let mut since = Instant::now();
+    while since.elapsed() < QUIET && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = seen.lock().unwrap().len();
+        if now != count {
+            count = now;
+            since = Instant::now();
+        }
+    }
+    count
+}
+
 fn session_start(home: &Path, url: &str, env: &[(&str, &str)]) -> String {
     let input = serde_json::json!({
         "session_id": SESSION,
@@ -236,9 +255,9 @@ fn the_prompt_hook_calls_no_init_of_its_own_unless_turned_on_and_keeps_to_its_bu
     let run = |url: &str, seen: &Arc<Mutex<Vec<String>>>, env: &[(&str, &str)]| {
         let home = bound_folder();
         session_start(home.path(), url, env);
-        let from = seen.lock().unwrap().len();
+        let from = settled(seen);
         let (text, took) = prompt(home.path(), url, env);
-        std::thread::sleep(Duration::from_millis(500));
+        settled(seen);
         (text, took, routes(seen, from))
     };
 

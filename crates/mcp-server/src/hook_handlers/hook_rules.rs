@@ -165,7 +165,7 @@ pub(super) fn load_checked(session_key: &str) -> Result<(Cache, common::ApiConfi
 
 pub(super) fn send_journal(key: &str) {
     if let Some((cache, _)) = load(key) {
-        if cache.rules.calls.upload.is_some() {
+        if cache.rules.calls.upload.is_some() && !journal::upload::sending(key) {
             spawn(journal::upload::SEND_HOOK, key, &cache.cwd);
         }
     }

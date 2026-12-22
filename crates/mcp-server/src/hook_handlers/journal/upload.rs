@@ -9,7 +9,7 @@ use crate::hook_handlers::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{BufRead, BufReader},
     path::Path,
 };
@@ -142,9 +142,9 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn send(key: &str) -> Option<()> {
-    let dir = super::session_dir(key)?;
-    // A slow request holds only the sender lock. Writers use the state lock.
+/// The session's one sender holds this. A slow request holds nothing else:
+/// writers use the state's lock.
+fn send_lock(dir: &Path) -> Option<File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -152,15 +152,41 @@ async fn send(key: &str) -> Option<()> {
         .open(dir.join("send.lock"))
         .ok()?;
     fs2::FileExt::try_lock_exclusive(&lock).ok()?;
+    Some(lock)
+}
+
+/// Whether the session has a sender at work. It looks once more after it has
+/// let go of the lock, so an entry recorded before this was asked is sent.
+pub(crate) fn sending(key: &str) -> bool {
+    super::session_dir(key).is_some_and(|dir| dir.is_dir() && send_lock(&dir).is_none())
+}
+
+async fn send(key: &str) -> Option<()> {
+    let dir = super::session_dir(key)?;
+    loop {
+        let lock = send_lock(&dir)?;
+        let seen = send_all(key, &dir).await?;
+        drop(lock);
+        if state(&dir)?.seq <= seen {
+            return Some(());
+        }
+    }
+}
+
+/// Send what waits, and what came while it was sent. Where the server says
+/// how long an entry may wait, stay for that long after each request and look
+/// again, so that one process sends for a session at work, and no more often.
+/// The last entry there was when nothing more waited.
+async fn send_all(key: &str, dir: &Path) -> Option<u64> {
     loop {
         let (cache, cfg) = hook_rules::load(key)?;
         let call = cache.rules.calls.upload.as_ref()?;
-        let current = state(&dir)?;
+        let current = state(dir)?;
         let after = current.sent_seq.max(cache.after_seq);
         if after >= current.seq {
-            return Some(());
+            return Some(current.seq);
         }
-        let pending = entries(&dir, key, after, current.seq)?;
+        let pending = entries(dir, key, after, current.seq)?;
         if pending.is_empty() {
             return None;
         }
@@ -176,6 +202,9 @@ async fn send(key: &str) -> Option<()> {
             with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {
                 s.sent_seq = s.sent_seq.max(seq);
             })?;
+        }
+        if let Some(time) = call.every() {
+            tokio::time::sleep(time).await;
         }
     }
 }

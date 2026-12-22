@@ -28,17 +28,24 @@ impl Home {
     }
 
     async fn with_upload(upload: bool) -> Self {
+        Self::with_calls(|url| {
+            if upload {
+                json!({"upload":{"url":format!("{url}/echo")}})
+            } else {
+                json!({})
+            }
+        })
+        .await
+    }
+
+    async fn with_calls(calls: impl FnOnce(&str) -> Value) -> Self {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(vec![]));
         let seen = requests.clone();
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let received = bodies.clone();
-        let calls = if upload {
-            json!({"upload":{"url":format!("{url}/echo")}})
-        } else {
-            json!({})
-        };
+        let calls = calls(&url);
         let app = Router::new().fallback(move |uri: Uri, body:axum::body::Bytes| {
             if uri.path()=="/echo" { received.lock().unwrap().push(serde_json::from_slice(&body).unwrap()); }
             let calls = calls.clone();
@@ -221,6 +228,50 @@ async fn only_unsent_entries_go_to_the_named_endpoint() {
         let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(state["sent_seq"], 25);
     }
+}
+
+/// A server that says how long an entry may wait gets the first one at once
+/// and what follows together, by one process that stays for that long.
+#[tokio::test]
+async fn an_entry_waits_no_longer_than_the_server_says_and_no_request_follows_sooner() {
+    let home =
+        Home::with_calls(|url| json!({"upload":{"url":format!("{url}/echo"),"every_secs":5}}))
+            .await;
+    home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+        .await;
+    let sent = || -> Vec<usize> {
+        let bodies = home.bodies.lock().unwrap();
+        let count = |body: &Value| body["entries"].as_array().unwrap().len();
+        bodies.iter().map(count).collect()
+    };
+    let arrived = |uploads: usize| {
+        let sent = &sent;
+        async move {
+            timeout(Duration::from_secs(20), async {
+                while sent().len() < uploads {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("no upload");
+        }
+    };
+    let ran = |command: &str| {
+        json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+            "tool_input":{"command":command},"tool_response":{"stdout":"","interrupted":false}})
+    };
+    home.hook("git-bash-observed", "on", "example-key", ran("echo one"))
+        .await;
+    arrived(1).await;
+    let first = std::time::Instant::now();
+    for command in ["echo two", "echo three"] {
+        home.hook("git-bash-observed", "on", "example-key", ran(command))
+            .await;
+    }
+    assert_eq!(sent(), [1], "the others wait for the one that is at work");
+    arrived(2).await;
+    assert!(first.elapsed() > Duration::from_secs(4));
+    assert_eq!(sent(), [1, 2]);
 }
 
 #[tokio::test]

@@ -430,24 +430,32 @@ fn record_where(
     if !enabled_by(switch_value) {
         return false;
     }
-    let class = match &event {
-        Event::Shell { command, ok, .. } => super::hook_rules::cached(session_key)
-            .filter(|rules| !rules.classes.is_empty() || rules.numeric_output_class.is_some())
-            .map(|rules| {
-                rules
-                    .class_with_stdout(command, if *ok == Some(true) { stdout } else { "" })
-                    .map(str::to_owned)
-            }),
-        _ => None,
-    };
     let stopped = matches!(event, Event::TurnEnded);
     let post_tool = matches!(event, Event::Shell { .. } | Event::Edit { .. });
+    let rules = post_tool
+        .then(|| super::hook_rules::cached(session_key))
+        .flatten();
+    let class = match (&event, &rules) {
+        (Event::Shell { command, ok, .. }, Some(rules))
+            if !rules.classes.is_empty() || rules.numeric_output_class.is_some() =>
+        {
+            Some(
+                rules
+                    .class_with_stdout(command, if *ok == Some(true) { stdout } else { "" })
+                    .map(str::to_owned),
+            )
+        }
+        _ => None,
+    };
+    let soon = rules
+        .and_then(|rules| rules.calls.upload)
+        .is_some_and(|upload| upload.every().is_some());
     let Some(unsent) = root()
         .and_then(|root| record_in(&session_dir_in(&root, session_key), event, LOCK_WAIT, class))
     else {
         return false;
     };
-    if stopped || (post_tool && unsent >= 20) {
+    if stopped || (post_tool && (soon || unsent >= 20)) {
         super::hook_rules::send_journal(session_key);
     }
     true

@@ -61,6 +61,18 @@ pub struct AfterTools {
 #[serde(default)]
 pub struct Upload {
     pub url: String,
+    /// How long an entry may wait to be sent, where the server says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
+}
+
+impl Upload {
+    /// How long an entry may wait to be sent. `None`: until enough of them wait or the turn ends. A server can ask for
+    /// no less than five seconds.
+    pub fn every(&self) -> Option<Duration> {
+        self.every_secs
+            .map(|secs| Duration::from_secs(secs.clamp(5, 300)))
+    }
 }
 
 #[derive(Default, Deserialize, Serialize, Clone)]
@@ -308,6 +320,26 @@ mod tests {
             rules(json!({})).class_with_stdout("show data", "21 ms"),
             None
         );
+    }
+
+    #[test]
+    fn a_server_may_ask_for_entries_sooner_and_not_for_a_flood() {
+        let every = |value: serde_json::Value| {
+            let url = format!("{API}/echo");
+            let mut upload = json!({ "url": url });
+            if !value.is_null() {
+                upload["every_secs"] = value;
+            }
+            rules(json!({"calls":{"upload":upload}}))
+                .calls
+                .upload
+                .unwrap()
+                .every()
+        };
+        assert_eq!(every(json!(null)), None);
+        for (asked, kept) in [(0, 5), (1, 5), (5, 5), (30, 30), (86_400, 300)] {
+            assert_eq!(every(json!(asked)), Some(Duration::from_secs(kept)));
+        }
     }
 
     #[test]

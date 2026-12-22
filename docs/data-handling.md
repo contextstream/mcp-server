@@ -486,8 +486,12 @@ most eight, the ones it reported last, a finished one included.
 - **When:** with each of the two requests while the rules hold. A server that does not list `runs` is sent none, and
   its requests are what they were. The request that fetches the rules never names a run.
 - **Only its own:** each session names the runs its own `progress` calls reported, never another session's.
+- **Only where they were reported:** a run is named under the account and workspace of the folder the session worked in
+  when it reported it, and under no other. A session that goes on in a folder of another account names none of its
+  earlier runs there. One that the call, its answer or the session's `init` places in another workspace than the
+  folder's is not named at all.
 - **Local state:** where hook rules are on, the ids are kept in the session's folder under `~/.contextstream/journal`
-  (`state.json`), with or without the journal.
+  (`state.json`), with a digest of that account and workspace, and with or without the journal.
 - **Controls:** `CONTEXTSTREAM_HOOK_RULES` unset or `off`, which is the default, sends neither request and keeps no id.
 
 ## What a person sends a run
@@ -742,7 +746,8 @@ kept for on or off by folder are listed under
   `~/.contextstream/journal/<digest of the editor's session id>/`. `state.json` holds the session's counters (turns,
   compactions and edits), for each file read or edited when it was last read and the SHA-256 of its last edit, and for
   each failing command, by a digest, how many times it failed since it last succeeded. With workspace hook rules on it
-  also holds the ids of the last eight runs the session reported. `entries.jsonl` holds one line,
+  also holds the ids of the last eight runs the session reported, with a digest of the account and workspace they were
+  reported under. `entries.jsonl` holds one line,
   with its time and the tool's name, for each file read (the file's path), edit (its path and SHA-256), shell command
   (the command, whether it succeeded, its exit status and how long the editor says it took; none of the three for a
   command that still runs in the background when its call returns), compaction and turn's

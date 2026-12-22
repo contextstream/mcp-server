@@ -46,10 +46,16 @@ impl Cache {
             .is_some_and(|age| age < self.ttl())
     }
 
-    /// The runs to name in a request of this session: the ones it reported
-    /// (`state`), and none unless the server said that it takes them.
-    pub(super) fn runs(&self, state: &journal::JournalState) -> Vec<uuid::Uuid> {
-        if self.rules.takes_runs() {
+    /// The runs to name in a request of the session `key` that goes out under
+    /// `cfg`: the ones it reported under that account (`state`), and none
+    /// unless the server said that it takes them.
+    pub(super) fn runs(
+        &self,
+        key: &str,
+        cfg: &common::ApiConfig,
+        state: &journal::JournalState,
+    ) -> Vec<uuid::Uuid> {
+        if self.rules.takes_runs() && state.runs_account == account(key, cfg) {
             state.newest_runs().to_vec()
         } else {
             Vec::new()
@@ -65,17 +71,55 @@ impl Cache {
 }
 
 fn scope(key: &str, cfg: &common::ApiConfig) -> String {
-    sha256_hex(
-        json!([
-            key,
-            mcp_client::command_hints::local_identity(&cfg.api_key),
-            cfg.api_url,
-            cfg.workspace_id,
-            cfg.project_id
-        ])
-        .to_string()
-        .as_bytes(),
-    )
+    digest(json!([
+        key,
+        mcp_client::command_hints::local_identity(&cfg.api_key),
+        cfg.api_url,
+        cfg.workspace_id,
+        cfg.project_id
+    ]))
+}
+
+/// Under whom the session `key` sends with `cfg`: its key, the API and the
+/// workspace, as a digest. A project is no part of it: the runs of one
+/// workspace go to the same API under the same key, whichever of its folders
+/// the session works in.
+fn account(key: &str, cfg: &common::ApiConfig) -> String {
+    digest(json!([
+        key,
+        mcp_client::command_hints::local_identity(&cfg.api_key),
+        cfg.api_url,
+        cfg.workspace_id
+    ]))
+}
+
+fn digest(parts: Value) -> String {
+    sha256_hex(parts.to_string().as_bytes())
+}
+
+/// Remember that the session `key` reported `run` while it worked in `cwd`,
+/// for the requests that name its runs where the server asks for them
+/// ([`Cache::runs`]). They need workspace hook rules, so where those are off
+/// nothing is kept.
+///
+/// The run is kept for the folder's account, and no other account's request
+/// names it. The editor's ContextStream server can be another account's than
+/// the folder's: it goes on under the one it was started with when the session
+/// moves to another folder. So a run that is known to be in another workspace
+/// is not kept: `workspace` when the call or its answer named one, else the
+/// one the session's `init` resolved.
+pub(super) fn note_run(key: &str, cwd: &str, run: uuid::Uuid, workspace: Option<&str>) {
+    if !enabled() {
+        return;
+    }
+    let cfg = common::load_config(cwd);
+    let reported_in = workspace.map(str::to_owned).or_else(|| {
+        super::durable_capture::session_primary_scope(key)
+            .map(|(workspace, _)| workspace.to_string())
+    });
+    if reported_in.is_none_or(|id| common::scope_id_matches(cfg.workspace_id.as_deref(), &id)) {
+        journal::remember_run(key, run, account(key, &cfg));
+    }
 }
 
 fn path(key: &str) -> Option<PathBuf> {

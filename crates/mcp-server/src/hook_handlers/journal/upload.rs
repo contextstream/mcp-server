@@ -164,7 +164,7 @@ async fn send(key: &str) -> Option<()> {
         if pending.is_empty() {
             return None;
         }
-        let runs = cache.runs(&current);
+        let runs = cache.runs(key, &cfg, &current);
         for batch in pending.chunks(BATCH) {
             let mut body =
                 serde_json::json!({"session_key":key,"repo_key":cache.repo_key,"entries":batch});

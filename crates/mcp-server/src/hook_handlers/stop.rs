@@ -299,7 +299,7 @@ async fn hosted_answer(
     } else {
         Vec::new()
     };
-    let runs = cache.runs(&current);
+    let runs = cache.runs(key, &cfg, &current);
     let message = super::common::scrub_credential_tokens(
         input
             .get("last_assistant_message")

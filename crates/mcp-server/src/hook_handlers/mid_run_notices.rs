@@ -2348,8 +2348,9 @@ fn apply_progress_finding(entry: &mut MidRunSessionState, finding: ProgressFindi
 /// PostToolUse of ContextStream's `progress` tool: remember the run the
 /// session reported, so the poll can ask what a person sent it; forget a run
 /// the session finished; and note the deliveries the answer itself showed.
-/// The run also goes on the session's own list ([`super::journal::note_run`]),
-/// which keeps a finished one and does not depend on the notices.
+/// The run also goes on the session's own list
+/// ([`super::hook_rules::note_run`]), which keeps a finished one and does not
+/// depend on the notices.
 /// Never touches the network.
 pub(crate) fn record_progress_answer(
     input: &Value,
@@ -2365,9 +2366,9 @@ pub(crate) fn record_progress_answer(
     let mut all_text = String::new();
     tool_result_text(tool_response, &mut all_text);
     let finding = progress_finding(tool_input, answer, &all_text);
-    if let (Some(run), Some(session)) = (&finding.reported, common::host_session_key(input)) {
-        if let Ok(run) = Uuid::parse_str(&run.run_id) {
-            super::journal::note_run(&session, run);
+    if let (Some(reported), Some(session)) = (&finding.reported, common::host_session_key(input)) {
+        if let Ok(run) = Uuid::parse_str(&reported.run_id) {
+            super::hook_rules::note_run(&session, cwd, run, reported.workspace_id.as_deref());
         }
     }
     if !notices || finding == ProgressFinding::default() {

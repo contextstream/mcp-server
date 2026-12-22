@@ -105,14 +105,24 @@ pub(crate) struct JournalState {
     pub stop_tree_timed_out: bool,
     /// The runs the session reported with `progress`, by id, the one reported
     /// last at the end, at most [`MAX_RUNS`]. Kept where workspace hook rules
-    /// are on ([`note_run`]). A run that has ended stays until newer ones take
-    /// its place: the turn's last upload goes out after the report that ends it.
+    /// are on ([`super::hook_rules::note_run`]). A run that has ended stays
+    /// until newer ones take its place: the turn's last upload goes out after
+    /// the report that ends it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<uuid::Uuid>,
+    /// The account they were all reported under, as a digest
+    /// ([`super::hook_rules::Cache::runs`]). A run reported under another one
+    /// starts the list anew.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub runs_account: String,
 }
 
 impl JournalState {
-    fn remember_run(&mut self, run: uuid::Uuid) {
+    fn remember_run(&mut self, run: uuid::Uuid, account: String) {
+        if self.runs_account != account {
+            self.runs.clear();
+            self.runs_account = account;
+        }
         self.runs.retain(|known| *known != run);
         self.runs.push(run);
         let excess = self.runs.len().saturating_sub(MAX_RUNS);
@@ -129,20 +139,15 @@ fn no_blocks(n: &u32) -> bool {
     *n == 0
 }
 
-/// Remember that the session reported `run`, for the requests that name its
-/// runs where the server asks for them ([`super::hook_rules::Cache::runs`]).
-/// Those requests need workspace hook rules, so where they are off nothing is
-/// kept. Skipped when another hook holds the session's state longer than
-/// 50 ms: the run's next report is remembered.
-pub(super) fn note_run(session_key: &str, run: uuid::Uuid) {
-    if !super::hook_rules::enabled() {
-        return;
-    }
+/// Put `run` on the session's list of the runs it reported under `account`
+/// ([`super::hook_rules::note_run`]). Skipped when another hook holds the
+/// session's state longer than 50 ms: the run's next report is remembered.
+pub(super) fn remember_run(session_key: &str, run: uuid::Uuid, account: String) {
     if let Some(dir) = session_dir(session_key) {
         with_locked_json_within(
             &dir.join(STATE_FILE),
             LOCK_WAIT,
-            |state: &mut JournalState| state.remember_run(run),
+            |state: &mut JournalState| state.remember_run(run, account),
         );
     }
 }
@@ -797,10 +802,10 @@ mod tests {
 
         let run = |n: usize| uuid::Uuid::from_u128(n as u128 + 1);
         for n in 0..(MAX_RUNS + 2) {
-            state.remember_run(run(n));
+            state.remember_run(run(n), "one".to_string());
         }
         // Reported again: once, and now the last.
-        state.remember_run(run(4));
+        state.remember_run(run(4), "one".to_string());
         apply(&mut state, Event::TurnEnded);
         let kept: Vec<_> = [2, 3, 5, 6, 7, 8, 9, 4].into_iter().map(run).collect();
         assert_eq!(state.runs, kept);
@@ -808,6 +813,11 @@ mod tests {
         // A file with more than a request may name still gives a request few.
         state.runs.insert(0, run(20));
         assert_eq!(state.newest_runs(), kept);
+
+        // One reported under another account does not join the others.
+        state.remember_run(run(4), "two".to_string());
+        assert_eq!(state.runs, [run(4)]);
+        assert_eq!(state.runs_account, "two");
     }
 
     #[test]

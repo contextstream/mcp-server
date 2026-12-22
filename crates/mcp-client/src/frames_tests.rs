@@ -1494,16 +1494,30 @@ async fn a_call_that_comes_back_for_a_run_that_is_gone_is_closed_and_says_so() {
     let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
     let hello = hello_for(&snapshot).await;
     let pack = snapshot.initial_pack().await.unwrap();
-    for (first_frame, expect) in [
+    for (first_frame, gone, expect) in [
         // The service started the run again: its first word is not `joined`.
         (
             json!({"type": "info", "text": "accepted"}),
+            true,
             "the service no longer had it",
         ),
-        // The service declined the call.
+        // The service refused the call for good.
         (
-            json!({"type": "result", "ran": false, "exit": 75, "refused": "every slot is taken"}),
-            "every slot is taken",
+            json!({"type": "result", "ran": false, "exit": 2, "refused": "the hello has no command"}),
+            true,
+            "the hello has no command",
+        ),
+        // The call ran as one of its own.
+        (
+            json!({"type": "result", "ran": true, "exit": 75}),
+            true,
+            "the service no longer had it",
+        ),
+        // The call was turned away for now: that says nothing of the run.
+        (
+            json!({"type": "result", "ran": false, "exit": 75, "refused": "the worker answered 504"}),
+            false,
+            "the worker answered 504",
         ),
     ] {
         let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
@@ -1528,10 +1542,12 @@ async fn a_call_that_comes_back_for_a_run_that_is_gone_is_closed_and_says_so() {
         )
         .await
         .unwrap_err();
-        let ExchangeError::NotJoined(reason) = &error else {
-            panic!("{error}");
+        let (said_gone, reason) = match &error {
+            ExchangeError::NotJoined(reason) => (true, reason),
+            ExchangeError::NotReached(reason) => (false, reason),
+            _ => panic!("{error}"),
         };
-        assert_eq!(reason, expect);
+        assert_eq!((said_gone, reason.as_str()), (gone, expect));
         assert!(!run.joined());
         assert_eq!(run.have(), 0, "nothing of another run is counted");
         assert!(outputs(&mut seen).is_empty());

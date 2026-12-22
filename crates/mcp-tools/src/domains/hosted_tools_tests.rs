@@ -4056,6 +4056,125 @@ async fn a_run_whose_machine_does_not_answer_at_first_is_joined_at_a_later_try()
     assert_eq!(sockets[1].hello["run_key"], sockets[0].hello["run_key"]);
 }
 
+/// The gateway's answer on the stream of a call whose machine's door did not open.
+fn door_answered(status: u16) -> Step {
+    Step::Json(json!({"type": "result", "ran": false, "exit": 75,
+        "refused": format!("the worker answered {status}")}))
+}
+
+#[tokio::test]
+async fn a_run_whose_machines_door_does_not_open_at_first_is_joined_at_a_later_try() {
+    // Production, 2026-12-22 12:19Z: a cargo test's stream was cut 668 s into the call. The call that
+    // came back was answered 504 by the machine's door, on its own stream, and the run was given up
+    // on and started again, while it went on where it was.
+    let run = KeptRun::begin(vec![
+        vec![accepted(), kept_frame(), Step::Output("one\n"), Step::Close],
+        vec![door_answered(504)],
+        vec![door_answered(502)],
+        vec![
+            Step::Joined,
+            Step::Output("two\n"),
+            Step::Json(json!({"type": "result", "ran": true, "exit": 0, "seconds": 9.0})),
+        ],
+    ])
+    .await;
+    let call = stream_call(&run.data).unwrap();
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let arguments = json!({"command": "run the thing"});
+    let (held, arguments) = (&run, &arguments);
+    let started = Instant::now();
+    let driven = drive_run(
+        &call,
+        &run.snapshot,
+        Delivery::Streamed,
+        events,
+        frames::Stop::never(),
+        || async move {
+            call_api(
+                &held.client,
+                &held.session,
+                &held.tool,
+                arguments,
+                Some(held.checkout.clone()),
+            )
+            .await
+            .map_err(|refusal| refusal.reason())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (driven.frame["ran"].clone(), driven.frame["exit"].clone()),
+        (json!(true), json!(0)),
+        "the run's own result, not the door's answer"
+    );
+    assert!(driven.joined_call.is_some());
+    assert!(
+        started.elapsed() >= REJOIN_UNIT * REJOIN_AT[2],
+        "the third try at its own time"
+    );
+    assert_eq!(
+        shown(&mut inbox),
+        [
+            "one\n".to_string(),
+            format!("[{REJOIN_NOTICE}]"),
+            "two\n".to_string()
+        ],
+        "every byte once, and one line for the break"
+    );
+    let sockets = run.sockets();
+    assert_eq!(sockets.len(), 4);
+    for back in &sockets[1..] {
+        assert_eq!(back.hello["run_key"], sockets[0].hello["run_key"]);
+        assert_eq!(
+            back.hello["have"], sockets[1].hello["have"],
+            "a door's answer is no part of the run"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_run_whose_machines_door_stays_shut_is_given_up_on_with_the_doors_answer() {
+    let mut calls = vec![vec![
+        accepted(),
+        kept_frame(),
+        Step::Output("one\n"),
+        Step::Close,
+    ]];
+    calls.extend(REJOIN_AT.iter().map(|_| vec![door_answered(504)]));
+    let run = KeptRun::begin(calls).await;
+    let call = stream_call(&run.data).unwrap();
+    let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
+    let arguments = json!({"command": "run the thing"});
+    let (held, arguments) = (&run, &arguments);
+    let failure = drive_run(
+        &call,
+        &run.snapshot,
+        Delivery::Streamed,
+        events,
+        frames::Stop::never(),
+        || async move {
+            call_api(
+                &held.client,
+                &held.session,
+                &held.tool,
+                arguments,
+                Some(held.checkout.clone()),
+            )
+            .await
+            .map_err(|refusal| refusal.reason())
+        },
+    )
+    .await
+    .unwrap_err();
+    let not_joined = failure.not_joined.clone().unwrap();
+    assert!(
+        not_joined.starts_with("the worker answered 504 (") && not_joined.contains(" tries in "),
+        "{not_joined}"
+    );
+    assert!(run.sockets().len() > 2, "tried more than once");
+}
+
 #[tokio::test]
 async fn a_run_that_cannot_be_asked_for_again_is_tried_through_the_window_and_then_given_up_on() {
     let run = KeptRun::begin(vec![vec![

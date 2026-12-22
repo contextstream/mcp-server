@@ -1622,7 +1622,9 @@ fn hello_of(
 /// two seconds apart were too few (ticket c965d86d, 2026-12-07): a check's
 /// stream was closed 1,274 s into the call while its machine was deep in
 /// swap. The machine's door answered 502 to both tries, and the run went on
-/// there with nobody to take its result.
+/// there with nobody to take its result. The door's answer comes on the
+/// call's own stream, as a result with nothing run: until 2026-12-22 that was
+/// read as "the run is gone" and ended the tries at the first one.
 const REJOIN_AT: [u32; 8] = [0, 2, 5, 10, 15, 25, 35, 45];
 /// How long after the break a call may still come back, in
 /// [`REJOIN_UNIT`]s. The service keeps a run for a minute.
@@ -1884,6 +1886,8 @@ where
                     why = reason;
                     break;
                 }
+                // Turned away before it reached the run, which may still be there: the next try, at its time.
+                Err(ExchangeError::NotReached(reason)) => why = reason,
                 Err(error) if !run.joined() => why = reason_of(&error).to_string(),
                 result => {
                     next = Some(result);
@@ -2573,7 +2577,9 @@ fn reason_of(error: &ExchangeError) -> &'static str {
         }
         ExchangeError::Snapshot(_) => "the checkout could not be offered to it",
         ExchangeError::Stopped => "it was stopped here",
-        ExchangeError::NotJoined(_) => "the run could not be joined again",
+        ExchangeError::NotJoined(_) | ExchangeError::NotReached(_) => {
+            "the run could not be joined again"
+        }
         ExchangeError::Session(_) => "the session could not carry the call",
     }
 }

@@ -91,6 +91,11 @@ pub enum ExchangeError {
     /// A call came back for a run whose stream broke and was not given it.
     #[error("the run could not be joined again ({0})")]
     NotJoined(String),
+    /// A call came back for a run whose stream broke and was turned away
+    /// before it reached the run (its machine's door did not open, say). The
+    /// run may still be there, so another call may come back for it.
+    #[error("the run could not be reached ({0})")]
+    NotReached(String),
     /// A session with a grant could not carry the call, and nothing of the
     /// call was run on it ([`crate::grant_session`]): the call is made as
     /// every call was before, with a token of its own.
@@ -960,6 +965,9 @@ where
 /// A call that comes back is answered `{"joined": true}` before anything of
 /// the run. If it is answered anything else the service no longer has the
 /// run: the socket is closed and the error is [`ExchangeError::NotJoined`].
+/// A call that was turned away for now, with nothing run
+/// ([`turned_away_for_now`]), says nothing of the run: that error is
+/// [`ExchangeError::NotReached`].
 pub async fn exchange_run<S>(
     ws: WebSocketStream<S>,
     hello: &Value,
@@ -1031,6 +1039,17 @@ where
 /// service counts.
 fn gateways_own(frame: &Value) -> bool {
     frame.get("gateway_timings_ms").is_some()
+}
+
+/// Whether this is the answer of a call that could not be taken now: a result
+/// with nothing run and exit 75, "try again later". For a call that came back
+/// for its run it is the gateway's word that the machine's door did not open
+/// (502, 503, 504), not the machine's word that the run is gone: a machine
+/// that no longer has the run begins it again, and never says this first.
+fn turned_away_for_now(frame: &Value) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("result")
+        && frame.get("ran") == Some(&json!(false))
+        && frame.get("exit") == Some(&json!(75))
 }
 
 /// Why a call that came back for its run was answered with something else.
@@ -1210,9 +1229,12 @@ where
                 let joined = info.is_some_and(|frame| frame.get("joined") == Some(&json!(true)));
                 if awaiting_join && !own {
                     if !joined {
-                        return Err(open(ExchangeError::NotJoined(not_joined_reason(
-                            kind, &payload,
-                        ))));
+                        let why = not_joined_reason(kind, &payload);
+                        return Err(open(if message.as_ref().is_some_and(turned_away_for_now) {
+                            ExchangeError::NotReached(why)
+                        } else {
+                            ExchangeError::NotJoined(why)
+                        }));
                     }
                     let from = info
                         .and_then(|frame| frame.get("have"))

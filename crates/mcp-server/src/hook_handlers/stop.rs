@@ -291,7 +291,8 @@ async fn hosted_answer(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let entries = if journal::enabled() {
-        let Some(snapshot) = journal::upload::turn_entries(&dir, key, cache.after_seq, &current)
+        let Some(snapshot) =
+            journal::upload::turn_entries(&dir, key, cache.after_seq, &current, rules)
         else {
             return skip("journal_error");
         };

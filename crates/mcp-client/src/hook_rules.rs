@@ -1,7 +1,7 @@
 //! Session-scoped workspace hook settings. Only the configured API can receive a call.
 use reqwest::{redirect::Policy, Url};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 const HOOK_RULES_PATH: &str = "/mcp/hook-rules";
 pub const MAX_BYTES: usize = 1 << 20;
@@ -93,6 +93,98 @@ fn same_api(api: &Url, value: &str) -> Option<Url> {
     .then_some(url)
 }
 
+/// How a command's line goes on after the part that its class names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Then {
+    /// With `&&` and nothing else: what follows runs only if that part
+    /// succeeded.
+    And,
+    /// With anything else: the line's exit status is not that part's own.
+    More,
+}
+
+/// How `line` goes on after byte `from`, or `None` where it ends there. An
+/// operator inside a quoted argument is none, unless `from` is inside the same
+/// quotes: the quoted text is a line of its own then.
+fn goes_on(line: &str, from: usize) -> Option<Then> {
+    let bytes = line.as_bytes();
+    let something_after = |at: usize| {
+        let nothing = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'\'' | b'"');
+        !bytes[at..].iter().all(nothing)
+    };
+    let (mut quote, mut own, mut and) = (None, None, false);
+    let mut at = 0;
+    while at < bytes.len() {
+        if at <= from {
+            own = quote;
+        }
+        let (byte, next) = (bytes[at], bytes.get(at + 1));
+        if quote == Some(byte) {
+            quote = None;
+        } else if quote.is_none() && matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+        } else if byte == b'\\' && quote != Some(b'\'') {
+            at += 1;
+        } else if at >= from && (quote.is_none() || quote == own) {
+            let before = at.checked_sub(1).map(|i| bytes[i]);
+            match byte {
+                b'&' if next == Some(&b'&') => {
+                    and = true;
+                    at += 1;
+                    while bytes.get(at + 1).is_some_and(u8::is_ascii_whitespace) {
+                        at += 1;
+                    }
+                }
+                // `2>&1`, `<&3` and `&> file` only say where a stream goes.
+                b'&' if matches!(before, Some(b'>' | b'<')) || next == Some(&b'>') => {}
+                b'&' | b'|' => return Some(Then::More),
+                b';' | b'\n' if something_after(at + 1) => return Some(Then::More),
+                b'#' if before.is_some_and(|b| b.is_ascii_whitespace()) => {
+                    while bytes.get(at + 1).is_some_and(|b| *b != b'\n') {
+                        at += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    and.then_some(Then::And)
+}
+
+/// Says of the commands of one request how their lines go on. Each pattern is
+/// compiled once.
+pub struct Continuations<'a> {
+    rules: &'a HookRules,
+    compiled: HashMap<String, Vec<regex::Regex>>,
+}
+
+impl Continuations<'_> {
+    pub fn after(&mut self, class: &str, command: &str) -> Option<Then> {
+        let rules = self.rules;
+        let patterns = self.compiled.entry(class.to_owned()).or_insert_with(|| {
+            let of_class = rules.classes.iter().filter(|c| c.id == class);
+            of_class
+                .flat_map(|c| &c.patterns)
+                .filter_map(|p| {
+                    let sized = regex::RegexBuilder::new(p).size_limit(1 << 20).build();
+                    sized.ok()
+                })
+                .collect()
+        });
+        if patterns.is_empty() {
+            return None;
+        }
+        // One that fits no pattern now was named by rules that were replaced
+        // since, and which part of the line they named cannot be told.
+        patterns
+            .iter()
+            .find_map(|p| p.find(command))
+            .map_or(Some(Then::More), |part| goes_on(command, part.end()))
+    }
+}
+
 impl CommandClass {
     fn compile(&self) -> Option<regex::RegexSet> {
         if self.id.is_empty()
@@ -137,9 +229,22 @@ impl HookRules {
         Some(self)
     }
 
+    fn takes(&self, part: &str) -> bool {
+        self.takes.iter().any(|taken| taken == part)
+    }
+
     /// Whether a request may name the runs its session reported.
     pub fn takes_runs(&self) -> bool {
-        self.takes.iter().any(|part| part == "runs")
+        self.takes("runs")
+    }
+
+    /// What says how the commands of a request go on, or `None` where the
+    /// server takes no such part.
+    pub fn continuations(&self) -> Option<Continuations<'_>> {
+        self.takes("then").then(|| Continuations {
+            rules: self,
+            compiled: HashMap::new(),
+        })
     }
 
     pub fn class_of(&self, command: &str) -> Option<&str> {
@@ -320,6 +425,66 @@ mod tests {
             rules(json!({})).class_with_stdout("show data", "21 ms"),
             None
         );
+    }
+
+    #[test]
+    fn a_line_says_how_it_goes_on_after_the_part_its_class_names() {
+        let rules = rules(json!({"takes":["then"],"classes":[
+            {"id":"t","patterns":[r"^(?:run -- ')?echo\b", r"^printf\b"]},
+            {"id":"whole","patterns":["^date$"]}]}));
+        let mut lines = rules.continuations().unwrap();
+        for command in [
+            "echo",
+            "echo one two",
+            "echo one > file 2>&1",
+            "echo one &> file",
+            "echo one <&3",
+            "echo one;",
+            "echo one \n",
+            r#"echo 'one | two; three' "four && five""#,
+            r"echo one\;two \| three",
+            "echo one # first; then | more",
+            "run -- 'echo one'",
+            "run -- 'echo one;'",
+            "printf one",
+        ] {
+            assert_eq!(lines.after("t", command), None, "{command}");
+        }
+        for command in [
+            "echo one && ls",
+            "echo one 2>&1 && ls && ls",
+            "echo one &&\n  ls",
+            "echo one \\\n && ls",
+            "run -- 'echo one && ls'",
+            "run -- 'echo one' && ls",
+        ] {
+            assert_eq!(lines.after("t", command), Some(Then::And), "{command}");
+        }
+        for command in [
+            "echo one | tail",
+            "echo one 2>&1 | tail",
+            "echo one |& tail",
+            "echo one || true",
+            "echo one; ls",
+            "echo one\nls",
+            "echo one &",
+            "echo one & ls",
+            "echo one && ls; date",
+            "echo one && ls | tail",
+            r#"echo "one" | tail"#,
+            "run -- 'echo one | tail'",
+            "run -- 'echo one' | tail",
+            // It was named by rules that are gone.
+            "cat one",
+        ] {
+            assert_eq!(lines.after("t", command), Some(Then::More), "{command}");
+        }
+        assert_eq!(lines.after("whole", "date"), None);
+        assert_eq!(lines.after("another", "echo one | tail"), None);
+        let words = serde_json::to_value([Then::And, Then::More]).unwrap();
+        assert_eq!(words, json!(["and", "more"]));
+        let older = self::rules(json!({"takes":["runs"]}));
+        assert!(older.continuations().is_none());
     }
 
     #[test]

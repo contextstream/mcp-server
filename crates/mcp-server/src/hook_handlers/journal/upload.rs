@@ -6,6 +6,7 @@ use super::{
 use crate::hook_handlers::{
     common, durable_capture::with_locked_json_within, hook_rules, read_stdin_json,
 };
+use mcp_client::hook_rules::{Continuations, HookRules, Then};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,6 +27,8 @@ pub(crate) struct UploadEntry {
     write_seq: u32,
     kind: &'static str,
     class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    then: Option<Then>,
     ok: Option<bool>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
@@ -34,7 +37,8 @@ pub(crate) struct UploadEntry {
 }
 
 impl UploadEntry {
-    fn new(key: &str, e: &JournalEntry) -> Option<Self> {
+    /// `lines` says how a command goes on, where the server takes that.
+    fn new(key: &str, e: &JournalEntry, lines: &mut Option<Continuations>) -> Option<Self> {
         let hash = Sha256::digest(format!("{key}:{}", e.seq));
         let event_id = uuid::Builder::from_custom_bytes(hash[..16].try_into().ok()?).into_uuid();
         let kind = match e.kind {
@@ -51,6 +55,10 @@ impl UploadEntry {
             write_seq: e.write_seq,
             kind,
             class: e.class.clone(),
+            then: lines
+                .as_mut()
+                .zip(e.class.as_deref().zip(e.command.as_deref()))
+                .and_then(|(lines, (class, command))| lines.after(class, command)),
             ok: e.ok,
             exit_code: e.exit_code,
             duration_ms: e.duration_ms,
@@ -64,7 +72,14 @@ pub(crate) fn state(dir: &Path) -> Option<JournalState> {
     serde_json::from_reader(BufReader::new(open_entries(&dir.join(STATE_FILE)).ok()??)).ok()
 }
 
-pub(crate) fn entries(dir: &Path, key: &str, after: u64, through: u64) -> Option<Vec<UploadEntry>> {
+pub(crate) fn entries(
+    dir: &Path,
+    key: &str,
+    after: u64,
+    through: u64,
+    rules: &HookRules,
+) -> Option<Vec<UploadEntry>> {
+    let mut lines = rules.continuations();
     let mut result = Vec::new();
     let mut last = after;
     for name in [OLDER_ENTRIES_FILE, ENTRIES_FILE] {
@@ -77,7 +92,7 @@ pub(crate) fn entries(dir: &Path, key: &str, after: u64, through: u64) -> Option
                 return Some(result);
             }
             if entry.seq > last {
-                result.push(UploadEntry::new(key, &entry)?);
+                result.push(UploadEntry::new(key, &entry, &mut lines)?);
                 last = entry.seq;
                 if last == through {
                     return Some(result);
@@ -95,8 +110,10 @@ pub(crate) fn turn_entries(
     key: &str,
     after: u64,
     current: &JournalState,
+    rules: &HookRules,
 ) -> Option<Vec<UploadEntry>> {
     use std::io::{Read, Seek, SeekFrom};
+    let mut lines = rules.continuations();
     let mut result = Vec::new();
     let mut through = current.seq;
     'files: for name in [ENTRIES_FILE, OLDER_ENTRIES_FILE] {
@@ -119,7 +136,7 @@ pub(crate) fn turn_entries(
             if entry.turn != current.turn || entry.seq <= after {
                 break 'files;
             }
-            result.push(UploadEntry::new(key, &entry)?);
+            result.push(UploadEntry::new(key, &entry, &mut lines)?);
             if result.len() == BATCH {
                 break 'files;
             }
@@ -186,7 +203,7 @@ async fn send_all(key: &str, dir: &Path) -> Option<u64> {
         if after >= current.seq {
             return Some(current.seq);
         }
-        let pending = entries(dir, key, after, current.seq)?;
+        let pending = entries(dir, key, after, current.seq, &cache.rules)?;
         if pending.is_empty() {
             return None;
         }
@@ -219,7 +236,8 @@ mod tests {
             serde_json::from_value(json!({"seq":1, "kind":"shell","tool":"private",
             "command":"private","path":"private","sha256":"private","ok":true,"at_ms":123}))
             .unwrap();
-        let mapped = |key| serde_json::to_value(UploadEntry::new(key, &local).unwrap()).unwrap();
+        let mapped =
+            |key| serde_json::to_value(UploadEntry::new(key, &local, &mut None).unwrap()).unwrap();
         let value = mapped("s");
         assert_eq!(value["kind"], "command");
         assert_eq!(value.as_object().unwrap().len(), 12);

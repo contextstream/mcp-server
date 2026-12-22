@@ -274,6 +274,46 @@ async fn an_entry_waits_no_longer_than_the_server_says_and_no_request_follows_so
     assert_eq!(sent(), [1, 2]);
 }
 
+/// Whether the exit status is that of the part its class names is said to a
+/// server that takes it, and to no other.
+#[tokio::test]
+async fn how_a_line_goes_on_is_told_only_where_the_rules_take_it() {
+    for (takes, told) in [(json!(["then"]), true), (json!([]), false)] {
+        let home = Home::with_upload(true).await;
+        home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+            .await;
+        let path = home.dir().join("rules.json");
+        let mut cache: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cache["rules"]["takes"] = takes;
+        std::fs::write(&path, cache.to_string()).unwrap();
+        let commands = [
+            ("echo one", None),
+            ("echo one && ls", Some("and")),
+            ("echo one | tail", Some("more")),
+            ("ls | tail", None),
+        ];
+        for (command, _) in commands {
+            home.hook(
+                "git-bash-observed",
+                "on",
+                "example-key",
+                json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+                    "tool_input":{"command":command},"tool_response":{"stdout":"one","interrupted":false}}),
+            )
+            .await;
+        }
+        home.hook("journal-send", "on", "example-key", json!({}))
+            .await;
+        let bodies = home.bodies.lock().unwrap();
+        let sent = bodies[0]["entries"].as_array().unwrap();
+        assert_eq!(sent.len(), commands.len());
+        for (entry, (command, then)) in sent.iter().zip(commands) {
+            let then = then.filter(|_| told);
+            assert_eq!(entry.get("then").and_then(Value::as_str), then, "{command}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn explicit_failures_and_interruptions_cannot_record_a_successful_command() {
     let home = Home::with_upload(true).await;

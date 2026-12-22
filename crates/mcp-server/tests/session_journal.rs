@@ -356,8 +356,9 @@ fn with_the_switch_on_each_hook_adds_its_line_and_answers_the_same() {
 /// A command that still runs when its call returns has no result yet: that it
 /// ran is recorded, and neither a success, an exit status nor a duration. The
 /// answers are the ones Claude Code gives: for a command the agent sent to the
-/// background, and for one it moved there because it ran past its time limit
-/// (whose call names no background, and whose output so far comes with it).
+/// background, for one it moved there because it ran past its time limit
+/// (whose call names no background, and whose output so far comes with it),
+/// and for one that ends in `&`, which it does not tell from any other.
 #[test]
 fn a_command_that_still_runs_is_recorded_without_a_result() {
     let machine = Machine::new();
@@ -392,6 +393,9 @@ fn a_command_that_still_runs_is_recorded_without_a_result() {
         bash("cargo test", json!({}), timed_out),
         // Asked for the background, and the answer names no task.
         bash("cargo test", json!({"run_in_background": true}), json!({})),
+        // The shell itself put it there: the answer is that of a command that
+        // succeeded, and came at once.
+        bash("cargo test > t.log 2>&1 &", json!({}), json!({})),
         // A background call that could not start has failed, and is no success.
         bash(
             "cargo test",
@@ -405,17 +409,22 @@ fn a_command_that_still_runs_is_recorded_without_a_result() {
     }
 
     let entries = machine.entries();
-    assert_eq!(entries.len(), 5, "{entries:?}");
-    for entry in &entries[1..4] {
+    assert_eq!(entries.len(), 6, "{entries:?}");
+    for (entry, command) in entries[1..5].iter().zip([
+        "cargo test",
+        "cargo test",
+        "cargo test",
+        "cargo test > t.log 2>&1 &",
+    ]) {
         assert_eq!(entry["kind"], "shell");
-        assert_eq!(entry["command"], "cargo test");
-        assert_eq!(entry["command_sha256"], sha256_hex(b"cargo test"));
+        assert_eq!(entry["command"], command);
+        assert_eq!(entry["command_sha256"], sha256_hex(command.as_bytes()));
         assert_eq!(entry["class"], "shell");
         for unknown in ["ok", "exit_code", "duration_ms"] {
             assert!(entry.get(unknown).is_none(), "{unknown}: {entry}");
         }
     }
-    assert_eq!(entries[4]["ok"], false);
+    assert_eq!(entries[5]["ok"], false);
     // No success of a command that has not ended, and the failure before it
     // still counts.
     let state = machine.state();

@@ -214,12 +214,29 @@ const LIVE_INDEX_BUDGET: std::time::Duration = std::time::Duration::from_millis(
 
 /// Whether the call returned while its command still ran: the agent sent it to
 /// the background, or Claude Code moved it there (the person asked, or it ran
-/// past the call's time limit), which names the task it goes on as.
+/// past the call's time limit), which names the task it goes on as; or the
+/// shell was told not to wait for it ([`ends_in_background`]).
 fn still_running(input: &Value) -> bool {
     input["tool_input"]["run_in_background"] == true
         || input["tool_response"]["backgroundTaskId"]
             .as_str()
             .is_some_and(|task| !task.is_empty())
+        || ends_in_background(&extract_command(input))
+}
+
+/// Whether the shell answers without waiting for the last step of `command`:
+/// it ends in an `&` of its own, a closing bracket after it aside. The status
+/// is then 0 whatever becomes of the step. Half of an `&&` and an escaped `&`
+/// are none, and a quoted one never comes last.
+fn ends_in_background(command: &str) -> bool {
+    let closed = |c: char| c.is_whitespace() || matches!(c, ')' | '}');
+    command
+        .trim_end_matches(closed)
+        .strip_suffix('&')
+        .is_some_and(|before| {
+            let escapes = before.len() - before.trim_end_matches('\\').len();
+            escapes % 2 == 0 && !before.ends_with('&')
+        })
 }
 
 /// How the command ended: whether it succeeded, and its exit status.
@@ -346,11 +363,48 @@ pub async fn handle() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        api_session_id, classify, commit_event, commit_is_fresh, commit_tag, extract_command,
-        git_common::CommitInfo, send_commit_copy,
+        api_session_id, classify, commit_event, commit_is_fresh, commit_tag, ends_in_background,
+        extract_command, git_common::CommitInfo, send_commit_copy,
     };
     use chrono::{Duration, Utc};
     use serde_json::json;
+
+    /// The shell answers at once, with status 0, for a command whose last step
+    /// ends in an `&` of its own, whatever becomes of that step.
+    #[test]
+    fn a_command_whose_end_the_shell_does_not_wait_for_ends_in_an_ampersand() {
+        for command in [
+            "make all &",
+            "make all&",
+            "make all > out.log 2>&1 &\n",
+            "nohup make all >out.log 2>&1 &  ",
+            "cd app && make all &",
+            "(sleep 4; exit 3) > out.log 2>&1 &",
+            // One the shell leaves behind for good.
+            "(make all &)",
+            "{ make all & }",
+            // The backslash is itself escaped.
+            r"echo a\\&",
+        ] {
+            assert!(ends_in_background(command), "{command:?}");
+        }
+        for command in [
+            "",
+            "&&",
+            "make all",
+            "make all 2>&1",
+            "make all &&",
+            "make all & make test",
+            "make all & wait",
+            "echo 'a &'",
+            "echo \"a &\"",
+            r"echo a\&",
+            r"echo a\\\&",
+            "sed 's/a/&/'",
+        ] {
+            assert!(!ends_in_background(command), "{command:?}");
+        }
+    }
 
     fn info(committed_at: Option<String>) -> CommitInfo {
         CommitInfo {

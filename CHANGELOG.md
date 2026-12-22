@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.200
+
+- **Remote checks after a broken connection.** When the connection to a remote check broke and its machine did not answer the first time the client came back, the client gave the run up and started it again, although it was still running. It now keeps trying for up to 45 seconds and picks up the same run.
+
 ## 1.0.199
 
 - **Remote checks that pass are not run twice.** When a remote test run passed but printed that an environment variable is not set, `contextstream-mcp run` started the same tests again on your machine. It now looks for that variable in your environment and in the `.env` files of the command's folder and the folders above it in the repository. If it isn't there, the remote result stands, because the same tests would be skipped on your machine too.

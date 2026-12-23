@@ -4075,7 +4075,7 @@ pub async fn run_doctor(mut options: DoctorOptions, json: bool, support: bool) -
         "{}  {}",
         super::ui::GUTTER,
         ui.muted(&format!(
-            "Deep project learning: {learning} (status only; Account → Privacy controls consent)"
+            "Deep project learning: {learning} (status only; Settings → Privacy controls consent)"
         ))
     );
     println!(

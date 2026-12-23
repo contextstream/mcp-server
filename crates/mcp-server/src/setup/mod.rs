@@ -4059,7 +4059,7 @@ fn data_collection_points(non_interactive: bool) -> [String; 8] {
     };
 
     [
-        "Deep project learning is optional and starts off. Only you can consent in Account → Privacy. Plain setup --yes preserves your choice. Use --account-learning on to open consent, or configure --account-learning off to withdraw.".to_string(),
+        "Deep project learning is optional and starts off. Only you can consent in Settings → Privacy. Plain setup --yes preserves your choice. Use --account-learning on to open consent, or configure --account-learning off to withdraw.".to_string(),
         format!("Transcript exchange saving default: {transcripts}. Change with `contextstream-mcp configure --transcripts on|off`."),
         format!("Hook transcript saving default: {hook_transcripts}. Change with `contextstream-mcp configure --hook-transcripts on|off`."),
         format!("Project indexing {index_behavior}; matched source files are sent to your ContextStream workspace, with the checkout's credential-free repository identity, branch, commit SHA and time, whether the tree is dirty, and a random machine ID (no hostname or local path). Exclude files with gitignore-style rules in `.contextstream/ignore` (patterns relative to the project root) or a `.contextignore`; a file you exclude after it was indexed is de-indexed on the next index, or de-index everything with `delete(action=\"project.purge\")`."),

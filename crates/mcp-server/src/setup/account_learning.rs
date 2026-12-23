@@ -516,7 +516,7 @@ pub async fn configure(enabled: bool) -> Result<()> {
     let value = client.withdraw_account_learning().await?;
     anyhow::ensure!(
         status_label(&value) == "Off",
-        "Withdrawal was not confirmed; retry or use Account → Privacy."
+        "Withdrawal was not confirmed; retry or use Settings → Privacy."
     );
     let current_version = value
         .get("consent")

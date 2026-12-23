@@ -3669,9 +3669,15 @@ async fn in_its_scope<T>(
         return call.await;
     }
     if !names_workspace {
-        state.session.restore_scope().await;
+        if let Some(outcome) = state.session.restore_scope().await {
+            metrics::counter!("mcp_session_scope_restore_total", "outcome" => outcome).increment(1);
+        }
     }
     let answer = call.await;
+    let refused = mcp_client::session_scope::current().map_or(0, |s| s.take_refused_saves());
+    if refused > 0 {
+        metrics::counter!("mcp_session_save_refused_total").increment(refused.into());
+    }
     // Not cut when the caller goes away: the session has moved all the same.
     let session = state.session.clone();
     let _ = mcp_client::spawn_with_task_context(async move { session.keep_scope().await }).await;
@@ -12134,6 +12140,62 @@ mod initialize_key_tests {
             // Nothing more is asked or given while the scope stays.
             save(&after, &credential, &session, &SAVES[1]).await;
             assert!(api.scopes.lock().unwrap().asked.is_empty());
+        }
+    }
+
+    /// The counts say how often a session was carried on and how often a save
+    /// was refused, and nothing of whose it was.
+    #[test]
+    fn restored_sessions_and_refused_saves_are_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let person = Uuid::new_v4();
+        let credential = token_of(person, "counted");
+        let workspace = Uuid::new_v4();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let session = metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let api = Accounts::default();
+                api.say(&credential, Says::Account(person));
+                api.scope_route(ScopeDoes::Works);
+                let (before, _) = api.start().await;
+                let session = opened_session(&before, &credential).await;
+                api.open(&before, &credential, &session, workspace).await;
+                save(&before, &credential, &session, &SAVES[0]).await;
+
+                // Carried on: one question, then two saves.
+                let (after, _) = api.start().await;
+                save(&after, &credential, &session, &SAVES[0]).await;
+                save(&after, &credential, &session, &SAVES[1]).await;
+
+                // The API has nothing of this one, and then it fails.
+                save(&after, &credential, "never-opened", &SAVES[0]).await;
+                api.scope_route(ScopeDoes::Answers(503));
+                let (third, _) = api.start().await;
+                save(&third, &credential, &session, &SAVES[0]).await;
+                save(&third, &credential, &session, &SAVES[1]).await;
+                session
+            })
+        });
+        let shown = handle.render();
+        for line in [
+            r#"mcp_session_scope_restore_total{outcome="restored"} 1"#,
+            r#"mcp_session_scope_restore_total{outcome="none"} 1"#,
+            r#"mcp_session_scope_restore_total{outcome="failed"} 1"#,
+            "mcp_session_save_refused_total 3",
+        ] {
+            assert!(shown.lines().any(|shown| shown == line), "{line}\n{shown}");
+        }
+        for private in [
+            session.as_str(),
+            &person.to_string(),
+            &workspace.to_string(),
+            "never-opened",
+        ] {
+            assert!(!shown.contains(private), "{shown}");
         }
     }
 

@@ -575,55 +575,57 @@ impl SessionManager {
     ///
     /// Calls that come together wait for one question. Where the API has no
     /// scope, or does not say in [`RESTORE_WAIT`], the session stays unknown.
-    pub async fn restore_scope(&self) {
-        let Some(session) = mcp_client::session_scope::current().filter(|s| s.is_unknown()) else {
-            return;
-        };
-        let Some(key) = get_task_session_key() else {
-            return;
-        };
+    ///
+    /// Answers what came of it, in a word for a count, when this call is the
+    /// one that asked: `restored`, `none` (the API has no scope) or `failed`.
+    /// A call that gave up waiting is `late`.
+    pub async fn restore_scope(&self) -> Option<&'static str> {
+        let session = mcp_client::session_scope::current().filter(|s| s.is_unknown())?;
+        let key = get_task_session_key()?;
         let question = self.restores.question(&key, self.max_buckets);
         let restored = tokio::time::timeout(RESTORE_WAIT, async {
             let mut not_before = question.lock().await;
             // Another call restored it, or ran `init`.
             if self.has_scoped_session(&key).await {
-                return true;
+                return (true, None);
             }
             if not_before.is_some_and(|until| Instant::now() < until) {
-                return false;
+                return (false, None);
             }
             let Some(credential) = self.client.credential_fingerprint().await else {
-                return false;
+                return (false, None);
             };
             if self.restores.is_refused(&credential) {
-                return false;
+                return (false, None);
             }
             // After a restart everybody asks at once: they queue, no longer than
             // any call waits.
             let _permit = self.restores.at_once.acquire().await;
-            let pause = match self.client.kept_session_scope(session.id()).await {
+            let (pause, outcome) = match self.client.kept_session_scope(session.id()).await {
                 Ok(Some(scope)) => {
                     self.take_scope(session.id(), scope).await;
-                    return true;
+                    return (true, Some("restored"));
                 }
-                Ok(None) => ASK_AGAIN_AFTER,
+                Ok(None) => (ASK_AGAIN_AFTER, "none"),
                 Err(error) => {
                     tracing::debug!("a session's scope was not restored: {error}");
                     if matches!(error, mcp_types::Error::Http { status: 401, .. }) {
                         self.restores.note_refused(credential, self.max_buckets);
-                        REFUSED_FOR
+                        (REFUSED_FOR, "failed")
                     } else {
-                        ASK_AGAIN_AFTER
+                        (ASK_AGAIN_AFTER, "failed")
                     }
                 }
             };
             *not_before = Some(Instant::now() + pause);
-            false
+            (false, Some(outcome))
         })
         .await;
-        if restored == Ok(true) {
+        let (known, outcome) = restored.unwrap_or((false, Some("late")));
+        if known {
             session.now_known();
         }
+        outcome
     }
 
     /// The current session goes on with `scope`, as after an `init` that

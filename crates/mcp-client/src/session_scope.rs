@@ -19,7 +19,7 @@ use crate::ContextStreamClient;
 use mcp_types::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -30,6 +30,7 @@ use uuid::Uuid;
 pub struct NamedSession {
     id: String,
     unknown: AtomicBool,
+    refused_saves: AtomicU32,
 }
 
 impl NamedSession {
@@ -38,6 +39,7 @@ impl NamedSession {
         Arc::new(Self {
             id,
             unknown: AtomicBool::new(unknown),
+            refused_saves: AtomicU32::new(0),
         })
     }
 
@@ -47,6 +49,12 @@ impl NamedSession {
 
     pub fn is_unknown(&self) -> bool {
         self.unknown.load(Ordering::Acquire)
+    }
+
+    /// How many saves [`refusal`] stopped in this request since the last time
+    /// this was asked.
+    pub fn take_refused_saves(&self) -> u32 {
+        self.refused_saves.swap(0, Ordering::AcqRel)
     }
 
     /// The session's scope was restored.
@@ -247,6 +255,9 @@ pub(crate) fn refusal<B: Serialize>(
         .and_then(|body| serde_json::to_value(body).ok());
     if body.as_ref().is_some_and(names_scope) {
         return None;
+    }
+    if let Some(session) = current() {
+        session.refused_saves.fetch_add(1, Ordering::AcqRel);
     }
     Some(mcp_types::Error::Config(
         "workspace_id is required to save this but was not set. Run init first, or pass \

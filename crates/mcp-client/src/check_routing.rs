@@ -30,8 +30,9 @@
 //! Times are kept per checkout in `~/.contextstream/check-times.json`: the
 //! wall time of the last run here and of the last hosted run (never one the
 //! host answered from its cache). An entry older than a week is not evidence.
-//! A command that did not get to run here ([`did_not_run`]) leaves no time: it
-//! ended in a moment, and that moment is not how long the check takes.
+//! A command that ended here in a moment, with a status that says it did not
+//! get to run, leaves no time ([`tells_how_long`]): that moment is not how long
+//! the check takes.
 //! The file holds command lines and durations, and never leaves the machine.
 
 use std::borrow::Cow;
@@ -849,8 +850,18 @@ pub fn store_path() -> Option<PathBuf> {
 /// command did not get to run: it could not be found or started (127, 126), or
 /// something in front of it turned it away for now (75, EX_TEMPFAIL) or as a
 /// matter of set-up (78, EX_CONFIG).
-pub fn did_not_run(exit: i32) -> bool {
+fn did_not_run(exit: i32) -> bool {
     matches!(exit, 75 | 78 | 126 | 127)
+}
+
+/// Whether a run here that took `took` and ended with `exit` (`None` where
+/// nothing names it) tells how long its command takes. One that did not get to
+/// run ended in a moment, and that moment says nothing about the check. One
+/// that took longer than [`FAST_HERE`] was at work whatever it ended with (a
+/// suite whose last step is missing ends with 127 too), and its time counts:
+/// left out, a check that is slow here would be taken for one never timed.
+pub fn tells_how_long(exit: Option<i32>, took: Duration) -> bool {
+    took > FAST_HERE || !exit.is_some_and(did_not_run)
 }
 
 /// Remember `outcome` for `command` run in `cwd`. Best effort: a store that
@@ -1172,13 +1183,19 @@ mod tests {
     }
 
     #[test]
-    fn an_exit_that_says_nothing_ran_is_no_time_of_the_check() {
+    fn a_moment_that_ends_with_an_exit_that_says_nothing_ran_is_no_time_of_the_check() {
         for exit in [75, 78, 126, 127] {
-            assert!(did_not_run(exit), "{exit}");
+            assert!(!tells_how_long(Some(exit), Duration::ZERO), "{exit}");
+            assert!(!tells_how_long(Some(exit), FAST_HERE), "{exit}");
+            // It was at work for longer than a command that is not there: slow, whatever its last step ended with.
+            let slow = FAST_HERE + Duration::from_millis(1);
+            assert!(tells_how_long(Some(exit), slow), "{exit}");
         }
         for exit in [0, 1, 2, 7, 74, 76, 101, 124, 125, 128, 137, 143] {
-            assert!(!did_not_run(exit), "{exit}");
+            assert!(tells_how_long(Some(exit), Duration::ZERO), "{exit}");
         }
+        // A run whose exit nothing names is timed as ever.
+        assert!(tells_how_long(None, Duration::ZERO));
     }
 
     #[test]

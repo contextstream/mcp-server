@@ -11,8 +11,9 @@
 //! The time includes any wait for the person's approval of the command, so
 //! it can be too long, never too short. Too long sends the check to the
 //! hosted runner next time, which is what happened to every check before.
-//! A call whose exit says that the check did not get to run
-//! (`check_routing::did_not_run`) times nothing: its moment is not the check's.
+//! A call that ended in a moment, with an exit that says the check did not
+//! get to run, times nothing (`check_routing::tells_how_long`): that moment
+//! is not the check's.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -118,7 +119,8 @@ fn prune(dir: &Path, now_ms: u64) {
     }
 }
 
-/// After the call: the check a stamp was left for, and how long the call took.
+/// After the call: the check a stamp was left for, and how long the call took,
+/// where that tells how long the check takes.
 fn settle_in(dir: &Path, input: &Value, now_ms: u64) -> Option<(String, String, Duration)> {
     let path = dir.join(format!("{}.json", call_key(input)?));
     let raw = std::fs::read(&path).ok()?;
@@ -126,7 +128,8 @@ fn settle_in(dir: &Path, input: &Value, now_ms: u64) -> Option<(String, String, 
     let stamp: Value = serde_json::from_slice(&raw).ok()?;
     let started = stamp.get("started_ms")?.as_u64()?;
     let took = Duration::from_millis(now_ms.checked_sub(started)?);
-    (took <= STAMP_MAX_AGE).then_some(())?;
+    let counts = check_routing::tells_how_long(named_exit(input), took);
+    (took <= STAMP_MAX_AGE && counts).then_some(())?;
     Some((
         stamp.get("cwd")?.as_str()?.to_string(),
         stamp.get("command")?.as_str()?.to_string(),
@@ -152,16 +155,12 @@ fn named_exit(input: &Value) -> Option<i32> {
 }
 
 /// After the call, whether it succeeded or failed: remember how long the
-/// check it kept here took, unless its exit says that it did not get to run.
+/// check it kept here took.
 pub(crate) fn settle(input: &Value) {
     let Some(dir) = stamp_dir() else {
         return;
     };
-    let settled = settle_in(&dir, input, now_ms());
-    if named_exit(input).is_some_and(check_routing::did_not_run) {
-        return;
-    }
-    if let Some((cwd, command, took)) = settled {
+    if let Some((cwd, command, took)) = settle_in(&dir, input, now_ms()) {
         check_routing::remember(Path::new(&cwd), &command, Outcome::RanHere(took));
     }
 }
@@ -285,6 +284,44 @@ mod tests {
             (json!({}), None),
         ] {
             assert_eq!(named_exit(&payload), exit, "{payload}");
+        }
+    }
+
+    /// A check that was turned away, or whose program is not here, is over in a
+    /// moment: timed, it would stay here for being fast. One that was at work for
+    /// longer than a fast check is timed whatever its last step ended with.
+    #[test]
+    fn a_call_whose_check_did_not_get_to_run_times_nothing_unless_it_took_long() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("stamps");
+        let missing = json!({"error": "Exit code 127\nbash: go: command not found"});
+        for (ended, took_ms, timed) in [
+            (&missing, 900, false),
+            (&json!({"tool_response": {"exit_code": 78}}), 900, false),
+            (&missing, 20_001, true),
+            (&json!({"error": "Exit code 1\nFAIL"}), 900, true),
+            (&json!({"tool_response": {"stdout": "ok"}}), 900, true),
+        ] {
+            let mut input = call("toolu_1", "go test ./a");
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(ended.as_object().unwrap().clone());
+            stamp_in(
+                &dir,
+                &input,
+                "/work/gitea",
+                &kept(&["go test ./a"]),
+                1_000_000,
+            );
+            let settled = settle_in(&dir, &input, 1_000_000 + took_ms);
+            assert_eq!(
+                settled.map(|(_, _, took)| took),
+                timed.then_some(Duration::from_millis(took_ms)),
+                "{ended} after {took_ms} ms"
+            );
+            // Its stamp is used up either way.
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{ended}");
         }
     }
 

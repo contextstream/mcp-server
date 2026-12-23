@@ -466,13 +466,14 @@ fn not_run_receipt(
     }
 }
 
-/// Run the command here and remember how long it took, for the next routing decision: not where
-/// it did not get to run, since that takes a moment whatever the check takes.
+/// Run the command here and remember how long it took, for the next routing decision, where that
+/// tells how long it takes ([`check_routing::tells_how_long`]).
 fn run_here_timed(command: &str, cwd: &Path) -> i32 {
     let started = Instant::now();
     let status = run_here(command, cwd);
-    if !check_routing::did_not_run(status) {
-        check_routing::remember(cwd, command, Outcome::RanHere(started.elapsed()));
+    let took = started.elapsed();
+    if check_routing::tells_how_long(Some(status), took) {
+        check_routing::remember(cwd, command, Outcome::RanHere(took));
     }
     status
 }

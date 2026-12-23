@@ -188,9 +188,9 @@ service did not run. Ctrl-C stops the remote run at once.
 about it. `contextstream-mcp -v run -- <command>` says why a command runs
 locally, for example
 `contextstream: running it here: its last run took 3.1 s here`. The times are
-in `~/.contextstream/check-times.json`. A local run that ends with 75, 78, 126
-or 127 leaves no time: a wrapper turned the command away or its program wasn't
-found, so how long that took says nothing about the check.
+in `~/.contextstream/check-times.json`. A local run that ends within 20 seconds
+with 75, 78, 126 or 127 leaves no time: a wrapper turned the command away or
+its program wasn't found, so how long that took says nothing about the check.
 
 Use `contextstream-mcp run --remote-only -- <command>` on a machine that must
 not do the work, such as a small or a shared one. The command never runs

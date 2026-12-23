@@ -82,6 +82,18 @@ fn resolve_edit_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Refuse to write `file`, one of the project's own, where a link in the project leads out of
+/// it: the write would change a file somewhere else.
+pub(crate) fn require_inside_project(project: &Path, file: &Path) -> Result<()> {
+    if mcp_client::path_inside::resolves_inside(file, project) {
+        return Ok(());
+    }
+    bail!(
+        "{} is a link to a place outside this project, so it was not written. Replace the link with a file, or edit the file it leads to yourself.",
+        file.display()
+    )
+}
+
 fn refuse_symlink_deletion(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => bail!(

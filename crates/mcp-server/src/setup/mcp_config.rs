@@ -5274,6 +5274,7 @@ fn write_project_mcp_config_with_transport_mode(
         Some(p) => p,
         None => return Ok(true), // Editor doesn't support project MCP config
     };
+    safe_edit::require_inside_project(project_path, &mcp_path)?;
     let identity = ManagedConfigIdentity::for_write()?;
     let server_path = project_server_map_path(editor);
     let dialect = editor.descriptor().dialect;
@@ -8140,6 +8141,27 @@ url = "https://mcp.contextstream.io/mcp?default_context_mode=fast"
             !vscode_path.exists(),
             "Cursor project config should not create .vscode/mcp.json"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_entry_is_not_written_through_a_link_out_of_the_project() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let project = base.path().join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        let outside = base.path().join("other.json");
+        std::fs::write(&outside, "{}").expect("outside");
+        std::os::unix::fs::symlink("../..", project.join(".cursor")).expect("symlink");
+        std::os::unix::fs::symlink("../other.json", project.join(".mcp.json")).expect("symlink");
+        for editor in [Editor::Cursor, Editor::ClaudeCode] {
+            let error = write_project_mcp_config(&editor, &project, "test-key", None, None)
+                .expect_err("a link out of the project is refused");
+            assert!(
+                error.to_string().contains("outside this project"),
+                "{error}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
     }
 
     #[test]

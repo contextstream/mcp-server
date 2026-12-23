@@ -123,6 +123,7 @@ pub fn write_project_config(project_path: &Path, config: &ProjectConfig) -> Resu
     let mut stored_config = config.clone();
     stored_config.checkout_root = Some(canonical_checkout_root(project_path));
     let path = project_config_path(project_path);
+    safe_edit::require_inside_project(project_path, &path)?;
     let loaded = safe_edit::read_for_edit(&path, safe_edit::JsonDialect::Strict)?;
     let serialized = serde_json::to_value(&stored_config)?;
     let serialized = serialized
@@ -190,7 +191,9 @@ fn add_to_gitignore(project_path: &Path) -> Result<()> {
 
     let content = std::fs::read_to_string(&gitignore_path)?;
 
-    if content.contains(".contextstream") {
+    if content.contains(".contextstream")
+        || !mcp_client::path_inside::resolves_inside(&gitignore_path, project_path)
+    {
         return Ok(());
     }
 

@@ -2298,6 +2298,14 @@ async fn run_exclude(
     }
 
     let ignore_path = project_dir.join(CONTEXTIGNORE_FILE);
+    if !matches!(action, ExcludeAction::Info | ExcludeAction::List)
+        && !mcp_client::path_inside::resolves_inside(&ignore_path, &project_dir)
+    {
+        anyhow::bail!(
+            "{} is a link to a place outside this folder, so it was not written.",
+            ignore_path.display()
+        );
+    }
 
     match action {
         ExcludeAction::List => {

@@ -1530,6 +1530,7 @@ fn write_shared_project_rules(
     project_name: Option<&str>,
 ) -> Result<PathBuf> {
     let shared_rules_path = project_path.join(SHARED_PROJECT_RULES_PATH);
+    safe_edit::require_inside_project(project_path, &shared_rules_path)?;
     let shared = shared_rules_content(workspace_id, workspace_name, project_name);
     write_contextstream_block_to_path(&shared_rules_path, &shared, true)?;
     Ok(shared_rules_path)
@@ -1764,6 +1765,7 @@ fn copilot_skill_hash_marker_is_valid(content: &str) -> bool {
 
 fn write_copilot_skill_file(project_path: &Path) -> Result<()> {
     let skill_path = project_path.join(COPILOT_SKILL_PATH);
+    safe_edit::require_inside_project(project_path, &skill_path)?;
     let content = canonical_copilot_skill_content();
     let existing = match std::fs::read_to_string(&skill_path) {
         Ok(existing) => {
@@ -1962,6 +1964,7 @@ pub fn write_project_rules_as(
         ));
     }
 
+    safe_edit::require_inside_project(project_path, &resolve_rules_file_path(&paths[0]))?;
     if *editor == Editor::Aider || uses_project_gemini_md(editor) {
         let _ =
             write_shared_project_rules(project_path, workspace_id, workspace_name, project_name)?;
@@ -1993,8 +1996,11 @@ pub fn write_project_rules_as(
         ));
     }
     write_contextstream_block_to_path(primary, &rules, true)?;
+    let leads_out = |path: &Path| {
+        !mcp_client::path_inside::resolves_inside(&resolve_rules_file_path(path), project_path)
+    };
     for legacy in paths.iter().skip(1) {
-        if is_global(legacy) {
+        if is_global(legacy) || leads_out(legacy) {
             continue;
         }
         let _ = write_contextstream_block_to_path(legacy, &rules, false)?;
@@ -2008,7 +2014,7 @@ pub fn write_project_rules_as(
     // `CLAUDE.md` an earlier release wrote) after writing the authoritative
     // project rules file. A global rules file is never one of them.
     for cleanup_path in editor.legacy_cleanup_only_rules_paths(Some(project_path)) {
-        if !cleanup_path.exists() || is_global(&cleanup_path) {
+        if !cleanup_path.exists() || is_global(&cleanup_path) || leads_out(&cleanup_path) {
             continue;
         }
         let _ = remove_contextstream_from_path(&cleanup_path)?;
@@ -2095,11 +2101,12 @@ pub fn write_project_rules_automatically(
             files.push(file);
         }
     }
-    // A file Git tracks, or one Git cannot say about, is never changed.
-    if let Some(tracked) = files
-        .iter()
-        .find(|file| git_tracking(project_path, file) != GitTracking::Untracked)
-    {
+    // A file Git tracks, or one Git cannot say about, is never changed, nor one outside the
+    // project that a link in it leads to.
+    if let Some(tracked) = files.iter().find(|file| {
+        !mcp_client::path_inside::resolves_inside(file, project_path)
+            || git_tracking(project_path, file) != GitTracking::Untracked
+    }) {
         return Ok(AutomaticProjectRules::Skipped(tracked.clone()));
     }
     // A Copilot skill the person wrote is theirs: left as it is.
@@ -3950,6 +3957,47 @@ fn try_restore_exact_rules_backup(path: &Path, current: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project's rules are written in the project: not through a link to a file elsewhere,
+    /// and through a link to another file of the project as before.
+    #[cfg(unix)]
+    #[test]
+    fn project_rules_are_not_written_through_a_link_out_of_the_project() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().expect("tempdir");
+        let project = base.path().join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        let outside = base.path().join("profile");
+        std::fs::write(&outside, "mine\n").expect("outside");
+        let agents = project.join("AGENTS.md");
+        symlink("../profile", &agents).expect("symlink");
+
+        let error = write_project_rules(&Editor::Codex, &project, None, None, Some("p"))
+            .expect_err("a link out of the project is refused");
+        assert!(
+            error.to_string().contains("outside this project"),
+            "{error}"
+        );
+        let automatic = write_project_rules_automatically(
+            &Editor::Codex,
+            &project,
+            None,
+            None,
+            Some("p"),
+            ProjectRulesForm::Full,
+        )
+        .expect("skipped, no error");
+        assert_eq!(automatic, AutomaticProjectRules::Skipped(agents.clone()));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine\n");
+
+        std::fs::remove_file(&agents).unwrap();
+        std::fs::write(project.join("RULES.md"), "ours\n").unwrap();
+        symlink("RULES.md", &agents).unwrap();
+        write_project_rules(&Editor::Codex, &project, None, None, Some("p")).expect("within");
+        assert!(std::fs::read_to_string(project.join("RULES.md"))
+            .unwrap()
+            .contains(CONTEXTSTREAM_START));
+    }
 
     #[test]
     fn the_editor_rules_preview_says_what_update_rules_would_do() {

@@ -124,7 +124,8 @@ still has the run, it sends the rest of the output and the result. Background
 
 The client probes a tool found on `PATH` outside the repository, running it
 directly in the command's folder for up to two seconds with install-suppression
-settings. It uses `go version` for Go, `zig version` for Zig and tries
+settings. For `:prepare`, which a hook sends by itself, it runs the tool in your
+home folder instead of the repository. It uses `go version` for Go, `zig version` for Zig and tries
 `java --version` followed by `java -version` for Java. Most tools use
 `--version`. The client looks past banner lines and selects the version line
 that starts with `Elixir` for Elixir. It removes path-like words, with

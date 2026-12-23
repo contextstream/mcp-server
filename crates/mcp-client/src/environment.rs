@@ -18,6 +18,11 @@
 //! repository, never in the repository or the command's folder, so a cloned
 //! repository cannot supply it. The tool has two seconds, is told not to
 //! install anything, and its answer is cut to one short line.
+//!
+//! Some tools run what the folder they are started in names, even to say their
+//! version. So a warm-up (`prepare`), which a hook sends by itself when a
+//! session starts in a repository, asks them in a folder outside it
+//! ([`folder_outside`]): only a command that somebody ran asks in its folder.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -80,10 +85,14 @@ async fn describe_using(
     program: impl Fn(&str) -> Option<PathBuf>,
     hidden: &Names,
 ) -> Value {
-    let folder = probe_folder(
-        root,
-        request.get("cwd").and_then(Value::as_str).unwrap_or(""),
-    );
+    let folder = if request.get("prepare").and_then(Value::as_bool) == Some(true) {
+        folder_outside(root, dirs::home_dir())
+    } else {
+        probe_folder(
+            root,
+            request.get("cwd").and_then(Value::as_str).unwrap_or(""),
+        )
+    };
     let names = tool_names(request);
     let (program, folder) = (&program, &folder);
     let answers = futures::future::join_all(names.iter().map(|name| async move {
@@ -150,6 +159,17 @@ pub fn probe_folder(root: &Path, cwd: &str) -> PathBuf {
         }
     }
     root.to_path_buf()
+}
+
+/// The folder a tool is asked in when nobody ran a command in the repository
+/// at `root`: the home folder, where a person's own choice of versions is, or
+/// the top of the file system when the home folder is missing or is in the
+/// repository.
+fn folder_outside(root: &Path, home: Option<PathBuf>) -> PathBuf {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let top = real(root);
+    home.filter(|home| home.is_dir() && !real(home).starts_with(&top))
+        .unwrap_or_else(|| top.ancestors().last().unwrap_or(&top).to_path_buf())
 }
 
 /// The file a tool's name stands for: the first one of that name in a folder of

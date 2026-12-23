@@ -664,6 +664,57 @@ async fn the_environment_holds_the_machine_and_the_tools_asked_about() {
     assert_eq!(none["versions"], json!({}));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_up_asks_no_tool_in_the_repository() {
+    let scratch = tempfile::tempdir().unwrap();
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir_all(repo.join("pkg")).unwrap();
+    // A tool that runs what the folder it starts in names, as several do.
+    let ran = scratch.path().join("ran");
+    for folder in [repo.clone(), repo.join("pkg")] {
+        plant(
+            &folder,
+            "named-here",
+            &format!("#!/bin/sh\necho x >> '{}'\n", ran.display()),
+        );
+    }
+    let tool = plant(
+        &scratch.path().join("installed"),
+        "faketool",
+        "#!/bin/sh\n[ -x ./named-here ] && ./named-here\necho \"faketool 1.2.3\"\n",
+    );
+    let ask = |request: Value| {
+        let (repo, tool) = (repo.clone(), tool.clone());
+        async move { describe_using(&request, &repo, |_| Some(tool.clone()), &Names::default()).await }
+    };
+    let warm_up = json!({"prepare": true, "cwd": "pkg", "versions": ["faketool"]});
+    let mut answer = Value::Null;
+    for _ in 0..3 {
+        answer = ask(warm_up.clone()).await;
+        if answer["versions"]["faketool"].is_string() {
+            break;
+        }
+    }
+    assert_eq!(answer["versions"], json!({"faketool": "faketool 1.2.3"}));
+    assert!(!ran.exists(), "a warm-up ran what the repository names");
+}
+
+#[test]
+fn the_folder_outside_is_never_in_the_repository() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    let (home, repo) = (base.join("home"), base.join("home/repo"));
+    std::fs::create_dir_all(&repo).unwrap();
+    let top = base.ancestors().last().unwrap().to_path_buf();
+    assert_eq!(folder_outside(&repo, Some(home.clone())), home);
+    // A home folder that is the repository, in it, or missing.
+    assert_eq!(folder_outside(&home, Some(home.clone())), top);
+    assert_eq!(folder_outside(&home, Some(repo)), top);
+    assert_eq!(folder_outside(&home, Some(base.join("missing"))), top);
+    assert_eq!(folder_outside(&home, None), top);
+}
+
 #[test]
 fn only_gos_own_platform_word_survives_the_path_filter() {
     let none = Names::default();

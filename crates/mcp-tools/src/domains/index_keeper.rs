@@ -702,7 +702,7 @@ impl IndexKeeper {
             return None;
         }
         let root = Path::new(path);
-        let path_is_local = root.is_dir();
+        let path_is_local = mcp_client::local_folder_exists(root);
         if path_is_local && !is_safe_background_ingest_root(root) {
             return None;
         }

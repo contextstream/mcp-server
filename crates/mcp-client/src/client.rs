@@ -1095,6 +1095,12 @@ pub fn local_files_denied() -> bool {
     HTTP_LOCAL_FILES_DENIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether `folder` is a folder this process may look at and that is there. A hosted gateway
+/// says no without looking, so an answer never tells what is on the gateway's own disk.
+pub fn local_folder_exists(folder: &Path) -> bool {
+    !local_files_denied() && folder.is_dir()
+}
+
 /// The path a project made for the local folder `folder` is given
 /// ([`ContextStreamClient::create_project_for_folder`]): the folder resolved
 /// (absolute, its links followed) as its link records it in `checkout_root`.

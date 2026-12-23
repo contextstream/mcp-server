@@ -7748,7 +7748,7 @@ fn cross_project_root<'a>(
     let project_path = project_path?;
     if scoped_session_folder_path.is_some()
         || local_project_root.is_some()
-        || Path::new(project_path).is_dir()
+        || mcp_client::local_folder_exists(Path::new(project_path))
     {
         Some(project_path)
     } else {
@@ -8275,7 +8275,7 @@ fn hosted_index_refresh_instruction(_path: &str) -> String {
 /// exact checkout when `path` is a folder this process can read, otherwise no
 /// path at all (a project record's path may name a machine that is gone).
 fn scope_refresh_instruction(path: &str) -> String {
-    if Path::new(path).is_dir() {
+    if mcp_client::local_folder_exists(Path::new(path)) {
         exact_checkout_refresh_instruction(path)
     } else {
         hosted_index_refresh_instruction(path)
@@ -18083,7 +18083,7 @@ impl SearchTool {
                             "suppressing INDEX_SCOPE warning after local-twin redirect"
                         );
                     }
-                } else if !std::path::Path::new(local_folder).is_dir() {
+                } else if !mcp_client::local_folder_exists(Path::new(local_folder)) {
                     // Hosted MCP cannot read the path, but it can request the
                     // exact registered checkout's managed sync bridge.
                     index_origin_note = self.index_keeper.maybe_trigger_scope_repair_reingest(
@@ -19021,7 +19021,7 @@ impl SearchTool {
         record_stage_ms("enrichment_ms", enrichment_started.elapsed());
         let readable_session_folder = session_folder_path
             .as_deref()
-            .filter(|folder| std::path::Path::new(folder).is_dir());
+            .filter(|folder| mcp_client::local_folder_exists(Path::new(folder)));
         let local_enrichment_warning = local_enrichment_unavailable_warning_for_response(
             &input.query,
             &result,

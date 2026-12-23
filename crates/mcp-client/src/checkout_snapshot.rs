@@ -749,6 +749,14 @@ impl CheckoutSnapshot {
 
     /// [`CheckoutSnapshot::begin`] within `limits`.
     pub async fn begin_with(folder: &Path, limits: Limits) -> Result<SnapshotStart, SnapshotError> {
+        // Before git is asked: a hosted gateway does not look at a caller's folder at all.
+        if local_files_denied() {
+            let denied = Settings {
+                local_files_denied: true,
+                ..Settings::default()
+            };
+            return Err(SnapshotError::Refused(refusal(&denied).unwrap_or_default()));
+        }
         let shown = folder.display().to_string();
         let top = git(folder, &[], None, &["rev-parse", "--show-toplevel"])
             .await

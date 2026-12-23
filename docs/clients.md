@@ -196,8 +196,10 @@ Use `contextstream-mcp run --remote-only -- <command>` on a machine that must
 not do the work, such as a small or a shared one. The command never runs
 there. Your account's hosted tool is asked whatever times are kept, and how the
 command ended remotely is how `run` ends: with 0 for a pass, and with the
-command's own status for a failure. That holds for a failure that may be the
-host's own fault too, and the last line then says so.
+command's own status for a failure. That holds where the host has a doubt about
+the run too, and the last line then says so: a failure may be the host's own
+fault, and a pass may have skipped tests that need what the host lacks, such as
+a variable you have set or a service on your machine.
 
 Put the flag before the command, as above. Anywhere later it is one of the
 command's own words, and the command can run on your machine. The flag needs

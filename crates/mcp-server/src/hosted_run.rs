@@ -18,7 +18,7 @@
 //!
 //! With `--remote-only` the command never runs here. The service is asked
 //! whatever the times kept for the command say, and what the command came to
-//! there is the end, also where the host says a failure may be its own
+//! there is the end, also where the host doubts it, which the last line says
 //! ([`outcome_there`]). Where there is no result of the command's own, a line
 //! says why and the process ends with 78. No receipt is left: the editor hooks
 //! read one only after a line they wrote, and those never have the flag.
@@ -1094,11 +1094,7 @@ fn host_fault(frame: &Value) -> Option<String> {
         return None;
     }
     let passed = frame.get("exit").and_then(Value::as_i64) == Some(0);
-    if passed
-        && unset_here_too(cause, |name| {
-            std::env::current_dir().map_or(true, |folder| may_be_set_here(name, &folder))
-        })
-    {
+    if passed && unset_in_this_session(cause) {
         return None;
     }
     Some(match cause_in_words(cause) {
@@ -1165,6 +1161,13 @@ fn unset_here_too(cause: &Value, may_be_set: impl Fn(&str) -> bool) -> bool {
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
     plain && !may_be_set(name)
+}
+
+/// [`unset_here_too`], asked of this process and its folder.
+fn unset_in_this_session(cause: &Value) -> bool {
+    unset_here_too(cause, |name| {
+        std::env::current_dir().map_or(true, |folder| may_be_set_here(name, &folder))
+    })
 }
 
 /// The largest `.env` file read for a variable's name.
@@ -1257,21 +1260,23 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
     }
 }
 
-/// [`outcome`] with `--remote-only`. No run here can settle what the host says of a failure, so the run there stands
-/// as it ended, and nothing of this machine (its `PATH`, its variables, its `.env` files) is asked: a pass is a pass,
-/// and a failure has its own exit, with the host's word in its line. A stream that was open and ended before a result
-/// is no refusal, whether or not output came: the command may have run. Nor is an answer that is not believed: it did.
+/// [`outcome`] with `--remote-only`. No run here can settle a doubt the host has about its own run, so the run there
+/// stands as it ended, whatever this machine has: a pass is a pass, and a failure has its own exit. The line says the
+/// doubt ([`doubted_line`]), but for a pass that names a variable that is not set here either: the host only supposes
+/// that this session sets it. A stream that was open and ended before a result is no refusal, whether or not output
+/// came: the command may have run. Nor is an answer that is not believed: it did.
 fn outcome_there(result: Result<Value, NoResult>, wrote: bool) -> Remote {
     match result {
         Ok(frame) if says_it_ran(&frame) => {
             let cause = frame.get("environment").filter(|cause| cause.is_object());
             match (exit_status(&frame), cause) {
-                (Some(exit), Some(cause)) if exit != 0 => {
+                (Some(0), Some(cause)) if unset_in_this_session(cause) => ran(0, &frame),
+                (Some(exit), Some(cause)) => {
                     let line = doubted_line(exit, &frame, cause);
                     // No receipt: how long a run took that its host doubts is no time of the command.
                     Remote::Ran(exit, with_diagnostics(exit, &frame, line), None)
                 }
-                (Some(exit), _) => ran(exit, &frame),
+                (Some(exit), None) => ran(exit, &frame),
                 (None, cause) => Remote::Broken(match cause.and_then(cause_in_words) {
                     Some(why) => format!("{NO_EXIT}: {why}"),
                     None => NO_EXIT.to_string(),
@@ -1372,14 +1377,17 @@ fn ran_line(frame: &Value) -> String {
     }
 }
 
-/// [`ran_line`] of a run that failed for a `cause` the host names as its own: also how it ended, and the host's word.
+/// [`ran_line`] of a run its host doubts, for a `cause` it names: also what that means for how the run ended, and the
+/// host's word. A run can pass because it skipped what needs a variable, a service or a program the host lacks.
 fn doubted_line(exit: i32, frame: &Value, cause: &Value) -> String {
     let ran = ran_line(frame);
+    let doubt = if exit == 0 {
+        "it passed, but may have skipped what the host lacks".to_string()
+    } else {
+        format!("exit {exit} may be the host's fault, not your change's")
+    };
     let why = cause_in_words(cause).map_or_else(String::new, |why| format!(": {why}"));
-    format!(
-        "{}; exit {exit} may be the host's fault, not your change's{why}]",
-        ran.trim_end_matches(']')
-    )
+    format!("{}; {doubt}{why}]", ran.trim_end_matches(']'))
 }
 
 fn now_unix_ms() -> u64 {
@@ -2602,8 +2610,9 @@ mod tests {
         );
     }
 
-    /// With `--remote-only` nothing runs here to settle what the host says of a failure: the run there stands as it
-    /// ended, whatever this machine has. `sh` and `PATH` are here, which sends the same results here without the flag.
+    /// With `--remote-only` nothing runs here to settle a doubt of the host's: the run there stands as it ended,
+    /// whatever this machine has, and the line says the doubt. `sh` and `PATH` are here, which sends the same results
+    /// here without the flag.
     #[test]
     fn with_remote_only_the_run_there_stands_whatever_this_machine_has() {
         let frame = |exit: i64, code: &str, detail: &str| {
@@ -2619,14 +2628,16 @@ mod tests {
         ] {
             let pass = frame(0, code, detail);
             assert!(matches!(outcome(Ok(pass.clone()), true), Remote::Here(_)));
-            match outcome_there(Ok(pass), true) {
-                Remote::Ran(0, line, Some(receipt)) => {
-                    assert_eq!(line, "[ran remotely: 3.2 s]");
-                    assert_eq!(receipt.exit, 0);
-                }
-                other => panic!("{code}: {other:?}"),
-            }
-            // A failure has its own exit. How long it took is not kept, as where it runs here again.
+            // How long such a run took is not kept, as where it runs here again.
+            assert_eq!(
+                outcome_there(Ok(pass), true),
+                Remote::Ran(
+                    0,
+                    format!("[ran remotely: 3.2 s; it passed, but may have skipped what the host lacks: {detail}]"),
+                    None
+                )
+            );
+            // A failure has its own exit.
             assert_eq!(
                 outcome_there(Ok(frame(101, code, detail)), true),
                 Remote::Ran(
@@ -2637,11 +2648,37 @@ mod tests {
             );
         }
         // With no words of the host's.
-        assert_eq!(
-            outcome_there(Ok(json!({"ran": true, "exit": 1, "environment": {}})), true),
-            Remote::Ran(
+        for (exit, line) in [
+            (
+                0,
+                "[ran remotely; it passed, but may have skipped what the host lacks]",
+            ),
+            (
                 1,
-                "[ran remotely; exit 1 may be the host's fault, not your change's]".to_string(),
+                "[ran remotely; exit 1 may be the host's fault, not your change's]",
+            ),
+        ] {
+            assert_eq!(
+                outcome_there(
+                    Ok(json!({"ran": true, "exit": exit, "environment": {}})),
+                    true
+                ),
+                Remote::Ran(exit, line.to_string(), None)
+            );
+        }
+        // The host is not told which variables this session has: one that is not set here either is no doubt.
+        let unset = "the run reads CONTEXTSTREAM_NOT_SET_IN_ANY_TEST, which the session sets and the host doesn't";
+        match outcome_there(Ok(frame(0, "env_var_needed", unset)), true) {
+            Remote::Ran(0, line, Some(_)) => assert_eq!(line, "[ran remotely: 3.2 s]"),
+            other => panic!("{other:?}"),
+        }
+        // That the host lacks a program is true whether or not it is here.
+        let missing = "no-such-program-here is not on the host";
+        assert_eq!(
+            outcome_there(Ok(frame(0, "command_missing", missing)), true),
+            Remote::Ran(
+                0,
+                format!("[ran remotely: 3.2 s; it passed, but may have skipped what the host lacks: {missing}]"),
                 None
             )
         );

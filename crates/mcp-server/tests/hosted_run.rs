@@ -431,8 +431,8 @@ async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothi
 }
 
 /// What the command came to there is the end, whatever its host says of it and whatever this machine has: `sh` and
-/// `PATH` are here, for which the same results are run here again without the flag. The command's own 78 is told from
-/// an end without a result by the last line.
+/// `PATH` are here, for which the same results are run here again without the flag. The last line says what the host
+/// doubts, and tells the command's own 78 from an end without a result.
 #[tokio::test]
 async fn remote_only_ends_as_the_command_ended_there() {
     let named = |exit: i64, code: &str, detail: &str| {
@@ -440,22 +440,30 @@ async fn remote_only_ends_as_the_command_ended_there() {
             "environment": {"refused_code": code, "detail": detail}})
     };
     let oom = "the host ran out of memory during the run";
+    let path = "the run reads PATH, which the session sets and the host doesn't";
+    let not_set =
+        "the run reads CONTEXTSTREAM_TEST_LARGE_FIXTURE, which the session sets and the host doesn't";
+    let sh = "sh is not on the host";
+    let skipped = "it passed, but may have skipped what the host lacks";
     for (result, status, last, timed) in [
         (
-            named(
-                0,
-                "env_var_needed",
-                "the run reads PATH, which the session sets and the host doesn't",
-            ),
+            named(0, "env_var_needed", path),
+            0,
+            format!("[ran remotely: 3.2 s; {skipped}: {path}]"),
+            false,
+        ),
+        // Not set here either, whatever the host supposes: no doubt.
+        (
+            named(0, "env_var_needed", not_set),
             0,
             "[ran remotely: 3.2 s]".to_string(),
             true,
         ),
         (
-            named(0, "command_missing", "sh is not on the host"),
+            named(0, "command_missing", sh),
             0,
-            "[ran remotely: 3.2 s]".to_string(),
-            true,
+            format!("[ran remotely: 3.2 s; {skipped}: {sh}]"),
+            false,
         ),
         (
             named(1, "host_oom", oom),

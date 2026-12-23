@@ -361,7 +361,7 @@ pub struct SessionManager {
     /// Per-subject session state and workspace-mapping cache. The DashMap
     /// keeps per-key locks independent so contention stays local to a single
     /// caller.
-    buckets: Arc<DashMap<SessionKey, SessionBucket>>,
+    buckets: Arc<DashMap<SessionKey, Arc<SessionBucket>>>,
     /// The most buckets kept ([`MAX_SESSION_BUCKETS`]).
     max_buckets: usize,
     /// Counts bucket reads and writes, to tell which was used longest ago.
@@ -398,6 +398,48 @@ impl SessionManager {
         self.buckets.len()
     }
 
+    /// Whether this process keeps a session under `key`.
+    pub fn has_session(&self, key: &SessionKey) -> bool {
+        self.buckets.contains_key(key)
+    }
+
+    /// The bucket under `key`, when its session has resolved a scope, and when
+    /// that session began.
+    async fn scoped_bucket(&self, key: &SessionKey) -> Option<(Arc<SessionBucket>, DateTime<Utc>)> {
+        let bucket = self.buckets.get(key).map(|entry| entry.value().clone())?;
+        let (scoped, began) = {
+            let state = bucket.state.read().await;
+            (state.initialized, state.started_at)
+        };
+        scoped.then_some((bucket, began))
+    }
+
+    /// Whether the session under `key` has resolved a scope.
+    pub async fn has_scoped_session(&self, key: &SessionKey) -> bool {
+        self.scoped_bucket(key).await.is_some()
+    }
+
+    /// From now on `to` opens the session under `from` as well. Where `to` has
+    /// one of its own, the one that began last is kept under it. A session
+    /// without a scope is not worth keeping and moves nowhere. `from` keeps
+    /// working, for the calls that are running under it.
+    ///
+    /// Callers must know that both keys are one caller's.
+    pub async fn share_session(&self, from: &SessionKey, to: &SessionKey) {
+        let Some((bucket, began)) = self.scoped_bucket(from).await else {
+            return;
+        };
+        if let Some((kept, kept_began)) = self.scoped_bucket(to).await {
+            if Arc::ptr_eq(&kept, &bucket) || kept_began >= began {
+                return;
+            }
+        }
+        if self.buckets.len() >= self.max_buckets && !self.buckets.contains_key(to) {
+            self.make_room();
+        }
+        self.buckets.insert(to.clone(), bucket);
+    }
+
     /// The bucket of the current request, made when the caller hasn't been
     /// seen before. The bucket key comes from the tokio task-local set by HTTP
     /// or stdio. Legacy direct library callers fall back to
@@ -409,7 +451,10 @@ impl SessionManager {
         if self.buckets.len() >= self.max_buckets && !self.buckets.contains_key(&key) {
             self.make_room();
         }
-        let bucket = self.buckets.entry(key).or_insert_with(SessionBucket::new);
+        let bucket = self
+            .buckets
+            .entry(key)
+            .or_insert_with(|| Arc::new(SessionBucket::new()));
         bucket.used_at.store(now, Ordering::Relaxed);
         read(&bucket)
     }
@@ -1404,6 +1449,66 @@ mod tests {
             assert!(session.buckets.len() <= 50);
         }
         assert_eq!(folder("resolved").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_shared_session_is_one_and_the_same_under_both_keys() {
+        let mut session = test_session_manager();
+        session.max_buckets = 20;
+        let key = |name: &str| SessionKey::for_http_api_key("a-key", Some(name));
+        let folder = |name: &str| {
+            let session = session.clone();
+            run_with_session_key(
+                key(name),
+                || async move { session.state().await.folder_path },
+            )
+        };
+        let open = |name: &str, folder: &str| {
+            let (session, folder) = (session.clone(), folder.to_string());
+            run_with_session_key(key(name), || async move {
+                session
+                    .initialize(Some(Uuid::new_v4()), None, Some(folder), None)
+                    .await;
+            })
+        };
+
+        // Nothing to share: no session, and one without a scope.
+        session.share_session(&key("one"), &key("both")).await;
+        assert_eq!(folder("one").await, None);
+        session.share_session(&key("one"), &key("both")).await;
+        assert!(!session.has_session(&key("both")));
+
+        // What either writes, the other reads, a call already running included.
+        open("one", "/first").await;
+        let running =
+            run_with_session_key(key("one"), || async { session.state_for_current() }).await;
+        session.share_session(&key("one"), &key("both")).await;
+        assert_eq!(folder("both").await.as_deref(), Some("/first"));
+        running.write().await.folder_path = Some("/second".to_string());
+        drop(running);
+        assert_eq!(folder("both").await.as_deref(), Some("/second"));
+
+        // The session that began last is kept, in whichever order they come.
+        open("two", "/latest").await;
+        session.share_session(&key("two"), &key("both")).await;
+        session.share_session(&key("one"), &key("both")).await;
+        assert_eq!(folder("both").await.as_deref(), Some("/latest"));
+        assert_eq!(folder("one").await.as_deref(), Some("/second"));
+
+        // Sharing keeps to the limit, and passing callers do not take it away.
+        for n in 0..100 {
+            let passing = key(&format!("passing-{n}"));
+            run_with_session_key(passing.clone(), || async { session.state().await }).await;
+            session.share_session(&passing, &key("both")).await;
+            assert!(session.session_count() <= 20);
+        }
+        assert_eq!(folder("both").await.as_deref(), Some("/latest"));
+        for n in 0..100 {
+            open(&format!("open-{n}"), "/open").await;
+            let to = key(&format!("shared-{n}"));
+            session.share_session(&key(&format!("open-{n}")), &to).await;
+            assert!(session.session_count() <= 20);
+        }
     }
 
     #[tokio::test]

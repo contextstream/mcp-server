@@ -827,6 +827,18 @@ impl SessionKey {
         ))
     }
 
+    /// Build the HTTP session partition for an account the API named for the
+    /// caller's bearer token, whichever of its tokens that is. Must never be
+    /// built from what a token says of itself. Never cacheable, like the
+    /// partition of the token alone.
+    pub fn for_http_api_account(account: Uuid, mcp_session_id: &str) -> Self {
+        Self::AnonymousHttp(http_session_partition_digest(
+            "api_account",
+            &account.to_string(),
+            Some(mcp_session_id),
+        ))
+    }
+
     /// Build the HTTP session partition for a bearer token this process does
     /// not verify (the API does, on every request sent with it). It is bound to
     /// the whole token: the subject it names is only a claim, and a session id

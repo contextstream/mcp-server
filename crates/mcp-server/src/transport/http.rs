@@ -3198,11 +3198,54 @@ const INITIALIZE_TOKEN_REFUSED_MESSAGE: &str =
     connection (invalid or expired). Reconnect to sign in again, or use an API key from \
     `contextstream-mcp setup`.";
 
-/// Hashed caller identity -> (accepted, when the API answered).
-fn initialize_key_verdicts() -> &'static std::sync::Mutex<HashMap<String, (bool, Instant)>> {
-    static VERDICTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (bool, Instant)>>> =
-        std::sync::OnceLock::new();
-    VERDICTS.get_or_init(Default::default)
+/// How long the API is not asked again whose a session's token is, after it
+/// could not say.
+const ACCOUNT_CHECK_RETRY: Duration = Duration::from_secs(5);
+
+/// What the API said of a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// Accepted, as this account's when the API named one.
+    Accepted(Option<Uuid>),
+    Refused,
+    /// It could not say.
+    Unsure,
+}
+
+type Verdicts = HashMap<String, (Verdict, Instant)>;
+
+/// Hashed caller identity -> (what the API said, when it answered).
+fn initialize_key_verdicts() -> std::sync::MutexGuard<'static, Verdicts> {
+    static VERDICTS: std::sync::OnceLock<std::sync::Mutex<Verdicts>> = std::sync::OnceLock::new();
+    VERDICTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+fn remembered_verdict(identity: &str) -> Option<(Verdict, Instant)> {
+    initialize_key_verdicts().get(identity).copied()
+}
+
+fn remember_verdict(identity: String, verdict: Verdict, at: Instant) {
+    let mut verdicts = initialize_key_verdicts();
+    let accepted = |verdict: &Verdict| matches!(verdict, Verdict::Accepted(_));
+    // Not being told is no news about a credential the API did accept.
+    if verdict == Verdict::Unsure
+        && verdicts
+            .get(&identity)
+            .is_some_and(|(known, _)| accepted(known))
+    {
+        return;
+    }
+    if verdicts.len() >= INITIALIZE_KEY_CACHE_LIMIT {
+        // The others go first: anyone can make those.
+        verdicts.retain(|_, (verdict, _)| accepted(verdict));
+        if verdicts.len() >= INITIALIZE_KEY_CACHE_LIMIT {
+            verdicts.clear();
+        }
+    }
+    verdicts.insert(identity, (verdict, at));
 }
 
 /// What the hosted gateway knows of the credential a request came with.
@@ -3260,13 +3303,88 @@ fn credential_seen_accepted(state: &HttpState, headers: &HeaderMap) -> bool {
     if auth.jwt.is_some() && state.jwt_secret.is_some() {
         return true;
     }
-    verdict_identity(&auth).is_some_and(|identity| {
-        initialize_key_verdicts()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(&identity)
-            .is_some_and(|(accepted, _)| *accepted)
-    })
+    verdict_identity(&auth)
+        .and_then(|identity| remembered_verdict(&identity))
+        .is_some_and(|(verdict, _)| matches!(verdict, Verdict::Accepted(_)))
+}
+
+/// The account the API named for the bearer token `auth` holds, as this
+/// process remembers it. A token never becomes another account's.
+fn remembered_account(auth: &AuthOverride) -> Option<Uuid> {
+    match remembered_verdict(&verdict_identity(auth)?) {
+        Some((Verdict::Accepted(account), _)) => account,
+        _ => None,
+    }
+}
+
+/// [`remembered_account`], else the API is asked. It is not asked again at
+/// once after it could not say.
+async fn account_of_bearer(state: &HttpState, auth: &AuthOverride) -> Option<Uuid> {
+    let identity = verdict_identity(auth)?;
+    if remembered_verdict(&identity).is_some_and(|(verdict, at)| {
+        verdict == Verdict::Unsure && at.elapsed() < ACCOUNT_CHECK_RETRY
+    }) {
+        return None;
+    }
+    if credential_verdict(state, auth.clone()).await.is_none() {
+        remember_verdict(identity, Verdict::Unsure, Instant::now());
+    }
+    // Read back: a call beside this one may have had the answer.
+    remembered_account(auth)
+}
+
+/// The session of a caller whose bearer token only the API can verify.
+///
+/// A client replaces an OAuth access token every hour and keeps its session id,
+/// so the session belongs to the account, as the API names it. Until the API
+/// has said whose the token is, the caller has a session of the token's own
+/// (`own`). What the token claims to be decides nothing: it only says whether
+/// this process has a session the caller may mean, and then the API is asked
+/// before it is opened. Refused, or not told: the token's own session.
+async fn bearer_session_key(
+    state: &HttpState,
+    auth: &AuthOverride,
+    token: &str,
+    session_id: &str,
+    own: SessionKey,
+) -> SessionKey {
+    let account = match remembered_account(auth) {
+        Some(account) => account,
+        None => {
+            let claimed = mcp_client::run_progress::bearer_subject(token)
+                .and_then(|subject| Uuid::parse_str(&subject).ok())
+                .map(|account| SessionKey::for_http_api_account(account, session_id));
+            if !claimed.is_some_and(|key| state.session.has_session(&key)) {
+                return own;
+            }
+            match account_of_bearer(state, auth).await {
+                Some(account) => account,
+                None => return own,
+            }
+        }
+    };
+    let key = SessionKey::for_http_api_account(account, session_id);
+    // What the token did before its account was known is the account's too.
+    state.session.share_session(&own, &key).await;
+    key
+}
+
+/// After a call in the token's own session (`own`): once that session has a
+/// scope to lose, the API is asked whose the token is, while the token is still
+/// good, and the session becomes the account's.
+async fn give_session_to_account(
+    state: &HttpState,
+    auth: &AuthOverride,
+    session_id: &str,
+    own: &SessionKey,
+) {
+    if !state.session.has_scoped_session(own).await {
+        return;
+    }
+    if let Some(account) = account_of_bearer(state, auth).await {
+        let key = SessionKey::for_http_api_account(account, session_id);
+        state.session.share_session(own, &key).await;
+    }
 }
 
 /// What stands for a credential among the verdicts: a JWT's before a key's.
@@ -3290,20 +3408,15 @@ async fn credential_verdict(state: &HttpState, auth: AuthOverride) -> Option<boo
     let identity = verdict_identity(&auth);
     let now = Instant::now();
     if let Some(identity) = identity.as_deref() {
-        let cached = initialize_key_verdicts()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(identity)
-            .copied();
-        if let Some((accepted, at)) = cached {
-            let ttl = if accepted {
-                INITIALIZE_KEY_ACCEPTED_TTL
-            } else {
-                INITIALIZE_KEY_REFUSED_TTL
-            };
-            if now.duration_since(at) < ttl {
-                return Some(accepted);
+        let fresh = |at: Instant, ttl: Duration| now.duration_since(at) < ttl;
+        match remembered_verdict(identity) {
+            Some((Verdict::Accepted(_), at)) if fresh(at, INITIALIZE_KEY_ACCEPTED_TTL) => {
+                return Some(true);
             }
+            Some((Verdict::Refused, at)) if fresh(at, INITIALIZE_KEY_REFUSED_TTL) => {
+                return Some(false);
+            }
+            _ => {}
         }
     }
     let answer = tokio::time::timeout(
@@ -3311,25 +3424,15 @@ async fn credential_verdict(state: &HttpState, auth: AuthOverride) -> Option<boo
         run_with_auth_override(auth, || state.client.me()),
     )
     .await;
-    let accepted = match answer {
-        Ok(Ok(_)) => true,
-        Ok(Err(mcp_types::Error::Http { status: 401, .. })) => false,
+    let verdict = match answer {
+        Ok(Ok(user)) => Verdict::Accepted(Some(user.id).filter(|id| !id.is_nil())),
+        Ok(Err(mcp_types::Error::Http { status: 401, .. })) => Verdict::Refused,
         _ => return None,
     };
     if let Some(identity) = identity {
-        let mut verdicts = initialize_key_verdicts()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if verdicts.len() >= INITIALIZE_KEY_CACHE_LIMIT {
-            // The refused go first: anyone can make those.
-            verdicts.retain(|_, (accepted, _)| *accepted);
-            if verdicts.len() >= INITIALIZE_KEY_CACHE_LIMIT {
-                verdicts.clear();
-            }
-        }
-        verdicts.insert(identity, (accepted, now));
+        remember_verdict(identity, verdict, now);
     }
-    Some(accepted)
+    Some(verdict != Verdict::Refused)
 }
 
 /// The credential headers an editor's MCP config sets (`contextstream-mcp
@@ -4432,8 +4535,9 @@ pub async fn auth_middleware(
     // callers. Precedence:
     //   1. JWT sub (verified above)               — hosted multi-tenant
     //   2. Domain-separated SHA-256 of API key    — api-key auth
-    //   3. SHA-256 of a bearer token and the MCP session/request id, where
-    //      only the API verifies the token (no JWT secret here)
+    //   3. The account the API named for a bearer token and the MCP session
+    //      id, where only the API verifies the token (no JWT secret here), or
+    //      SHA-256 of the token itself until it has (`bearer_session_key`)
     //   4. AnonymousHttp(MCP session/request id)  — unauthenticated HTTP
     // Without this, SessionManager's state would be a process-wide
     // singleton and one caller's folder_path / workspace_id / project_id
@@ -4487,6 +4591,19 @@ pub async fn auth_middleware(
             &request_nonce,
         )
     };
+    // The bearer token only the API can verify, with the session it names.
+    let bearer = auth
+        .as_ref()
+        .filter(|a| !stateless_transport && jwt_subject.is_none() && a.api_key.is_none())
+        .and_then(|a| Some((a.clone(), a.jwt.clone()?, mcp_session_id.clone()?)));
+    let own_session_key = session_key.clone();
+    let session_key = match &bearer {
+        Some((auth, token, session_id)) => {
+            bearer_session_key(&state, auth, token, session_id, session_key).await
+        }
+        None => session_key,
+    };
+    let in_own_session = bearer.filter(|_| session_key == own_session_key);
     // A key made from this request's own nonce is never seen again.
     let request_unique = stateless_transport
         || review_cred_only
@@ -4658,6 +4775,9 @@ pub async fn auth_middleware(
     })
     .await;
     publish_tenant_home(response.headers_mut(), tenant_home);
+    if let Some((auth, _, session_id)) = in_own_session {
+        give_session_to_account(&state, &auth, &session_id, &own_session_key).await;
+    }
     if let Some(key) = transient_session_key {
         state.session.discard_transient_state(&key);
     }
@@ -11396,6 +11516,247 @@ mod initialize_key_tests {
             assert_eq!(answer.status(), StatusCode::OK);
         }
         assert_eq!(session.session_count(), 2);
+    }
+
+    /// What the API below says of a token.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Says {
+        /// It belongs to this user.
+        Account(Uuid),
+        Refused,
+        /// Nothing in time.
+        Hangs,
+        Fails,
+    }
+
+    /// An API that names the account of each token it knows, and refuses the
+    /// others. What it says of a token can change.
+    #[derive(Clone, Default)]
+    struct Accounts {
+        says: Arc<std::sync::Mutex<HashMap<String, Says>>>,
+        /// Each request's path with its query, and the token it came with.
+        asked: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Accounts {
+        fn say(&self, token: &str, says: Says) {
+            self.says.lock().unwrap().insert(token.to_string(), says);
+        }
+
+        /// How often the API was asked whose `token` is.
+        fn checks_of(&self, token: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            let checks = asked
+                .iter()
+                .filter(|(path, by)| path.ends_with("/auth/me") && by == token);
+            checks.count()
+        }
+
+        async fn start(&self) -> (axum::Router, Arc<SessionManager>) {
+            let api = self.clone();
+            let app = axum::Router::new().fallback(move |request: Request<Body>| {
+                let api = api.clone();
+                async move { api.answer(request).await }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+            hosted_gateway_with(Config {
+                api_url,
+                is_http_transport: true,
+                ..Config::default()
+            })
+        }
+
+        async fn answer(&self, request: Request<Body>) -> Response {
+            let path = request.uri().to_string();
+            let token = value(request.headers(), "authorization")
+                .and_then(|sent| sent.strip_prefix("Bearer "))
+                .unwrap_or_default()
+                .to_string();
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            self.asked
+                .lock()
+                .unwrap()
+                .push((path.clone(), token.clone()));
+            let says = self.says.lock().unwrap().get(&token).copied();
+            let refused = |status: StatusCode| {
+                (status, Json(json!({"success": false, "error": "no"}))).into_response()
+            };
+            let account = match says.unwrap_or(Says::Refused) {
+                Says::Account(account) => account,
+                Says::Refused => return refused(StatusCode::UNAUTHORIZED),
+                Says::Fails => return refused(StatusCode::INTERNAL_SERVER_ERROR),
+                Says::Hangs => {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    return refused(StatusCode::GATEWAY_TIMEOUT);
+                }
+            };
+            let when = "2026-12-18T00:00:00Z";
+            let data = if path.ends_with("/auth/me") {
+                json!({"id": account, "email": "person@example.com", "created_at": when})
+            } else if path.contains("/session/init") {
+                json!({"status": "connected", "workspace_id": body["workspace_id"],
+                       "workspace_name": "One", "session_id": body["session_id"]})
+            } else if path.contains("/workspaces/") {
+                let id = path.split('/').next_back().unwrap().split('?').next();
+                json!({"id": id, "name": "One", "created_at": when, "updated_at": when})
+            } else {
+                json!({"items": [], "total": 0})
+            };
+            Json(json!({"success": true, "data": data})).into_response()
+        }
+
+        /// Runs `init` for `workspace` in the session.
+        async fn open(&self, router: &Router, token: &str, session_id: &str, workspace: Uuid) {
+            let arguments = json!({"workspace_id": workspace, "allow_no_workspace": true});
+            call_tool(router, token, session_id, "init", arguments).await;
+        }
+
+        /// Whether a call of `token` in the session, which names no workspace,
+        /// asks the API about `workspace`.
+        async fn is_in(
+            &self,
+            router: &Router,
+            token: &str,
+            session_id: &str,
+            workspace: Uuid,
+        ) -> bool {
+            let before = self.asked.lock().unwrap().len();
+            let arguments = json!({"action": "list_plans", "limit": 2});
+            call_tool(router, token, session_id, "session", arguments).await;
+            let asked = self.asked.lock().unwrap();
+            asked[before..].iter().any(|(path, by)| {
+                by == token && path.contains("/plans") && path.contains(&workspace.to_string())
+            })
+        }
+    }
+
+    async fn call_tool(
+        router: &Router,
+        token: &str,
+        session_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Value {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}});
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session_id)
+            .header("authorization", bearer(token))
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        json_body(response).await
+    }
+
+    /// A token that claims the account `sub`; `name` tells it from the others.
+    fn token_of(sub: Uuid, name: &str) -> String {
+        let claims = json!({"sub": sub, "exp": now_secs() + 3600}).to_string();
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        format!("eyJhbGciOiJIUzI1NiJ9.{claims}.{name}-{}", Uuid::new_v4())
+    }
+
+    #[tokio::test]
+    async fn a_renewed_token_keeps_its_accounts_session() {
+        let api = Accounts::default();
+        let (router, _) = api.start().await;
+        let (person, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let (first, renewed) = (token_of(person, "first"), token_of(person, "renewed"));
+        api.say(&first, Says::Account(person));
+        api.open(&router, &first, "s", workspace).await;
+        assert!(api.is_in(&router, &first, "s", workspace).await);
+
+        // The first one ends, as it does when it is renewed.
+        api.say(&first, Says::Refused);
+        api.say(&renewed, Says::Account(person));
+        for _ in 0..3 {
+            assert!(api.is_in(&router, &renewed, "s", workspace).await);
+        }
+        assert_eq!(api.checks_of(&renewed), 1, "asked once whose it is");
+        assert_eq!(api.checks_of(&first), 1, "asked once whose it is");
+        // Another session of the same account is its own.
+        let other = token_of(person, "other-session");
+        api.say(&other, Says::Account(person));
+        assert!(!api.is_in(&router, &other, "another", workspace).await);
+    }
+
+    #[tokio::test]
+    async fn the_first_calls_with_a_renewed_token_may_come_together() {
+        let api = Accounts::default();
+        let (router, _) = api.start().await;
+        let (person, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let (first, renewed) = (token_of(person, "first"), token_of(person, "renewed"));
+        api.say(&first, Says::Account(person));
+        api.say(&renewed, Says::Account(person));
+        api.open(&router, &first, "s", workspace).await;
+        let calls = (0..6).map(|_| api.is_in(&router, &renewed, "s", workspace));
+        assert_eq!(futures::future::join_all(calls).await, [true; 6]);
+    }
+
+    /// The session's id, and a claim to be its owner, open it for nobody else.
+    #[tokio::test]
+    async fn no_other_account_reaches_a_session() {
+        let api = Accounts::default();
+        let (router, _) = api.start().await;
+        let (person, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = token_of(person, "first");
+        api.say(&first, Says::Account(person));
+        api.open(&router, &first, "s", workspace).await;
+
+        let stranger = Uuid::new_v4();
+        let own = token_of(stranger, "own");
+        // A token the API accepts for another account than the one it claims.
+        let mislabelled = token_of(person, "mislabelled");
+        for token in [&own, &mislabelled] {
+            api.say(token, Says::Account(stranger));
+        }
+        let (forged, hanging, failing) = (
+            token_of(person, "forged"),
+            token_of(person, "hanging"),
+            token_of(person, "failing"),
+        );
+        api.say(&hanging, Says::Hangs);
+        api.say(&failing, Says::Fails);
+        for token in [&own, &mislabelled, &forged, &hanging, &failing] {
+            for _ in 0..2 {
+                let reached = async { api.is_in(&router, token, "s", workspace).await };
+                // A tool's own call hangs too: what it asked is on record.
+                let reached = tokio::time::timeout(Duration::from_secs(4), reached).await;
+                assert_ne!(reached, Ok(true), "{token}");
+            }
+            let asked = api.asked.lock().unwrap();
+            let named = |path: &String| path.contains(&workspace.to_string());
+            assert!(!asked.iter().any(|(path, by)| by == token && named(path)));
+        }
+        // Whose a stranger's own token is, was no question.
+        assert_eq!(api.checks_of(&own), 0);
+        // The refused, and all the others, left the session as it was.
+        assert!(api.is_in(&router, &first, "s", workspace).await);
+        let renewed = token_of(person, "renewed");
+        api.say(&renewed, Says::Account(person));
+        assert!(api.is_in(&router, &renewed, "s", workspace).await);
+    }
+
+    /// Whoever used a session id first under a claim the API never confirmed
+    /// does not have the claimed account's caller in its session.
+    #[tokio::test]
+    async fn a_claimed_account_is_not_drawn_into_the_claimers_session() {
+        let api = Accounts::default();
+        let (router, _) = api.start().await;
+        let (person, stranger, laid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mislabelled = token_of(person, "mislabelled");
+        api.say(&mislabelled, Says::Account(stranger));
+        api.open(&router, &mislabelled, "s", laid).await;
+        assert!(api.is_in(&router, &mislabelled, "s", laid).await);
+        let real = token_of(person, "real");
+        api.say(&real, Says::Account(person));
+        assert!(!api.is_in(&router, &real, "s", laid).await);
     }
 
     /// However many callers the API refuses, or cannot say anything about,

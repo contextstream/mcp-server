@@ -724,7 +724,8 @@ impl IndexKeeper {
             if should_fire {
                 let client = self.client.clone();
                 let path = path.to_string();
-                tokio::spawn(async move {
+                // Asked under the caller's own credential, never the process's.
+                mcp_client::spawn_with_task_context(async move {
                     if let Err(error) = client
                         .request_project_refresh(
                             project_id,

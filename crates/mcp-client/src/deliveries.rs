@@ -643,15 +643,11 @@ impl ContextStreamClient {
         let credential = match crate::get_task_auth_override() {
             Some(auth) if auth.api_key.is_some() || auth.jwt.is_some() => match auth.api_key {
                 Some(key) => Some(Receiving::Key(key)),
-                // The caller's token goes out only where the process has no key
-                // of its own, which would be sent in its place and never reads
-                // for a caller (`run_progress::sent_credential`).
-                None if config.api_key.is_none() => auth
+                None => auth
                     .jwt
                     .as_deref()
                     .and_then(crate::run_progress::bearer_subject)
                     .map(Receiving::AppToken),
-                None => None,
             },
             _ if config.is_http_transport => None,
             _ => config.api_key.map(Receiving::Key),

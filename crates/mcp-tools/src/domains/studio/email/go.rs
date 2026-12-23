@@ -25,11 +25,9 @@ impl ReviewKey {
         let config = tool.client.config().await;
         let auth = mcp_client::get_task_auth_override();
         // send_raw prefers an API key to a bearer. Never sign a caller's review with a
-        // gateway-wide credential, including a configured key that would shadow a bearer.
+        // gateway-wide credential.
         let credential = match auth {
-            Some(a) => a
-                .api_key
-                .or_else(|| a.jwt.filter(|_| config.api_key.is_none())),
+            Some(a) => a.api_key.or(a.jwt),
             None if !config.is_http_transport => config.api_key.or(config.jwt),
             None => None,
         };

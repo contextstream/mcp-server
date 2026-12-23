@@ -1577,10 +1577,7 @@ fn user_of_credential(credential: mcp_client::SentCredential<'_>) -> Uuid {
 /// API was asked whose the credential is and named a user; with 401, that it
 /// refused the credential. Of any other answer the client tells nothing.
 fn api_answers(auth: &mcp_types::AuthOverride, status: u16) {
-    let mut config = TestFixtures::test_config();
-    config.api_key = None;
-    let credential =
-        mcp_client::sent_credential(auth, &config).expect("a credential of the caller's");
+    let credential = mcp_client::sent_credential(auth).expect("a credential of the caller's");
     let answer = match status {
         200 => mcp_client::ApiAnswer::Names(user_of_credential(credential)),
         401 => mcp_client::ApiAnswer::Refuses,

@@ -29,30 +29,53 @@ use uuid::Uuid;
 use crate::client::{ContextStreamClient, RequestOptions};
 use mcp_types::{AuthOverride, Config, Result};
 
-/// The credential of a caller's own that a request carries to the API.
+/// The credential a request carries to the API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SentCredential<'a> {
-    /// The caller's API key (`X-API-Key`).
+    /// An API key (`X-API-Key`).
     ApiKey(&'a str),
-    /// The caller's bearer token (`Authorization: Bearer`).
+    /// A bearer token (`Authorization: Bearer`).
     Bearer(&'a str),
 }
 
-/// Which of the credentials a caller presented (`auth`) its requests go to
-/// the API under, exactly as the client attaches them: the caller's API key;
-/// else its bearer token, unless this process has an API key of its own
-/// (`config`), which is then what is sent. `None` when the request carries no
-/// credential of the caller's: what the API answers then says nothing about
-/// the caller.
-pub fn sent_credential<'a>(auth: &'a AuthOverride, config: &Config) -> Option<SentCredential<'a>> {
+/// The key, else the token, of one party: the caller or this process.
+fn credential_of<'a>(
+    api_key: &'a Option<String>,
+    jwt: &'a Option<String>,
+) -> Option<SentCredential<'a>> {
     let given = |value: &'a Option<String>| value.as_deref().filter(|value| !value.is_empty());
-    if let Some(key) = given(&auth.api_key) {
-        return Some(SentCredential::ApiKey(key));
+    given(api_key)
+        .map(SentCredential::ApiKey)
+        .or_else(|| given(jwt).map(SentCredential::Bearer))
+}
+
+/// Which of the credentials a caller presented (`auth`) its requests go to
+/// the API under, exactly as the client attaches them: the caller's API key,
+/// else its bearer token. `None` when the caller presented neither: what the
+/// API answers then says nothing about the caller.
+pub fn sent_credential(auth: &AuthOverride) -> Option<SentCredential<'_>> {
+    credential_of(&auth.api_key, &auth.jwt)
+}
+
+/// The credential a request goes to the API under. A caller's own is always
+/// used alone: this process's (`config`) stands in only for a caller that
+/// presented none, never for one whose token or key the API may refuse.
+pub(crate) fn request_credential<'a>(
+    auth: Option<&'a AuthOverride>,
+    config: &'a Config,
+) -> Option<SentCredential<'a>> {
+    auth.and_then(sent_credential)
+        .or_else(|| credential_of(&config.api_key, &config.jwt))
+}
+
+impl SentCredential<'_> {
+    /// Attaches the credential to an API request.
+    pub(crate) fn attach(self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self {
+            Self::ApiKey(key) => request.header("X-API-Key", key),
+            Self::Bearer(token) => request.header("Authorization", format!("Bearer {token}")),
+        }
     }
-    if config.api_key.is_some() {
-        return None;
-    }
-    given(&auth.jwt).map(SentCredential::Bearer)
 }
 
 /// The longest subject a token may name and still count as one.
@@ -107,11 +130,11 @@ pub fn observe_api_answers(observer: ApiAnswerObserver) {
     let _ = API_ANSWER_OBSERVER.set(observer);
 }
 
-fn tell(auth: Option<&AuthOverride>, config: &Config, answer: ApiAnswer) {
+fn tell(auth: Option<&AuthOverride>, answer: ApiAnswer) {
     let Some(observer) = API_ANSWER_OBSERVER.get() else {
         return;
     };
-    if let Some(credential) = auth.and_then(|auth| sent_credential(auth, config)) {
+    if let Some(credential) = auth.and_then(sent_credential) {
         observer(credential, answer);
     }
 }
@@ -120,17 +143,17 @@ fn tell(auth: Option<&AuthOverride>, config: &Config, answer: ApiAnswer) {
 /// `status`. Every way the client asks the API tells this, and only a
 /// refusal (401) says something about the credential: a success does not
 /// say that the route looked at it.
-pub(crate) fn api_answered(auth: Option<&AuthOverride>, config: &Config, status: u16) {
+pub(crate) fn api_answered(auth: Option<&AuthOverride>, status: u16) {
     if status == 401 {
-        tell(auth, config, ApiAnswer::Refuses);
+        tell(auth, ApiAnswer::Refuses);
     }
 }
 
 /// The API answered `GET /auth/me`, sent under `auth`, with `user`: it said
 /// whose credential the request carried.
-pub(crate) fn api_named_caller(auth: Option<&AuthOverride>, config: &Config, user: Uuid) {
+pub(crate) fn api_named_caller(auth: Option<&AuthOverride>, user: Uuid) {
     if !user.is_nil() {
-        tell(auth, config, ApiAnswer::Names(user));
+        tell(auth, ApiAnswer::Names(user));
     }
 }
 
@@ -223,7 +246,7 @@ impl ContextStreamClient {
     /// `user` is its answer to `GET /auth/me`.
     pub(crate) async fn caller_named(&self, user: &mcp_types::api::User) {
         let auth = crate::get_task_auth_override();
-        api_named_caller(auth.as_ref(), &self.config().await, user.id);
+        api_named_caller(auth.as_ref(), user.id);
     }
 
     /// Ask the API whose credential the request in hand carries, for a side
@@ -319,41 +342,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_credential_a_callers_request_carries_is_the_one_the_client_attaches() {
+    fn a_callers_own_credential_is_never_replaced_by_the_processes() {
         let auth = |api_key: Option<&str>, jwt: Option<&str>| AuthOverride {
             api_key: api_key.map(str::to_string),
             jwt: jwt.map(str::to_string),
             ..Default::default()
         };
-        let own_key = Config {
-            api_key: Some("the-process-key".to_string()),
+        let process = |api_key: Option<&str>, jwt: Option<&str>| Config {
+            api_key: api_key.map(str::to_string),
+            jwt: jwt.map(str::to_string),
             ..Config::default()
         };
-        let no_key = Config {
-            api_key: None,
-            ..Config::default()
-        };
-        // The caller's key goes first, whatever else there is.
-        for config in [&own_key, &no_key] {
-            assert_eq!(
-                sent_credential(&auth(Some("key"), Some("token")), config),
-                Some(SentCredential::ApiKey("key"))
-            );
-            assert_eq!(
-                sent_credential(&auth(Some("key"), None), config),
-                Some(SentCredential::ApiKey("key"))
-            );
-            // Nothing of the caller's: nothing.
-            assert_eq!(sent_credential(&auth(None, None), config), None);
-            assert_eq!(sent_credential(&auth(Some(""), Some("")), config), None);
+        for config in [
+            process(Some("process-key"), Some("process-token")),
+            process(Some("process-key"), None),
+            process(None, Some("process-token")),
+            process(None, None),
+        ] {
+            // The caller's key goes first, then its token, whatever this
+            // process holds.
+            for (caller, sent) in [
+                (
+                    auth(Some("key"), Some("token")),
+                    SentCredential::ApiKey("key"),
+                ),
+                (auth(Some("key"), None), SentCredential::ApiKey("key")),
+                (auth(None, Some("token")), SentCredential::Bearer("token")),
+                (
+                    auth(Some(""), Some("token")),
+                    SentCredential::Bearer("token"),
+                ),
+            ] {
+                assert_eq!(sent_credential(&caller), Some(sent));
+                assert_eq!(request_credential(Some(&caller), &config), Some(sent));
+            }
+            // A caller that presented nothing goes out under the process's.
+            let own = credential_of(&config.api_key, &config.jwt);
+            for caller in [auth(None, None), auth(Some(""), Some(""))] {
+                assert_eq!(sent_credential(&caller), None);
+                assert_eq!(request_credential(Some(&caller), &config), own);
+            }
+            assert_eq!(request_credential(None, &config), own);
         }
-        // A bearer token is sent only when the process has no key to send
-        // in its place.
-        assert_eq!(
-            sent_credential(&auth(None, Some("token")), &no_key),
-            Some(SentCredential::Bearer("token"))
-        );
-        assert_eq!(sent_credential(&auth(None, Some("token")), &own_key), None);
     }
 
     #[test]

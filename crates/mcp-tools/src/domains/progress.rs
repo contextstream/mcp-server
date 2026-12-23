@@ -1665,10 +1665,7 @@ pub(crate) fn session_part(is_http: bool) -> String {
 /// to the API with the very token the subject was read from, and the API
 /// refuses a token it did not issue, so only a token issued to a subject
 /// ever writes under that subject's part; a sign also waits until the API
-/// was seen to accept the token ([`sign_of_life_for`]). Where a gateway
-/// sends the API a key of its own in place of the caller's token, its callers
-/// are one account to the API, and the subject, like a session id, only
-/// keeps their reports apart.
+/// was seen to accept the token ([`sign_of_life_for`]).
 ///
 /// `None`: the request carries no credential.
 pub(crate) fn caller_of_request() -> Option<String> {
@@ -2176,7 +2173,7 @@ pub(crate) async fn sign_of_life_for(
     // No credential of the caller's own: no caller, so no run is derived
     // and nothing is asked.
     let auth = mcp_client::get_task_auth_override()?;
-    let credential = mcp_client::sent_credential(&auth, &config)?;
+    let credential = mcp_client::sent_credential(&auth)?;
     caller_of_request()?;
     let part = session_part(true);
     if !is_one_session(&part, true) {
@@ -2525,7 +2522,7 @@ pub(crate) async fn caller_reported_for(
         return None;
     }
     let auth = mcp_client::get_task_auth_override()?;
-    let digest = credential_digest(mcp_client::sent_credential(&auth, &config)?);
+    let digest = credential_digest(mcp_client::sent_credential(&auth)?);
     let ask = accepted()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -5916,16 +5916,9 @@ impl ContextStreamClient {
             req = with_api_forwarder_header(req);
         } else {
             // Add auth
-            if let Some(key) = header_auth
-                .and_then(|a| a.api_key.as_ref())
-                .or(config.api_key.as_ref())
+            if let Some(credential) = crate::run_progress::request_credential(header_auth, &config)
             {
-                req = req.header("X-API-Key", key);
-            } else if let Some(jwt) = header_auth
-                .and_then(|a| a.jwt.as_ref())
-                .or(config.jwt.as_ref())
-            {
-                req = req.header("Authorization", format!("Bearer {}", jwt));
+                req = credential.attach(req);
             }
 
             // Add workspace ID header (matches TypeScript: authOverride, options, body, path, default)
@@ -6175,7 +6168,7 @@ impl ContextStreamClient {
             let status = response.status();
             debug!("Response: {} (attempt {})", status, attempt + 1);
             if !review_cred_only {
-                crate::run_progress::api_answered(effective_auth, &config, status.as_u16());
+                crate::run_progress::api_answered(effective_auth, status.as_u16());
             }
 
             if status.is_success() {
@@ -6345,16 +6338,10 @@ impl ContextStreamClient {
             );
             req = with_api_forwarder_header(req);
         } else {
-            if let Some(key) = effective_auth
-                .and_then(|a| a.api_key.as_ref())
-                .or(config.api_key.as_ref())
+            if let Some(credential) =
+                crate::run_progress::request_credential(effective_auth, &config)
             {
-                req = req.header("X-API-Key", key);
-            } else if let Some(jwt) = effective_auth
-                .and_then(|a| a.jwt.as_ref())
-                .or(config.jwt.as_ref())
-            {
-                req = req.header("Authorization", format!("Bearer {}", jwt));
+                req = credential.attach(req);
             }
 
             let workspace_id: Option<Uuid> = effective_auth
@@ -6422,7 +6409,7 @@ impl ContextStreamClient {
             })?;
         observe_tenant_home_header(response.headers());
         if !review_cred_only {
-            crate::run_progress::api_answered(effective_auth, &config, response.status().as_u16());
+            crate::run_progress::api_answered(effective_auth, response.status().as_u16());
         }
 
         if !response.status().is_success() {
@@ -6564,13 +6551,8 @@ impl ContextStreamClient {
                 }
             }
         } else {
-            if let Some(key) = auth
-                .and_then(|a| a.api_key.as_ref())
-                .or(config.api_key.as_ref())
-            {
-                req = req.header("X-API-Key", key);
-            } else if let Some(jwt) = auth.and_then(|a| a.jwt.as_ref()).or(config.jwt.as_ref()) {
-                req = req.header("Authorization", format!("Bearer {}", jwt));
+            if let Some(credential) = crate::run_progress::request_credential(auth, &config) {
+                req = credential.attach(req);
             }
             if let Some(traffic_class) = auth.and_then(|value| value.traffic_class) {
                 req = req.header(TrafficClass::HEADER_NAME, traffic_class.as_header_value());
@@ -6623,7 +6605,7 @@ impl ContextStreamClient {
         observe_tenant_home_header(response.headers());
         let status = response.status().as_u16();
         if !review_cred_only {
-            crate::run_progress::api_answered(auth, &config, status);
+            crate::run_progress::api_answered(auth, status);
         }
         Ok(response)
     }
@@ -20318,7 +20300,7 @@ impl ContextStreamClient {
     }
 
     /// A fingerprint of the credential a request of the current caller
-    /// carries, chosen as every request chooses it: the caller's own before
+    /// carries, chosen as every request chooses it: the caller's own, else
     /// the process's, an API key before a token, the capsule credential
     /// when a request carries only that. Its SHA-256, never the credential
     /// itself; `None` when a request carries none. For what is kept per
@@ -20329,17 +20311,11 @@ impl ContextStreamClient {
         let auth = auth.as_ref();
         let (kind, credential) = if is_review_credential_only_request(auth, &config) {
             ("capsule", effective_review_credential(auth, &config)?)
-        } else if let Some(key) = auth
-            .and_then(|a| a.api_key.as_deref())
-            .or(config.api_key.as_deref())
-        {
-            ("api_key", key)
         } else {
-            (
-                "jwt",
-                auth.and_then(|a| a.jwt.as_deref())
-                    .or(config.jwt.as_deref())?,
-            )
+            match crate::run_progress::request_credential(auth, &config)? {
+                crate::SentCredential::ApiKey(key) => ("api_key", key),
+                crate::SentCredential::Bearer(token) => ("jwt", token),
+            }
         };
         let mut hasher = Sha256::new();
         hasher.update(kind.as_bytes());

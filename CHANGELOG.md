@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.206
+
+- **Checks that must not run on this machine.** `contextstream-mcp run --remote-only -- <command>` never runs the command here. A remote result keeps its own exit status. Without one, it says why in one line and exits with status 78.
+- **Why a check stayed here.** `contextstream-mcp -v run -- <command>` says why a command runs on your machine, for example `running it here: its last run took 3.1 s here`.
+- **Wrappers that turn a command away.** A quick local run that ends with status 75, 78, 126 or 127 no longer counts as a fast check, so the next run of that check is offered to the remote service again.
+- **`run --tests-here`.** On a machine that can't run the tests it takes back, `run` now says so before the next build, not after it.
+- **Results that were cut off.** A remote run whose answer ends without an exit status is now reported as cut off, not as passed.
+
 ## 1.0.205
 
 - **Sessions on the hosted server go on after an update.** The hosted server now remembers which workspace and project a session is in, also when another of its processes answers the next call. In 1.0.204 such a session had to run `init` again before it could save. The server asks for this under your own sign-in, so only you can continue your session. If it can't be told, a save that names no workspace is still refused, and never goes to another workspace. Local installs work as before.

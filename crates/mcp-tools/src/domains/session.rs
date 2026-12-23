@@ -13925,12 +13925,16 @@ fn normalize_lesson_field(value: &str) -> String {
         .join(" ")
 }
 
+/// `caller` is the credential the lesson is saved under: one gateway process
+/// serves many, and one caller's lesson is never another's duplicate.
 fn build_lesson_signature(
     input: &SessionCaptureLessonInput,
+    caller: &str,
     workspace_id: &str,
     project_id: &str,
 ) -> String {
     [
+        caller,
         workspace_id,
         project_id,
         input.category.as_deref().unwrap_or(""),
@@ -13945,11 +13949,17 @@ fn build_lesson_signature(
     .join("|")
 }
 
-fn is_duplicate_lesson(signature: &str) -> bool {
+fn recent_lessons() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> {
     static RECENT: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> =
         std::sync::OnceLock::new();
-    let map = RECENT.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut recent = map.lock().unwrap();
+    RECENT
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn is_duplicate_lesson(signature: &str) -> bool {
+    let mut recent = recent_lessons();
     let now = Instant::now();
 
     // Cleanup expired entries
@@ -13975,46 +13985,12 @@ impl SessionCaptureLessonTool {
     pub fn new(client: ContextStreamClient, session: Arc<SessionManager>) -> Self {
         Self { client, session }
     }
-}
 
-#[async_trait]
-impl ToolHandler for SessionCaptureLessonTool {
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let input: SessionCaptureLessonInput =
-            serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
-
-        if input.title.trim().is_empty() {
-            return Err(Error::Validation("title is required".to_string()));
-        }
-        if input.trigger.trim().is_empty() {
-            return Err(Error::Validation("trigger is required".to_string()));
-        }
-        if input.prevention.trim().is_empty() {
-            return Err(Error::Validation("prevention is required".to_string()));
-        }
-
-        let mut scope = resolve_write_scope(
-            &self.client,
-            self.session.as_ref(),
-            input.workspace_id.as_deref(),
-            input.project_id.as_deref(),
-        )
-        .await?;
-
-        // Check for duplicate lesson within 2-minute window
-        let ws_str = scope
-            .workspace_id
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "global".to_string());
-        let proj_str = scope.project_id.map(|u| u.to_string()).unwrap_or_default();
-        let signature = build_lesson_signature(&input, &ws_str, &proj_str);
-        if is_duplicate_lesson(&signature) {
-            return Ok(ToolResult::with_structured(
-                "Lesson already captured recently".to_string(),
-                serde_json::json!({ "deduplicated": true, "message": "Lesson already captured recently" }),
-            ));
-        }
-
+    async fn save(
+        &self,
+        input: SessionCaptureLessonInput,
+        mut scope: crate::domains::scope::ResolvedWriteScope,
+    ) -> Result<ToolResult> {
         // Typed `/lessons` first; the events path is only used when the
         // server answers 404, and the tool text says so.
         let typed = mcp_client::CreateLessonParams {
@@ -14128,6 +14104,58 @@ impl ToolHandler for SessionCaptureLessonTool {
             output = output.with_prefix(format!("{}\n", note));
         }
         Ok(output)
+    }
+}
+
+#[async_trait]
+impl ToolHandler for SessionCaptureLessonTool {
+    async fn execute(&self, input: Value) -> Result<ToolResult> {
+        let input: SessionCaptureLessonInput =
+            serde_json::from_value(input).map_err(|e| Error::Validation(e.to_string()))?;
+
+        if input.title.trim().is_empty() {
+            return Err(Error::Validation("title is required".to_string()));
+        }
+        if input.trigger.trim().is_empty() {
+            return Err(Error::Validation("trigger is required".to_string()));
+        }
+        if input.prevention.trim().is_empty() {
+            return Err(Error::Validation("prevention is required".to_string()));
+        }
+
+        let scope = resolve_write_scope(
+            &self.client,
+            self.session.as_ref(),
+            input.workspace_id.as_deref(),
+            input.project_id.as_deref(),
+        )
+        .await?;
+
+        // Check for duplicate lesson within 2-minute window
+        let ws_str = scope
+            .workspace_id
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| "global".to_string());
+        let proj_str = scope.project_id.map(|u| u.to_string()).unwrap_or_default();
+        let caller = self
+            .client
+            .credential_fingerprint()
+            .await
+            .map(hex::encode)
+            .unwrap_or_default();
+        let signature = build_lesson_signature(&input, &caller, &ws_str, &proj_str);
+        if is_duplicate_lesson(&signature) {
+            return Ok(ToolResult::with_structured(
+                "Lesson already captured recently".to_string(),
+                serde_json::json!({ "deduplicated": true, "message": "Lesson already captured recently" }),
+            ));
+        }
+        let saved = self.save(input, scope).await;
+        if saved.is_err() {
+            // It was not captured, so the same lesson sent again is no duplicate.
+            recent_lessons().remove(&signature);
+        }
+        saved
     }
 
     fn metadata(&self) -> &ToolMetadata {

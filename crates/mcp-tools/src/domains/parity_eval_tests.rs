@@ -592,6 +592,45 @@ async fn capture_lesson_uses_typed_endpoint_then_events_on_404() {
     assert!(fallback.saw("POST /api/v1/memory/events"));
 }
 
+/// Only a lesson that was saved, by this caller, makes the next one a duplicate.
+#[tokio::test]
+async fn a_lesson_is_a_duplicate_only_of_the_callers_own_saved_one() {
+    let ws = Uuid::new_v4();
+    let lesson = json!({"title": "Quote shell paths", "trigger": "paths with spaces", "impact": "command failed",
+                        "prevention": "Always quote paths.", "severity": "high", "workspace_id": ws});
+    let api = |status: u16| {
+        let mut routes = scope_routes(ws, None);
+        let answer = json!({"id": Uuid::new_v4(), "title": "Quote shell paths"});
+        routes.push(route("POST", "/api/v1/lessons", status, answer));
+        MockApi::start(routes)
+    };
+    let tool = |base_url: &str| {
+        let (client, session) = client_and_session(base_url, ws, None);
+        SessionCaptureLessonTool::new(client, session)
+    };
+    let (refusing, saving) = (api(403).await, api(201).await);
+    let capture = |tool: SessionCaptureLessonTool, key: &str| {
+        let auth = mcp_types::AuthOverride {
+            api_key: Some(key.to_string()),
+            ..Default::default()
+        };
+        let lesson = lesson.clone();
+        async move {
+            mcp_client::run_with_auth_override(auth, || tool.execute(lesson))
+                .await
+                .map(|result| text_of(&result))
+        }
+    };
+
+    assert!(capture(tool(&refusing.base_url), "one").await.is_err());
+    for key in ["one", "two"] {
+        let text = capture(tool(&saving.base_url), key).await.expect("saved");
+        assert!(text.contains("Lesson captured:"), "{key}: {text}");
+    }
+    let again = capture(tool(&saving.base_url), "one").await.expect("said");
+    assert!(again.contains("already captured recently"), "{again}");
+}
+
 #[tokio::test]
 async fn high_severity_lessons_use_typed_listing_with_min_severity() {
     let ws = Uuid::new_v4();

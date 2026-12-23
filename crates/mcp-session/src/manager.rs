@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use mcp_client::session_scope::KeptScope;
 use mcp_client::{
     get_task_mcp_session_id, get_task_session_key, ContextStreamClient, SessionInitParams,
     SessionRefreshHook,
@@ -11,6 +12,7 @@ use mcp_types::{Config, SessionKey};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::warn;
 use uuid::Uuid;
@@ -328,6 +330,92 @@ struct SessionBucket {
     cached_workspace: Arc<RwLock<Option<CachedMapping>>>,
     /// The manager's clock when the bucket was last read or written.
     used_at: AtomicU64,
+    /// What the API was given of the session's scope. Held while it is given,
+    /// so that the last one given is the last one the session had.
+    kept: tokio::sync::Mutex<KeptInApi>,
+}
+
+#[derive(Default)]
+struct KeptInApi {
+    scope: Option<(KeptScope, Instant)>,
+    /// Not tried again before, after the API could not take it.
+    retry_at: Option<Instant>,
+}
+
+/// How long the API is not asked again for a session's scope after it had none
+/// or could not say, and is not given one again after it could not take it.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
+/// How long nothing is asked or given under a credential the API refused, and
+/// nothing given to an API without the route.
+const REFUSED_FOR: Duration = Duration::from_secs(60);
+/// A scope is given again after this long: the API keeps it for 48 hours.
+const KEEP_AGAIN_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
+/// The longest a call waits for its session's scope.
+const RESTORE_WAIT: Duration = Duration::from_secs(2);
+/// The most questions for a scope on their way at once.
+const MAX_RESTORES_AT_ONCE: usize = 64;
+
+/// What this process asked the API of the scopes of sessions new to it.
+struct Restores {
+    /// One question at a time for a session, and when it may be asked again.
+    asked: std::sync::Mutex<HashMap<SessionKey, Arc<tokio::sync::Mutex<Option<Instant>>>>>,
+    /// Credentials the API refused, by their digest, and until when.
+    refused: std::sync::Mutex<HashMap<[u8; 32], Instant>>,
+    /// Until when the API is taken to have no route to give a scope to.
+    no_route: std::sync::Mutex<Option<Instant>>,
+    at_once: tokio::sync::Semaphore,
+}
+
+impl Default for Restores {
+    fn default() -> Self {
+        Self {
+            asked: Default::default(),
+            refused: Default::default(),
+            no_route: Default::default(),
+            at_once: tokio::sync::Semaphore::new(MAX_RESTORES_AT_ONCE),
+        }
+    }
+}
+
+fn unpoisoned<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Restores {
+    fn question(&self, key: &SessionKey, room: usize) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+        let mut asked = unpoisoned(&self.asked);
+        if asked.len() >= room && !asked.contains_key(key) {
+            let now = Instant::now();
+            // What is being asked stays; then all of the past goes.
+            asked.retain(|_, question| {
+                question
+                    .try_lock()
+                    .map_or(true, |until| until.is_some_and(|until| now < until))
+            });
+            if asked.len() >= room {
+                asked.retain(|_, question| Arc::strong_count(question) > 1);
+            }
+        }
+        asked.entry(key.clone()).or_default().clone()
+    }
+
+    fn is_refused(&self, credential: &[u8; 32]) -> bool {
+        unpoisoned(&self.refused)
+            .get(credential)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn note_refused(&self, credential: [u8; 32], room: usize) {
+        let now = Instant::now();
+        let mut refused = unpoisoned(&self.refused);
+        if refused.len() >= room {
+            refused.retain(|_, until| now < *until);
+            if refused.len() >= room {
+                refused.clear();
+            }
+        }
+        refused.insert(credential, now + REFUSED_FOR);
+    }
 }
 
 impl SessionBucket {
@@ -336,6 +424,7 @@ impl SessionBucket {
             state: Arc::new(RwLock::new(SessionState::default())),
             cached_workspace: Arc::new(RwLock::new(None)),
             used_at: AtomicU64::new(0),
+            kept: Default::default(),
         }
     }
 
@@ -377,6 +466,7 @@ pub struct SessionManager {
     clock: Arc<AtomicU64>,
     /// The session ids given out here, as many as there are buckets.
     opened: Arc<std::sync::Mutex<HashMap<String, OpenedSession>>>,
+    restores: Arc<Restores>,
     client: ContextStreamClient,
     #[allow(dead_code)]
     config: Arc<RwLock<Config>>,
@@ -390,6 +480,7 @@ impl SessionManager {
             max_buckets: MAX_SESSION_BUCKETS,
             clock: Arc::default(),
             opened: Arc::default(),
+            restores: Arc::default(),
             client,
             config: Arc::new(RwLock::new(config)),
         }
@@ -477,6 +568,142 @@ impl SessionManager {
         scoped || !session.scoped
     }
 
+    /// Gives the session the request in hand names the scope it had at the
+    /// process that answered it before, when this one does not know it. The
+    /// API is asked under the caller's own credential, and it keeps scopes by
+    /// that credential's user, so nobody is given another account's.
+    ///
+    /// Calls that come together wait for one question. Where the API has no
+    /// scope, or does not say in [`RESTORE_WAIT`], the session stays unknown.
+    pub async fn restore_scope(&self) {
+        let Some(session) = mcp_client::session_scope::current().filter(|s| s.is_unknown()) else {
+            return;
+        };
+        let Some(key) = get_task_session_key() else {
+            return;
+        };
+        let question = self.restores.question(&key, self.max_buckets);
+        let restored = tokio::time::timeout(RESTORE_WAIT, async {
+            let mut not_before = question.lock().await;
+            // Another call restored it, or ran `init`.
+            if self.has_scoped_session(&key).await {
+                return true;
+            }
+            if not_before.is_some_and(|until| Instant::now() < until) {
+                return false;
+            }
+            let Some(credential) = self.client.credential_fingerprint().await else {
+                return false;
+            };
+            if self.restores.is_refused(&credential) {
+                return false;
+            }
+            // After a restart everybody asks at once: they queue, no longer than
+            // any call waits.
+            let _permit = self.restores.at_once.acquire().await;
+            let pause = match self.client.kept_session_scope(session.id()).await {
+                Ok(Some(scope)) => {
+                    self.take_scope(session.id(), scope).await;
+                    return true;
+                }
+                Ok(None) => ASK_AGAIN_AFTER,
+                Err(error) => {
+                    tracing::debug!("a session's scope was not restored: {error}");
+                    if matches!(error, mcp_types::Error::Http { status: 401, .. }) {
+                        self.restores.note_refused(credential, self.max_buckets);
+                        REFUSED_FOR
+                    } else {
+                        ASK_AGAIN_AFTER
+                    }
+                }
+            };
+            *not_before = Some(Instant::now() + pause);
+            false
+        })
+        .await;
+        if restored == Ok(true) {
+            session.now_known();
+        }
+    }
+
+    /// The current session goes on with `scope`, as after an `init` that
+    /// resolved it. One that ran meanwhile is not undone.
+    async fn take_scope(&self, session_id: &str, scope: KeptScope) {
+        let bucket = self.with_current_bucket(Arc::clone);
+        let mut kept = bucket.kept.lock().await;
+        let mut state = bucket.state.write().await;
+        if state.initialized {
+            return;
+        }
+        state.workspace_id = scope.workspace_id;
+        state.project_id = scope.project_id;
+        state.session_id = Some(session_id.to_string());
+        state.started_at = Utc::now();
+        state.initialized = true;
+        kept.scope = Some((scope, Instant::now()));
+    }
+
+    /// Gives the API the scope the session the request in hand names has now,
+    /// when it has another one than the API was given: whichever call moved it.
+    /// Returns once the API has it, so that the caller is not told of a move
+    /// that the next process would not know.
+    pub async fn keep_scope(&self) {
+        let (Some(session), Some(key)) =
+            (mcp_client::session_scope::current(), get_task_session_key())
+        else {
+            return;
+        };
+        let Some(bucket) = self.buckets.get(&key).map(|entry| entry.value().clone()) else {
+            return;
+        };
+        let mut kept = bucket.kept.lock().await;
+        let scope = {
+            let state = bucket.state.read().await;
+            KeptScope {
+                workspace_id: state.workspace_id,
+                project_id: state.project_id.filter(|_| state.workspace_id.is_some()),
+            }
+        };
+        let now = Instant::now();
+        let up_to_date = match kept.scope {
+            Some((given, at)) => given == scope && now.duration_since(at) < KEEP_AGAIN_AFTER,
+            None => scope.workspace_id.is_none(),
+        };
+        if up_to_date
+            || kept.retry_at.is_some_and(|at| now < at)
+            || unpoisoned(&self.restores.no_route).is_some_and(|until| now < until)
+        {
+            return;
+        }
+        let Some(credential) = self.client.credential_fingerprint().await else {
+            return;
+        };
+        if self.restores.is_refused(&credential) {
+            return;
+        }
+        match self.client.keep_session_scope(session.id(), scope).await {
+            // Refused for this scope: the API has dropped the one before.
+            Ok(()) | Err(mcp_types::Error::Http { status: 403, .. }) => {
+                kept.scope = Some((scope, now));
+                kept.retry_at = None;
+            }
+            Err(error) => {
+                tracing::debug!("a session's scope was not kept: {error}");
+                match error {
+                    mcp_types::Error::Http { status: 401, .. } => {
+                        self.restores.note_refused(credential, self.max_buckets);
+                    }
+                    mcp_types::Error::Http {
+                        status: 404 | 405, ..
+                    } => {
+                        *unpoisoned(&self.restores.no_route) = Some(now + REFUSED_FOR);
+                    }
+                    _ => kept.retry_at = Some(Instant::now() + ASK_AGAIN_AFTER),
+                }
+            }
+        }
+    }
+
     /// From now on `to` opens the session under `from` as well. Where `to` has
     /// one of its own, the one that began last is kept under it. A session
     /// without a scope is not worth keeping and moves nowhere. `from` keeps
@@ -503,7 +730,7 @@ impl SessionManager {
     /// or stdio. Legacy direct library callers fall back to
     /// `SessionKey::Local`; cache eligibility never infers stdio from that
     /// absence.
-    fn with_current_bucket<T>(&self, read: impl FnOnce(&SessionBucket) -> T) -> T {
+    fn with_current_bucket<T>(&self, read: impl FnOnce(&Arc<SessionBucket>) -> T) -> T {
         let key = get_task_session_key().unwrap_or(SessionKey::Local);
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
         if self.buckets.len() >= self.max_buckets && !self.buckets.contains_key(&key) {

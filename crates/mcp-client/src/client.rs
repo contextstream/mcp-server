@@ -1828,9 +1828,8 @@ pub struct TaskContextSnapshot {
     /// (`crate::folder_active`): work spawned for the request states the
     /// same about creating a project.
     caller_active: Option<crate::folder_active::CallerActive>,
-    /// Whether the request's session is unknown to this process
-    /// (`crate::session_scope`).
-    unknown_session: bool,
+    /// The session the request names (`crate::session_scope`).
+    named_session: Option<Arc<crate::session_scope::NamedSession>>,
     /// When the edge router gives up on the request (`crate::edge_deadline`).
     /// Work spawned for a request may be cut with it, so its API calls state
     /// this deadline too. For work that outlives the request it only ever
@@ -1854,7 +1853,7 @@ pub fn capture_task_context() -> TaskContextSnapshot {
         installation_id: get_task_installation_id(),
         tool_surface_profile: get_task_tool_surface_profile(),
         caller_active: crate::folder_active::get_task_caller_active(),
-        unknown_session: crate::session_scope::unknown(),
+        named_session: crate::session_scope::current(),
         caller_deadline: crate::edge_deadline::task_caller_deadline(),
     }
 }
@@ -1893,10 +1892,12 @@ where
                 crate::folder_active::run_with_caller_active(active, || inner).await
             });
         }
-        if context.unknown_session {
+        if let Some(session) = context.named_session {
             let inner = scoped;
             scoped =
-                Box::pin(async move { crate::session_scope::run_in_session(true, || inner).await });
+                Box::pin(
+                    async move { crate::session_scope::run_in_session(session, || inner).await },
+                );
         }
         if let Some(installation_id) = context.installation_id {
             let inner = scoped;
@@ -5852,7 +5853,7 @@ impl ContextStreamClient {
             .await
     }
 
-    async fn request_with_replay<T: DeserializeOwned, B: Serialize>(
+    pub(crate) async fn request_with_replay<T: DeserializeOwned, B: Serialize>(
         &self,
         method: &str,
         path: &str,

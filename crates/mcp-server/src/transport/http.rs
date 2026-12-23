@@ -2064,7 +2064,9 @@ async fn handle_call_tool(
     State(state): State<HttpState>,
     Json(request): Json<ToolRequest>,
 ) -> impl IntoResponse {
-    execute_tool(&state, &request.tool, request.input).await
+    let named = names_workspace(&request.input);
+    let call = execute_tool(&state, &request.tool, request.input);
+    in_its_scope(&state, &request.tool, named, call).await
 }
 
 /// Handle tool call by name.
@@ -2073,7 +2075,8 @@ async fn handle_call_tool_by_name(
     Path(name): Path<String>,
     Json(input): Json<Value>,
 ) -> impl IntoResponse {
-    execute_tool(&state, &name, input).await
+    let named = names_workspace(&input);
+    in_its_scope(&state, &name, named, execute_tool(&state, &name, input)).await
 }
 
 fn observed_rest_tool_response(
@@ -3645,7 +3648,63 @@ async fn handle_list_tools_method(
     Ok(response)
 }
 
+fn names_workspace(arguments: &Value) -> bool {
+    let named = arguments.get("workspace_id").and_then(Value::as_str);
+    named.is_some_and(|id| Uuid::parse_str(id.trim()).is_ok())
+}
+
+/// Runs a tool call with the scope of its session: restored first when the
+/// session is new to this process, and given to the API afterwards when the
+/// call changed it (`SessionManager::restore_scope`, `keep_scope`).
+///
+/// The first call that may read the scope restores it: any but `help`, which
+/// reads nothing, and one that names its own workspace.
+async fn in_its_scope<T>(
+    state: &HttpState,
+    tool: &str,
+    names_workspace: bool,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    if tool == "help" {
+        return call.await;
+    }
+    if !names_workspace {
+        state.session.restore_scope().await;
+    }
+    let answer = call.await;
+    // Not cut when the caller goes away: the session has moved all the same.
+    let session = state.session.clone();
+    let _ = mcp_client::spawn_with_task_context(async move { session.keep_scope().await }).await;
+    answer
+}
+
 async fn handle_call_tool_method(
+    state: &HttpState,
+    params: Value,
+    jsonrpc_id: Option<Value>,
+    wire_observation: mcp_tools::wire_tokens::WireTokenObservation,
+    strict_protocol_errors: bool,
+    registry_override: Option<Arc<ToolRegistry>>,
+) -> Result<Value, JsonRpcError> {
+    let tool = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let named = params.get("arguments").is_some_and(names_workspace);
+    // Boxed: a tool call's future is large, and this wraps it once more.
+    let call = Box::pin(call_tool_method(
+        state,
+        params,
+        jsonrpc_id,
+        wire_observation,
+        strict_protocol_errors,
+        registry_override,
+    ));
+    in_its_scope(state, &tool, named, call).await
+}
+
+async fn call_tool_method(
     state: &HttpState,
     params: Value,
     jsonrpc_id: Option<Value>,
@@ -4616,7 +4675,11 @@ pub async fn auth_middleware(
         Some(id) => !state.session.knows_scope_of(id, &session_key).await,
         None => false,
     };
-    let known_session = named_session.map(|id| (id, session_key.clone()));
+    let session =
+        named_session.map(|id| mcp_client::session_scope::NamedSession::new(id, unknown_session));
+    let known_session = session
+        .clone()
+        .map(|session| (session, session_key.clone()));
     // A key made from this request's own nonce is never seen again.
     let request_unique = stateless_transport
         || review_cred_only
@@ -4665,9 +4728,8 @@ pub async fn auth_middleware(
     // Boxed: each scope below holds the whole request's future once more, and
     // together they overflowed a debug build's thread stack.
     let run_inner = || {
-        Box::pin(mcp_client::session_scope::run_in_session(
-            unknown_session,
-            || async move {
+        Box::pin(async move {
+            let answer = async move {
                 if review_cred_only {
                     run_with_tool_surface_profile(ToolSurfaceProfile::ReviewCredential, || {
                         next.run(request)
@@ -4676,8 +4738,14 @@ pub async fn auth_middleware(
                 } else {
                     next.run(request).await
                 }
-            },
-        ))
+            };
+            match session {
+                Some(session) => {
+                    mcp_client::session_scope::run_in_session(session, || answer).await
+                }
+                None => answer.await,
+            }
+        })
     };
     let exec = || async move {
         match (auth, config_override) {
@@ -4795,9 +4863,9 @@ pub async fn auth_middleware(
     })
     .await;
     publish_tenant_home(response.headers_mut(), tenant_home);
-    if let Some((session_id, key)) = known_session {
+    if let Some((session, key)) = known_session {
         // Notes the scope this call may have given the session.
-        state.session.knows_scope_of(&session_id, &key).await;
+        state.session.knows_scope_of(session.id(), &key).await;
     }
     if let Some((auth, _, session_id)) = in_own_session {
         give_session_to_account(&state, &auth, &session_id, &own_session_key).await;
@@ -10877,6 +10945,11 @@ mod initialize_key_tests {
     /// A gateway that asks for credentials and holds no JWT secret, with the
     /// sessions it keeps.
     fn hosted_gateway_with(config: Config) -> (axum::Router, Arc<SessionManager>) {
+        hosted_gateway_of(config, 8)
+    }
+
+    /// [`hosted_gateway_with`], serving `slots` requests at once.
+    fn hosted_gateway_of(config: Config, slots: usize) -> (axum::Router, Arc<SessionManager>) {
         let client = ContextStreamClient::new(config.clone());
         let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
         let registry = build_registry(&config, client.clone(), session.clone());
@@ -10888,7 +10961,7 @@ mod initialize_key_tests {
             require_auth: true,
             telemetry: AgenticTelemetry::new(client, session.clone()),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(slots)),
             metrics_handle: None,
         });
         (router, session)
@@ -11564,6 +11637,31 @@ mod initialize_key_tests {
         /// Each request's path with its query, and the token it came with.
         asked: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         saved: Arc<std::sync::Mutex<Vec<Saved>>>,
+        scopes: Arc<std::sync::Mutex<ScopeRoute>>,
+    }
+
+    /// `/session/scope` of the API.
+    #[derive(Default)]
+    struct ScopeRoute {
+        does: ScopeDoes,
+        /// By account and session id: what the gateway gave.
+        kept: HashMap<(Uuid, String), Value>,
+        /// The same for what `init` answered, under the id its request sent.
+        by_init: HashMap<(Uuid, String), Value>,
+        /// Each request to it: whether it reads, and the session id.
+        asked: Vec<(bool, String)>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum ScopeDoes {
+        /// An API from before the route.
+        #[default]
+        Missing,
+        Works,
+        /// Reads what `init` stored, and takes no scope from the gateway.
+        OnlyInit,
+        Unavailable,
+        Hangs,
     }
 
     impl Accounts {
@@ -11589,11 +11687,12 @@ mod initialize_key_tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let api_url = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
-            hosted_gateway_with(Config {
+            let config = Config {
                 api_url,
                 is_http_transport: true,
                 ..Config::default()
-            })
+            };
+            hosted_gateway_of(config, 40)
         }
 
         async fn answer(&self, request: Request<Body>) -> Response {
@@ -11604,6 +11703,7 @@ mod initialize_key_tests {
                 .unwrap_or_default()
                 .to_string();
             let post = request.method() == Method::POST;
+            let reads = request.method() == Method::GET;
             let body = request.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             self.asked
@@ -11623,10 +11723,18 @@ mod initialize_key_tests {
                     return refused(StatusCode::GATEWAY_TIMEOUT);
                 }
             };
+            if path.contains("/session/scope") {
+                return self.scope(account, reads, &path, &body).await;
+            }
             let when = "2026-12-18T00:00:00Z";
             let data = if path.ends_with("/auth/me") {
                 json!({"id": account, "email": "person@example.com", "created_at": when})
             } else if path.contains("/session/init") {
+                if let Some(session) = body["session_id"].as_str() {
+                    let scope = json!({"workspace_id": body["workspace_id"], "project_id": null});
+                    let mut route = self.scopes.lock().unwrap();
+                    route.by_init.insert((account, session.to_string()), scope);
+                }
                 json!({"status": "connected", "workspace_id": body["workspace_id"],
                        "workspace_name": "One", "session_id": body["session_id"]})
             } else if path.contains("/workspaces/") {
@@ -11641,6 +11749,63 @@ mod initialize_key_tests {
                 json!({"items": [], "total": 0})
             };
             Json(json!({"success": true, "data": data})).into_response()
+        }
+
+        async fn scope(&self, account: Uuid, reads: bool, path: &str, body: &Value) -> Response {
+            let session = match path.split_once("session_id=") {
+                Some((_, id)) => id.to_string(),
+                None => body["session_id"].as_str().unwrap_or_default().to_string(),
+            };
+            let does = {
+                let mut route = self.scopes.lock().unwrap();
+                route.asked.push((reads, session.clone()));
+                route.does
+            };
+            let refused = |status: StatusCode| {
+                (status, Json(json!({"success": false, "error": "no"}))).into_response()
+            };
+            match does {
+                ScopeDoes::Missing => return refused(StatusCode::NOT_FOUND),
+                ScopeDoes::Unavailable => return refused(StatusCode::SERVICE_UNAVAILABLE),
+                ScopeDoes::Hangs => tokio::time::sleep(Duration::from_secs(60)).await,
+                ScopeDoes::Works | ScopeDoes::OnlyInit => {}
+            }
+            let mut route = self.scopes.lock().unwrap();
+            let key = (account, session);
+            if does == ScopeDoes::OnlyInit {
+                return match route.by_init.get(&key).filter(|_| reads) {
+                    Some(scope) => Json(scope).into_response(),
+                    None if reads => refused(StatusCode::NOT_FOUND),
+                    None => refused(StatusCode::METHOD_NOT_ALLOWED),
+                };
+            }
+            if !reads {
+                let kept = json!({"workspace_id": body["workspace_id"],
+                    "project_id": body["project_id"], "current": true});
+                match body["workspace_id"].is_string() {
+                    true => route.kept.insert(key, kept),
+                    false => route.kept.remove(&key),
+                };
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            match route.kept.get(&key) {
+                Some(kept) => Json(kept).into_response(),
+                None => refused(StatusCode::NOT_FOUND),
+            }
+        }
+
+        fn scope_route(&self, does: ScopeDoes) {
+            self.scopes.lock().unwrap().does = does;
+        }
+
+        /// How often a scope was asked for since the last time.
+        fn scope_questions(&self) -> usize {
+            let asked = std::mem::take(&mut self.scopes.lock().unwrap().asked);
+            asked.iter().filter(|(reads, _)| *reads).count()
+        }
+
+        fn take_saved(&self) -> Vec<Saved> {
+            std::mem::take(&mut *self.saved.lock().unwrap())
         }
 
         /// Runs `init` for `workspace` in the session.
@@ -11895,6 +12060,196 @@ mod initialize_key_tests {
             let saved = api.saved.lock().unwrap().clone();
             assert_eq!(saved, vec![("/todos".to_string(), None); 4]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_goes_on_in_its_workspace_at_another_process() {
+        let person = Uuid::new_v4();
+        let key = format!("cbiq_{}", Uuid::new_v4().simple());
+        for credential in [token_of(person, "moved"), key] {
+            let api = Accounts::default();
+            api.scope_route(ScopeDoes::Works);
+            api.say(&credential, Says::Account(person));
+            let workspace = Uuid::new_v4();
+            let (before, _) = api.start().await;
+            let session = opened_session(&before, &credential).await;
+            api.open(&before, &credential, &session, workspace).await;
+            assert_eq!(api.scope_questions(), 0, "opened here");
+
+            let (after, _) = api.start().await;
+            // `help` needs no scope, and a call that names its own does not either.
+            let version = json!({"action": "version"});
+            call_tool(&after, &credential, &session, "help", version).await;
+            let named = json!({"action": "list", "workspace_id": Uuid::new_v4()});
+            call_tool(&after, &credential, &session, "project", named).await;
+            assert_eq!(api.scope_questions(), 0);
+
+            // Twenty at once, saves and reads: one question.
+            let calls = (0..20).map(|n| {
+                let one = match n % 2 {
+                    0 => &SAVES[0],
+                    _ => &("", "session", r#"{"action":"list_plans","limit":2}"#),
+                };
+                save(&after, &credential, &session, one)
+            });
+            for answer in futures::future::join_all(calls).await {
+                assert_eq!(answer["result"]["isError"], json!(false), "{answer}");
+            }
+            assert_eq!(api.scope_questions(), 1);
+            let saved = api.take_saved();
+            let named = Some(workspace.to_string());
+            assert_eq!(saved, vec![("/todos".to_string(), named); 10]);
+            assert!(api.is_in(&after, &credential, &session, workspace).await);
+
+            // Nothing more is asked or given while the scope stays.
+            save(&after, &credential, &session, &SAVES[1]).await;
+            assert!(api.scopes.lock().unwrap().asked.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_other_account_is_given_a_sessions_scope() {
+        let api = Accounts::default();
+        api.scope_route(ScopeDoes::Works);
+        let (person, stranger, workspace) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let own = token_of(person, "own");
+        api.say(&own, Says::Account(person));
+        let (before, _) = api.start().await;
+        api.open(&before, &own, "s", workspace).await;
+
+        let (after, _) = api.start().await;
+        let (other, forged) = (token_of(person, "claims"), token_of(person, "forged"));
+        api.say(&other, Says::Account(stranger));
+        for token in [&other, &forged] {
+            for _ in 0..3 {
+                let answer = save(&after, token, "s", &SAVES[0]).await;
+                assert_eq!(answer["result"]["isError"], json!(true), "{answer}");
+                assert!(!answer.to_string().contains(&workspace.to_string()));
+            }
+        }
+        assert_eq!(api.take_saved(), vec![]);
+        // The API refused the forged one, whatever session it names next.
+        api.scope_questions();
+        let before = api.asked.lock().unwrap().len();
+        for n in 0..5 {
+            save(&after, &forged, &format!("s-{n}"), &SAVES[0]).await;
+        }
+        let asked = api.asked.lock().unwrap()[before..].to_vec();
+        assert_eq!(asked, vec![], "nothing is asked for a refused credential");
+
+        save(&after, &own, "s", &SAVES[0]).await;
+        let saved = api.take_saved();
+        assert_eq!(saved, [("/todos".to_string(), Some(workspace.to_string()))]);
+    }
+
+    /// Whatever keeps the API from saying: the save is refused, soon, and the
+    /// API is not asked for every call.
+    #[tokio::test]
+    async fn without_the_apis_word_a_save_is_refused_as_before() {
+        for does in [
+            ScopeDoes::Missing,
+            ScopeDoes::OnlyInit,
+            ScopeDoes::Unavailable,
+            ScopeDoes::Hangs,
+        ] {
+            let api = Accounts::default();
+            api.scope_route(if does == ScopeDoes::OnlyInit {
+                does
+            } else {
+                ScopeDoes::Works
+            });
+            let (person, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+            let token = token_of(person, "own");
+            api.say(&token, Says::Account(person));
+            let (before, _) = api.start().await;
+            api.open(&before, &token, "s", workspace).await;
+            api.scope_route(does);
+            let (after, _) = api.start().await;
+            api.scope_questions();
+            let asked_at = Instant::now();
+            for _ in 0..3 {
+                let answer = save(&after, &token, "s", &SAVES[0]).await;
+                let said = answer["result"]["content"][0]["text"].to_string();
+                assert!(said.contains("Run init"), "{does:?}: {said}");
+            }
+            assert!(asked_at.elapsed() < Duration::from_secs(4), "{does:?}");
+            assert_eq!(api.scope_questions(), 1, "{does:?}");
+            assert_eq!(api.take_saved(), vec![], "{does:?}");
+            // `init` works at once, whatever was remembered.
+            api.open(&after, &token, "s", workspace).await;
+            save(&after, &token, "s", &SAVES[0]).await;
+            assert_eq!(api.take_saved().len(), 1, "{does:?}");
+        }
+    }
+
+    /// Other calls than `init` move a session, and `init` may name another
+    /// session id than the transport's. The next process goes on where the
+    /// session was last, never where its `init` once put it.
+    #[tokio::test]
+    async fn a_session_that_moved_is_restored_where_it_moved_to() {
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let moves: [(&str, Value); 3] = [
+            (
+                "context",
+                json!({"user_message": "go on there", "workspace_id": second}),
+            ),
+            (
+                "init",
+                json!({"workspace_id": second, "session_id": "a-name-of-its-own"}),
+            ),
+            ("init", json!({"workspace_id": second})),
+        ];
+        for (tool, arguments) in moves {
+            let api = Accounts::default();
+            api.scope_route(ScopeDoes::Works);
+            let person = Uuid::new_v4();
+            let token = token_of(person, "own");
+            api.say(&token, Says::Account(person));
+            let (before, _) = api.start().await;
+            api.open(&before, &token, "s", first).await;
+            call_tool(&before, &token, "s", tool, arguments.clone()).await;
+            save(&before, &token, "s", &SAVES[0]).await;
+
+            let (after, _) = api.start().await;
+            save(&after, &token, "s", &SAVES[0]).await;
+            let moved = ("/todos".to_string(), Some(second.to_string()));
+            assert_eq!(
+                api.take_saved(),
+                [moved.clone(), moved],
+                "{tool} {arguments}"
+            );
+
+            // What `init` stored alone is out of date for two of the three.
+            let route = api.scopes.lock().unwrap();
+            let by_init = route.by_init[&(person, "s".to_string())]["workspace_id"].clone();
+            let init_moved_it = tool == "init" && arguments.get("session_id").is_none();
+            let expected = if init_moved_it { second } else { first };
+            assert_eq!(by_init, json!(expected), "{tool} {arguments}");
+        }
+    }
+
+    /// A move the API could not take is given to it again with a later call.
+    #[tokio::test]
+    async fn a_move_the_api_missed_reaches_it_later() {
+        let api = Accounts::default();
+        api.scope_route(ScopeDoes::Works);
+        let (person, first, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let token = token_of(person, "own");
+        api.say(&token, Says::Account(person));
+        let (before, _) = api.start().await;
+        api.open(&before, &token, "s", first).await;
+        api.scope_route(ScopeDoes::Unavailable);
+        api.open(&before, &token, "s", second).await;
+        let kept = |api: &Accounts| {
+            let route = api.scopes.lock().unwrap();
+            route.kept[&(person, "s".to_string())]["workspace_id"].clone()
+        };
+        api.scope_route(ScopeDoes::Works);
+        save(&before, &token, "s", &SAVES[0]).await;
+        assert_eq!(kept(&api), json!(first), "not tried for every call");
+        tokio::time::sleep(Duration::from_millis(5_200)).await;
+        save(&before, &token, "s", &SAVES[0]).await;
+        assert_eq!(kept(&api), json!(second));
     }
 
     #[tokio::test]

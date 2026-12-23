@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
-const TASK: &str = "3d1f6c0a-1111-4222-8333-444444444444";
-const TASK_TWO: &str = "3d1f6c0a-1111-4222-8333-555555555555";
+const TASK: &str = "17ab6543-59d3-4a97-a57e-6add460d98ae";
+const TASK_TWO: &str = "fe106dc3-6903-4d62-b0b3-c33d33f19f71";
 
 struct Setup {
     api: Api,

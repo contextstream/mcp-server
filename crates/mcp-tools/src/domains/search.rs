@@ -9951,27 +9951,7 @@ fn local_result_path(folder_path: &Path, file_path: &str) -> Option<PathBuf> {
     } else {
         folder_path.join(candidate)
     };
-    resolves_inside(&path, folder_path).then_some(path)
-}
-
-/// Whether `path` is inside `root` once symlinks are followed, on both sides:
-/// the root is often reached through a symlink itself. A path that is not on
-/// disk, such as a deleted file, is judged by its nearest folder that is.
-fn resolves_inside(path: &Path, root: &Path) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-
-    let Ok(root) = root.canonicalize() else {
-        // No folder, so no file in it to read either.
-        return !path.exists();
-    };
-    for place in path.ancestors() {
-        match place.canonicalize() {
-            Ok(real) => return real.starts_with(&root),
-            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
-            Err(_) => return false,
-        }
-    }
-    false
+    mcp_client::path_inside::resolves_inside(&path, folder_path).then_some(path)
 }
 
 /// Whether `path` is a symlink to a file that ingest leaves out, by its rules

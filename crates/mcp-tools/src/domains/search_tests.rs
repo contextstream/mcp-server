@@ -7942,7 +7942,8 @@ mod search_quality_tests {
         assert!(local_result_path(&root, &absolute.to_string_lossy()).is_none());
 
         assert!(local_result_path(&root, "inner_link.rs").is_some());
-        assert!(local_result_path(&root, "dangling.rs").is_some());
+        // A link to nothing is no file of the checkout.
+        assert!(local_result_path(&root, "dangling.rs").is_none());
         // The root itself may be reached through a symlink.
         let alias = temp.path().join("alias");
         symlink(&root, &alias).unwrap();

@@ -417,25 +417,29 @@ async fn run_single_consumer(
                     errors: Vec::new(),
                 };
             }
-            let exit_code = frame
-                .get("exit")
-                .and_then(Value::as_i64)
-                .or_else(|| {
-                    frame
-                        .pointer("/tool_result/structuredContent/exit")
-                        .and_then(Value::as_i64)
-                })
-                .unwrap_or_else(|| {
-                    if frame
-                        .pointer("/tool_result/isError")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        1
-                    } else {
-                        0
-                    }
-                }) as i32;
+            let stated = super::hosted_tools::exit_of(&frame).or_else(|| {
+                // A made result without a status still says whether it is an error.
+                frame
+                    .pointer("/tool_result/isError")
+                    .and_then(Value::as_bool)
+                    .map(i64::from)
+            });
+            let Some(exit_code) = stated.map(|exit| exit as i32) else {
+                return ConsumerContractOutcome {
+                    project_id: target.project_id,
+                    project_name: target.project_name,
+                    repo_key: target.repo_key,
+                    default_branch: target.default_branch,
+                    language: target.language,
+                    command: target.command,
+                    ran: false,
+                    passed: false,
+                    exit_code: None,
+                    timed_out: false,
+                    refused_reason: Some(super::hosted_tools::NO_EXIT.to_string()),
+                    errors: Vec::new(),
+                };
+            };
             let passed = exit_code == 0;
             let output_text = if !output_bytes.is_empty() {
                 String::from_utf8_lossy(&output_bytes).into_owned()

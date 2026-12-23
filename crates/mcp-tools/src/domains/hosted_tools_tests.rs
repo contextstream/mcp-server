@@ -1943,6 +1943,51 @@ fn interpret_gives_the_gateways_reason_for_a_command_it_does_not_run() {
     );
 }
 
+/// A result that says the command ran, and not how it ended, was reported as "exited with status 0": a pass nobody saw.
+#[test]
+fn a_run_that_does_not_say_how_it_ended_is_never_a_pass() {
+    for frame in [
+        json!({"type": "result", "ran": true}),
+        json!({"type": "result", "ran": true, "exit": null, "seconds": 12.5}),
+        json!({"type": "result", "ran": true, "exit": "0"}),
+        json!({"type": "result", "ran": true, "tool_result": {"content": [{"type": "text", "text": "12 passed"}]}}),
+    ] {
+        let Streamed::NotRun(result) = interpret("check", "cargo test", "pkg", &frame) else {
+            panic!("taken for a result: {frame}");
+        };
+        assert!(result.is_error, "{frame}");
+        assert_eq!(result.structured_content, Some(json!({"ran": false})));
+        assert_eq!(
+            text_of(&result),
+            ["check: the result did not arrive (the service said that it ran, and not how it ended). It has neither passed nor failed. Run it again, or yourself: cargo test (from the folder pkg)"]
+        );
+    }
+}
+
+/// What does say how it ended still counts: the status alone, the status inside the made result, or its `isError`.
+#[test]
+fn a_run_that_says_how_it_ended_in_any_of_its_places_counts() {
+    let made = |error: Value, exit: Value| {
+        json!({"type": "result", "ran": true, "tool_result": {
+            "content": [{"type": "text", "text": "done"}],
+            "isError": error,
+            "structuredContent": {"ran": true, "exit": exit},
+        }})
+    };
+    for (frame, is_error) in [
+        (json!({"type": "result", "ran": true, "exit": 0}), false),
+        (json!({"type": "result", "ran": true, "exit": 3}), true),
+        (made(json!(false), json!(0)), false),
+        (made(json!(true), json!(1)), true),
+        (made(json!(false), Value::Null), false),
+    ] {
+        let Streamed::Ran(result) = interpret("check", "cargo test", "", &frame) else {
+            panic!("not taken for a result: {frame}");
+        };
+        assert_eq!(result.is_error, is_error, "{frame}");
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StubReq {
     method: String,

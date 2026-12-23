@@ -137,12 +137,13 @@ async fn spawn_ws_mock(
 }
 
 /// A consumer worker. `acknowledge` false plays a worker from before contract checks: it runs
-/// without saying it applied the contract overlay.
+/// without saying it applied the contract overlay. `exit_code` `None`: its result does not say how the command ended.
 async fn spawn_ws_mock_with(
     output_text: &'static str,
-    exit_code: i64,
+    exit_code: impl Into<Option<i64>>,
     acknowledge: bool,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    let exit_code = exit_code.into();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "ws://127.0.0.1:{}/v1/run",
@@ -181,11 +182,10 @@ async fn spawn_ws_mock_with(
                     .await
                     .unwrap();
             }
-            let mut res_frame = json!({
-                "type": "result",
-                "ran": true,
-                "exit": exit_code,
-            });
+            let mut res_frame = json!({"type": "result", "ran": true});
+            if let Some(exit) = exit_code {
+                res_frame["exit"] = json!(exit);
+            }
             if acknowledge {
                 res_frame["contract_overlay_applied"] = json!(overlay_files);
             }
@@ -543,10 +543,12 @@ async fn a_worker_that_does_not_acknowledge_the_contract_overlay_leaves_the_cons
         .await
         .unwrap();
 
-    // Both consumers compile green. The updated worker says it applied the overlay; the older one
-    // ran the plain default branch, which proves nothing about the changed contract.
+    // The first two consumers compile green. The updated worker says it applied the overlay; the older one
+    // ran the plain default branch, which proves nothing about the changed contract. The third one's result
+    // does not say how the command ended, which proves nothing either.
     let (updated_ws, h1) = spawn_ws_mock_with("", 0, true).await;
     let (older_ws, h2) = spawn_ws_mock_with("", 0, false).await;
+    let (cut_ws, h3) = spawn_ws_mock_with("", None, true).await;
 
     let tree = "a".repeat(40);
     let overlay =
@@ -582,6 +584,7 @@ async fn a_worker_that_does_not_acknowledge_the_contract_overlay_leaves_the_cons
             "consumers": [
                 consumer("22222222-2222-4222-8222-222222222222", "checkout-web", "checkout-web-11111111", &updated_ws, "mc-0000000000000011"),
                 consumer("33333333-3333-4333-8333-333333333333", "billing-admin", "billing-admin-22222222", &older_ws, "mc-0000000000000012"),
+                consumer("44444444-4444-4444-8444-444444444444", "invoices", "invoices-33333333", &cut_ws, "mc-0000000000000013"),
             ],
             "elapsed_ms": 3
         }
@@ -634,6 +637,9 @@ async fn a_worker_that_does_not_acknowledge_the_contract_overlay_leaves_the_cons
     assert_eq!(by_name("checkout-web")["passed"], true);
     assert_eq!(by_name("billing-admin")["ran"], false);
     assert_eq!(by_name("billing-admin")["passed"], false);
+    assert_eq!(by_name("invoices")["ran"], false);
+    assert_eq!(by_name("invoices")["passed"], false);
+    assert_eq!(by_name("invoices")["exit_code"], Value::Null);
 
     let joined: String = result
         .content
@@ -644,13 +650,17 @@ async fn a_worker_that_does_not_acknowledge_the_contract_overlay_leaves_the_cons
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined.contains("1/2 unverified"), "{joined}");
+    assert!(joined.contains("2/3 unverified"), "{joined}");
+    assert!(
+        joined.contains("invoices: the result did not arrive"),
+        "{joined}"
+    );
     assert!(
         joined
             .contains("billing-admin: the check host has not been updated for contract checks yet"),
         "{joined}"
     );
 
-    let _ = (h1.await, h2.await);
+    let _ = (h1.await, h2.await, h3.await);
     http_srv.abort();
 }

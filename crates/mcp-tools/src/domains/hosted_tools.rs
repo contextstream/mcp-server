@@ -2524,6 +2524,9 @@ fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
         }
         return Streamed::NotRun(result);
     }
+    if !says_how_it_ended(frame) {
+        return Streamed::NotRun(no_result(name, command, cwd));
+    }
     if let Some(made) = frame.get("tool_result").filter(|made| made.is_object()) {
         let mut enriched = made.clone();
         if let Some(sc) = enriched
@@ -2552,7 +2555,9 @@ fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
     }
     // It ran but sent no formatted result: the command's own status is all there is,
     // enriched with diagnostics when present on the frame.
-    let exit = frame.get("exit").and_then(Value::as_i64).unwrap_or(0);
+    let Some(exit) = exit_of(frame) else {
+        return Streamed::NotRun(no_result(name, command, cwd));
+    };
     let mut sc = serde_json::Map::new();
     sc.insert("exit".to_string(), Value::from(exit));
     sc.insert("ran".to_string(), Value::Bool(true));
@@ -2570,6 +2575,47 @@ fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
         is_error: exit != 0,
         meta: None,
     })
+}
+
+/// The command's own exit status in the service's `result` frame, or in the
+/// result the service made of it; `None` when neither names one.
+pub(super) fn exit_of(frame: &Value) -> Option<i64> {
+    frame.get("exit").and_then(Value::as_i64).or_else(|| {
+        frame
+            .pointer("/tool_result/structuredContent/exit")
+            .and_then(Value::as_i64)
+    })
+}
+
+/// Whether a `result` frame that says the command ran also says how it ended:
+/// an exit status, or a made result that says whether it is an error.
+fn says_how_it_ended(frame: &Value) -> bool {
+    exit_of(frame).is_some()
+        || ["/tool_result/isError", "/tool_result/is_error"]
+            .iter()
+            .any(|at| frame.pointer(at).is_some_and(Value::is_boolean))
+}
+
+/// Why a `result` frame that says the command ran, and not how it ended, is no
+/// result: nobody knows whether it passed.
+pub(super) const NO_EXIT: &str =
+    "the result did not arrive (the service said that it ran, and not how it ended)";
+
+/// The caller is told that nobody knows how the command ended, and never that it passed.
+fn no_result(name: &str, command: &str, cwd: &str) -> ToolResult {
+    let place = if cwd.is_empty() {
+        String::new()
+    } else {
+        format!(" (from the folder {cwd})")
+    };
+    ToolResult {
+        content: vec![ContentItem::text(format!(
+            "{name}: {NO_EXIT}. It has neither passed nor failed. Run it again, or yourself: {command}{place}"
+        ))],
+        structured_content: Some(serde_json::json!({"ran": false})),
+        is_error: true,
+        meta: None,
+    }
 }
 
 /// The caller is told that the call was not run remotely and what to do instead.
@@ -3949,8 +3995,7 @@ pub async fn fire_and_forget_prepare_with(
     .await
     {
         Ok(Ok(frame)) => {
-            frame.get("ran").and_then(Value::as_bool) == Some(true)
-                && frame.get("exit").and_then(Value::as_i64).unwrap_or(0) == 0
+            frame.get("ran").and_then(Value::as_bool) == Some(true) && exit_of(&frame) == Some(0)
         }
         _ => false,
     };

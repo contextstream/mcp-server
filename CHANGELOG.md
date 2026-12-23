@@ -3,7 +3,7 @@
 ## 1.0.208
 
 - **The card ahead of an edit now arrives.** Before an agent's first edit of a file in a session, the hook shows what the change affects: the risk, the files that depend on it and the tests that cover it. The hook gave up its look-up after 150 ms, most answers take longer, and the file then counted as shown. It now waits up to 600 ms (`CONTEXTSTREAM_EDIT_SAFETY_CARD_WAIT_MS`, 100 to 3000), and a file without an answer gets its card with a later edit. When no answer comes, no edit asks again for a minute. The card now also works in a session that runs in a folder inside the project. It costs no credits on ContextStream's servers. `CONTEXTSTREAM_EDIT_SAFETY_CARD=0` turns it off.
-- **`graph_read` with `action: "impact"` and a workspace key.** With an API key limited to one workspace, every such call was refused. It works now.
+- **The card also comes with an API key limited to one workspace.** Its look-up was refused with such a key. The `graph_read` tool still does not accept one.
 - **Agent Hub.** An agent on the hosted server is shown by its own client and by its name as it was written.
 
 ## 1.0.207

@@ -4894,13 +4894,18 @@ fn agent_handle_from_headers(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The human-readable agent title a client sent (`mcp_client::agent_handle::HEADER_TITLE`),
-/// spaces allowed (e.g. `"Lead Architect"`).
+/// spaces allowed (e.g. `"Lead Architect"`). A client that sent only a name
+/// (`mcp_client::agent_handle::HEADER`) is shown by it as it wrote it: `Flo`,
+/// not the canonical `flo` that messages are addressed to.
 fn agent_title_from_headers(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(mcp_client::agent_handle::HEADER_TITLE_LOWERCASE)?
-        .to_str()
-        .ok()?;
-    mcp_client::agent_handle::normalize_agent_title(raw)
+    let title_in = |header: &str| {
+        let raw = headers.get(header)?.to_str().ok()?;
+        mcp_client::agent_handle::normalize_agent_title(raw)
+    };
+    title_in(mcp_client::agent_handle::HEADER_TITLE_LOWERCASE).or_else(|| {
+        agent_handle_from_headers(headers)?;
+        title_in(mcp_client::agent_handle::HEADER_LOWERCASE)
+    })
 }
 
 /// Cross-device identity headers sent by a remote client.
@@ -5086,6 +5091,11 @@ async fn attach_http_mid_run_notices(
             "transport": "http",
             "consume_notices": false,
         });
+        // `editor` above is this gateway. Who the agent runs in is what the
+        // client called itself.
+        if let Some(name) = mcp_tools::client_identity::current_client_name() {
+            body["client_name"] = serde_json::json!(name);
+        }
         if let Some(pid) = session_state.project_id {
             body["project_id"] = serde_json::json!(pid);
         }
@@ -5306,6 +5316,124 @@ mod client_session_header_tests {
         assert_eq!(dev.device_id.as_deref(), Some("dev-abc-123"));
         assert_eq!(dev.device_name.as_deref(), Some("MacBook Pro"));
         assert_eq!(dev.device_os.as_deref(), Some("macos"));
+    }
+
+    #[test]
+    fn a_client_that_sends_only_a_name_is_shown_by_it_as_written() {
+        let named = |name: &str, title: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                mcp_client::agent_handle::HEADER_LOWERCASE,
+                name.parse().unwrap(),
+            );
+            if let Some(title) = title {
+                headers.insert(
+                    mcp_client::agent_handle::HEADER_TITLE_LOWERCASE,
+                    title.parse().unwrap(),
+                );
+            }
+            (
+                super::agent_handle_from_headers(&headers),
+                super::agent_title_from_headers(&headers),
+            )
+        };
+        let both = |handle: &str, title: &str| (Some(handle.into()), Some(title.into()));
+        assert_eq!(named("Flo", None), both("flo", "Flo"));
+        assert_eq!(named("Agent-CC-QA", None), both("cc-qa", "cc-qa"));
+        assert_eq!(
+            named("lead", Some("Lead Architect")),
+            both("lead", "Lead Architect")
+        );
+        // Not a plausible name: ignored for both, as if it had not been sent.
+        assert_eq!(named("two words", None), (None, None));
+        assert_eq!(super::agent_title_from_headers(&HeaderMap::new()), None);
+    }
+
+    /// The poll for notices is often the first the API hears of a hosted
+    /// session, and the Agent Hub shows what it says: the client by the name it
+    /// gave itself, never only this gateway's own, and the agent's name with
+    /// its letters.
+    #[tokio::test]
+    async fn the_poll_for_notices_says_which_client_and_which_agent_it_is_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = vec![0u8; 8192];
+                while !String::from_utf8_lossy(&request).contains("\"harness\"") {
+                    match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&request).to_string());
+                let body = r#"{"data":{}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let ws = uuid::Uuid::new_v4();
+        let config = mcp_types::Config {
+            api_url: format!("http://{addr}"),
+            api_key: Some("server-key".into()),
+            default_workspace_id: Some(ws),
+            ..Default::default()
+        };
+        let client = mcp_client::ContextStreamClient::new(config.clone());
+        let session = mcp_session::SessionManager::new(client.clone(), config);
+        for (caller, client_name) in [
+            ("a-caller-that-names-its-client", Some("coflow-web")),
+            ("a-caller-that-does-not", None),
+        ] {
+            let mut answer = serde_json::json!({"content": [{"type": "text", "text": "ok"}]});
+            mcp_client::run_with_caller_cache_identity(caller.to_string(), || {
+                mcp_client::client_session::run_with(
+                    "22222222222222222222222222222222".to_string(),
+                    || {
+                        mcp_client::agent_handle::run_with_header_handle("flo".to_string(), || {
+                            mcp_client::agent_handle::run_with_header_title(
+                                "Flo".to_string(),
+                                || {
+                                    mcp_tools::client_identity::run_with_client_name(
+                                        client_name.map(str::to_string),
+                                        super::attach_http_mid_run_notices(
+                                            &mut answer,
+                                            "search",
+                                            &client,
+                                            &session,
+                                        ),
+                                    )
+                                },
+                            )
+                        })
+                    },
+                )
+            })
+            .await;
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the poll was sent")
+                .expect("its request");
+            assert!(
+                request.starts_with("POST /api/v1/context/hook"),
+                "{request}"
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(request.split("\r\n\r\n").nth(1).expect("a body"))
+                    .expect("JSON");
+            assert_eq!(body["client_name"], serde_json::json!(client_name));
+            assert_eq!(body["agent_title"], "Flo");
+            assert_eq!(body["agent_name"], "flo");
+        }
+        server.abort();
     }
 
     #[tokio::test]

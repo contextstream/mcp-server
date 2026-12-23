@@ -304,9 +304,11 @@ no other process sees it. If the kernel doesn't allow that, or the path would
 hide your checkout, your home folder, the temporary folder or the place a
 symlinked `target` keeps `take-back/` in, `run` prints the two commands an
 administrator can run once to link that path to your checkout, then runs the
-line here. It keeps the path, so the next run says this before it asks the
-runner to build anything. Before the first build the path isn't known; where
-the kernel refuses such namespaces, `run` says so first.
+line here. It keeps the path for 7 days in `target/take-back/.built-at`, so the
+next run says this before it asks the runner to build anything. The path can
+change: remove that file, and the next run asks the runner for it again. Before
+the first build the path isn't known; where the kernel refuses such namespaces,
+`run` says so first.
 
 `--tests-here` needs Linux on x86_64 or aarch64 with glibc, and an account
 that may take test executables back. Otherwise, or when any step on the way

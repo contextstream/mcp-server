@@ -191,6 +191,11 @@ impl Store {
         path.is_absolute().then_some(path)
     }
 
+    /// The file [`Store::built_at`] is read from: removed, the next build tells the path again.
+    pub fn built_at_file(&self) -> PathBuf {
+        self.dir.join(BUILT_AT)
+    }
+
     /// Keep the path the service built the tests at, for [`Store::built_at`].
     pub fn keep_built_at(&self, at: &Path) {
         let _ = replace(&self.held, BUILT_AT, at.as_os_str().as_bytes());
@@ -910,6 +915,33 @@ mod tests {
             incoming.push(piece.to_vec());
         }
         assert_eq!(std::fs::read(incoming.finish().unwrap()).unwrap(), whole);
+    }
+
+    /// The path of the last build is taken for as long as the times of a check are, then a build is asked for it
+    /// again. A file that holds no absolute path tells none.
+    #[test]
+    fn the_path_of_the_last_build_is_taken_for_a_week_and_only_as_an_absolute_path() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        assert_eq!(store.built_at(), None);
+        let at = Path::new("/srv/at/family/tree");
+        store.keep_built_at(at);
+        assert_eq!(store.built_at().as_deref(), Some(at));
+        let minute = Duration::from_secs(60);
+        for (age, taken) in [
+            (EVIDENCE_MAX_AGE - minute, true),
+            (EVIDENCE_MAX_AGE + minute, false),
+        ] {
+            File::open(store.built_at_file())
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+            assert_eq!(store.built_at().is_some(), taken, "{age:?}");
+        }
+        for damaged in ["", "srv/at/family/tree", "\n/srv/at/family/tree"] {
+            std::fs::write(store.built_at_file(), damaged).unwrap();
+            assert_eq!(store.built_at(), None, "{damaged:?}");
+        }
     }
 
     #[test]

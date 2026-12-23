@@ -2800,11 +2800,16 @@ mod tests_here {
             checkout.root().display(),
             tree_at.display()
         );
-        let first_of_all = "and this build tells that path";
-        for (options, builds) in [
-            (&["--remote-only"][..], 1),
-            (&["--remote-only"], 1),
-            (&[], 1),
+        let first_of_all = format!(
+            "contextstream: user namespaces are refused here ({REFUSE} is set): the tests can run \
+             here only where the path they are built at leads to this checkout, and this build \
+             tells that path"
+        );
+        let kept_in = checkout.root().join("target/take-back/.built-at");
+        for (options, first) in [
+            (&["--remote-only"][..], true),
+            (&["--remote-only"], false),
+            (&[], false),
         ] {
             let output = checkout
                 .run(LINE, options)
@@ -2812,20 +2817,22 @@ mod tests_here {
                 .output()
                 .await
                 .unwrap();
-            let said = String::from_utf8_lossy(&output.stderr).into_owned();
-            assert!(said.contains(&link), "{said}");
-            let calls = checkout.cargo_calls().len();
+            let said = stderr_lines(&output);
+            // Before the build that tells the path, the refusal alone is known; after it, all of it.
+            assert_eq!(said.first() == Some(&first_of_all), first, "{said:?}");
+            let last = said.last().unwrap();
+            assert!(last.contains(&link), "{said:?}");
+            // Where nothing was built for it, the line names the file the path was kept in.
+            let removed = format!("removing {} has the next run ask", kept_in.display());
+            assert_eq!(last.contains(&removed), !first, "{said:?}");
             if options.is_empty() {
                 assert_ran_as_typed(&checkout, &output);
             } else {
                 assert_eq!(output.status.code(), Some(78), "{output:?}");
-                assert_eq!(calls, 0, "{output:?}");
+                assert!(checkout.cargo_calls().is_empty(), "{output:?}");
             }
-            assert_eq!(bodies.lock().unwrap().len(), builds, "{said}");
+            assert_eq!(bodies.lock().unwrap().len(), 1, "{said:?}");
         }
-        // Said by the first run alone, before the build that told the path.
-        let mut fresh = Checkout::new();
-        fresh.cli.url = checkout.cli.url.clone();
         std::fs::create_dir_all(tree_at.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(checkout.root(), &tree_at).unwrap();
         let linked = checkout
@@ -2840,10 +2847,80 @@ mod tests_here {
             "{linked:?}"
         );
         assert!(
-            !String::from_utf8_lossy(&linked.stderr).contains(first_of_all),
+            !String::from_utf8_lossy(&linked.stderr).contains("namespaces"),
             "{linked:?}"
         );
         assert_eq!(bodies.lock().unwrap().len(), 2);
+    }
+
+    /// The service may build the checkout at another path than the last time, one that would do here. The path kept
+    /// of the last build then stands in the way of asking, until the file the line names is removed.
+    #[tokio::test]
+    async fn tests_here_builds_again_once_the_file_of_an_outdated_path_is_removed() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        std::fs::create_dir_all(checkout.folder()).unwrap();
+        std::fs::set_permissions(checkout.folder(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let kept_in = checkout.root().join("target/take-back/.built-at");
+        std::fs::write(&kept_in, checkout.elsewhere().to_str().unwrap()).unwrap();
+        let run = || {
+            checkout
+                .run(LINE, &["--remote-only"])
+                .env(REFUSE, "1")
+                .output()
+        };
+        let blocked = run().await.unwrap();
+        assert_not_run(
+            &checkout.cli,
+            &blocked,
+            "the tests cannot run at the path they were built at: user namespaces are refused here",
+        );
+        let said = String::from_utf8_lossy(&blocked.stderr);
+        assert!(said.contains(kept_in.to_str().unwrap()), "{said}");
+        assert!(bodies.lock().unwrap().is_empty());
+        std::fs::remove_file(&kept_in).unwrap();
+        let asked = run().await.unwrap();
+        assert_eq!(asked.status.code(), Some(3), "{asked:?}");
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+
+    /// Whether the kernel refuses namespaces is asked before the first build with a path of no meaning. In the
+    /// temporary folder itself that path covered a checkout that lies there, and the failure to bind it was said to
+    /// be the kernel's refusal, just before the tests ran.
+    #[tokio::test]
+    async fn tests_here_says_nothing_of_a_refusal_for_a_checkout_in_the_temporary_folder() {
+        if let Some(why) = namespaces_refused() {
+            eprintln!("not checked, as the kernel does refuse them here: {why}");
+            return;
+        }
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &[])
+            .env("TMPDIR", tree_at.parent().unwrap())
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!said.contains("refused"), "{said}");
     }
 
     /// A library an executable needs that is not here, as `ldd` says it: nothing runs, and the status is `run`'s own,

@@ -102,19 +102,31 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
 /// Before anything is built: why its executables could not run here, as far as that is known.
 /// They carry the path the service builds this checkout at, which the last build told. Where it
 /// is not this checkout and the kernel does not let this user bind it, the build would be for
-/// nothing. Where no path is known yet, only a build tells it, and with it what an administrator
-/// can do: a line says so where the kernel refuses, and the build goes on.
+/// nothing; the path may have changed since, so what it is kept in is named. Where no path is
+/// known yet, only a build tells it, and with it what an administrator can do: a line says so
+/// where the kernel refuses, and the build goes on.
 fn can_run_what_comes(store: &Store, root: &Path, line: &TestLine) -> Result<(), String> {
     match store.built_at() {
         Some(at) if bound::resolves_to(&at, root) => Ok(()),
-        Some(at) => can_bind(&at, root, &[], store.dir(), &line.assignments)
-            .map_err(|why| cannot_bind(&why, &at, root)),
+        Some(at) => can_bind(&at, root, &[], store.dir(), &line.assignments).map_err(|why| {
+            let why = format!(
+                "{why}; that path is the last build's, and removing {} has the next run ask for \
+                 it again",
+                bound::quoted(&store.built_at_file())
+            );
+            cannot_bind(&why, &at, root)
+        }),
         None => {
-            // Asked with any path: what matters is whether the kernel lets this user in at all.
-            let any = std::env::temp_dir().join("contextstream-take-back/tree");
-            let refused = bound::probe(&any, root, root, &line.assignments)
-                .err()
-                .filter(|why| why.starts_with(bound::REFUSED));
+            // Asked with a path in a folder made for the question, and empty: what matters is
+            // whether the kernel lets this user in at all, and the helper covers the folder it
+            // binds in. In the temporary folder itself it would cover a checkout that lies there,
+            // and fail for that. Where no such folder can be made, nothing is said.
+            let refused = tempfile::tempdir().ok().and_then(|empty| {
+                let any = empty.path().join("tree");
+                bound::probe(&any, root, root, &line.assignments)
+                    .err()
+                    .filter(|why| why.starts_with(bound::REFUSED))
+            });
             if let Some(why) = refused {
                 write_stderr_line(&format!(
                     "contextstream: {why}: the tests can run here only where the path they are \

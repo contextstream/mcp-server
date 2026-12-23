@@ -2305,6 +2305,9 @@ fn format_task_detail(value: &Value) -> String {
     if let Some(step) = plan_step_id {
         text.push_str(&format!("\nPlan step: {}", step));
     }
+    if let Some(due) = pick("due_at") {
+        text.push_str(&format!("\nDue: {}", one_line(&due)));
+    }
     if let Some(ts) = created_at {
         text.push_str(&format!("\nCreated: {}", ts));
     }
@@ -4874,6 +4877,12 @@ impl ToolHandler for MemoryDecisionsTool {
             && sort.is_none()
             && status.is_none();
 
+        let narrowed = input.category.is_some()
+            || input.since.is_some()
+            || input
+                .query
+                .as_deref()
+                .is_some_and(|query| !query.trim().is_empty());
         let query_clone = input.query.clone();
         let user_scope_token = super::atlas_warm_cache::current_user_scope_token();
         let cached_response = match (cacheable, scope.workspace_id) {
@@ -4937,7 +4946,16 @@ impl ToolHandler for MemoryDecisionsTool {
             envelope
         };
 
-        let text = render_decisions_envelope(&envelope, sort.as_deref(), status.as_deref(), offset);
+        let mut text =
+            render_decisions_envelope(&envelope, sort.as_deref(), status.as_deref(), offset);
+        // A query or filter that matches nothing is not an empty log.
+        if narrowed {
+            text = text.replacen(
+                "No decisions recorded yet",
+                "No decisions match this search",
+                1,
+            );
+        }
         let mut output = ToolResult::with_structured(text, envelope);
         if let Some(note) = scope.note.as_deref() {
             output = output.with_prefix(format!("{}\n", note));
@@ -5275,6 +5293,8 @@ fn status_only_task_update(params: &UpdateTaskParams) -> Option<&str> {
             && params.code_refs.is_none()
             && params.tags.is_none()
             && params.blocked_reason.is_none()
+            && params.due_at.is_none()
+            && params.clear_due_at.is_none()
     })
 }
 
@@ -5560,6 +5580,61 @@ impl MemoryTool {
     }
 }
 
+/// The furthest a team list reaches: each workspace is asked for one page, and
+/// the API gives at most this many rows in it.
+const TEAM_LIST_MAX: i64 = 100;
+/// Rows a team list shows when an offset is given without a limit.
+const TEAM_PAGE: i64 = 20;
+
+/// The team lists merge several workspaces, and the API takes no offset for
+/// them, so a later page is the first `offset + limit` rows with the offset
+/// skipped here (as `reminder` list does, #459).
+fn team_fetch_limit(offset: Option<i64>, limit: Option<i64>) -> Option<i64> {
+    match offset.unwrap_or(0) {
+        offset if offset > 0 => {
+            Some(offset.saturating_add(limit.filter(|limit| *limit > 0).unwrap_or(TEAM_PAGE)))
+        }
+        _ => limit,
+    }
+}
+
+fn check_team_page(offset: Option<i64>, limit: Option<i64>) -> Result<()> {
+    if offset.unwrap_or(0) > 0
+        && team_fetch_limit(offset, limit).is_some_and(|last| last > TEAM_LIST_MAX)
+    {
+        return Err(Error::Validation(format!(
+            "team lists reach the first {TEAM_LIST_MAX} rows (offset + limit at most {TEAM_LIST_MAX}). For more, list one workspace with its own list action and workspace_id."
+        )));
+    }
+    Ok(())
+}
+
+fn keep_team_page(result: &mut Value, offset: Option<i64>, limit: Option<i64>) {
+    let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(0);
+    if skip == 0 {
+        return;
+    }
+    let page = limit.filter(|limit| *limit > 0).unwrap_or(TEAM_PAGE);
+    if let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) {
+        items.drain(..skip.min(items.len()));
+        items.truncate(usize::try_from(page).unwrap_or(usize::MAX));
+    }
+    // The rows fetched are not how many there are.
+    if let Some(object) = result.as_object_mut() {
+        object.remove("total");
+    }
+}
+
+/// An optional id argument: none, or a UUID. Anything else is refused.
+fn optional_id(field: &str, raw: Option<&str>) -> Result<Option<Uuid>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => Uuid::parse_str(value)
+            .map(Some)
+            .map_err(|_| Error::Validation(format!("Invalid {field} UUID: {}", one_line(value)))),
+    }
+}
+
 fn team_mode_required_error(action: &str, supports_workspace_id: bool) -> Error {
     if supports_workspace_id {
         Error::Validation(format!(
@@ -5645,10 +5720,40 @@ impl MemoryTool {
             .await?;
         }
 
+        // An id that is not one is refused before anything runs. Dropped, a
+        // read answered for the session's scope, a task list for every plan,
+        // and a task was saved outside the plan it was meant for.
+        optional_id("workspace_id", input.workspace_id.as_deref())?;
+        let input_plan_id = optional_id("plan_id", input.plan_id.as_deref())?;
+        if input
+            .project_id
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty() && Uuid::parse_str(raw.trim()).is_err())
+        {
+            // A project's name is taken for its id, as on writes.
+            input.project_id = super::scope::resolve_project_reference(
+                &self.client,
+                self.session.as_ref(),
+                input.workspace_id.as_deref(),
+                input.project_id.as_deref(),
+            )
+            .await?
+            .map(|id| id.to_string());
+        }
+
         let state = self.session.state().await;
         let raw_workspace_id = input.workspace_id.clone();
         let raw_project_id = input.project_id.clone();
         let normalized_action = input.action.to_ascii_lowercase();
+        // No list filters by tag. Dropped, the filter read as "all of these
+        // have the tag" (`search_pages` refuses its own the same way, #458).
+        if normalized_action.starts_with("list_")
+            && input.tags.as_ref().is_some_and(|tags| !tags.is_empty())
+        {
+            return Err(Error::Validation(format!(
+                "{normalized_action} does not filter by tags. Leave tags out, or look for the words with memory(action=\"search\", query=\"...\")."
+            )));
+        }
         let explicit_workspace_id = input
             .workspace_id
             .as_ref()
@@ -6656,7 +6761,7 @@ impl MemoryTool {
                     .title
                     .ok_or_else(|| Error::Validation("title is required".to_string()))?;
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
-                let plan_id = input.plan_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
+                let plan_id = input_plan_id;
                 let title_for_user = title.clone();
                 let params = CreateTaskParams {
                     title,
@@ -6668,6 +6773,7 @@ impl MemoryTool {
                     plan_step_id: input.plan_step_id,
                     tags: input.tags,
                     order: input.order,
+                    due_at: input.due_at,
                     is_personal: input.is_personal,
                     workspace_id: None,
                     project_id: None,
@@ -6752,7 +6858,7 @@ impl MemoryTool {
                     .ok_or_else(|| Error::Validation("task_id is required".to_string()))?;
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
                 let task_lookup = task_id.trim().to_string();
-                let plan_id = input.plan_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
+                let plan_id = input_plan_id;
                 let task_listing = self
                     .client
                     .list_tasks(
@@ -6795,7 +6901,7 @@ impl MemoryTool {
                     .ok_or_else(|| Error::Validation("task_id is required".to_string()))?;
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
                 let task_lookup = task_id.trim().to_string();
-                let plan_id = input.plan_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
+                let plan_id = input_plan_id;
                 let task_listing = self
                     .client
                     .list_tasks(
@@ -6831,6 +6937,8 @@ impl MemoryTool {
                     code_refs: input.code_refs,
                     tags: input.tags,
                     blocked_reason: input.blocked_reason,
+                    due_at: input.due_at,
+                    clear_due_at: input.clear_due_at,
                 };
 
                 if let Some(target_status) = status_only_task_update(&params) {
@@ -6898,7 +7006,7 @@ impl MemoryTool {
                     .ok_or_else(|| Error::Validation("task_id is required".to_string()))?;
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
                 let task_lookup = task_id.trim().to_string();
-                let plan_id = input.plan_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
+                let plan_id = input_plan_id;
                 let task_listing = self
                     .client
                     .list_tasks(
@@ -6934,7 +7042,7 @@ impl MemoryTool {
                 // P1 #6 — MemoryTasksHot warm cache. 30 s TTL.
                 // Filter folds plan_id + status + limit so distinct
                 // queries don't collide on cache key.
-                let plan_id = input.plan_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
+                let plan_id = input_plan_id;
                 let task_status_clone = input.task_status.clone();
                 let limit_clone = input.limit;
                 let offset_clone = input.offset;
@@ -7012,15 +7120,26 @@ impl MemoryTool {
                 let task_ids = input
                     .task_ids
                     .ok_or_else(|| Error::Validation("task_ids array is required".to_string()))?;
-                let uuids: Vec<Uuid> = task_ids
+                let uuids = task_ids
                     .iter()
-                    .filter_map(|s| Uuid::parse_str(s).ok())
-                    .collect();
+                    .map(|raw| {
+                        Uuid::parse_str(raw.trim()).map_err(|_| {
+                            Error::Validation(format!(
+                                "task_ids holds \"{}\", which is not a task's UUID. Nothing was reordered; memory(action=\"list_tasks\") lists tasks with their ids.",
+                                one_line(raw)
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<Uuid>>>()?;
                 if uuids.is_empty() {
                     return Err(Error::Validation("No valid UUIDs in task_ids".to_string()));
                 }
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
-                let plan_id = input.plan_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
+                let plan_id = input_plan_id.ok_or_else(|| {
+                    Error::Validation(
+                        "plan_id is required for reorder_tasks: the plan whose tasks these are. Tasks outside a plan have no order to set.".to_string(),
+                    )
+                })?;
                 let result = self.client.reorder_tasks(uuids, plan_id).await?;
                 Ok(ToolResult::with_structured(
                     "Tasks reordered successfully.".to_string(),
@@ -8477,10 +8596,11 @@ impl MemoryTool {
 
             // === Team Actions ===
             "team_tasks" => {
-                let items = self
+                check_team_page(input.offset, input.limit)?;
+                let mut items = self
                     .fetch_team_entity("team_tasks", explicit_workspace_id, |client, ws_id| {
                         let status = input.task_status.clone();
-                        let limit = input.limit;
+                        let limit = team_fetch_limit(input.offset, input.limit);
                         Box::pin(async move {
                             client
                                 .list_tasks(Some(ws_id), None, None, status, limit)
@@ -8488,11 +8608,13 @@ impl MemoryTool {
                         })
                     })
                     .await?;
-                let text = format_collection("team tasks", &items);
+                keep_team_page(&mut items, input.offset, input.limit);
+                let text = format_collection_page("team tasks", &items, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, items))
             }
             "team_todos" => {
-                let items = self
+                check_team_page(input.offset, input.limit)?;
+                let mut items = self
                     .fetch_team_entity("team_todos", explicit_workspace_id, |client, ws_id| {
                         let status = input.todo_status.clone();
                         let priority = input.todo_priority.clone();
@@ -8505,7 +8627,7 @@ impl MemoryTool {
                         let due_before = input.due_before.clone();
                         let completed_after = input.completed_after.clone();
                         let completed_before = input.completed_before.clone();
-                        let limit = input.limit;
+                        let limit = team_fetch_limit(input.offset, input.limit);
                         Box::pin(async move {
                             client
                                 .list_todos(ListTodosParams {
@@ -8531,13 +8653,15 @@ impl MemoryTool {
                         })
                     })
                     .await?;
-                let text = format_collection("team todos", &items);
+                keep_team_page(&mut items, input.offset, input.limit);
+                let text = format_collection_page("team todos", &items, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, items))
             }
             "team_diagrams" => {
-                let items = self
+                check_team_page(input.offset, input.limit)?;
+                let mut items = self
                     .fetch_team_entity("team_diagrams", explicit_workspace_id, |client, ws_id| {
-                        let limit = input.limit;
+                        let limit = team_fetch_limit(input.offset, input.limit);
                         Box::pin(async move {
                             client
                                 .list_diagrams(Some(ws_id), None, Some(false), limit, None)
@@ -8545,14 +8669,16 @@ impl MemoryTool {
                         })
                     })
                     .await?;
-                let text = format_collection("team diagrams", &items);
+                keep_team_page(&mut items, input.offset, input.limit);
+                let text = format_collection_page("team diagrams", &items, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, items))
             }
             "team_docs" => {
+                check_team_page(input.offset, input.limit)?;
                 let mut items = self
                     .fetch_team_entity("team_docs", explicit_workspace_id, |client, ws_id| {
                         let doc_type = input.doc_type.clone();
-                        let limit = input.limit;
+                        let limit = team_fetch_limit(input.offset, input.limit);
                         Box::pin(async move {
                             client
                                 .list_doc_summaries(
@@ -8567,7 +8693,8 @@ impl MemoryTool {
                         })
                     })
                     .await?;
-                let text = format_collection("team docs", &items);
+                keep_team_page(&mut items, input.offset, input.limit);
+                let text = format_collection_page("team docs", &items, input.offset, input.limit);
                 slim_listed_docs(&mut items);
                 Ok(ToolResult::with_structured(text, items))
             }

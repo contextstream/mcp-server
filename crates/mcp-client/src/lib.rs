@@ -82,7 +82,6 @@ pub use client::{
     unsupported_entity_kind_reason,
     with_list_offset,
     // Workspace params
-    BootstrapWorkspaceParams,
     CallPathParams,
     CapsuleAckParams,
     CapsuleAuditParams,

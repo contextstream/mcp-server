@@ -1215,6 +1215,13 @@ impl SkillTool {
     }
 
     async fn handle_import(&self, input: &SkillInput) -> Result<ToolResult> {
+        // Import has no preview. Read past, `dry_run` saved the skills the
+        // caller had asked only to look at.
+        if input.dry_run == Some(true) {
+            return Err(Error::Validation(
+                "dry_run is for skill(action=\"run\"); import has no preview. Nothing was imported: leave dry_run out to import (status=\"draft\" keeps the skills from being matched).".to_string(),
+            ));
+        }
         let non_empty_content = input
             .content
             .as_deref()
@@ -1899,7 +1906,7 @@ impl ToolHandler for SkillTool {
                 false,
             )
             .object("params", "Parameters passed to skill execution", false)
-            .boolean("dry_run", "Preview execution without running", false)
+            .boolean("dry_run", "run only: preview execution without running", false)
             .string_enum(
                 "repair_policy",
                 "Override repair behavior for this run",

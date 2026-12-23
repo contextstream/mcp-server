@@ -2688,7 +2688,10 @@ mod validation_tests {
             .await;
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("No valid UUIDs"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("which is not a task's UUID"));
     }
 
     #[tokio::test]

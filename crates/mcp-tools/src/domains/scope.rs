@@ -44,6 +44,24 @@ fn parse_scope_uuid(
     }
 }
 
+/// The project a read names, by its id or its name, in the workspace the call
+/// or the session is in.
+pub(crate) async fn resolve_project_reference(
+    client: &ContextStreamClient,
+    session: &SessionManager,
+    raw_workspace_id: Option<&str>,
+    raw_project_id: Option<&str>,
+) -> Result<Option<Uuid>> {
+    let session_workspace = session.state().await.workspace_id;
+    let default_workspace = client.config().await.default_workspace_id;
+    let workspace_id = parse_scope_uuid(
+        raw_workspace_id,
+        session_workspace.or(default_workspace),
+        "workspace_id",
+    )?;
+    parse_project_scope_id(client, workspace_id, raw_project_id, None).await
+}
+
 /// Like `parse_scope_uuid` but, when the input isn't a UUID, falls back to
 /// matching the value against project names in the resolved workspace —
 /// agents commonly pass a project *name* like "vscode" instead of looking up

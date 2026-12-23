@@ -1000,6 +1000,7 @@ async fn create_plan_tasks(
                     plan_step_id: Some(step.id),
                     tags: Some(vec!["plan_mode".to_string()]),
                     order: Some(i64::from(step.order)),
+                    due_at: None,
                     is_personal: None,
                     workspace_id: scope.workspace_id,
                     project_id: scope.project_id,

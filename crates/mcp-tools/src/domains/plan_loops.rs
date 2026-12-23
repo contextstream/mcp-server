@@ -303,6 +303,13 @@ async fn resume_loop(client: &ContextStreamClient, input: SessionInput) -> Resul
 }
 
 async fn list_loops(client: &ContextStreamClient, input: SessionInput) -> Result<ToolResult> {
+    // The API lists loops by scope and state only: dropped, a plan_id read
+    // as if every loop listed were that plan's.
+    if non_empty(input.plan_id.as_deref()).is_some() {
+        return Err(Error::Validation(
+            "list_loops does not filter by plan_id. session(action=\"loop_status\", plan_id=\"<id>\") reads a plan's latest loop.".to_string(),
+        ));
+    }
     let workspace_id = scope_uuid(input.workspace_id.as_deref(), "workspace_id")?;
     let project_id = scope_uuid(input.project_id.as_deref(), "project_id")?;
     // `loop_state` is the filter; `status` is read too when it names a loop

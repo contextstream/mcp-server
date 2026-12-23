@@ -7323,17 +7323,6 @@ impl ContextStreamClient {
             .await
     }
 
-    /// Bootstrap a new workspace (create + initialize).
-    pub async fn bootstrap_workspace(
-        &self,
-        params: BootstrapWorkspaceParams,
-    ) -> Result<serde_json::Value> {
-        let config = self.config.read().await;
-        let body = params.with_defaults(&config);
-        drop(config);
-        self.post("/workspaces/bootstrap", body).await
-    }
-
     /// Get workspace team members.
     pub async fn workspace_team_members(
         &self,
@@ -19151,13 +19140,14 @@ impl ContextStreamClient {
     pub async fn reorder_tasks(
         &self,
         task_ids: Vec<Uuid>,
-        plan_id: Option<Uuid>,
+        plan_id: Uuid,
     ) -> Result<serde_json::Value> {
-        let body = strip_nulls(serde_json::json!({
-            "task_ids": task_ids,
-            "plan_id": plan_id,
-        }));
-        self.post("/tasks/reorder", body).await
+        // The order is one of a plan's tasks, so the route is the plan's.
+        self.patch(
+            &format!("/plans/{plan_id}/tasks/reorder"),
+            serde_json::json!({ "task_ids": task_ids }),
+        )
+        .await
     }
 
     // =========================================================================
@@ -20905,14 +20895,12 @@ impl ContextStreamClient {
         &self,
         workspace_id: Option<Uuid>,
     ) -> Result<serde_json::Value> {
-        let config = self.config.read().await;
-        let ws_id = workspace_id.or(config.default_workspace_id);
-        drop(config);
-
-        let body = serde_json::json!({
-            "workspace_id": ws_id
-        });
-        self.post("/integrations/slack/sync_users", &body).await
+        let ws_id = self.workspace_or_session(workspace_id).await?;
+        self.post(
+            &format!("/integrations/workspaces/{ws_id}/slack/sync-users"),
+            &serde_json::json!({}),
+        )
+        .await
     }
 
     // GitHub-specific methods
@@ -21107,15 +21095,12 @@ impl ContextStreamClient {
         page_id: &str,
         workspace_id: Option<Uuid>,
     ) -> Result<serde_json::Value> {
-        let config = self.config.read().await;
-        let ws_id = workspace_id.or(config.default_workspace_id);
-        drop(config);
-
-        let mut path = format!("/integrations/notion/pages/{}", page_id);
-        if let Some(id) = ws_id {
-            path.push_str(&format!("?workspace_id={}", id));
-        }
-        self.get(&path).await
+        let ws_id = self.workspace_or_session(workspace_id).await?;
+        self.get(&format!(
+            "/integrations/workspaces/{ws_id}/notion/pages/{}",
+            Self::url_encode(page_id)
+        ))
+        .await
     }
 
     /// Update Notion page.
@@ -21123,12 +21108,15 @@ impl ContextStreamClient {
         &self,
         params: NotionUpdatePageParams,
     ) -> Result<serde_json::Value> {
-        let page_id = params.page_id.clone();
+        let ws_id = self.workspace_or_session(params.workspace_id).await?;
+        let path = format!(
+            "/integrations/workspaces/{ws_id}/notion/pages/{}",
+            Self::url_encode(&params.page_id)
+        );
         let config = self.config.read().await;
         let body = params.with_defaults(&config);
         drop(config);
-        self.patch(&format!("/integrations/notion/pages/{}", page_id), &body)
-            .await
+        self.patch(&path, &body).await
     }
 
     /// Search Notion pages.
@@ -21208,50 +21196,15 @@ impl ContextStreamClient {
         &self,
         params: NotionQueryDatabaseParams,
     ) -> Result<serde_json::Value> {
-        let database_id = params.database_id.clone();
+        let ws_id = self.workspace_or_session(params.workspace_id).await?;
+        let path = format!(
+            "/integrations/workspaces/{ws_id}/notion/databases/{}/query",
+            Self::url_encode(&params.database_id)
+        );
         let config = self.config.read().await;
         let body = params.with_defaults(&config);
         drop(config);
-        self.post(
-            &format!("/integrations/notion/databases/{}/query", database_id),
-            &body,
-        )
-        .await
-    }
-
-    // Team activity
-
-    /// Get team activity across integrations.
-    pub async fn integration_team_activity(
-        &self,
-        provider: &str,
-        workspace_id: Option<Uuid>,
-        since: Option<&str>,
-        until: Option<&str>,
-        limit: Option<i64>,
-    ) -> Result<serde_json::Value> {
-        let config = self.config.read().await;
-        let ws_id = workspace_id.or(config.default_workspace_id);
-        drop(config);
-
-        let mut path = format!("/integrations/{}/team_activity", provider);
-        let mut params = Vec::new();
-        if let Some(id) = ws_id {
-            params.push(format!("workspace_id={}", id));
-        }
-        if let Some(s) = since {
-            params.push(format!("since={}", s));
-        }
-        if let Some(u) = until {
-            params.push(format!("until={}", u));
-        }
-        if let Some(l) = limit {
-            params.push(format!("limit={}", l));
-        }
-        if !params.is_empty() {
-            path.push_str(&format!("?{}", params.join("&")));
-        }
-        self.get(&path).await
+        self.post(&path, &body).await
     }
 
     // =========================================================================
@@ -21439,7 +21392,9 @@ impl ContextStreamClient {
         drop(config);
 
         let mut path = "/reminders/active".to_string();
-        let mut params = Vec::new();
+        // A person who asks for what is due is told of a reminder however
+        // long it has been overdue; without this the API leaves old ones out.
+        let mut params = vec!["include_stale=true".to_string()];
         if let Some(id) = ws_id {
             params.push(format!("workspace_id={}", id));
         }
@@ -23757,7 +23712,7 @@ impl NotionQueryDatabaseParams {
             "filter": self.filter,
             "sorts": self.sorts,
             "workspace_id": self.workspace_id.or(config.default_workspace_id),
-            "limit": self.limit,
+            "page_size": self.limit,
         }))
     }
 }
@@ -26354,6 +26309,8 @@ pub struct CreateTaskParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_personal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<Uuid>,
@@ -26376,6 +26333,7 @@ impl CreateTaskParams {
             "plan_step_id": self.plan_step_id,
             "tags": self.tags,
             "order": self.order,
+            "due_at": self.due_at,
             "is_personal": self.is_personal,
             "workspace_id": workspace_id,
             "project_id": project_id,
@@ -26417,6 +26375,10 @@ pub struct UpdateTaskParams {
     pub tags: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clear_due_at: Option<bool>,
 }
 
 /// Create todo parameters.
@@ -26845,36 +26807,6 @@ impl SearchTranscriptsParams {
             "limit": self.limit,
             "workspace_id": self.workspace_id.or(config.default_workspace_id),
             "project_id": self.project_id.or(config.default_project_id),
-        }))
-    }
-}
-
-/// Bootstrap workspace parameters.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct BootstrapWorkspaceParams {
-    pub workspace_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub folder_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_index: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub generate_editor_rules: Option<bool>,
-}
-
-impl BootstrapWorkspaceParams {
-    #[allow(dead_code)]
-    fn with_defaults(self, _config: &Config) -> serde_json::Value {
-        strip_nulls(serde_json::json!({
-            "workspace_name": self.workspace_name,
-            "description": self.description,
-            "folder_path": self.folder_path,
-            "context_hint": self.context_hint,
-            "auto_index": self.auto_index,
-            "generate_editor_rules": self.generate_editor_rules,
         }))
     }
 }
@@ -29752,13 +29684,19 @@ mod path_ingest_gate_tests {
 }
 
 /// Why a request could not be built: almost always an API URL that does not
-/// parse (#369).
+/// parse (#369). A key with a line break or another character a header can't
+/// hold fails here too, and is not the URL's fault.
 fn unbuildable_request_error(api_url: &str, request: reqwest::RequestBuilder) -> Error {
     let reason = request
         .build()
         .err()
         .map(|error| describe_transport_error(&error))
         .unwrap_or_else(|| "the request could not be prepared".to_string());
+    if reason.contains("header value") {
+        return Error::Config(
+            "a request header holds a character that can't be sent, most often a line break or a stray character in the API key. Copy the key again without spaces or line breaks, or run `contextstream-mcp setup`.".to_string(),
+        );
+    }
     Error::Config(format!(
         "the API URL \"{api_url}\" is not a valid URL ({reason}). Set CONTEXTSTREAM_API_URL to an http(s) URL such as https://api.contextstream.io, or unset it."
     ))

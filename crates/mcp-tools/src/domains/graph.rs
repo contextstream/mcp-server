@@ -514,6 +514,7 @@ impl ToolHandler for GraphDependenciesTool {
                 ));
             }
         }
+        push_reverse_dependencies(&mut text, &result);
 
         let mut output = ToolResult::with_structured(text, result);
         if let Some(note) = scope.note.as_deref() {
@@ -3179,6 +3180,15 @@ impl GraphTool {
                         }
                     }
                 }
+                let staged: Vec<&Value> = result
+                    .get("stages")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|stages| stages.values())
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .collect();
+                push_linked_entities(&mut text, &staged, "title");
                 let mut output = ToolResult::with_structured(text, result);
                 if let Some(note) = scope.note.as_deref() {
                     output = output.with_prefix(format!("{}\n", note));
@@ -3264,6 +3274,12 @@ impl GraphTool {
                         }
                     }
                 }
+                let nodes: Vec<&Value> = ["nodes", "cross_workspace_impacts"]
+                    .iter()
+                    .filter_map(|key| result.get(*key).and_then(Value::as_array))
+                    .flatten()
+                    .collect();
+                push_linked_entities(&mut text, &nodes, "name");
                 let mut output = ToolResult::with_structured(text, result);
                 if let Some(note) = scope.note.as_deref() {
                     output = output.with_prefix(format!("{}\n", note));
@@ -3423,7 +3439,7 @@ impl GraphTool {
                     "pull_number": input.pull_number,
                 });
                 let result: Value = self.client.post("/graph/pr-brief", body).await?;
-                let text = result
+                let mut text = result
                     .get("summary_markdown")
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
@@ -3440,6 +3456,7 @@ impl GraphTool {
                             "Graph PR brief: risk={risk}, downstream_dependents={deps}."
                         )
                     });
+                push_pr_dependents(&mut text, &result);
                 let mut output = ToolResult::with_structured(text, result);
                 if let Some(note) = scope.note.as_deref() {
                     output = output.with_prefix(format!("{}\n", note));
@@ -4726,6 +4743,90 @@ pub fn register_graph_tools(
             acceleration_layer,
         )),
     );
+}
+
+/// The most rows these answers name in the text.
+const NAMED_ROWS: usize = 25;
+
+fn push_more(text: &mut String, total: usize) {
+    if total > NAMED_ROWS {
+        text.push_str(&format!("\n... and {} more", total - NAMED_ROWS));
+    }
+}
+
+/// What depends on the target. The text gave their number only, and most
+/// clients are sent the text alone.
+fn push_reverse_dependencies(text: &mut String, result: &Value) {
+    let Some(rows) = result
+        .get("reverse_dependencies")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty())
+    else {
+        return;
+    };
+    text.push_str("\nReverse dependencies (what uses it):");
+    for row in rows.iter().take(NAMED_ROWS) {
+        let node = row.get("node").unwrap_or(row);
+        let field = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| node.get(*key).and_then(Value::as_str))
+                .map(crate::domains::display_title::one_line)
+        };
+        let name = field(&["name", "id"]).unwrap_or_else(|| "Unknown".to_string());
+        text.push_str(&format!("\n- {name}"));
+        if let Some(path) = field(&["file_path", "path"]).filter(|path| *path != name) {
+            text.push_str(&format!(" in {path}"));
+        }
+    }
+    push_more(text, rows.len());
+    text.push('\n');
+}
+
+/// The entities an answer counts, one a line.
+fn push_linked_entities(text: &mut String, rows: &[&Value], name_key: &str) {
+    for row in rows.iter().take(NAMED_ROWS) {
+        let field = |key: &str| row.get(key).and_then(Value::as_str);
+        let name = field(name_key)
+            .or_else(|| field("name"))
+            .or_else(|| field("title"))
+            .or_else(|| field("id"))
+            .unwrap_or("(unnamed)");
+        text.push_str(&format!(
+            "\n- [{}] {}",
+            crate::domains::display_title::one_line(field("kind").unwrap_or("entity")),
+            crate::domains::display_title::one_line(name)
+        ));
+        if let Some(status) = field("status") {
+            text.push_str(&format!(
+                " ({})",
+                crate::domains::display_title::one_line(status)
+            ));
+        }
+    }
+    push_more(text, rows.len());
+}
+
+/// The files a pull request's brief counts as its blast radius.
+fn push_pr_dependents(text: &mut String, result: &Value) {
+    let files: Vec<&str> = result
+        .get("downstream_dependents")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|file| !text.contains(*file))
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    text.push_str("\n\n**Downstream dependents:**");
+    for file in files.iter().take(NAMED_ROWS) {
+        text.push_str(&format!(
+            "\n- `{}`",
+            crate::domains::display_title::one_line(file)
+        ));
+    }
+    push_more(text, files.len());
 }
 
 #[cfg(test)]

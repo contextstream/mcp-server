@@ -16607,6 +16607,7 @@ async fn create_plan_tasks_concurrently(
                     plan_step_id: task.plan_step_id.clone(),
                     tags: task.tags,
                     order: task.order,
+                    due_at: None,
                     is_personal,
                     workspace_id,
                     project_id,

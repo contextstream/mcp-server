@@ -1,7 +1,7 @@
 //! Workspace domain tools: list, get, create, associate, bootstrap, team_members, index_settings.
 
 use async_trait::async_trait;
-use mcp_client::{BootstrapWorkspaceParams, ContextStreamClient, IndexSettingsParams};
+use mcp_client::{ContextStreamClient, IndexSettingsParams};
 use mcp_types::{
     tool::{ToolAnnotations, ToolCategory, ToolMetadata, ToolResult},
     Error, Result,
@@ -414,16 +414,39 @@ impl ToolHandler for WorkspaceTool {
                 let workspace_name = input.workspace_name
                     .or(input.name)
                     .ok_or_else(|| Error::Validation("workspace_name is required for bootstrap".to_string()))?;
-                let params = BootstrapWorkspaceParams {
-                    workspace_name,
-                    description: input.description,
-                    folder_path: input.folder_path,
-                    context_hint: input.context_hint,
-                    auto_index: input.auto_index,
-                    generate_editor_rules: input.generate_editor_rules,
-                };
-                let result = self.client.bootstrap_workspace(params).await?;
-                Ok(ToolResult::with_structured("Workspace bootstrapped successfully.".to_string(), result))
+                // Create, then link the folder: the API has no route that does
+                // both, and the one this called answered 405 every time.
+                let workspace = self
+                    .client
+                    .create_workspace(&workspace_name, input.description.as_deref())
+                    .await?;
+                let mut text = format!(
+                    "Workspace bootstrapped: {}\nID: {}",
+                    workspace.name, workspace.id
+                );
+                if let Some(folder) = input
+                    .folder_path
+                    .as_deref()
+                    .filter(|folder| !folder.trim().is_empty())
+                {
+                    // The workspace is made either way, so a failed link is
+                    // told beside its id, not instead of it.
+                    match self.client.associate_workspace(workspace.id, folder).await {
+                        Ok(_) => text.push_str(&format!("\nLinked folder: {folder}")),
+                        Err(error) => text.push_str(&format!(
+                            "\nThe folder {folder} was not linked ({error}); link it with workspace(action=\"associate\", workspace_id=\"{}\", folder_path=\"...\").",
+                            workspace.id
+                        )),
+                    }
+                }
+                text.push_str(&format!(
+                    "\nNext: init(folder_path=\"...\", workspace_id=\"{}\") starts a session in it and indexes the folder.",
+                    workspace.id
+                ));
+                Ok(ToolResult::with_structured(
+                    text,
+                    serde_json::to_value(&workspace).unwrap_or(Value::Null),
+                ))
             }
             "team_members" => {
                 let workspace_id = input.workspace_id
@@ -432,8 +455,7 @@ impl ToolHandler for WorkspaceTool {
                     .map_err(|_| not_an_id("workspace_id", "workspace", &workspace_id))?;
 
                 let result = self.client.workspace_team_members(id, input.page, input.page_size).await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
-                Ok(ToolResult::with_structured(format!("Found {} team members.", count), result))
+                Ok(ToolResult::with_structured(team_members_text(&result), result))
             }
             "index_settings" => {
                 let workspace_id = input.workspace_id
@@ -943,6 +965,47 @@ pub fn register_workspace_tools(
         "workspaces_create",
         Arc::new(WorkspacesCreateTool::new(client.clone())),
     );
+}
+
+/// Who is in a workspace. The API answers a page, `{items, total, ...}`; read
+/// as a bare list it was "Found 0 team members" for every workspace.
+fn team_members_text(result: &Value) -> String {
+    let members = result
+        .as_array()
+        .or_else(|| result.get("items").and_then(Value::as_array))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let total = result
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(members.len() as u64);
+    let mut text = if total > members.len() as u64 {
+        format!("Showing {} of {total} team members.", members.len())
+    } else {
+        format!("Found {total} team members.")
+    };
+    for member in members {
+        let user = member.get("user").unwrap_or(member);
+        let field = |value: &Value, key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(crate::domains::display_title::one_line)
+        };
+        let name = field(user, "full_name").or_else(|| field(user, "username"));
+        let email = field(user, "email");
+        let who = match (name, email) {
+            (Some(name), Some(email)) => format!("{name} <{email}>"),
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => "(no name)".to_string(),
+        };
+        text.push_str(&format!("\n- {who}"));
+        if let Some(role) = field(member, "role") {
+            text.push_str(&format!(" [{role}]"));
+        }
+    }
+    text
 }
 
 /// A workspace's index settings as text (#429): each setting with its value

@@ -715,9 +715,20 @@ impl ProgressTool {
             let run_key = run_key_of(input.run_key.as_deref(), &session_part(is_http), ticket_id);
             run_id = self.remembered_run(workspace_id, &run_key);
         }
+        // A run_key names its run without a memory of it: the hosted gateway
+        // keeps none, and a local server that restarted has lost its own.
+        let derived = run_id.is_none();
+        if derived {
+            if let Some(key) = text_argument(input.run_key.as_deref(), MAX_RUN_KEY) {
+                run_id = Some(run_id_of_key(workspace_id, &key));
+            }
+        }
         if let Some(run_id) = run_id {
             return Ok(
                 match self.client.get_run_progress(workspace_id, run_id).await {
+                    Err(Error::Http { status: 404, .. }) if derived => ToolResult::text(
+                        "[PROGRESS] No run was reported under this run_key in this workspace. progress(action=\"list\") shows the runs in the workspace.",
+                    ),
                     Ok(mut view) => {
                         // Said to the session whose run it is, and before the
                         // deliveries are taken: nothing is awaited after that.

@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use super::display_title::one_line;
 use crate::registry::ToolHandler;
 use crate::schema::SchemaBuilder;
 
@@ -91,6 +92,153 @@ fn search_result_count(result: &Value) -> usize {
         .as_array()
         .or_else(|| payload.get("results").and_then(Value::as_array))
         .map_or(0, Vec::len)
+}
+
+/// The most rows an answer lists in its text.
+const MAX_LISTED_ROWS: usize = 50;
+/// The most characters of one field a row shows.
+const MAX_FIELD_CHARS: usize = 200;
+/// The most characters of a page's or a record's own text.
+const MAX_BODY_CHARS: usize = 20_000;
+
+fn clipped(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// The rows of an answer: a bare list, `{items|results|rows: [...]}`, or
+/// knowledge's `{decisions, lessons, facts}`.
+fn result_rows(result: &Value) -> Vec<&Value> {
+    let payload = result.get("data").unwrap_or(result);
+    if let Some(rows) = payload.as_array() {
+        return rows.iter().collect();
+    }
+    for key in ["items", "results", "rows"] {
+        if let Some(rows) = payload.get(key).and_then(Value::as_array) {
+            return rows.iter().collect();
+        }
+    }
+    ["decisions", "lessons", "facts"]
+        .iter()
+        .filter_map(|key| payload.get(*key).and_then(Value::as_array))
+        .flatten()
+        .collect()
+}
+
+/// One row: what it is called, then what tells it apart and finds it again.
+fn row_text(row: &Value) -> String {
+    let field = |keys: &[&str]| {
+        keys.iter().find_map(|key| match row.get(*key)? {
+            Value::String(text) if !text.trim().is_empty() => {
+                Some(clipped(&one_line(text), MAX_FIELD_CHARS))
+            }
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+    };
+    let mut text = field(&[
+        "title",
+        "full_name",
+        "display_name",
+        "name",
+        "username",
+        "summary",
+        "text",
+        "content_preview",
+        "content",
+        "message",
+    ])
+    .unwrap_or_else(|| "(untitled)".to_string());
+    if let Some(identifier) = field(&["identifier", "key", "number"]) {
+        if !text.contains(&identifier) {
+            text = format!("{identifier} {text}");
+        }
+    }
+    for key in ["status", "state", "priority", "assignee"] {
+        if let Some(value) = field(&[key]) {
+            text.push_str(&format!(" · {key}: {value}"));
+        }
+    }
+    if let Some(at) = field(&[
+        "occurred_at",
+        "last_edited_time",
+        "updated_at",
+        "created_at",
+    ]) {
+        text.push_str(&format!(" · {at}"));
+    }
+    if let Some(id) = field(&["page_id", "id", "channel_id"]) {
+        text.push_str(&format!(" (id: {id})"));
+    }
+    if let Some(url) = field(&["url", "html_url", "permalink"]) {
+        text.push_str(&format!(" {url}"));
+    }
+    // A database row keeps what it holds in `properties`.
+    if let Some(properties) = row.get("properties").filter(|value| value.is_object()) {
+        text.push_str(&format!(
+            "\n  properties: {}",
+            clipped(&properties.to_string(), MAX_FIELD_CHARS * 3)
+        ));
+    }
+    text
+}
+
+fn push_rows(text: &mut String, rows: &[&Value]) {
+    for row in rows.iter().take(MAX_LISTED_ROWS) {
+        text.push_str(&format!("\n- {}", row_text(row)));
+    }
+    if rows.len() > MAX_LISTED_ROWS {
+        text.push_str(&format!(
+            "\n... and {} more; pass a smaller limit or narrow the request.",
+            rows.len() - MAX_LISTED_ROWS
+        ));
+    }
+}
+
+/// "Found N things." and the things. Most clients are sent the text alone, so
+/// a count by itself told them nothing they could use.
+fn found_text(what: &str, result: &Value) -> String {
+    let rows = result_rows(result);
+    let mut text = format!("Found {} {what}.", rows.len());
+    push_rows(&mut text, &rows);
+    text
+}
+
+/// A single record as `name: value` lines, one level into its objects.
+fn fields_text(headline: &str, result: &Value) -> String {
+    let payload = result.get("data").unwrap_or(result);
+    let mut text = headline.to_string();
+    let mut push = |name: &str, value: &Value| {
+        let shown = match value {
+            Value::Null => return,
+            Value::String(value) if value.contains('\n') => {
+                format!(
+                    "\n{}",
+                    super::display_title::quoted_body(&clipped(value, MAX_BODY_CHARS))
+                )
+            }
+            Value::String(value) => clipped(value, MAX_BODY_CHARS),
+            Value::Array(rows) => format!("{} item(s)", rows.len()),
+            Value::Object(_) => clipped(&value.to_string(), MAX_FIELD_CHARS * 3),
+            other => other.to_string(),
+        };
+        text.push_str(&format!("\n{name}: {shown}"));
+    };
+    for (key, value) in payload.as_object().into_iter().flatten() {
+        match value.as_object() {
+            Some(inner) if !inner.is_empty() && key != "properties" => {
+                for (name, value) in inner {
+                    push(&format!("{key}.{name}"), value);
+                }
+            }
+            _ => push(key, value),
+        }
+    }
+    text
 }
 
 /// Valid actions.
@@ -365,11 +513,13 @@ impl IntegrationTool {
                     limit: input.limit,
                 };
                 let result = self.client.integration_search(params).await?;
-                let count = search_result_count(&result);
-                Ok(ToolResult::with_structured(
-                    format!("Found {} results from {}.", count, provider),
-                    result,
-                ))
+                let mut text = format!(
+                    "Found {} results from {}.",
+                    search_result_count(&result),
+                    provider
+                );
+                push_rows(&mut text, &result_rows(&result));
+                Ok(ToolResult::with_structured(text, result))
             }
 
             "stats" => {
@@ -378,12 +528,19 @@ impl IntegrationTool {
                     .integration_stats(&provider, workspace_id, input.days)
                     .await?;
                 Ok(ToolResult::with_structured(
-                    format!("{} stats retrieved.", provider),
+                    fields_text(&format!("{provider} stats:"), &result),
                     result,
                 ))
             }
 
-            "activity" => {
+            // The API has no team activity of its own for integrations: a
+            // workspace's integration activity is already its whole team's.
+            "activity" | "team_activity" => {
+                if action == "team_activity" && !self.session.team_features_enabled().await {
+                    return Err(Error::Validation(
+                        "team_activity requires team mode with an active team membership. Switch with session(action=\"set_account_mode\", account_mode=\"team\").".to_string(),
+                    ));
+                }
                 // The backend exposes per-provider GET activity routes only;
                 // there is no aggregate "all" route, so fan out client-side for
                 // "all" and merge the per-provider results best-effort.
@@ -411,7 +568,7 @@ impl IntegrationTool {
                             Err(e) => errors.push(format!("{}: {}", p, e)),
                         }
                     }
-                    let text = format!(
+                    let mut text = format!(
                         "Found {} activity item(s) across {} providers{}.",
                         items.len(),
                         providers.len(),
@@ -421,6 +578,7 @@ impl IntegrationTool {
                             format!(" ({} not connected/errored)", errors.len())
                         }
                     );
+                    push_rows(&mut text, &items.iter().collect::<Vec<_>>());
                     Ok(ToolResult::with_structured(
                         text,
                         serde_json::json!({ "items": items, "errors": errors }),
@@ -435,9 +593,8 @@ impl IntegrationTool {
                         limit: input.limit,
                     };
                     let result = self.client.integration_activity(params).await?;
-                    let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                     Ok(ToolResult::with_structured(
-                        format!("Found {} activity items.", count),
+                        found_text("activity items", &result),
                         result,
                     ))
                 }
@@ -448,9 +605,8 @@ impl IntegrationTool {
                     .client
                     .integration_contributors(&provider, workspace_id, input.limit)
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} contributors.", count),
+                    found_text("contributors", &result),
                     result,
                 ))
             }
@@ -465,9 +621,8 @@ impl IntegrationTool {
                         input.limit,
                     )
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} knowledge items.", count),
+                    found_text("knowledge items", &result),
                     result,
                 ))
             }
@@ -494,9 +649,8 @@ impl IntegrationTool {
                     .client
                     .integration_slack_channels(workspace_id, input.limit)
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} Slack channels.", count),
+                    found_text("Slack channels", &result),
                     result,
                 ))
             }
@@ -511,9 +665,8 @@ impl IntegrationTool {
                     .client
                     .integration_slack_discussions(workspace_id, input.limit)
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} Slack discussions.", count),
+                    found_text("Slack discussions", &result),
                     result,
                 ))
             }
@@ -545,9 +698,8 @@ impl IntegrationTool {
                     .client
                     .integration_github_repos(workspace_id, input.limit)
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} GitHub repos.", count),
+                    found_text("GitHub repos", &result),
                     result,
                 ))
             }
@@ -558,9 +710,8 @@ impl IntegrationTool {
                         .client
                         .integration_github_issues(workspace_id, input.limit)
                         .await?;
-                    let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                     Ok(ToolResult::with_structured(
-                        format!("Found {} GitHub issues.", count),
+                        found_text("GitHub issues", &result),
                         result,
                     ))
                 }
@@ -576,9 +727,8 @@ impl IntegrationTool {
                             input.limit,
                         )
                         .await?;
-                    let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                     Ok(ToolResult::with_structured(
-                        format!("Found {} Linear issues.", count),
+                        found_text("Linear issues", &result),
                         result,
                     ))
                 }
@@ -595,9 +745,8 @@ impl IntegrationTool {
                             input.limit,
                         )
                         .await?;
-                    let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                     Ok(ToolResult::with_structured(
-                        format!("Found {} Jira issues.", count),
+                        found_text("Jira issues", &result),
                         result,
                     ))
                 }
@@ -620,9 +769,8 @@ impl IntegrationTool {
                         input.limit,
                     )
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} Figma files.", count),
+                    found_text("Figma files", &result),
                     result,
                 ))
             }
@@ -665,7 +813,7 @@ impl IntegrationTool {
                     .integration_notion_get_page(&page_id, workspace_id)
                     .await?;
                 Ok(ToolResult::with_structured(
-                    format!("Retrieved Notion page: {}", page_id),
+                    fields_text(&format!("Notion page {page_id}:"), &result),
                     result,
                 ))
             }
@@ -731,9 +879,8 @@ impl IntegrationTool {
                     limit: input.limit,
                 };
                 let result = self.client.integration_notion_search_pages(params).await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} Notion pages.", count),
+                    found_text("Notion pages", &result),
                     result,
                 ))
             }
@@ -773,9 +920,8 @@ impl IntegrationTool {
                     .client
                     .integration_notion_list_databases(workspace_id, input.limit)
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Found {} Notion databases.", count),
+                    found_text("Notion databases", &result),
                     result,
                 ))
             }
@@ -808,33 +954,8 @@ impl IntegrationTool {
                     .client
                     .integration_notion_query_database(params)
                     .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
                 Ok(ToolResult::with_structured(
-                    format!("Query returned {} results.", count),
-                    result,
-                ))
-            }
-
-            // Team activity (all providers)
-            "team_activity" => {
-                if !self.session.team_features_enabled().await {
-                    return Err(Error::Validation(
-                        "team_activity requires team mode with an active team membership. Switch with session(action=\"set_account_mode\", account_mode=\"team\").".to_string(),
-                    ));
-                }
-                let result = self
-                    .client
-                    .integration_team_activity(
-                        &provider,
-                        workspace_id,
-                        input.since.as_deref(),
-                        input.until.as_deref(),
-                        input.limit,
-                    )
-                    .await?;
-                let count = result.as_array().map(|a| a.len()).unwrap_or(0);
-                Ok(ToolResult::with_structured(
-                    format!("Found {} team activity items.", count),
+                    found_text("database rows", &result),
                     result,
                 ))
             }
@@ -855,14 +976,12 @@ impl IntegrationTool {
                     limit: input.limit,
                 };
                 let result = self.client.integration_search(params).await?;
-                let count = search_result_count(&result);
-                Ok(ToolResult::with_structured(
-                    format!(
-                        "Cross-provider team search: {} results from all connected integrations.",
-                        count
-                    ),
-                    result,
-                ))
+                let mut text = format!(
+                    "Cross-provider team search: {} results from all connected integrations.",
+                    search_result_count(&result)
+                );
+                push_rows(&mut text, &result_rows(&result));
+                Ok(ToolResult::with_structured(text, result))
             }
 
             "connected" => {
@@ -1082,7 +1201,6 @@ mod tests;
 /// saw over stdio, with the period, sources, counts and topics only in the
 /// structured content.
 fn format_integration_summary(provider: &str, result: &Value) -> String {
-    let one_line = crate::domains::display_title::one_line;
     let data = result
         .get("data")
         .filter(|data| data.is_object())

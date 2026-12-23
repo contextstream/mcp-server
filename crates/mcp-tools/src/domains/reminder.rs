@@ -352,6 +352,11 @@ fn format_reminder_object(obj: &Value) -> String {
     if let Some(remind_at) = reminder_field(obj, "remind_at") {
         meta.push(format!("due {}", remind_at));
     }
+    if reminder_field(obj, "status") == Some("snoozed") {
+        if let Some(until) = reminder_field(obj, "snoozed_until") {
+            meta.push(format!("snoozed until {}", until));
+        }
+    }
     if let Some(priority) = reminder_field(obj, "priority") {
         meta.push(format!("[{}]", priority));
     }

@@ -675,7 +675,7 @@ impl ToolHandler for HelpTool {
                         "description": "Available tool bundles for progressive disclosure mode"
                     });
                     return Ok(ToolResult::with_structured(
-                        "Available bundles listed.".to_string(),
+                        format!("Available bundles: {}.", VALID_BUNDLES.join(", ")),
                         bundles,
                     ));
                 }
@@ -705,12 +705,18 @@ impl ToolHandler for HelpTool {
             "team_status" => {
                 let workspace_id = Self::parse_workspace_id(&input.workspace_id)?;
                 let result = self.client.help_team_status(workspace_id).await?;
-                let plan = result
-                    .get("plan")
-                    .and_then(|v| v.as_str())
+                // The overview calls it `plan_name`.
+                let plan = ["plan_name", "plan"]
+                    .iter()
+                    .find_map(|key| result.get(*key).and_then(|v| v.as_str()))
                     .unwrap_or("unknown");
+                let count = |key: &str| result.get(key).and_then(Value::as_i64);
+                let seats = match (count("seats_used"), count("seats_total")) {
+                    (Some(used), Some(total)) => format!(", {used} of {total} seats used"),
+                    _ => String::new(),
+                };
                 Ok(ToolResult::with_structured(
-                    format!("Team plan: {}", plan),
+                    format!("Team plan: {plan}{seats}"),
                     result,
                 ))
             }

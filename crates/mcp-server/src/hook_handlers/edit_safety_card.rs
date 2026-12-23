@@ -2,8 +2,12 @@
 //!
 //! Before an agent edits a source file, looks up its 1-hop graph blast radius,
 //! cross-service HTTP/event consumers, covering tests, and linked decisions/lessons.
-//! Uses a local 5-minute TTL cache for sub-millisecond hits and a strict 150 ms
-//! timeout on cold misses, failing open silently so edits are never blocked or slowed.
+//! Uses a local 5-minute TTL cache for sub-millisecond hits. A cold miss asks the API
+//! and waits at most [`LOOK_UP_LIMIT`], once per file and session. When no answer comes
+//! in that time the edit goes on without a card, the file keeps its turn for a later
+//! edit, and no edit asks again for [`QUIET_SECS`]: an API that is slow or away costs
+//! one wait a minute, not one per edit. The look-up says that it is for a card
+//! (`purpose`), which the API answers free.
 
 use super::answer::Record;
 use super::common::ApiConfig;
@@ -16,7 +20,19 @@ use std::time::Duration;
 
 const CACHE_TTL_SECS: i64 = 300;
 const MAX_CACHE_ENTRIES: usize = 256;
-const COLD_FETCH_TIMEOUT: Duration = Duration::from_millis(150);
+/// How long an edit waits for a look-up, the connection included. The limit was
+/// 150 ms, and the API's answer takes 150 to 400 ms with its connection: nearly
+/// every look-up was given up, and its file counted as shown without a card.
+/// `CONTEXTSTREAM_EDIT_SAFETY_CARD_WAIT_MS` changes it, within 100 to 3000.
+const LOOK_UP_LIMIT: Duration = Duration::from_millis(600);
+const LOOK_UP_LIMIT_ENV: &str = "CONTEXTSTREAM_EDIT_SAFETY_CARD_WAIT_MS";
+const MIN_LOOK_UP_LIMIT_MS: u64 = 100;
+const MAX_LOOK_UP_LIMIT_MS: u64 = 3_000;
+/// How long no edit asks after a look-up that got no answer.
+const QUIET_SECS: i64 = 60;
+/// How long no edit asks after the API refused one: a key or a plan that has no
+/// impact analysis has none a minute later either.
+const REFUSED_QUIET_SECS: i64 = 3_600;
 
 const SAFETY_CARD_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "kts", "rb", "php",
@@ -28,12 +44,26 @@ const SAFETY_CARD_EXTENSIONS: &[&str] = &[
 struct SafetyCardCache {
     #[serde(default)]
     entries: BTreeMap<String, CachedSafetyCard>,
+    /// Until when no edit asks, after a look-up that got no answer.
+    #[serde(default)]
+    quiet_until_epoch: i64,
+}
+
+/// What the cache knows about a file.
+#[derive(Debug)]
+enum Cached {
+    /// The API's answer: the file's data, or that it has none.
+    Answer(Option<Box<ImpactPayload>>),
+    /// Nothing, and a look-up got no answer before: do not ask now.
+    Quiet,
+    /// Nothing: ask.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSafetyCard {
     cached_at_epoch: i64,
-    payload: Option<ImpactPayload>,
+    payload: Option<Box<ImpactPayload>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -42,6 +72,9 @@ pub(crate) struct ImpactPayload {
     pub(crate) directly_affected: usize,
     #[serde(default)]
     pub(crate) affected_modules: Vec<String>,
+    /// How many modules are affected, when `affected_modules` names the first few.
+    #[serde(default)]
+    pub(crate) affected_modules_total: usize,
     #[serde(default)]
     pub(crate) affected_functions: Vec<String>,
     #[serde(default)]
@@ -172,14 +205,16 @@ pub(crate) fn is_code_edit_tool(tool_lower: &str) -> bool {
     )
 }
 
-pub(crate) fn extract_edit_target_rel_path(tool_input: &Value, cwd: &str) -> Option<String> {
+/// The source file an edit is about, named as the project's graph names it:
+/// from the project's folder `root`, wherever in it the session works (`cwd`).
+fn edit_target_rel_path(tool_input: &Value, cwd: &Path, root: &Path) -> Option<String> {
     let raw = ["file_path", "path", "target_file", "TargetFile", "file"]
         .iter()
         .find_map(|key| tool_input.get(*key).and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
 
-    let rel = to_repo_relative(raw, cwd)?;
+    let rel = to_project_relative(raw, cwd, root)?;
     let ext = Path::new(&rel)
         .extension()
         .and_then(|e| e.to_str())
@@ -190,30 +225,24 @@ pub(crate) fn extract_edit_target_rel_path(tool_input: &Value, cwd: &str) -> Opt
     Some(rel)
 }
 
-fn to_repo_relative(raw: &str, cwd: &str) -> Option<String> {
-    let path = Path::new(raw);
-    let rel = if path.is_absolute() {
-        let cwd_path = Path::new(cwd);
-        if let Ok(stripped) = path.strip_prefix(cwd_path) {
-            stripped.to_path_buf()
-        } else {
-            let root = cwd_path.canonicalize().ok()?;
+fn to_project_relative(raw: &str, cwd: &Path, root: &Path) -> Option<String> {
+    // An absolute path replaces `cwd`.
+    let path = cwd.join(raw);
+    let climbs = path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    let rel: PathBuf = match path.strip_prefix(root) {
+        Ok(rel) if !climbs => rel.components().collect(),
+        _ => {
             let target = path.canonicalize().ok()?;
-            target.strip_prefix(&root).ok()?.to_path_buf()
+            target
+                .strip_prefix(root.canonicalize().ok()?)
+                .ok()?
+                .to_path_buf()
         }
-    } else {
-        path.to_path_buf()
     };
-    let s = rel
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_string();
-    if s.is_empty() || s.starts_with("..") {
-        None
-    } else {
-        Some(s)
-    }
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    (!rel.is_empty()).then_some(rel)
 }
 
 fn cache_path() -> Option<PathBuf> {
@@ -224,18 +253,53 @@ fn now_epoch() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn read_cached(path: &Path, key: &str, now: i64) -> Option<Option<ImpactPayload>> {
-    let bytes = std::fs::read(path).ok()?;
-    let cache: SafetyCardCache = serde_json::from_slice(&bytes).ok()?;
-    let entry = cache.entries.get(key)?;
-    if now.saturating_sub(entry.cached_at_epoch) <= CACHE_TTL_SECS {
-        Some(entry.payload.clone())
-    } else {
-        None
-    }
+fn look_up_limit() -> Duration {
+    look_up_limit_from(std::env::var(LOOK_UP_LIMIT_ENV).ok().as_deref())
 }
 
-fn write_cached(path: &Path, key: &str, payload: Option<ImpactPayload>, now: i64) {
+fn look_up_limit_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(MIN_LOOK_UP_LIMIT_MS, MAX_LOOK_UP_LIMIT_MS)))
+        .unwrap_or(LOOK_UP_LIMIT)
+}
+
+fn read_cached(path: &Path, key: &str, now: i64) -> Cached {
+    let Some(cache) = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SafetyCardCache>(&bytes).ok())
+    else {
+        return Cached::Unknown;
+    };
+    if let Some(entry) = cache.entries.get(key) {
+        if now.saturating_sub(entry.cached_at_epoch) <= CACHE_TTL_SECS {
+            return Cached::Answer(entry.payload.clone());
+        }
+    }
+    // A time further off than any pause (the clock was set back) holds nothing up.
+    if (1..=REFUSED_QUIET_SECS).contains(&cache.quiet_until_epoch.saturating_sub(now)) {
+        return Cached::Quiet;
+    }
+    Cached::Unknown
+}
+
+/// Remember that no edit asks before `until`.
+fn write_quiet(path: &Path, until: i64) {
+    let _ = with_locked_json(path, |cache: &mut SafetyCardCache| {
+        cache.quiet_until_epoch = until;
+    });
+}
+
+/// What a look-up came back with.
+enum LookUp {
+    /// The file's data, or that the project's graph has no such file.
+    Answer(Option<Box<ImpactPayload>>),
+    /// The API refused it, and would again: the key, the plan, the credits.
+    Refused,
+    /// No connection, a server error, or an answer that cannot be read.
+    Nothing,
+}
+
+fn write_cached(path: &Path, key: &str, payload: Option<Box<ImpactPayload>>, now: i64) {
     let _ = with_locked_json(path, |cache: &mut SafetyCardCache| {
         cache
             .entries
@@ -261,9 +325,9 @@ fn write_cached(path: &Path, key: &str, payload: Option<ImpactPayload>, now: i64
     });
 }
 
-fn parse_impact_response(value: &Value) -> Option<ImpactPayload> {
+fn parse_impact_response(value: &Value) -> Option<Box<ImpactPayload>> {
     let data = value.get("data").unwrap_or(value);
-    serde_json::from_value::<ImpactPayload>(data.clone()).ok()
+    serde_json::from_value(data.clone()).ok()
 }
 
 /// Format a compact, scannable pre-edit safety card. Returns `None` when there is no
@@ -284,7 +348,8 @@ pub(crate) fn format_safety_card(
     };
     let affected = payload
         .directly_affected
-        .max(payload.affected_modules.len());
+        .max(payload.affected_modules.len())
+        .max(payload.affected_modules_total);
 
     let hotspot_suffix = match (
         payload.hotspot_risk_score,
@@ -344,7 +409,11 @@ pub(crate) fn format_safety_card(
     dep_refs.dedup();
     if !dep_refs.is_empty() {
         let shown: Vec<&str> = dep_refs.iter().map(String::as_str).take(4).collect();
-        let extra = dep_refs.len().saturating_sub(shown.len());
+        // Those the answer counts and does not name.
+        let unnamed = payload
+            .affected_modules_total
+            .saturating_sub(payload.affected_modules.len());
+        let extra = (dep_refs.len() + unnamed).saturating_sub(shown.len());
         let suffix = if extra > 0 {
             format!(" (+{extra} more)")
         } else {
@@ -466,7 +535,8 @@ pub(crate) struct SafetyCardTurn {
 }
 
 /// Fetch (cached or tightly budgeted) pre-edit safety card for a file edit
-/// tool call. `None` when the file had its turn this session.
+/// tool call. `None` when the file had its turn this session, and when the
+/// API gave no answer about it: the file then keeps its turn.
 pub(crate) async fn maybe_safety_card_for_edit(
     input: &Value,
     cwd: &str,
@@ -483,37 +553,71 @@ pub(crate) async fn maybe_safety_card_for_edit(
     if project_id.is_empty() || workspace_id.is_empty() {
         return None;
     }
-    let rel_path = extract_edit_target_rel_path(tool_input, cwd)?;
+    let folder = Path::new(cwd);
+    let root = super::common::project_folder(folder);
+    let rel_path = edit_target_rel_path(tool_input, folder, root)?;
 
     // Emit at most once per file per session to prevent noise on consecutive edits.
     let once_token = format!("edit_safety:{rel_path}");
     let claim = super::mid_run_notices::once_per_session_claim(input, cwd, &once_token)?;
-    let card = safety_card(config, project_id, workspace_id, &rel_path, graph_read_tool).await;
+    let payload = impact_of(config, project_id, workspace_id, &rel_path).await?;
+    let card = payload.and_then(|p| format_safety_card(&rel_path, &p, graph_read_tool));
     Some(SafetyCardTurn { card, claim })
 }
 
-/// The safety card for `rel_path`, from the cache or a tightly budgeted
-/// fetch.
-async fn safety_card(
+/// What an edit of `rel_path` affects, from the cache or a tightly budgeted
+/// look-up; `Some(None)` when the API has nothing about the file. `None`: no
+/// answer.
+async fn impact_of(
     config: &ApiConfig,
     project_id: &str,
     workspace_id: &str,
     rel_path: &str,
-    graph_read_tool: &str,
-) -> Option<String> {
-    let rel_path = rel_path.to_string();
+) -> Option<Option<Box<ImpactPayload>>> {
     let cache_key = format!("{project_id}:{rel_path}");
-    let now = now_epoch();
     let cache_file = cache_path();
     if let Some(ref path) = cache_file {
-        if let Some(cached) = read_cached(path, &cache_key, now) {
-            return cached.and_then(|p| format_safety_card(&rel_path, &p, graph_read_tool));
+        match read_cached(path, &cache_key, now_epoch()) {
+            Cached::Answer(payload) => return Some(payload),
+            Cached::Quiet => return None,
+            Cached::Unknown => {}
         }
     }
+    let limit = look_up_limit();
+    let came_back = tokio::time::timeout(
+        limit,
+        look_up(config, project_id, workspace_id, rel_path, limit),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(LookUp::Nothing);
+    let quiet = match came_back {
+        LookUp::Answer(payload) => {
+            if let Some(ref path) = cache_file {
+                write_cached(path, &cache_key, payload.clone(), now_epoch());
+            }
+            return Some(payload);
+        }
+        LookUp::Refused => REFUSED_QUIET_SECS,
+        LookUp::Nothing => QUIET_SECS,
+    };
+    if let Some(ref path) = cache_file {
+        write_quiet(path, now_epoch() + quiet);
+    }
+    None
+}
 
+/// Ask the API what an edit of `rel_path` affects. `None`: nothing came back.
+async fn look_up(
+    config: &ApiConfig,
+    project_id: &str,
+    workspace_id: &str,
+    rel_path: &str,
+    limit: Duration,
+) -> Option<LookUp> {
     let client = mcp_client::http::client_builder()
-        .timeout(COLD_FETCH_TIMEOUT)
-        .connect_timeout(Duration::from_millis(80))
+        .timeout(limit)
         .build()
         .ok()?;
     let url = format!(
@@ -521,8 +625,8 @@ async fn safety_card(
         config.api_url.trim_end_matches('/')
     );
     let body = serde_json::json!({
+        "purpose": "edit_card",
         "change_type": "modify_signature",
-        "target_id": rel_path,
         "workspace_id": workspace_id,
         "project_id": project_id,
         "max_depth": 1,
@@ -535,23 +639,18 @@ async fn safety_card(
     if !config.api_key.trim().is_empty() {
         req = req.header("X-API-Key", config.api_key.trim());
     }
-    let resp = tokio::time::timeout(COLD_FETCH_TIMEOUT, req.send())
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() {
-        if let Some(ref path) = cache_file {
-            // Cache empty negative result briefly so repeated edits to unindexed files stay <1ms.
-            write_cached(path, &cache_key, None, now);
+    let resp = req.send().await.ok()?;
+    match resp.status().as_u16() {
+        200..=299 => {
+            let payload = parse_impact_response(&resp.json::<Value>().await.ok()?)?;
+            Some(LookUp::Answer(Some(payload)))
         }
-        return None;
+        404 => Some(LookUp::Answer(None)),
+        // Asked too often, or too slowly: a moment later it may answer.
+        408 | 425 | 429 => None,
+        400..=499 => Some(LookUp::Refused),
+        _ => None,
     }
-    let json_val: Value = resp.json().await.ok()?;
-    let payload = parse_impact_response(&json_val);
-    if let Some(ref path) = cache_file {
-        write_cached(path, &cache_key, payload.clone(), now);
-    }
-    payload.and_then(|p| format_safety_card(&rel_path, &p, graph_read_tool))
 }
 
 #[cfg(test)]
@@ -559,24 +658,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_repo_relative_code_paths_and_ignores_non_code_or_external_files() {
-        let input = serde_json::json!({ "file_path": "/repo/src/billing/charge.rs" });
+    fn names_a_source_file_from_the_projects_folder_wherever_the_session_works() {
+        let named = |raw: &str, cwd: &str| {
+            let input = serde_json::json!({ "file_path": raw });
+            edit_target_rel_path(&input, Path::new(cwd), Path::new("/repo"))
+        };
+        for (raw, cwd, name) in [
+            (
+                "/repo/src/billing/charge.rs",
+                "/repo",
+                "src/billing/charge.rs",
+            ),
+            (
+                "./internal/auth/session.go",
+                "/repo",
+                "internal/auth/session.go",
+            ),
+            // The session is in a folder of the project.
+            ("/repo/web/src/app.ts", "/repo/web", "web/src/app.ts"),
+            ("src/app.ts", "/repo/web", "web/src/app.ts"),
+            (
+                "/repo/crates/api/src/lib.rs",
+                "/repo/web",
+                "crates/api/src/lib.rs",
+            ),
+        ] {
+            assert_eq!(named(raw, cwd).as_deref(), Some(name), "{raw} in {cwd}");
+        }
+        assert_eq!(named("/repo/docs/README.md", "/repo"), None);
+        assert_eq!(named("/tmp/other/file.rs", "/repo"), None);
+        assert_eq!(named("../elsewhere/file.rs", "/repo"), None);
+    }
+
+    #[test]
+    fn a_path_that_climbs_is_named_by_the_file_it_reaches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::write(root.join("api/lib.rs"), "").unwrap();
+        let input = serde_json::json!({ "path": "../api/lib.rs" });
         assert_eq!(
-            extract_edit_target_rel_path(&input, "/repo").as_deref(),
-            Some("src/billing/charge.rs")
+            edit_target_rel_path(&input, &root.join("web"), root).as_deref(),
+            Some("api/lib.rs")
         );
-
-        let relative = serde_json::json!({ "path": "./internal/auth/session.go" });
-        assert_eq!(
-            extract_edit_target_rel_path(&relative, "/repo").as_deref(),
-            Some("internal/auth/session.go")
-        );
-
-        let markdown = serde_json::json!({ "file_path": "/repo/docs/README.md" });
-        assert!(extract_edit_target_rel_path(&markdown, "/repo").is_none());
-
-        let external = serde_json::json!({ "file_path": "/tmp/other/file.rs" });
-        assert!(extract_edit_target_rel_path(&external, "/repo").is_none());
     }
 
     #[test]
@@ -669,9 +794,65 @@ mod tests {
             risk_level: "Medium".to_string(),
             ..Default::default()
         };
-        write_cached(&path, "proj:src/a.rs", Some(payload.clone()), 1_000);
-        let hit = read_cached(&path, "proj:src/a.rs", 1_100).expect("fresh hit");
-        assert_eq!(hit.unwrap().directly_affected, 3);
-        assert!(read_cached(&path, "proj:src/a.rs", 1_400).is_none());
+        write_cached(&path, "proj:src/a.rs", Some(Box::new(payload)), 1_000);
+        let Cached::Answer(Some(hit)) = read_cached(&path, "proj:src/a.rs", 1_100) else {
+            panic!("no fresh hit");
+        };
+        assert_eq!(hit.directly_affected, 3);
+        assert!(matches!(
+            read_cached(&path, "proj:src/a.rs", 1_400),
+            Cached::Unknown
+        ));
+    }
+
+    #[test]
+    fn after_a_look_up_without_an_answer_no_edit_asks_for_a_while() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("edit-safety-cache.json");
+        write_cached(&path, "proj:src/a.rs", None, 1_000);
+        write_quiet(&path, 1_070);
+        let asks = |key: &str, now: i64| match read_cached(&path, key, now) {
+            Cached::Answer(_) => "answered",
+            Cached::Quiet => "quiet",
+            Cached::Unknown => "asks",
+        };
+        assert_eq!(asks("proj:src/b.rs", 1_010), "quiet");
+        assert_eq!(asks("proj:src/b.rs", 1_069), "quiet");
+        assert_eq!(asks("proj:src/b.rs", 1_070), "asks");
+        // What is known is still told, and an answer about one file does not
+        // end the pause for the others.
+        assert_eq!(asks("proj:src/a.rs", 1_020), "answered");
+        write_cached(&path, "proj:src/c.rs", None, 1_020);
+        assert_eq!(asks("proj:src/b.rs", 1_030), "quiet");
+        // A clock set back does not make the pause longer than one can be.
+        write_quiet(&path, 900_000);
+        assert_eq!(asks("proj:src/b.rs", 1_030), "asks");
+    }
+
+    #[test]
+    fn a_card_counts_the_modules_the_answer_does_not_name() {
+        let payload = ImpactPayload {
+            directly_affected: 9,
+            affected_modules: ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
+                .map(String::from)
+                .to_vec(),
+            affected_modules_total: 12,
+            ..Default::default()
+        };
+        let card = format_safety_card("lib.rs", &payload, "graph_read").unwrap();
+        assert!(card.contains("12 affected)"), "{card}");
+        assert!(
+            card.contains("- Dependents: a.rs, b.rs, c.rs, d.rs (+8 more)"),
+            "{card}"
+        );
+    }
+
+    #[test]
+    fn the_look_up_limit_is_long_enough_for_an_answer_and_can_be_set() {
+        assert_eq!(look_up_limit_from(None), Duration::from_millis(600));
+        assert_eq!(look_up_limit_from(Some("900")), Duration::from_millis(900));
+        assert_eq!(look_up_limit_from(Some(" 5 ")), Duration::from_millis(100));
+        assert_eq!(look_up_limit_from(Some("60000")), Duration::from_secs(3));
+        assert_eq!(look_up_limit_from(Some("soon")), LOOK_UP_LIMIT);
     }
 }

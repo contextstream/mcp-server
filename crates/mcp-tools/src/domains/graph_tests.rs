@@ -1768,7 +1768,7 @@ mod usages_limit_tests {
                         json!({"total_count": rows.len(), "usages": rows})
                     } else if request_line.contains("/graph/impact-analysis") {
                         let body: Value = serde_json::from_slice(&body).unwrap();
-                        let id = body["target_id"].clone();
+                        let id = body["target"]["id"].clone();
                         recorded.lock().unwrap().push(body);
                         if id == "missing.rs" {
                             status = "404 Not Found";
@@ -1845,7 +1845,12 @@ mod usages_limit_tests {
         let mut rest = text.as_str();
         for (i, path) in files.iter().enumerate() {
             rest = rest.split_once(path).expect("file in order").1;
-            let request = requests.iter().find(|r| r["target_id"] == *path).unwrap();
+            let request = requests
+                .iter()
+                .find(|r| r["target"]["id"] == *path)
+                .unwrap();
+            // The API refuses a workspace key whose request names it twice.
+            assert_eq!(request.get("target_id"), None);
             assert_eq!(request["workspace_id"], WORKSPACE);
             assert_eq!(request["project_id"], PROJECT);
             assert_eq!(request["target"], json!({"type":"module", "id":path}));
@@ -1888,7 +1893,7 @@ mod usages_limit_tests {
             args["action"] = json!("impact");
             let (text, data, requests) = graph_read(0, args).await;
             assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0]["target_id"], expected);
+            assert_eq!(requests[0]["target"]["id"], expected);
             assert_eq!(data["target_id"], expected);
             assert!(data.get("impacts").is_none());
             assert!(text.contains(expected));

@@ -19918,15 +19918,15 @@ impl ContextStreamClient {
         let proj_id = params.project_id.or(config.default_project_id);
         drop(config);
 
-        let target_id = params.target_id.clone();
+        // The target once, in `target`: with a `target_id` besides, the API
+        // refuses a workspace key.
         let body = serde_json::json!({
             "change_type": params.change_type.unwrap_or_else(|| "modify_signature".to_string()),
-            "target_id": target_id.clone(),
             "element_name": params.element_name,
             "workspace_id": ws_id,
             "project_id": proj_id,
             "target": {
-                "id": target_id,
+                "id": params.target_id,
                 "type": params.target_type,
             },
         });

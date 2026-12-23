@@ -130,6 +130,23 @@ const SCOPE_CONFIG_LEVELS: usize = 8;
 /// ([`SCOPE_CONFIG_LEVELS`] folders) that names a workspace or a project: both
 /// come from that file, or neither.
 pub(crate) fn nearest_folder_scope(cwd: &Path) -> Option<(Option<String>, Option<String>)> {
+    nearest_scope_folder(cwd).map(|(_, ids)| ids)
+}
+
+/// The folder a hook's project starts at, which its files are named from: the
+/// one whose config [`nearest_folder_scope`] reads, else the checkout `cwd`
+/// is in, else `cwd`.
+pub(crate) fn project_folder(cwd: &Path) -> &Path {
+    nearest_scope_folder(cwd)
+        .map(|(folder, _)| folder)
+        .or_else(|| cwd.ancestors().find(|folder| folder.join(".git").exists()))
+        .unwrap_or(cwd)
+}
+
+/// A folder and the workspace and project its config names.
+type ScopeFolder<'a> = (&'a Path, (Option<String>, Option<String>));
+
+fn nearest_scope_folder(cwd: &Path) -> Option<ScopeFolder<'_>> {
     cwd.ancestors()
         .take(SCOPE_CONFIG_LEVELS)
         .find_map(|folder| {
@@ -143,7 +160,7 @@ pub(crate) fn nearest_folder_scope(cwd: &Path) -> Option<(Option<String>, Option
                     .and_then(nonempty_trimmed)
             };
             let ids = (id("workspace_id"), id("project_id"));
-            (ids.0.is_some() || ids.1.is_some()).then_some(ids)
+            (ids.0.is_some() || ids.1.is_some()).then_some((folder, ids))
         })
 }
 

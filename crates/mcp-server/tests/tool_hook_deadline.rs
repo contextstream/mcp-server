@@ -16,6 +16,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BUDGET_ENV: &str = "CONTEXTSTREAM_PRE_TOOL_HOOK_BUDGET_MS";
@@ -937,6 +939,17 @@ fn full_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
 /// answer. Whatever the hook records before its print is recorded; nothing
 /// after it is. A hook still running after 4 s is killed.
 fn cut_before_print(home: &Path, cwd: &Path, api_url: &str, input: &Value) {
+    cut_before_print_with(home, cwd, api_url, &[], input);
+}
+
+/// [`cut_before_print`] with more of the hook's settings.
+fn cut_before_print_with(
+    home: &Path,
+    cwd: &Path,
+    api_url: &str,
+    env: &[(&str, &str)],
+    input: &Value,
+) {
     let (read_end, write_end) = full_pipe();
     let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
     command
@@ -954,6 +967,9 @@ fn cut_before_print(home: &Path, cwd: &Path, api_url: &str, input: &Value) {
         .stdin(Stdio::piped())
         .stdout(Stdio::from(write_end))
         .stderr(Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let started = Instant::now();
     let mut child = command.spawn().unwrap();
     child
@@ -975,14 +991,17 @@ fn cut_before_print(home: &Path, cwd: &Path, api_url: &str, input: &Value) {
 
 /// The hook run as [`tool_hook`] does, with a budget of 0.8 s.
 fn answered(home: &Path, cwd: &Path, api_url: &str, input: &Value) -> Ran {
-    let ran = tool_hook(
-        home,
-        cwd,
-        api_url,
-        &[(BUDGET_ENV, "800")],
-        input,
-        Duration::from_secs(8),
-    );
+    answered_with(home, cwd, api_url, &[(BUDGET_ENV, "800")], input)
+}
+
+fn answered_with(
+    home: &Path,
+    cwd: &Path,
+    api_url: &str,
+    env: &[(&str, &str)],
+    input: &Value,
+) -> Ran {
+    let ran = tool_hook(home, cwd, api_url, env, input, Duration::from_secs(8));
     assert_eq!(ran.exit, Some(0), "{:?}", ran.stderr);
     ran
 }
@@ -1393,34 +1412,82 @@ fn a_once_per_session_reminder_the_hook_did_not_print_is_shown_with_a_later_call
     assert_eq!(ran.answer(), json!({}), "shown twice in a session");
 }
 
+/// An edit of `lib.rs` in `repo`, in the session `session`.
+fn edit_of_lib(repo: &Path, session: &str) -> Value {
+    claude_call(
+        repo,
+        session,
+        "Edit",
+        json!({
+            "file_path": repo.join("lib.rs"),
+            "old_string": "pub fn ready() {}",
+            "new_string": "pub fn ready() -> bool { true }",
+        }),
+    )
+}
+
+const LOOK_UP_LIMIT_ENV: &str = "CONTEXTSTREAM_EDIT_SAFETY_CARD_WAIT_MS";
+
+/// The longest limits the hook and its look-up take: a run with them answers
+/// with what it finds, also on a machine that is slow to start it.
+const UNHURRIED: [(&str, &str); 2] = [(BUDGET_ENV, "4500"), (LOOK_UP_LIMIT_ENV, "3000")];
+
+/// What an impact analysis answers: an edit of the file affects three modules.
+fn three_modules() -> Value {
+    json!({ "data": {
+        "directly_affected": 3,
+        "affected_modules": ["billing", "orders", "api"],
+        "risk_level": "High",
+    } })
+}
+
 /// An API whose impact analysis finds three modules a change to any file
-/// affects; everything else is answered at once with an empty success.
+/// affects.
 fn impact_api() -> String {
+    impact_api_answering(|_| Some(("200 OK", three_modules())))
+}
+
+/// An API that answers an impact analysis with the status and body `answer`
+/// gives for what it asks, or leaves it without an answer; everything else is
+/// answered at once with an empty success.
+fn impact_api_answering(
+    answer: impl Fn(&Value) -> Option<(&'static str, Value)> + Send + Sync + 'static,
+) -> String {
+    let answer = Arc::new(answer);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
+            let answer = answer.clone();
             std::thread::spawn(move || {
                 let mut head = Vec::new();
                 let mut byte = [0u8; 1];
                 while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
                     head.push(byte[0]);
                 }
-                let head = String::from_utf8_lossy(&head).to_string();
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|length| length.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut asked = vec![0u8; length];
+                let _ = stream.read_exact(&mut asked);
                 let path = head.split_whitespace().nth(1).unwrap_or_default();
-                let body = if path.contains("/graph/impact-analysis") {
-                    json!({ "data": {
-                        "directly_affected": 3,
-                        "affected_modules": ["billing", "orders", "api"],
-                        "risk_level": "High",
-                    } })
+                let answer = if path.contains("/graph/impact-analysis") {
+                    answer(&serde_json::from_slice(&asked).unwrap_or_default())
                 } else {
-                    json!({ "data": {} })
-                }
-                .to_string();
+                    Some(("200 OK", json!({ "data": {} })))
+                };
+                let Some((status, body)) = answer else {
+                    // Until the hook hangs up.
+                    while stream.read(&mut byte).unwrap_or(0) == 1 {}
+                    return;
+                };
+                let body = body.to_string();
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -1437,27 +1504,100 @@ fn an_edit_safety_card_the_hook_did_not_print_is_shown_with_a_later_edit() {
     let repo = bound_checkout(home.path());
     indexed(home.path(), &repo);
     let api_url = impact_api();
-    let call = claude_call(
-        &repo,
-        "card-session",
-        "Edit",
-        json!({
-            "file_path": repo.join("lib.rs"),
-            "old_string": "pub fn ready() {}",
-            "new_string": "pub fn ready() -> bool { true }",
-        }),
-    );
-    cut_before_print(home.path(), &repo, &api_url, &call);
-    let ran = answered(home.path(), &repo, &api_url, &call);
+    let call = edit_of_lib(&repo, "card-session");
+    let look_up = [(LOOK_UP_LIMIT_ENV, "3000")];
+    cut_before_print_with(home.path(), &repo, &api_url, &look_up, &call);
+    let ran = answered_with(home.path(), &repo, &api_url, &UNHURRIED, &call);
     assert!(
         ran.stdout.contains("[EDIT_SAFETY_CARD] lib.rs"),
         "the card the first hook never printed is used up: {:?}",
         ran.stdout
     );
-    let ran = answered(home.path(), &repo, &api_url, &call);
+    let ran = answered_with(home.path(), &repo, &api_url, &UNHURRIED, &call);
     assert!(
         !ran.stdout.contains("[EDIT_SAFETY_CARD]"),
         "shown twice in a session: {:?}",
+        ran.stdout
+    );
+}
+
+/// The API did not answer the look-up in time. The file counted as shown all
+/// the same, so its card never came: against the hosted API that was nearly
+/// every file. Such a file now keeps its turn. For a minute no edit asks
+/// again, so an API that is slow or away does not hold up every edit.
+#[test]
+fn an_edit_safety_card_the_api_did_not_answer_in_time_comes_with_a_later_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    indexed(home.path(), &repo);
+    let silent = Arc::new(AtomicBool::new(true));
+    let quiet = silent.clone();
+    let api_url = impact_api_answering(move |_| {
+        (!quiet.load(Ordering::SeqCst)).then(|| ("200 OK", three_modules()))
+    });
+    let call = edit_of_lib(&repo, "slow-api-session");
+    let hurried = [(BUDGET_ENV, "4500"), (LOOK_UP_LIMIT_ENV, "200")];
+    let ran = answered_with(home.path(), &repo, &api_url, &hurried, &call);
+    assert_eq!(ran.answer(), json!({}), "the edit goes on without a card");
+    silent.store(false, Ordering::SeqCst);
+    let ran = answered_with(home.path(), &repo, &api_url, &UNHURRIED, &call);
+    assert_eq!(ran.answer(), json!({}), "asked again at once");
+
+    // A minute later.
+    let cache = home.path().join(".contextstream/edit-safety-cache.json");
+    let mut state = read_json(&cache);
+    let until = state["quiet_until_epoch"].as_i64().unwrap();
+    assert!(until > 0, "{state}");
+    state["quiet_until_epoch"] = json!(until - 60);
+    write_json(&cache, &state);
+    let ran = answered_with(home.path(), &repo, &api_url, &UNHURRIED, &call);
+    assert!(
+        ran.stdout.contains("[EDIT_SAFETY_CARD] lib.rs"),
+        "the look-up without an answer used the file's turn up: {:?}",
+        ran.stdout
+    );
+    let ran = answered_with(home.path(), &repo, &api_url, &UNHURRIED, &call);
+    assert_eq!(ran.answer(), json!({}), "shown twice in a session");
+}
+
+/// The graph names a file from the project's folder. A session in a folder of
+/// the project asked for `app.rs`, which the graph does not have, and never
+/// got a card. The file is named once: the API refuses a workspace key whose
+/// request names it in `target_id` too.
+#[test]
+fn a_session_in_a_folder_of_the_project_gets_the_card_of_the_file_it_edits() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = bound_checkout(home.path());
+    indexed(home.path(), &repo);
+    let web = repo.join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("app.rs"), "pub fn app() {}\n").unwrap();
+    let api_url = impact_api_answering(|asked| {
+        Some(if asked.get("target_id").is_some() {
+            (
+                "400 Bad Request",
+                json!({ "error": { "code": "BAD_REQUEST" } }),
+            )
+        } else if asked["target"]["id"] == "web/app.rs" && asked["purpose"] == "edit_card" {
+            ("200 OK", three_modules())
+        } else {
+            ("404 Not Found", json!({ "error": { "code": "NOT_FOUND" } }))
+        })
+    });
+    let call = claude_call(
+        &web,
+        "folder-session",
+        "Edit",
+        json!({
+            "file_path": web.join("app.rs"),
+            "old_string": "pub fn app() {}",
+            "new_string": "pub fn app() -> bool { true }",
+        }),
+    );
+    let ran = answered_with(home.path(), &web, &api_url, &UNHURRIED, &call);
+    assert!(
+        ran.stdout.contains("[EDIT_SAFETY_CARD] web/app.rs"),
+        "{:?}",
         ran.stdout
     );
 }

@@ -70,12 +70,48 @@ pub struct HttpState {
     pub require_auth: bool,
     pub telemetry: AgenticTelemetry,
     pub tools_list_cache: Arc<RwLock<HashMap<String, Value>>>,
-    pub concurrency_semaphore: Arc<tokio::sync::Semaphore>,
+    pub concurrency_semaphore: Arc<RequestSlots>,
     /// Prometheus rendering handle. `Clone`-cheap (Arc inside).
     /// Installed once in `run_http_server`'s caller (`main.rs::run_http_server`)
     /// and rendered by the unauthenticated `/metrics` route. None when
     /// the binary is run via test fixtures that don't install a recorder.
     pub metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
+}
+
+/// The requests served at once. A quarter of the slots is kept for callers
+/// whose credential the API was seen to accept, so that no number of others
+/// can hold every slot.
+#[derive(Debug)]
+pub struct RequestSlots {
+    all: tokio::sync::Semaphore,
+    unproven: tokio::sync::Semaphore,
+}
+
+/// One request's place, free again when dropped.
+struct RequestSlot<'a> {
+    _any: tokio::sync::SemaphorePermit<'a>,
+    _unproven: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl RequestSlots {
+    pub fn new(slots: usize) -> Self {
+        Self {
+            all: tokio::sync::Semaphore::new(slots),
+            unproven: tokio::sync::Semaphore::new(slots - slots / 4),
+        }
+    }
+
+    /// A slot when one is free now; no request waits for one.
+    fn take(&self, proven: bool) -> Option<RequestSlot<'_>> {
+        let unproven = match proven {
+            true => None,
+            false => Some(self.unproven.try_acquire().ok()?),
+        };
+        Some(RequestSlot {
+            _any: self.all.try_acquire().ok()?,
+            _unproven: unproven,
+        })
+    }
 }
 
 /// JSON-RPC request.
@@ -841,7 +877,7 @@ pub async fn run_http_server(
         require_auth,
         telemetry: AgenticTelemetry::new(client, session),
         tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-        concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(
+        concurrency_semaphore: Arc::new(RequestSlots::new(
             std::env::var("MCP_MAX_CONCURRENT_REQUESTS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1188,21 +1224,28 @@ async fn serve_mcp_message(
     // stands alone, and Claude Code's health check is its server/discover
     // and tools/list, so each one is checked (a cached verdict, mostly).
     // A listing or a call from an off folder is answered without the API,
-    // this check included.
-    if !answered_as_off_folder(&request.method)
+    // this check included. Any other request in a session is not checked, and
+    // the API is asked nothing for it: only what it said before counts.
+    let proven = if !answered_as_off_folder(&request.method)
         && (request.method == "initialize" || uses_stateless_http_contract(&headers, &request))
     {
-        if let Some(refusal) = credential_refused(&state, &headers).await {
-            let path = matched_path.as_ref().map_or("/mcp", |path| path.as_str());
-            return oauth_unauthorized_response(&headers, path, refusal, refusal);
+        match credential_standing(&state, &headers).await {
+            CredentialStanding::Refused(refusal) => {
+                let path = matched_path.as_ref().map_or("/mcp", |path| path.as_str());
+                return oauth_unauthorized_response(&headers, path, refusal, refusal);
+            }
+            standing => standing == CredentialStanding::Accepted,
         }
-    }
+    } else {
+        credential_seen_accepted(&state, &headers)
+    };
     run_with_tool_surface_profile(surface_profile, || {
         serve_mcp_streamable(
             state,
             query,
             force_full_surface,
             surface_profile,
+            proven,
             headers,
             request,
         )
@@ -1215,6 +1258,7 @@ async fn serve_mcp_streamable(
     query: McpQueryParams,
     force_full_surface: bool,
     surface_profile: ToolSurfaceProfile,
+    proven: bool,
     headers: HeaderMap,
     mut request: JsonRpcRequest,
 ) -> Response {
@@ -1290,12 +1334,12 @@ async fn serve_mcp_streamable(
     }
 
     // Acquire concurrency permit; reject with 503 if all slots are busy
-    let _permit = match state.concurrency_semaphore.try_acquire() {
-        Ok(permit) => permit,
-        Err(_) => {
+    let _permit = match state.concurrency_semaphore.take(proven) {
+        Some(permit) => permit,
+        None => {
             warn!(
-                "Concurrency limit reached ({} permits), rejecting request",
-                state.concurrency_semaphore.available_permits()
+                "Concurrency limit reached ({} permits left), rejecting request",
+                state.concurrency_semaphore.all.available_permits()
             );
             let err = JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
@@ -3161,6 +3205,16 @@ fn initialize_key_verdicts() -> &'static std::sync::Mutex<HashMap<String, (bool,
     VERDICTS.get_or_init(Default::default)
 }
 
+/// What the hosted gateway knows of the credential a request came with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialStanding {
+    Accepted,
+    /// Refused with a definite 401, and what to tell the client.
+    Refused(&'static str),
+    /// The API could not say, or was not asked (a review credential).
+    Unknown,
+}
+
 /// On the hosted gateway (`require_auth`), an `initialize` or a stateless
 /// request whose credential the API refuses with a definite 401 fails, so an
 /// editor does not report a connection whose every tool call would fail
@@ -3168,22 +3222,61 @@ fn initialize_key_verdicts() -> &'static std::sync::Mutex<HashMap<String, (bool,
 /// verified it itself (it has the JWT secret). An unreachable, slow or failing
 /// API lets the request through. The API is asked with this request's own
 /// credentials (`credential_verdict`), and its verdict is remembered per
-/// credential. Returns what to tell the client.
-async fn credential_refused(state: &HttpState, headers: &HeaderMap) -> Option<&'static str> {
+/// credential.
+async fn credential_standing(state: &HttpState, headers: &HeaderMap) -> CredentialStanding {
     if !state.require_auth {
-        return None;
+        return CredentialStanding::Accepted;
     }
-    let auth = extract_auth_override(headers)?;
+    let Some(auth) = extract_auth_override(headers) else {
+        return CredentialStanding::Unknown;
+    };
     if auth.is_review_credential_only() {
-        return None;
+        return CredentialStanding::Unknown;
     }
     let refusal = match (auth.jwt.as_deref(), auth.api_key.as_deref()) {
-        (Some(_), _) if state.jwt_secret.is_some() => return None,
+        (Some(_), _) if state.jwt_secret.is_some() => return CredentialStanding::Accepted,
         (Some(_), _) => INITIALIZE_TOKEN_REFUSED_MESSAGE,
         (None, Some(_)) => INITIALIZE_KEY_REFUSED_MESSAGE,
+        (None, None) => return CredentialStanding::Unknown,
+    };
+    match credential_verdict(state, auth).await {
+        Some(true) => CredentialStanding::Accepted,
+        Some(false) => CredentialStanding::Refused(refusal),
+        None => CredentialStanding::Unknown,
+    }
+}
+
+/// Whether this process already saw the credential accepted, however long
+/// ago: it says who gets a slot first, never what a request may do. Nothing is
+/// asked.
+fn credential_seen_accepted(state: &HttpState, headers: &HeaderMap) -> bool {
+    if !state.require_auth {
+        return true;
+    }
+    let Some(auth) = extract_auth_override(headers) else {
+        return false;
+    };
+    // The middleware verified a token it has the secret for.
+    if auth.jwt.is_some() && state.jwt_secret.is_some() {
+        return true;
+    }
+    verdict_identity(&auth).is_some_and(|identity| {
+        initialize_key_verdicts()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&identity)
+            .is_some_and(|(accepted, _)| *accepted)
+    })
+}
+
+/// What stands for a credential among the verdicts: a JWT's before a key's.
+fn verdict_identity(auth: &AuthOverride) -> Option<String> {
+    let credential = match (auth.jwt.as_deref(), auth.api_key.as_deref()) {
+        (Some(token), _) => SessionKey::Jwt(token.to_string()),
+        (None, Some(api_key)) => SessionKey::ApiKey(api_key.to_string()),
         (None, None) => return None,
     };
-    (credential_verdict(state, auth).await == Some(false)).then_some(refusal)
+    credential.atlas_user_scope_token()
 }
 
 /// What the API says of the credential in `auth`, asked with that override
@@ -3191,11 +3284,10 @@ async fn credential_refused(state: &HttpState, headers: &HeaderMap) -> Option<&'
 /// could not say (unreachable, slow or failing). The answer is remembered per
 /// credential, a JWT's before a key's.
 async fn credential_verdict(state: &HttpState, auth: AuthOverride) -> Option<bool> {
-    let identity = match (auth.jwt.as_deref(), auth.api_key.as_deref()) {
-        (Some(token), _) => SessionKey::Jwt(token.to_string()).atlas_user_scope_token(),
-        (None, Some(api_key)) => SessionKey::ApiKey(api_key.to_string()).atlas_user_scope_token(),
-        (None, None) => return None,
-    };
+    if auth.jwt.is_none() && auth.api_key.is_none() {
+        return None;
+    }
+    let identity = verdict_identity(&auth);
     let now = Instant::now();
     if let Some(identity) = identity.as_deref() {
         let cached = initialize_key_verdicts()
@@ -3229,7 +3321,8 @@ async fn credential_verdict(state: &HttpState, auth: AuthOverride) -> Option<boo
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         if verdicts.len() >= INITIALIZE_KEY_CACHE_LIMIT {
-            verdicts.retain(|_, (_, at)| now.duration_since(*at) < INITIALIZE_KEY_ACCEPTED_TTL);
+            // The refused go first: anyone can make those.
+            verdicts.retain(|_, (accepted, _)| *accepted);
             if verdicts.len() >= INITIALIZE_KEY_CACHE_LIMIT {
                 verdicts.clear();
             }
@@ -5464,7 +5557,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
         let call = json!({
@@ -5554,7 +5647,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
         let call = json!({
@@ -5846,7 +5939,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         }
     }
@@ -6860,7 +6953,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
         let installation_id = Uuid::new_v4();
@@ -7326,7 +7419,7 @@ mod tests {
                 require_auth,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-                concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
         }
@@ -8089,7 +8182,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-                concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
         }
@@ -8114,7 +8207,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-                concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
         }
@@ -8139,7 +8232,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-                concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
         }
@@ -8970,7 +9063,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-                concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             };
 
@@ -8994,7 +9087,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-                concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             };
 
@@ -9627,7 +9720,7 @@ mod tests {
                 require_auth,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-                concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+                concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
         }
@@ -10259,7 +10352,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
         let list_as = |caller: &'static str, workspace: Option<Uuid>, cap: Option<u32>| {
@@ -10418,7 +10511,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
         let list_as = |caller: &'static str, workspace: Option<Uuid>| {
@@ -10651,7 +10744,7 @@ mod initialize_key_tests {
             require_auth: true,
             telemetry: AgenticTelemetry::new(client, session.clone()),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         });
         (router, session)
@@ -11241,7 +11334,7 @@ mod initialize_key_tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         });
         let headers = [
@@ -11303,6 +11396,83 @@ mod initialize_key_tests {
             assert_eq!(answer.status(), StatusCode::OK);
         }
         assert_eq!(session.session_count(), 2);
+    }
+
+    /// However many callers the API refuses, or cannot say anything about,
+    /// are waiting on it, a caller it accepted is served.
+    #[tokio::test]
+    async fn callers_the_api_did_not_accept_cannot_take_every_slot() {
+        let key = "accepted-beside-the-refused";
+        // `/auth/me` answers the others at once with what is no verdict; their
+        // tool calls hang.
+        let app = axum::Router::new().fallback(move |request: Request<Body>| async move {
+            let accepted = request.headers().get("x-api-key").is_some_and(|v| v == key);
+            let me = request.uri().path().ends_with("/auth/me");
+            if !accepted {
+                if !me {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                }
+                let status = if me {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                return (status, Json(json!({"success": false, "error": "no"}))).into_response();
+            }
+            let data = if me {
+                json!({"id": Uuid::nil(), "email": "person@example.com",
+                       "created_at": "2026-12-18T00:00:00Z"})
+            } else {
+                json!({"items": [], "total": 0})
+            };
+            Json(json!({"success": true, "data": data})).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let (router, _) = hosted_gateway_with(Config {
+            api_url,
+            is_http_transport: true,
+            ..Config::default()
+        });
+
+        let opened = initialize_with(router.clone(), "x-api-key", key).await;
+        assert_eq!(opened.status(), StatusCode::OK);
+
+        let mut others = tokio::task::JoinSet::new();
+        for n in 0..12 {
+            let router = router.clone();
+            others.spawn(async move {
+                let headers = [("x-api-key", format!("unknown-{n}"))];
+                let answer = call_in_session(router, "workspace", "", &headers).await;
+                answer.status()
+            });
+        }
+        // Six find the slots open to them taken; six hold theirs.
+        for _ in 0..6 {
+            let answered = others.join_next().await.expect("an answer").unwrap();
+            assert_eq!(answered, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        for _ in 0..4 {
+            let headers = [("x-api-key", key.to_string())];
+            let answer = call_in_session(router.clone(), "workspace", "one", &headers).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+        }
+        assert_eq!(others.len(), 6);
+        others.abort_all();
+    }
+
+    #[test]
+    fn a_quarter_of_the_slots_is_kept_for_accepted_callers() {
+        for (slots, open) in [(1, 1), (3, 3), (4, 3), (8, 6), (40, 30)] {
+            let requests = RequestSlots::new(slots);
+            let unproven: Vec<_> = std::iter::from_fn(|| requests.take(false)).collect();
+            assert_eq!(unproven.len(), open, "{slots}");
+            let proven: Vec<_> = std::iter::from_fn(|| requests.take(true)).collect();
+            assert_eq!(proven.len(), slots - open, "{slots}");
+            drop(unproven);
+            assert!(requests.take(false).is_some(), "{slots}");
+        }
     }
 
     /// Requests that name no session leave nothing behind, whoever sends them.
@@ -11711,7 +11881,7 @@ mod review_credential_http_tests {
             require_auth: true,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
         create_router(state)
@@ -12084,7 +12254,7 @@ mod off_folder_tests {
             require_auth: true,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         })
     }

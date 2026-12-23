@@ -968,6 +968,20 @@ async fn a_csv_file_is_read_only_by_a_local_binary_and_only_as_a_csv() {
         let refused = stub.tool().execute(with_path(path)).await.unwrap_err();
         assert!(refused.to_string().contains(said), "{refused}");
     }
+    // A link in a checkout to a credential file, or to a file outside the checkout.
+    #[cfg(unix)]
+    {
+        let checkout = folder.path().join("checkout");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::write(checkout.join(".env"), "KEY=value").unwrap();
+        for (target, said) in [(".env", ".env"), ("../spring.csv", "leads out of")] {
+            let link = checkout.join("contacts.csv");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let refused = stub.tool().execute(with_path(&link)).await.unwrap_err();
+            assert!(refused.to_string().contains(said), "{refused}");
+        }
+    }
     let mut inline = import_input("import_preview");
     inline["csv"] = json!("a".repeat(5 * 1024 * 1024 + 1));
     let refused = stub.tool().execute(inline).await.unwrap_err();

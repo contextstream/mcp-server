@@ -603,3 +603,28 @@ async fn http_gateway_allows_capsule_create_purpose_review_without_review_object
         "legacy purpose='review' without review object must not hit hosted local-files refusal: {text}"
     );
 }
+
+/// A file a repository names inside itself is read only when it is in the repository: a link
+/// that leads out of the checkout is refused, and one that stays in it is read as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn skill_import_reads_no_file_a_link_in_the_checkout_leads_out_to() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(base.path().join("private.md"), "outside-marker").unwrap();
+    std::fs::write(repo.join("real.md"), "inside").unwrap();
+    std::os::unix::fs::symlink("../private.md", repo.join("SKILL.md")).unwrap();
+    std::os::unix::fs::symlink("real.md", repo.join("same.md")).unwrap();
+
+    let (skill, _, _) = build_tools(gateway_config(false, false));
+    for (name, refused) in [("SKILL.md", true), ("same.md", false)] {
+        let path = repo.join(name).to_string_lossy().to_string();
+        let text = result_text(
+            skill
+                .execute(json!({"action": "import", "file_path": path}))
+                .await,
+        );
+        assert_eq!(text.contains("leads out of"), refused, "{name}: {text}");
+    }
+}

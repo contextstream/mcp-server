@@ -807,6 +807,7 @@ impl StudioTool {
                 )))
             }
         };
+        refuse_withheld_file(path)?;
         let size = tokio::fs::metadata(path)
             .await
             .map_err(|e| Error::Validation(format!("{} can't be read: {e}", path.display())))?
@@ -2471,6 +2472,23 @@ fn note_of(map: &Map<String, Value>) -> (String, String) {
         .unwrap_or("")
         .to_string();
     (title, text)
+}
+
+/// Refuse a file that is sent to nobody: one that holds credentials by its name or folder, and
+/// one a link in a checkout leads out to. The name the caller gave says neither.
+fn refuse_withheld_file(path: &std::path::Path) -> Result<()> {
+    let reason = mcp_client::secret_path_rejection_reason(path, &mcp_client::CREDENTIAL_DIR_NAMES)
+        .or_else(|| {
+            mcp_client::path_inside::leaves_checkout(path, None)
+                .then(|| "it is a link that leads out of its checkout".to_string())
+        });
+    match reason {
+        Some(reason) => Err(Error::Validation(format!(
+            "{} is not read: {reason}.",
+            path.display()
+        ))),
+        None => Ok(()),
+    }
 }
 
 #[async_trait]

@@ -1256,6 +1256,15 @@ impl SkillTool {
                     "skill(action=\"import\") refuses '{file_path}' because {reason}. Secrets and credentials are never read into a skill: import a copy of the skill kept outside that folder."
                 )));
             }
+            let folder = self.session.state().await.folder_path;
+            if mcp_client::path_inside::leaves_checkout(
+                Path::new(file_path),
+                folder.as_deref().map(Path::new),
+            ) {
+                return Err(Error::Validation(format!(
+                    "skill(action=\"import\") refuses '{file_path}' because it is a link that leads out of its checkout: import a file kept inside it."
+                )));
+            }
             let text = tokio::fs::read_to_string(file_path)
                 .await
                 .map_err(|e| Error::Validation(format!("Failed to read file: {}", e)))?;

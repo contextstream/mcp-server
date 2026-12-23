@@ -629,6 +629,13 @@ fn read_brief_snippet(cwd: &str) -> Option<String> {
         return None;
     }
     let brief_path = Path::new(cwd).join("brief.md");
+    // Its text goes to the server: a file of this checkout only, and no credential file.
+    if mcp_client::path_inside::leaves_checkout(&brief_path, Some(Path::new(cwd)))
+        || mcp_client::secret_path_rejection_reason(&brief_path, &mcp_client::CREDENTIAL_DIR_NAMES)
+            .is_some()
+    {
+        return None;
+    }
     let content = std::fs::read_to_string(brief_path).ok()?;
     (!content.trim().is_empty()).then_some(content)
 }
@@ -3680,6 +3687,35 @@ pub async fn attach_to_tool_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `brief.md` that leads out of the checkout, or to a credential file in it, is not the
+    /// session's task; one that is a link within the checkout is.
+    #[cfg(unix)]
+    #[test]
+    fn a_brief_is_read_only_from_its_own_checkout() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(base.path().join("private.txt"), "outside").unwrap();
+        std::fs::write(repo.join(".env"), "KEY=value").unwrap();
+        std::fs::write(repo.join("task.md"), "the task").unwrap();
+        let cwd = repo.to_string_lossy().to_string();
+        let brief = repo.join("brief.md");
+        for (target, read) in [
+            ("../private.txt", None),
+            (".env", None),
+            ("task.md", Some("the task".to_string())),
+        ] {
+            let _ = std::fs::remove_file(&brief);
+            symlink(target, &brief).unwrap();
+            assert_eq!(
+                initial_task_summary(&serde_json::json!({}), &cwd),
+                read,
+                "{target}"
+            );
+        }
+    }
 
     /// The Agent Hub (2026-12-09) shows each agent session with the branch it
     /// works on and what it last did: the poll before a tool call sends the

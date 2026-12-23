@@ -3911,7 +3911,10 @@ impl ContextStreamClient {
     ) -> std::result::Result<Vec<u8>, ()> {
         let canonical_root = std::fs::canonicalize(root).map_err(|_| ())?;
         let candidate = std::fs::canonicalize(root.join(relative)).map_err(|_| ())?;
-        if !candidate.starts_with(&canonical_root) {
+        // As on Unix, no link is followed: its name says nothing of the file it leads to.
+        if !candidate.starts_with(&canonical_root)
+            || crate::path_inside::passes_through_link(&canonical_root, relative)
+        {
             return Err(());
         }
         let bytes = Self::read_bounded_bytes_no_follow(&candidate, max_bytes)?;
@@ -22481,10 +22484,11 @@ impl ContextStreamClient {
             // Never upload a secret/credential file. The mcp-tools media handler
             // performs richer containment checks; this is defense-in-depth for any
             // direct caller of media_index.
-            if Self::should_skip_file(&filename, true) {
+            if let Some(reason) =
+                crate::secret_path_rejection_reason(path, &crate::CREDENTIAL_DIR_NAMES)
+            {
                 return Err(Error::Validation(format!(
-                    "media upload refused: '{}' matches the blocked-file (secret/credential) filter",
-                    file_path
+                    "media upload refused: '{file_path}': {reason}"
                 )));
             }
 

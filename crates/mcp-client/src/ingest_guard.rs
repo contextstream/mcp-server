@@ -45,9 +45,9 @@ pub const SENSITIVE_DIR_NAMES: [&str; 6] =
 pub const CREDENTIAL_DIR_NAMES: [&str; 5] = [".ssh", ".aws", ".gnupg", ".kube", ".docker"];
 
 /// Why a file must never be read and sent to the server, judged by its path alone:
-/// it lives inside one of `dir_names` (checked on the path as given and on its
-/// canonical form, so a `..` or a symlink cannot dodge it), or its name is one the
-/// secret/credential filter blocks (`.env`, `id_rsa`, `*.pem`, `*.key`, ...). One rule
+/// it lives inside one of `dir_names`, or its name is one the secret/credential filter
+/// blocks (`.env`, `id_rsa`, `*.pem`, `*.key`, ...). Both are checked on the path as given
+/// and on its canonical form, so a `..` or a symlink cannot dodge them. One rule
 /// for every tool that reads a local file for the server (`media index`,
 /// `skill import`, mcp-server#469).
 pub fn secret_path_rejection_reason(path: &Path, dir_names: &[&str]) -> Option<String> {
@@ -64,19 +64,15 @@ pub fn secret_path_rejection_reason(path: &Path, dir_names: &[&str]) -> Option<S
         }
     }
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if !file_name.is_empty()
-        && crate::client::ContextStreamClient::should_skip_file(file_name, true)
-    {
-        return Some(format!(
-            "'{file_name}' matches the blocked-file filter (secrets, keys, archives, and binaries are never uploaded)"
-        ));
-    }
-
-    None
+    std::iter::once(path)
+        .chain(canonical.as_deref())
+        .filter_map(|candidate| candidate.file_name()?.to_str())
+        .find(|name| crate::client::ContextStreamClient::should_skip_file(name, true))
+        .map(|file_name| {
+            format!(
+                "'{file_name}' matches the blocked-file filter (secrets, keys, archives, and binaries are never uploaded)"
+            )
+        })
 }
 
 /// Absolute OS/system directories that are never a legitimate project root (they
@@ -408,6 +404,25 @@ mod tests {
             secret_path_rejection_reason(&base.path().join("SKILL.md"), &CREDENTIAL_DIR_NAMES)
                 .is_none()
         );
+    }
+
+    // The name that counts is the file's, not only the one a link to it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_credential_file_is_refused_by_that_files_name() {
+        let base = tempfile::tempdir().expect("tempdir");
+        for (target, link) in [(".env", "SKILL.md"), ("id_rsa", "notes.md")] {
+            std::fs::write(base.path().join(target), "x").expect("target");
+            let link = base.path().join(link);
+            std::os::unix::fs::symlink(target, &link).expect("symlink");
+            let reason = secret_path_rejection_reason(&link, &CREDENTIAL_DIR_NAMES)
+                .expect("a link to a credential file is refused");
+            assert!(reason.contains(target), "{reason}");
+        }
+        std::fs::write(base.path().join("guide.md"), "x").expect("guide");
+        let link = base.path().join("README.md");
+        std::os::unix::fs::symlink("guide.md", &link).expect("symlink");
+        assert!(secret_path_rejection_reason(&link, &CREDENTIAL_DIR_NAMES).is_none());
     }
 
     #[test]

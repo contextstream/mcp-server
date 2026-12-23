@@ -563,14 +563,7 @@ impl ToolHandler for VerifyTool {
 
         for cmd in &commands {
             let cmd_started = Instant::now();
-            let cmd_cwd = cmd
-                .cwd
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|sub| exec_dir.join(sub))
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| exec_dir.clone());
+            let cmd_cwd = planned_folder(&exec_dir, cmd.cwd.as_deref());
 
             let map_cwd = (cmd.tier == "verification_map").then(|| resolve_map_cwd(&exec_dir, cmd));
             let outcome = if matches!(map_cwd, Some(None)) {
@@ -1004,6 +997,16 @@ fn interpret_hosted_check_outcome(result: &ToolResult) -> ExecOutcome {
     }
 }
 
+/// The folder a planned check runs in: the one it names below `root`, else `root`.
+fn planned_folder(root: &Path, named: Option<&str>) -> PathBuf {
+    named
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sub| root.join(sub))
+        .filter(|folder| folder.is_dir() && mcp_client::path_inside::resolves_inside(folder, root))
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
 fn resolve_map_cwd(root: &Path, cmd: &PlanCheckCommand) -> Option<PathBuf> {
     if cmd.command.is_empty()
         || !cmd
@@ -1094,6 +1097,25 @@ fn format_local_output(out: &LocalRunOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folder a planned check names is used only inside the checkout.
+    #[test]
+    fn a_planned_check_runs_inside_the_checkout() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(base.path().join("other")).unwrap();
+        let other = base.path().join("other").to_string_lossy().to_string();
+        for (named, folder) in [
+            (Some("web"), root.join("web")),
+            (None, root.clone()),
+            (Some("missing"), root.clone()),
+            (Some("../other"), root.clone()),
+            (Some(other.as_str()), root.clone()),
+        ] {
+            assert_eq!(planned_folder(&root, named), folder, "{named:?}");
+        }
+    }
     use crate::registry::ToolRegistry;
     use crate::testing::TestFixtures;
     use mcp_types::Config;

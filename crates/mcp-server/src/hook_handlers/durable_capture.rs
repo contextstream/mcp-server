@@ -1246,19 +1246,29 @@ impl DocMirror {
     }
 }
 
+/// The text of a repository document, when there is any to mirror: a file of the repository
+/// itself, not one a link leads to elsewhere, and none that holds credentials by its name.
+fn read_repo_doc(path: &Path) -> Option<String> {
+    if mcp_client::path_inside::leaves_checkout(path, path.parent())
+        || mcp_client::secret_path_rejection_reason(path, &mcp_client::CREDENTIAL_DIR_NAMES)
+            .is_some()
+    {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_MIRRORED_DOC_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    (!raw.trim().is_empty()).then_some(raw)
+}
+
 async fn mirror_doc_inner(
     absolute_path: &Path,
     doc_type: &'static str,
     host_session_id: Option<&str>,
 ) -> Option<DocMirror> {
-    let metadata = std::fs::metadata(absolute_path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_MIRRORED_DOC_BYTES {
-        return None;
-    }
-    let raw = std::fs::read_to_string(absolute_path).ok()?;
-    if raw.trim().is_empty() {
-        return None;
-    }
+    let raw = read_repo_doc(absolute_path)?;
     let content = scrub_credential_tokens(&raw);
     let root =
         repository_root(absolute_path).or_else(|| absolute_path.parent().map(Path::to_path_buf))?;
@@ -1390,6 +1400,29 @@ pub async fn mirror_repo_doc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repository document is mirrored from the repository only.
+    #[cfg(unix)]
+    #[test]
+    fn a_document_that_leads_out_of_its_repository_is_not_read() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("docs/adr")).unwrap();
+        std::fs::write(base.path().join("private.txt"), "outside").unwrap();
+        std::fs::write(repo.join(".env"), "KEY=value").unwrap();
+        std::fs::write(repo.join("decision.md"), "# Decision").unwrap();
+        let doc = repo.join("docs/adr/0001.md");
+        for (target, read) in [
+            ("../../../private.txt", None),
+            ("../../.env", None),
+            ("../../decision.md", Some("# Decision".to_string())),
+        ] {
+            let _ = std::fs::remove_file(&doc);
+            std::os::unix::fs::symlink(target, &doc).unwrap();
+            assert_eq!(read_repo_doc(&doc), read, "{target}");
+        }
+    }
 
     const PLAN: &str = "# MCP speed + quality pass\n\n## Context\n\nTwo asks: faster MCP and ContextStream-first storage.\n\n## Phase 1 — Persistence routing\n\n1. **Claude auto memory off, plus redirect.**\n   - Setup sets autoMemoryEnabled.\n   - PreToolUse denies memory writes.\n2. **Plan mode becomes deterministic.** Capture on ExitPlanMode.\n\n## Phase 2 — Tokens\n\n3. Compact rules for hook clients. Keep Tier B/C.\n\n## Verification\n\n- cargo test\n- real session\n";
 

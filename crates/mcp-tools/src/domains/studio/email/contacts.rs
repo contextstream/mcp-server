@@ -512,6 +512,7 @@ impl StudioTool {
                         path.display()
                     )));
                 }
+                super::super::refuse_withheld_file(path)?;
                 let unreadable =
                     |why: String| Error::Validation(format!("{} can't be read: {why}", path.display()));
                 let meta = tokio::fs::metadata(path)

@@ -3295,6 +3295,13 @@ impl ToolHandler for InitTool {
             "folder_match"
         };
 
+        // The session the server starts by itself before a client's first tool
+        // call carries no name; the connected client gave one at `initialize`.
+        let client_name = input
+            .client_name
+            .filter(|name| !name.trim().is_empty())
+            .or_else(crate::client_identity::current_client_name);
+
         // Send pre-resolved IDs to the API so it can skip expensive workspace/project resolution.
         let params = SessionInitParams {
             workspace_id,
@@ -3310,7 +3317,7 @@ impl ToolHandler for InitTool {
             include_decisions: input.include_decisions,
             allow_no_workspace: input.allow_no_workspace,
             skip_project_creation,
-            client_name: input.client_name,
+            client_name,
             tool_surface_profile: None,
             auto_index: input.auto_index,
             scope_provenance: Some(scope_provenance.to_string()),

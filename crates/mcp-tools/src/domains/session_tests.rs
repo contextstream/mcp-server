@@ -9119,6 +9119,52 @@ mod init_scope_resolution_tests {
         );
     }
 
+    /// The server starts a session by itself before a client's first tool call, with a folder and
+    /// nothing else. The board then showed "Agent" for every such session.
+    #[tokio::test]
+    async fn a_session_start_without_a_name_carries_the_connected_clients() {
+        let workspace_id = Uuid::new_v4();
+        let mock = workspace_mock(workspace_id, vec![]).await;
+        let start = |given: Option<&'static str>, connected: Option<&'static str>| {
+            let (client, session) = mock.hosted_client_and_session();
+            let mut input = hosted_init_input(workspace_id);
+            match given {
+                Some(name) => input["client_name"] = json!(name),
+                None => {
+                    input.as_object_mut().unwrap().remove("client_name");
+                }
+            }
+            crate::client_identity::run_with_client_name(
+                connected.map(str::to_string),
+                async move { InitTool::new(client, session).execute(input).await },
+            )
+        };
+        for (given, connected) in [
+            (None, Some("coflow-flo")),
+            (Some("  "), Some("coflow-flo")),
+            (Some("claude"), Some("coflow-flo")),
+            (None, None),
+        ] {
+            start(given, connected).await.expect("init");
+        }
+
+        let names: Vec<Value> = mock
+            .init_bodies()
+            .iter()
+            .map(|body| body["client_name"].clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                json!("coflow-flo"),
+                json!("coflow-flo"),
+                json!("claude"),
+                Value::Null
+            ],
+            "the caller's own word wins, and nobody is given a made-up name"
+        );
+    }
+
     #[tokio::test]
     async fn hosted_init_on_an_unmatched_folder_creates_nothing_and_says_what_to_pass() {
         let workspace_id = Uuid::new_v4();

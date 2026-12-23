@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.204
+
+- **Renewed sign-ins on an HTTP gateway.** When a client that signs in with OAuth renews its access token, it keeps its session's workspace and project. In 1.0.203 it lost them and had to run `init` again. The session belongs to the account the API names for the token, so another account still can't open it. Local installs and API keys are not affected.
+
 ## 1.0.203
 
 This release contains security fixes. We recommend that everyone updates.

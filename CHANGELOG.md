@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.202
+
+- **How long the session journal is kept.** Once nothing was written to a session's journal for 7 days, the hooks now remove it, also where the journal is switched off again. Before, file paths and full commands stayed until you deleted them. The hooks look once a day, when a session starts or you send a message. Only the session's counts stay, for 180 days more, so a session you resume later goes on counting where it stopped. To clear everything at once, delete `~/.contextstream/journal`. The journal is off unless you turn it on.
+
 ## 1.0.201
 
 - **Session journal.** A command whose end the hook did not see is now recorded without a result: one that still runs in the background, ends in `&`, was interrupted, or never ran because a `cd` before it failed. Before, it was recorded as passed or as failed.

@@ -9273,38 +9273,111 @@ impl From<&mcp_types::api::Project> for ProjectInfo {
 }
 
 /// Send a desktop notification (cross-platform).
+///
+/// The title and body can hold the name of a folder or a server's words. They
+/// are given to the notifier as arguments or variables, never as part of the
+/// script it runs.
 pub fn send_desktop_notification(title: &str, body: &str) {
+    if let Some(mut command) = notification_command(std::env::consts::OS, title, body) {
+        let _ = command.spawn();
+    }
+}
+
+/// The program that shows a notification on `os`, with its arguments.
+fn notification_command(os: &str, title: &str, body: &str) -> Option<std::process::Command> {
     use std::process::Command;
 
-    #[cfg(target_os = "linux")]
-    {
-        // Try notify-send (most Linux distros)
-        let _ = Command::new("notify-send")
-            .args([title, body, "--app-name=ContextStream"])
-            .spawn();
+    Some(match os {
+        "linux" => {
+            // Most Linux distros have notify-send.
+            let mut command = Command::new("notify-send");
+            command.args(["--app-name=ContextStream", "--", title, body]);
+            command
+        }
+        "macos" => {
+            // What follows the script's lines is its `argv`.
+            let mut command = Command::new("osascript");
+            command
+                .args(["-e", "on run argv"])
+                .args([
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                ])
+                .args(["-e", "end run", title, body]);
+            command
+        }
+        "windows" => {
+            let mut command = Command::new("powershell");
+            command
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $textNodes = $template.GetElementsByTagName('text'); $textNodes.Item(0).AppendChild($template.CreateTextNode($env:CONTEXTSTREAM_NOTICE_TITLE)) | Out-Null; $textNodes.Item(1).AppendChild($template.CreateTextNode($env:CONTEXTSTREAM_NOTICE_BODY)) | Out-Null; $toast = [Windows.UI.Notifications.ToastNotification]::new($template); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ContextStream').Show($toast)",
+                ])
+                .env("CONTEXTSTREAM_NOTICE_TITLE", title)
+                .env("CONTEXTSTREAM_NOTICE_BODY", body);
+            command
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::notification_command;
+
+    #[test]
+    fn a_notifications_words_are_no_part_of_the_script_that_shows_it() {
+        let title = "ContextStream Index Update Complete";
+        // Names that would end a quoted string in one of the scripts.
+        for name in [
+            r#"a\" & (do shell script "id") & \""#,
+            "a\u{2019} + (id) + \u{2019}",
+            "'; id; '",
+            "--wait",
+        ] {
+            let body = format!("{name}: 3 files indexed");
+            for os in ["linux", "macos", "windows"] {
+                let command = notification_command(os, title, &body).unwrap();
+                let args: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect();
+                // The body is an argument or a variable of its own, whole.
+                let whole = args.iter().filter(|arg| **arg == body).count()
+                    + command
+                        .get_envs()
+                        .filter(|(_, value)| value.is_some_and(|value| value == body.as_str()))
+                        .count();
+                assert_eq!(whole, 1, "{os}: {args:?}");
+                assert!(
+                    args.iter().all(|arg| *arg == body || !arg.contains(name)),
+                    "{os}: {args:?}"
+                );
+            }
+        }
+        assert!(notification_command("other", title, "x").is_none());
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        // Use osascript for macOS notifications
-        let script = format!(
-            r#"display notification "{}" with title "{}""#,
-            body.replace('"', r#"\""#),
-            title.replace('"', r#"\""#)
+    #[test]
+    fn the_macos_script_takes_the_title_and_body_as_its_arguments() {
+        let command = notification_command("macos", "T", "B").unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "T",
+                "B"
+            ]
         );
-        let _ = Command::new("osascript").args(["-e", &script]).spawn();
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // Use PowerShell for Windows notifications
-        let script = format!(
-            r#"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $textNodes = $template.GetElementsByTagName('text'); $textNodes.Item(0).AppendChild($template.CreateTextNode('{}')) | Out-Null; $textNodes.Item(1).AppendChild($template.CreateTextNode('{}')) | Out-Null; $toast = [Windows.UI.Notifications.ToastNotification]::new($template); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ContextStream').Show($toast)"#,
-            title.replace('\'', "''"),
-            body.replace('\'', "''")
-        );
-        let _ = Command::new("powershell")
-            .args(["-Command", &script])
-            .spawn();
     }
 }

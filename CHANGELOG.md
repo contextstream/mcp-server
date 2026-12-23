@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.203
+
+This release contains security fixes. We recommend that everyone updates.
+
+- **Keys in a project's `.mcp.json`.** The hooks use a ContextStream key and address from a folder's `.mcp.json` only when Git lists that file as untracked, so it is your own and did not come with the repository, or when it names the account saved on your machine. Otherwise they use your saved account. If you keep a separate key in a committed `.mcp.json`, or in a folder that is not a Git checkout, the hooks no longer use it: sign in with that account, or keep the file out of Git.
+- **Files outside your project.** Search results, `skill import`, Studio attachments and contact files, a session's brief and mirrored documents are read only from the project itself. A link that leads out of the project, or to a file that holds credentials, is not followed. `setup` no longer writes a project's files through a link that leads out of it, and says so.
+- **Reading a repository.** Git is asked only about a real checkout, never about a folder inside it that merely looks like a repository. When a session starts, tool versions are asked in your home folder and not in the repository. Desktop notifications treat names as plain text.
+- **Self-hosted HTTP gateway.** `contextstream-mcp http` now listens on `127.0.0.1`. To reach it from other machines, set `--host`; every caller then needs its own API key or token, unless you set `MCP_HTTP_REQUIRE_AUTH=false`. A caller's own credential is always the one used, and the gateway's own is never used in its place. Web pages of other sites can't call it. If a proxy in front of it changes the `Host` header and you use it from a browser, set `CONTEXTSTREAM_PUBLIC_MCP_ORIGIN`.
+- **Hosted sessions.** A session belongs to the credential that opened it. Requests with refused credentials can no longer take every place at once.
+- **Tools that always failed.** `reorder_tasks`, the Notion page and database actions, Slack `sync_users`, `team_activity` and `workspace bootstrap` work or say what to use instead.
+- **Input that was dropped.** A task's `due_at` is saved. A malformed `plan_id` or `workspace_id` is refused instead of ignored. `skill import` refuses `dry_run`; before, it imported the skills.
+- **Answers that were wrong or named nothing.** `team_members`, active reminders and a decision search without a match now say what is true. Integration lists and several graph answers name what they counted.
+- **One bad line no longer ends the session.** The local server answers a line that is not UTF-8 with an error and reads on.
+
+Thanks to the security researchers who reported two of these problems to us privately.
+
 ## 1.0.202
 
 - **How long the session journal is kept.** Once nothing was written to a session's journal for 7 days, the hooks now remove it, also where the journal is switched off again. Before, file paths and full commands stayed until you deleted them. The hooks look once a day, when a session starts or you send a message. Only the session's counts stay, for 180 days more, so a session you resume later goes on counting where it stopped. To clear everything at once, delete `~/.contextstream/journal`. The journal is off unless you turn it on.

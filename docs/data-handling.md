@@ -141,7 +141,8 @@ digest and API address for up to 12 hours and leaves shell permissions to the
 client. The hook shows the rewritten command. The runner prints remote
 output as it arrives and returns the command's exit status. If the remote
 check declines or is unavailable, `run` runs the command locally with Bash
-on macOS and Linux or `cmd` on Windows. If you stop `run` (Ctrl-C, or a
+on macOS and Linux or `cmd` on Windows; with `--remote-only` it runs nothing
+locally and exits with status 78. If you stop `run` (Ctrl-C, or a
 caller's timeout that sends a hang-up or termination signal) while the
 command runs remotely, it closes the stream with a normal WebSocket close
 first, which tells the service to stop the run at once.
@@ -164,7 +165,9 @@ trusted. The client decompresses each stream in a separate process that
 reads the stream and writes the file's bytes and touches nothing else. It
 keeps the executables in `target/take-back/`, a folder it creates for your
 user alone (mode 0700) and won't use if it's a symlink, another user's, or
-writable by its group or by others.
+writable by its group or by others. A file there, `.built-at`, holds the path
+the checkout had on the runner, so that the next run can tell before the build
+whether the tests could run here. It is not sent.
 
 For a supported failing check with structured failure details, the client
 can send a follow-up to `/api/v1/mcp/hosted-tools/calls/<call_id>/diagnose`

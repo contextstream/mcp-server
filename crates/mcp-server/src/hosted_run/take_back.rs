@@ -32,7 +32,12 @@
 //! ends: a line that says why, then the command runs here as typed. Two do not. Cargo failing on
 //! the runner ends with cargo's exit, its output shown, and nothing runs here; a library an
 //! executable needs that is not installed here ends with 75 and names it, and nothing is compiled
-//! here for it.
+//! here for it. With `--remote-only` nothing is compiled here either way: where the executables
+//! that came back cannot run here, a line says why and the command ends with 78.
+//!
+//! Where the executables' path is not this checkout and the kernel does not let this user bind
+//! it, that is said before the next build and not after it: the path is kept from one build to
+//! the next ([`store::Store::built_at`]).
 
 use std::path::Path;
 use std::time::Instant;
@@ -41,7 +46,7 @@ use mcp_client::frames::{Acknowledged, Event};
 use mcp_tools::domains::hosted_tools::{Driven, NoResult};
 use serde_json::Value;
 
-use super::{Declined, Remote};
+use super::{Declined, Remote, RunOptions};
 
 #[cfg(all(
     target_os = "linux",
@@ -141,14 +146,14 @@ pub(super) fn pass_on(signal: i32) {
 
 /// Run a `cargo test` line with its tests compiled remotely and run here, and return the
 /// process's exit status.
-pub async fn run_tests_here(tool: Option<String>, command: String, verbose: bool) -> i32 {
+pub async fn run_tests_here(tool: Option<String>, command: String, options: RunOptions) -> i32 {
     #[cfg(all(
         target_os = "linux",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        run::tests_here(tool, command, verbose).await
+        run::tests_here(tool, command, options).await
     }
     #[cfg(not(all(
         target_os = "linux",
@@ -156,13 +161,14 @@ pub async fn run_tests_here(tool: Option<String>, command: String, verbose: bool
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
     {
-        let _ = (tool, verbose);
+        let _ = tool;
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
         here_as_typed(
             &command,
             &cwd,
             "take-back runs the tests on Linux on x86_64 or aarch64 with glibc only".to_string(),
             false,
+            options,
         )
     }
 }
@@ -192,19 +198,30 @@ pub fn helper_if_asked() -> Option<i32> {
 
 /// Run the command here as typed, as `run` runs a command the service declined: a line that says
 /// why, the same receipt, the same exit, with the local queue wrappers the person named read past
-/// as `run` reads them. A take-back refusal is never about the command itself, so nothing is
-/// remembered for its routing.
-fn here_as_typed(command: &str, cwd: &Path, reason: String, shown: bool) -> i32 {
+/// as `run` reads them. With `--remote-only` it does not run, and ends as `run` ends it then. A
+/// take-back refusal is never about the command itself, so nothing is remembered for its routing.
+fn here_as_typed(
+    command: &str,
+    cwd: &Path,
+    reason: String,
+    shown: bool,
+    options: RunOptions,
+) -> i32 {
+    if options.remote_only {
+        let why = super::kept_off(&reason);
+        return super::not_run(command, cwd, why, super::REMOTE_ONLY_EXIT, shown);
+    }
     super::conclude(
-        Remote::Here(Some(Declined {
+        Remote::Here(Declined {
             reason,
             for_the_command: false,
-        })),
+        }),
         shown,
         command.to_string(),
         cwd.to_path_buf(),
         &mcp_client::check_routing::queue_wrappers_in_env(),
         Instant::now(),
+        options,
     )
 }
 

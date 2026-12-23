@@ -11,6 +11,8 @@
 //! The time includes any wait for the person's approval of the command, so
 //! it can be too long, never too short. Too long sends the check to the
 //! hosted runner next time, which is what happened to every check before.
+//! A call whose exit says that the check did not get to run
+//! (`check_routing::did_not_run`) times nothing: its moment is not the check's.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -132,13 +134,34 @@ fn settle_in(dir: &Path, input: &Value, now_ms: u64) -> Option<(String, String, 
     ))
 }
 
+/// The exit status a host names for a call: a field of its response, or the
+/// first words of a failed call's error ("Exit code 78").
+fn named_exit(input: &Value) -> Option<i32> {
+    let response = input.get("tool_response");
+    let field = ["exit_code", "exitCode"]
+        .iter()
+        .find_map(|key| response?.get(key)?.as_i64());
+    let said = || {
+        let error = input.get("error")?.as_str()?;
+        let code = error.trim_start().strip_prefix("Exit code ")?;
+        code.split_whitespace().next()?.parse().ok()
+    };
+    field
+        .or_else(said)
+        .and_then(|exit| i32::try_from(exit).ok())
+}
+
 /// After the call, whether it succeeded or failed: remember how long the
-/// check it kept here took.
+/// check it kept here took, unless its exit says that it did not get to run.
 pub(crate) fn settle(input: &Value) {
     let Some(dir) = stamp_dir() else {
         return;
     };
-    if let Some((cwd, command, took)) = settle_in(&dir, input, now_ms()) {
+    let settled = settle_in(&dir, input, now_ms());
+    if named_exit(input).is_some_and(check_routing::did_not_run) {
+        return;
+    }
+    if let Some((cwd, command, took)) = settled {
         check_routing::remember(Path::new(&cwd), &command, Outcome::RanHere(took));
     }
 }
@@ -245,6 +268,24 @@ mod tests {
             1_000,
         );
         assert!(none_left(&dir));
+    }
+
+    /// Claude Code tells a failed call's exit in the first words of its error;
+    /// other hosts have a field for it. What the command printed is not read.
+    #[test]
+    fn the_exit_a_host_names_is_read_from_its_field_or_the_errors_first_words() {
+        for (payload, exit) in [
+            (json!({"error": "Exit code 78\nnot run: no room"}), Some(78)),
+            (json!({"error": "Exit code 1"}), Some(1)),
+            (json!({"error": "make: Exit code 78"}), None),
+            (json!({"error": "Command timed out"}), None),
+            (json!({"tool_response": {"exit_code": 127}}), Some(127)),
+            (json!({"tool_response": {"exitCode": 0}}), Some(0)),
+            (json!({"tool_response": {"stdout": "Exit code 78"}}), None),
+            (json!({}), None),
+        ] {
+            assert_eq!(named_exit(&payload), exit, "{payload}");
+        }
     }
 
     #[test]

@@ -30,6 +30,8 @@
 //! Times are kept per checkout in `~/.contextstream/check-times.json`: the
 //! wall time of the last run here and of the last hosted run (never one the
 //! host answered from its cache). An entry older than a week is not evidence.
+//! A command that did not get to run here ([`did_not_run`]) leaves no time: it
+//! ended in a moment, and that moment is not how long the check takes.
 //! The file holds command lines and durations, and never leaves the machine.
 
 use std::borrow::Cow;
@@ -525,6 +527,55 @@ pub enum Why {
     NothingKnown,
 }
 
+impl Why {
+    /// The reason in words, with the times in `evidence` it was decided on: for a person who
+    /// asks why a command runs where it does (`run -v`).
+    pub fn words(self, evidence: &Evidence) -> String {
+        let took =
+            |time: Option<Duration>| format!("{:.1} s", time.unwrap_or_default().as_secs_f64());
+        match self {
+            Why::Forced => "every supported check is sent to the service".to_string(),
+            Why::NotInstalledHere => "its program is not installed here".to_string(),
+            Why::Formatter => "it formats files, which is done here".to_string(),
+            Why::HostRefusedIt => {
+                "the service refused this command within the last day".to_string()
+            }
+            Why::FasterHere | Why::FasterThere => format!(
+                "its last run took {} here and {} on the service",
+                took(evidence.here),
+                took(evidence.there)
+            ),
+            Why::FastHere => format!("its last run took {} here", took(evidence.here)),
+            Why::SlowHere => match evidence.here {
+                Some(_) => format!("its last run took {} here", took(evidence.here)),
+                None => format!("its last run took {} on the service", took(evidence.there)),
+            },
+            Why::SmallThereAndCacheWarm => format!(
+                "{} took {} on the service, and the build cache here is warm",
+                match evidence.there {
+                    Some(_) => "its last run",
+                    None => "the slowest command like it",
+                },
+                took(evidence.there.or(evidence.family_there))
+            ),
+            Why::FamilyFastHere | Why::FamilySlowHere => match evidence.family_here {
+                Some(_) => format!(
+                    "the slowest command like it took {} here",
+                    took(evidence.family_here)
+                ),
+                None => format!(
+                    "the slowest command like it took {} on the service",
+                    took(evidence.family_there)
+                ),
+            },
+            Why::CacheWarm => "it was never timed, and the build cache here is warm".to_string(),
+            Why::NothingKnown => {
+                "it was never timed, and there is no warm build cache here".to_string()
+            }
+        }
+    }
+}
+
 /// Where a command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -794,6 +845,14 @@ pub fn store_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".contextstream").join(STORE_FILE))
 }
 
+/// Whether `exit`, a shell's status of a command that ran here, says that the
+/// command did not get to run: it could not be found or started (127, 126), or
+/// something in front of it turned it away for now (75, EX_TEMPFAIL) or as a
+/// matter of set-up (78, EX_CONFIG).
+pub fn did_not_run(exit: i32) -> bool {
+    matches!(exit, 75 | 78 | 126 | 127)
+}
+
 /// Remember `outcome` for `command` run in `cwd`. Best effort: a store that
 /// cannot be written loses one timing, nothing else.
 pub fn remember(cwd: &Path, command: &str, outcome: Outcome) {
@@ -813,10 +872,15 @@ pub fn remember_at(path: &Path, cwd: &Path, command: &str, outcome: Outcome, now
 /// Where `command`, run in `cwd`, goes, from everything this machine knows;
 /// a check behind one of the local queue `wrappers` is read as what it runs.
 pub fn route(command: &str, wrappers: &[String], cwd: &Path) -> Route {
+    decide(&evidence(command, wrappers, cwd))
+}
+
+/// Everything this machine knows about `command`, run in `cwd` (see [`route`]).
+pub fn evidence(command: &str, wrappers: &[String], cwd: &Path) -> Evidence {
     let store = store_path()
         .map(|path| Store::read(&path))
         .unwrap_or_default();
-    decide(&evidence_with(
+    evidence_with(
         &store,
         command,
         wrappers,
@@ -826,7 +890,7 @@ pub fn route(command: &str, wrappers: &[String], cwd: &Path) -> Route {
         |name| std::env::var_os(name).map(PathBuf::from),
         forced_in_env(),
         SystemTime::now(),
-    ))
+    )
 }
 
 /// The evidence for `command` run in `cwd`, with the machine's state given.
@@ -1022,6 +1086,98 @@ mod tests {
         ];
         for (case, evidence, expected) in cases {
             assert_eq!(decide(&evidence), expected, "{case}: {evidence:?}");
+        }
+    }
+
+    /// What `run -v` says of a decision names the times it was made on.
+    #[test]
+    fn a_decision_is_said_in_words_with_its_times() {
+        let secs = |s: u64| Some(Duration::from_secs(s));
+        let installed = || Evidence {
+            installed: true,
+            ..Default::default()
+        };
+        for (evidence, words) in [
+            (
+                Evidence {
+                    here: Some(Duration::from_millis(3140)),
+                    ..installed()
+                },
+                "its last run took 3.1 s here",
+            ),
+            (
+                Evidence {
+                    here: secs(12),
+                    there: secs(40),
+                    ..installed()
+                },
+                "its last run took 12.0 s here and 40.0 s on the service",
+            ),
+            (
+                Evidence {
+                    there: secs(6),
+                    warm_cache: Some(true),
+                    ..installed()
+                },
+                "its last run took 6.0 s on the service, and the build cache here is warm",
+            ),
+            (
+                Evidence {
+                    family_there: secs(6),
+                    warm_cache: Some(true),
+                    ..installed()
+                },
+                "the slowest command like it took 6.0 s on the service, and the build cache here is warm",
+            ),
+            (
+                Evidence {
+                    family_here: secs(5),
+                    ..installed()
+                },
+                "the slowest command like it took 5.0 s here",
+            ),
+            (
+                Evidence {
+                    there: secs(90),
+                    ..installed()
+                },
+                "its last run took 90.0 s on the service",
+            ),
+            (
+                Evidence {
+                    formatter: true,
+                    ..installed()
+                },
+                "it formats files, which is done here",
+            ),
+            (
+                Evidence {
+                    refused_lately: true,
+                    ..installed()
+                },
+                "the service refused this command within the last day",
+            ),
+            (
+                Evidence {
+                    warm_cache: Some(true),
+                    ..installed()
+                },
+                "it was never timed, and the build cache here is warm",
+            ),
+            (Evidence::default(), "its program is not installed here"),
+        ] {
+            let (Route::Here(why) | Route::Hosted(why)) = decide(&evidence);
+            assert_eq!(why.words(&evidence), words, "{evidence:?}");
+        }
+    }
+
+    #[test]
+    fn an_exit_that_says_nothing_ran_is_no_time_of_the_check() {
+        for exit in [75, 78, 126, 127] {
+            assert!(did_not_run(exit), "{exit}");
+        }
+        for exit in [0, 1, 2, 7, 74, 76, 101, 124, 125, 128, 137, 143] {
+            assert!(!did_not_run(exit), "{exit}");
         }
     }
 

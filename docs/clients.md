@@ -184,6 +184,23 @@ call, and why the run was not joined again. If no output had been shown yet,
 `run` runs the command locally instead, as it does for any check the
 service did not run. Ctrl-C stops the remote run at once.
 
+`run` keeps a check on your machine when that was fast there, and says nothing
+about it. `contextstream-mcp -v run -- <command>` says why a command runs
+locally, for example
+`contextstream: running it here: its last run took 3.1 s here`. The times are
+in `~/.contextstream/check-times.json`. A local run that ends with 75, 78, 126
+or 127 leaves no time: a wrapper turned the command away or its program wasn't
+found, so how long that took says nothing about the check.
+
+Use `contextstream-mcp run --remote-only -- <command>` on a machine that must
+not do the work, such as a small or a shared one. The command never runs
+there. Your account's hosted tool is asked whatever times are kept, and the
+command's exit status is `run`'s. Without a result of the command's own, `run`
+prints `contextstream: not run: ...` with the reason and exits with status 78:
+when remote checks are off, no account is set up, no hosted tool takes the
+command, the service declined it or doesn't stand by the run, or the
+connection broke and the run couldn't be joined again.
+
 A check you have run before can go straight to the hosted runner on a session
 grant, without asking the API. `contextstream-mcp run` and the local MCP
 server's `check` tool both use it. A check goes on a session when two things
@@ -272,7 +289,9 @@ no other process sees it. If the kernel doesn't allow that, or the path would
 hide your checkout, your home folder, the temporary folder or the place a
 symlinked `target` keeps `take-back/` in, `run` prints the two commands an
 administrator can run once to link that path to your checkout, then runs the
-line here.
+line here. It keeps the path, so the next run says this before it asks the
+runner to build anything. Before the first build the path isn't known; where
+the kernel refuses such namespaces, `run` says so first.
 
 `--tests-here` needs Linux on x86_64 or aarch64 with glibc, and an account
 that may take test executables back. Otherwise, or when any step on the way
@@ -282,10 +301,12 @@ a call that names one executable twice are asked for once more first, and
 nothing from such a call runs. Two cases don't fall back. When cargo fails
 remotely, its output and exit status are the result. When an executable
 needs a shared library this machine doesn't have, nothing runs: `run` lists
-the missing libraries and exits with status 75. Doctests, nextest, and tests
-that read `OUT_DIR` or a `CARGO_BIN_EXE_*` path at run time aren't supported:
-those paths lead into your local `target/`, where the files are missing or
-left over from an earlier local build.
+the missing libraries and exits with status 75. With `--remote-only` as well,
+the executables still run here, but the line itself never does: every case
+that would run it here, and a missing library, exits with status 78.
+Doctests, nextest, and tests that read `OUT_DIR` or a `CARGO_BIN_EXE_*` path
+at run time aren't supported: those paths lead into your local `target/`,
+where the files are missing or left over from an earlier local build.
 
 The managed session-start hooks in Claude Code, Cursor, Codex, Factory Droid,
 Qwen Code, Gemini CLI, Copilot CLI and Kimi Code can send `:prepare` in the

@@ -14,9 +14,11 @@
 //! the checkout above it, are not asked who may change them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use mcp_client::check_routing::EVIDENCE_MAX_AGE;
 use sha2::{Digest, Sha256};
 
 use super::decode::Decoder;
@@ -33,6 +36,8 @@ pub(super) const FOLDER: &str = "target/take-back";
 /// The sha256 of each file in the folder, kept by its size and modification time: `{name: [size,
 /// mtime_ns, sha256]}`, the file and form the service's own command-line client keeps too.
 const HASHES: &str = ".sums.json";
+/// The path the service built the tests at the last time, as the executables carry it.
+const BUILT_AT: &str = ".built-at";
 /// Held while a run uses the folder.
 const LOCK: &str = ".lock";
 /// Tells git that nothing in the folder is the person's work.
@@ -171,6 +176,24 @@ impl Store {
         kept.into_iter()
             .map(|(name, (_, _, sha256))| (name, sha256))
             .collect()
+    }
+
+    /// The path the service built this checkout's tests at the last time, when it is known from
+    /// the last days. It stays the same from one build to the next; one that is older is asked
+    /// for again, by a build.
+    pub fn built_at(&self) -> Option<PathBuf> {
+        let kept = std::fs::symlink_metadata(self.held.join(BUILT_AT)).ok()?;
+        let age = kept.modified().ok()?.elapsed().unwrap_or_default();
+        if age > EVIDENCE_MAX_AGE {
+            return None;
+        }
+        let path = PathBuf::from(OsString::from_vec(read_in(&self.held, BUILT_AT)?));
+        path.is_absolute().then_some(path)
+    }
+
+    /// Keep the path the service built the tests at, for [`Store::built_at`].
+    pub fn keep_built_at(&self, at: &Path) {
+        let _ = replace(&self.held, BUILT_AT, at.as_os_str().as_bytes());
     }
 
     /// Keep only the files a call named: one checkout keeps its newest set.

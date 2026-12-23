@@ -184,6 +184,8 @@ If the worker declines the check, `run` runs the command on your machine for fre
   cache for it; everything else runs locally as typed. Set
   `CONTEXTSTREAM_HOSTED_TOOLS=always` to send every supported check, or
   `CONTEXTSTREAM_HOSTED_TOOLS=off` to send none.
+  `contextstream-mcp run --remote-only -- <command>` never runs the command
+  on your machine: without a remote result it says why and exits with 78.
 - **Check saves in the background.** Speculative checks are off until you
   opt in. With remote checks enabled, set `CONTEXTSTREAM_SPECULATIVE_CHECKS=on`
   for the editor hooks, or set `speculative_checks` with `enabled` in

@@ -16,6 +16,10 @@
 //! here after a line that says why, unless a program it needs is not
 //! installed here: then nothing runs, a line says so, and it ends with 75.
 //!
+//! With `--remote-only` the command never runs here. The service is asked
+//! whatever the times kept for the command say, and where there is no result
+//! of the command's own a line says why and the process ends with 78.
+//!
 //! A run whose stream breaks before its result is joined again when the
 //! service kept it (`mcp_tools::domains::hosted_tools::drive_run`): one line
 //! says so, and the output goes on where it stopped. A signal that ends this
@@ -30,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mcp_client::check_routing::{self, Outcome};
+use mcp_client::check_routing::{self, Outcome, Route};
 use mcp_client::command_hints::{self, CachedTool};
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::grant_session;
@@ -81,14 +85,28 @@ pub struct RemoteRunReceipt {
     /// itself, so for the next day it runs here without asking the service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept_here: bool,
-    /// Set when the command ran nowhere: the service did not run it and a
-    /// program it needs is not installed here. Its exit is [`NOT_RUN_EXIT`].
+    /// Set when the command ran nowhere: the service did not run it, and a
+    /// program it needs is not installed here (its exit is [`NOT_RUN_EXIT`])
+    /// or `--remote-only` was given ([`REMOTE_ONLY_EXIT`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_run_because: Option<String>,
 }
 
 /// The exit status of a command that ran nowhere (EX_TEMPFAIL): no result of the command's own.
 const NOT_RUN_EXIT: i32 = 75;
+
+/// The exit status of `--remote-only` where the service has no result of the command's own
+/// (EX_CONFIG): it was not asked, it did not run the command, or the run ended without one.
+const REMOTE_ONLY_EXIT: i32 = 78;
+
+/// How `run` was asked to treat the command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    /// Name the remote call, and say why a command that is not sent runs here (`-v`).
+    pub verbose: bool,
+    /// Never run the command here (`--remote-only`).
+    pub remote_only: bool,
+}
 
 /// Why a command the service was asked to run is run here instead.
 #[derive(Debug, PartialEq)]
@@ -126,8 +144,11 @@ impl Declined {
 enum Remote {
     /// The service ran it: its exit status, the line said after its output, and metadata for the receipt.
     Ran(i32, String, Option<RemoteRunReceipt>),
-    /// It was not run there, so it is run here; why, when a call was tried.
-    Here(Option<Declined>),
+    /// The service was not asked to run it: why, in words for the person. It runs here as it
+    /// would without ContextStream.
+    NotAsked(String),
+    /// The service was asked and did not run it, or does not stand by the run: it runs here.
+    Here(Declined),
     /// It started on the service and ended there without a result, its output already written:
     /// how it ended, and why it was not joined again when that was tried.
     Broken(String),
@@ -176,7 +197,7 @@ impl Said {
 
 /// Run `command` and return the process's exit status.
 pub async fn run(tool: Option<String>, command: String) -> i32 {
-    run_with_verbosity(tool, command, false).await
+    run_with(tool, command, RunOptions::default()).await
 }
 
 /// The command line of the words typed after `run --`. One word is a shell command line, read as it is. Several are the
@@ -225,8 +246,8 @@ fn quoted_if_needed(word: &str) -> String {
     }
 }
 
-/// Run the command, reporting the API's call ID when verbose.
-pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: bool) -> i32 {
+/// Run the command as `options` ask and return the process's exit status.
+pub async fn run_with(tool: Option<String>, command: String, options: RunOptions) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     // A command typed with no tool named (`contextstream-mcp run -- cmd`, as
     // editors without the rewriting hook are told to write it) goes where the
@@ -237,8 +258,15 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
     // The local queue wrappers the person named: none unless named. Once a
     // tool's hints are read, those that apply to this line (see `try_remote`).
     let mut wrappers = check_routing::queue_wrappers_in_env();
-    if tool.is_none() && !off && !check_routing::route(&command, &wrappers, &cwd).is_hosted() {
-        return run_here_timed(&command, &cwd);
+    // Asked never to run here, the service is asked whatever the evidence says.
+    if tool.is_none() && !off && !options.remote_only {
+        let evidence = check_routing::evidence(&command, &wrappers, &cwd);
+        if let Route::Here(why) = check_routing::decide(&evidence) {
+            if options.verbose {
+                write_stderr_line(&here_line(&why.words(&evidence)));
+            }
+            return run_here_timed(&command, &cwd);
+        }
     }
     let started = Instant::now();
     let (remote, hosted_output_shown) = try_remote(
@@ -246,7 +274,7 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         &command,
         &mut wrappers,
         &cwd,
-        verbose,
+        options,
         None,
     )
     .await;
@@ -257,12 +285,19 @@ pub async fn run_with_verbosity(tool: Option<String>, command: String, verbose: 
         cwd,
         &wrappers,
         started,
+        options,
     )
 }
 
+/// The line `-v` says for a command that is not sent: why it runs here.
+fn here_line(why: &str) -> String {
+    format!("contextstream: running it here: {why}")
+}
+
 /// End `run` as its try on the service came out: the command's own status, its receipt and its
-/// last line. The command runs here when the service did not run it. `wrappers` are the local
-/// queue wrappers that apply to the line, as [`try_remote`] left them.
+/// last line. The command runs here when the service did not run it, unless `options` say that
+/// it never does ([`remote_only_end`]). `wrappers` are the local queue wrappers that apply to the
+/// line, as [`try_remote`] left them.
 fn conclude(
     remote: Remote,
     hosted_output_shown: bool,
@@ -270,7 +305,13 @@ fn conclude(
     cwd: PathBuf,
     wrappers: &[String],
     started: Instant,
+    options: RunOptions,
 ) -> i32 {
+    if options.remote_only {
+        if let Some(why) = why_not_there(&remote) {
+            return remote_only_end(&remote, &why, &command, &cwd, hosted_output_shown);
+        }
+    }
     match remote {
         Remote::Ran(status, said, receipt) => {
             if let Some(mut receipt) = receipt {
@@ -288,7 +329,8 @@ fn conclude(
         Remote::OutOfCredits => {
             if let Some(program) = missing_program(&command, wrappers) {
                 let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
-                return not_run_here(&command, &cwd, &reason, &program, false);
+                let why = declined_and_not_here(&reason, &program);
+                return not_run(&command, &cwd, why, NOT_RUN_EXIT, false);
             }
             write_stderr_line(&out_of_credits_line());
             run_here_timed(&command, &cwd)
@@ -300,18 +342,18 @@ fn conclude(
         Remote::Stopped => end_stopped(),
         // No hosted tool was asked (the switch is off, no account, no tool
         // takes it): the command runs as it would without ContextStream.
-        Remote::Here(None) => run_here(&command, &cwd),
-        Remote::Here(Some(declined)) => {
+        Remote::NotAsked(why) => {
+            if options.verbose {
+                write_stderr_line(&here_line(&why));
+            }
+            run_here(&command, &cwd)
+        }
+        Remote::Here(declined) => {
             // A program it needs that is not installed here would end it with
             // the shell's 127, which reads as a broken build: nothing runs.
             if let Some(program) = missing_program(&command, wrappers) {
-                return not_run_here(
-                    &command,
-                    &cwd,
-                    &declined.reason,
-                    &program,
-                    hosted_output_shown,
-                );
+                let why = declined_and_not_here(&declined.reason, &program);
+                return not_run(&command, &cwd, why, NOT_RUN_EXIT, hosted_output_shown);
             }
             let reason = declined.reason;
             write_stderr_line(&format!(
@@ -344,44 +386,79 @@ fn refusal_to_remember(for_the_command: bool) -> Option<Outcome> {
     for_the_command.then_some(Outcome::HostRefused)
 }
 
-/// End a command the service did not run, without running it here: a program
-/// it needs is not installed here. Nothing is remembered for its routing.
-fn not_run_here(
-    command: &str,
-    cwd: &Path,
-    reason: &str,
-    program: &str,
-    hosted_output_shown: bool,
-) -> i32 {
-    let receipt = not_run_receipt(command, cwd, reason, program, hosted_output_shown);
-    if let Some(why) = receipt.not_run_because.as_deref() {
-        write_stderr_line(&format!("contextstream: not run: {why}"));
+/// Why the service gave no result of the command's own, in words for the person: what
+/// `--remote-only` says where `run` runs the command here, or ends without a result.
+fn why_not_there(remote: &Remote) -> Option<String> {
+    match remote {
+        Remote::NotAsked(why) => Some(why.clone()),
+        Remote::Here(declined) => Some(format!("the service declined it ({})", declined.reason)),
+        Remote::OutOfCredits => Some(format!("{CREDIT_MESSAGE} {ADD_CREDITS}")),
+        Remote::Broken(how) => Some(format!("the remote run ended without a result ({how})")),
+        Remote::Ran(..) | Remote::Stopped => None,
     }
-    write_remote_receipt(&receipt);
-    NOT_RUN_EXIT
 }
 
-/// The receipt of a command that ran nowhere: the service did not run it, and
-/// `program`, which it needs, is not installed here.
+/// End `--remote-only` without a result of the command's own: a line says `why`, and nothing runs
+/// here. A refusal about the command itself is remembered as always. No time is: none was taken.
+fn remote_only_end(
+    remote: &Remote,
+    why: &str,
+    command: &str,
+    cwd: &Path,
+    hosted_output_shown: bool,
+) -> i32 {
+    if let Remote::Here(declined) = remote {
+        if let Some(outcome) = refusal_to_remember(declined.for_the_command) {
+            check_routing::remember(cwd, command, outcome);
+        }
+    }
+    // A run that broke off had begun and shown its output.
+    let shown = hosted_output_shown || matches!(remote, Remote::Broken(_));
+    not_run(command, cwd, kept_off(why), REMOTE_ONLY_EXIT, shown)
+}
+
+/// What `--remote-only` says of a command without a result, and `why` there is none: the reason
+/// comes last, since it can end with a command to copy.
+fn kept_off(why: &str) -> String {
+    format!("--remote-only keeps it off this machine, and {why}")
+}
+
+/// Why a command the service declined does not run here either: `program`, which it needs, is
+/// not installed here.
+fn declined_and_not_here(reason: &str, program: &str) -> String {
+    format!("the service declined it ({reason}), and {program} is not installed on this machine")
+}
+
+/// End a command that ran nowhere with `exit`, saying `why`. Nothing is remembered for its routing.
+fn not_run(command: &str, cwd: &Path, why: String, exit: i32, hosted_output_shown: bool) -> i32 {
+    write_stderr_line(&format!("contextstream: not run: {why}"));
+    write_remote_receipt(&not_run_receipt(
+        command,
+        cwd,
+        why,
+        exit,
+        hosted_output_shown,
+    ));
+    exit
+}
+
+/// The receipt of a command that ran nowhere, and `why`.
 fn not_run_receipt(
     command: &str,
     cwd: &Path,
-    reason: &str,
-    program: &str,
+    why: String,
+    exit: i32,
     hosted_output_shown: bool,
 ) -> RemoteRunReceipt {
-    let why = format!(
-        "the service declined it ({reason}), and {program} is not installed on this machine"
-    );
     RemoteRunReceipt {
         written_at_ms: now_unix_ms(),
         cwd: cwd.to_string_lossy().to_string(),
         command: command.to_string(),
-        exit: NOT_RUN_EXIT,
+        exit,
         seconds: None,
         ran_seconds: None,
         cached: false,
-        line: format!("[not run: {why}; exit {NOT_RUN_EXIT}]"),
+        line: format!("[not run: {why}; exit {exit}]"),
         ran_here_because: None,
         hosted_output_shown,
         kept_here: false,
@@ -389,11 +466,14 @@ fn not_run_receipt(
     }
 }
 
-/// Run the command here and remember how long it took, for the next routing decision.
+/// Run the command here and remember how long it took, for the next routing decision: not where
+/// it did not get to run, since that takes a moment whatever the check takes.
 fn run_here_timed(command: &str, cwd: &Path) -> i32 {
     let started = Instant::now();
     let status = run_here(command, cwd);
-    check_routing::remember(cwd, command, Outcome::RanHere(started.elapsed()));
+    if !check_routing::did_not_run(status) {
+        check_routing::remember(cwd, command, Outcome::RanHere(started.elapsed()));
+    }
     status
 }
 
@@ -646,11 +726,11 @@ async fn try_remote(
     command: &str,
     wrappers: &mut Vec<String>,
     cwd: &Path,
-    verbose: bool,
+    options: RunOptions,
     take: Option<&mut dyn TakeBack>,
 ) -> (Remote, bool) {
     let mut wrote = false;
-    let remote = try_remote_inner(tool, command, wrappers, cwd, verbose, take, &mut wrote).await;
+    let remote = try_remote_inner(tool, command, wrappers, cwd, options, take, &mut wrote).await;
     let shown = wrote && matches!(remote, Remote::Here(_));
     (remote, shown)
 }
@@ -660,16 +740,19 @@ async fn try_remote_inner(
     command: &str,
     wrappers: &mut Vec<String>,
     cwd: &Path,
-    verbose: bool,
+    options: RunOptions,
     mut take: Option<&mut dyn TakeBack>,
     wrote_output: &mut bool,
 ) -> Remote {
     if command_hints::off_in_env() || command_hints::off_in_command(command) {
-        return Remote::Here(None);
+        return Remote::NotAsked(format!(
+            "hosted tools are off ({}=off)",
+            command_hints::ENV_SWITCH
+        ));
     }
     let config = crate::hook_handlers::common::load_config(&cwd.to_string_lossy());
     if !config.is_configured() {
-        return Remote::Here(None);
+        return Remote::NotAsked("no ContextStream account is set up for this folder".into());
     }
     let identity = command_hints::local_identity(&config.api_key);
     let client_config = mcp_types::Config {
@@ -689,7 +772,7 @@ async fn try_remote_inner(
     let session = SessionManager::new(client.clone(), client_config);
     let Some(cache) = command_hints_for_run(&client, &session, &identity, HINTS_BUDGET).await
     else {
-        return Remote::Here(None);
+        return Remote::NotAsked("the service could not be asked what it takes".into());
     };
     // The service is sent the check: a local queue wrapper has no queue there, and is no command it takes.
     // A wrapper that is no program here is left in: what it does cannot be told, as before.
@@ -710,21 +793,25 @@ async fn try_remote_inner(
         None => cache.tool_for(&sent),
     };
     let Some(cached) = cached else {
-        return Remote::Here(None);
+        return Remote::NotAsked(match tool {
+            Some(name) => format!("this account has no hosted tool named {name}"),
+            None => "no hosted tool of this account takes the command".into(),
+        });
     };
     let Some(tool) = hosted_tool(cached) else {
-        return Remote::Here(None);
+        return Remote::NotAsked(format!(
+            "the hosted tool {} does not run commands on a stream",
+            cached.name
+        ));
     };
 
     // The call is made while the rest of the snapshot is taken: it needs only who the repository is.
     let pending = match begin_snapshot(&session, &tool).await {
         Ok(Some(pending)) => pending,
-        Ok(None) => return Remote::Here(None),
-        Err(_) => {
-            return Remote::Here(Some(Declined::for_now(
-                "this checkout could not be described",
-            )))
+        Ok(None) => {
+            return Remote::NotAsked(format!("the hosted tool {} takes no checkout", tool.name))
         }
+        Err(_) => return Remote::Here(Declined::for_now("this checkout could not be described")),
     };
     let mut arguments = serde_json::Map::new();
     arguments.insert(
@@ -784,9 +871,9 @@ async fn try_remote_inner(
                             ContentItem::Text { text } => frames::display_text(text),
                             _ => None,
                         });
-                        return Remote::Here(Some(Declined::for_now(
+                        return Remote::Here(Declined::for_now(
                             reason.unwrap_or_else(|| "the call was not taken".into()),
-                        )));
+                        ));
                     }
                 }
             }
@@ -796,13 +883,13 @@ async fn try_remote_inner(
         let mut data = data;
         if let Some(take) = take.as_deref_mut() {
             if let Err(reason) = take.prepare(&mut data) {
-                return Remote::Here(Some(Declined::for_now(reason)));
+                return Remote::Here(Declined::for_now(reason));
             }
         }
         let take_again = take.as_deref().map(|take| take.request());
         // What such a call takes of the executables is said to the service as it is taken.
         let acknowledged = take.as_deref().map(|take| take.acknowledged());
-        if verbose {
+        if options.verbose {
             if let Some(id) = ["/call/id", "/stream/request/id"]
                 .into_iter()
                 .find_map(|path| {
@@ -816,15 +903,13 @@ async fn try_remote_inner(
         }
         let call = match stream_call(&data) {
             Ok(call) => call,
-            Err(message) => return Remote::Here(Some(Declined::for_now(message))),
+            Err(message) => return Remote::Here(Declined::for_now(message)),
         };
         if let Some(begun) = pending.take() {
             taken = match begun.finish(&tool.name).await {
                 Ok(snapshot) => Some(snapshot),
                 Err(_) => {
-                    return Remote::Here(Some(Declined::for_now(
-                        "this checkout could not be described",
-                    )))
+                    return Remote::Here(Declined::for_now("this checkout could not be described"))
                 }
             };
             // A type check's inputs that git ignores go with it, exactly as they are here: read
@@ -834,14 +919,12 @@ async fn try_remote_inner(
                 .unwrap_or(command);
             if let Some(snapshot) = taken.as_mut() {
                 if let Err(why) = snapshot.carry_type_check_inputs(None, sent).await {
-                    return Remote::Here(Some(Declined::for_now(why)));
+                    return Remote::Here(Declined::for_now(why));
                 }
             }
         }
         let Some(snapshot) = taken.as_ref() else {
-            return Remote::Here(Some(Declined::for_now(
-                "this checkout could not be described",
-            )));
+            return Remote::Here(Declined::for_now("this checkout could not be described"));
         };
 
         let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
@@ -853,7 +936,7 @@ async fn try_remote_inner(
                 match event {
                     Event::Output(bytes) => {
                         if !wrote {
-                            if let Some(mark) = output_mark(DELIVERY) {
+                            if let Some(mark) = output_mark(DELIVERY, options.remote_only) {
                                 write_stderr_line(mark);
                             }
                         }
@@ -958,11 +1041,14 @@ async fn try_remote_inner(
 /// rejects the result, `outcome` explains the fallback after the streamed output.
 const DELIVERY: Delivery = Delivery::Streamed;
 
-/// The line said on stderr before the first byte of the run's output, when it is shown as it prints.
-fn output_mark(delivery: Delivery) -> Option<&'static str> {
-    (delivery == Delivery::Streamed).then_some(
-        "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, it runs here)",
-    )
+/// The line said on stderr before the first byte of the run's output, when it is shown as it prints: also what
+/// follows output the host does not stand by, which is a run here or, with `--remote-only`, an end without a result.
+fn output_mark(delivery: Delivery, remote_only: bool) -> Option<&'static str> {
+    (delivery == Delivery::Streamed).then_some(if remote_only {
+        "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, this ends with 78)"
+    } else {
+        "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, it runs here)"
+    })
 }
 
 /// Why the service did not stand by the output it already sent.
@@ -1119,7 +1205,7 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
         Ok(frame) if frame.get("ran").and_then(Value::as_bool) == Some(true) => {
             match host_fault(&frame) {
                 // The output shown is not the verdict: the command runs here, after a last line that says why.
-                Some(said) => Remote::Here(Some(Declined::for_now(said))),
+                Some(said) => Remote::Here(Declined::for_now(said)),
                 None => {
                     let exit = exit_status(&frame);
                     let summary_line = ran_line(&frame);
@@ -1148,22 +1234,22 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
             }
         }
         // Refused after its output was shown (mcd's checks after the run): the output does not count; it runs here.
-        Ok(frame) if wrote => Remote::Here(Some(Declined::of_frame(
+        Ok(frame) if wrote => Remote::Here(Declined::of_frame(
             format!(
                 "the host did not stand by the output above: {}",
                 refusal_reason(&frame)
             ),
             &frame,
-        ))),
-        Ok(frame) => Remote::Here(Some(Declined::of_frame(
+        )),
+        Ok(frame) => Remote::Here(Declined::of_frame(
             frames::declined_reason(&frame)
                 .map(|reason| frames::decline_explanation(&reason).to_string())
                 .unwrap_or_else(|| "the service declined to run it".to_string()),
             &frame,
-        ))),
+        )),
         Err(failure) if failure.stopped => Remote::Stopped,
         Err(failure) if wrote => Remote::Broken(failure.how()),
-        Err(failure) => Remote::Here(Some(Declined::for_now(failure.words()))),
+        Err(failure) => Remote::Here(Declined::for_now(failure.words())),
     }
 }
 
@@ -2080,8 +2166,8 @@ mod tests {
     use serde_json::json;
 
     /// Why a command runs here, when that says nothing about the next call.
-    fn for_now(reason: String) -> Option<Declined> {
-        Some(Declined::for_now(reason))
+    fn for_now(reason: String) -> Declined {
+        Declined::for_now(reason)
     }
 
     /// The stream of a remote run opens as soon as `stop_on_signal` returns,
@@ -2155,13 +2241,19 @@ mod tests {
     #[test]
     fn the_output_comes_as_it_prints_under_a_mark_that_says_so() {
         assert_eq!(DELIVERY, Delivery::Streamed);
-        let mark = output_mark(DELIVERY).expect("a streamed run's output is marked");
-        assert!(mark.starts_with("contextstream: "), "{mark}");
-        assert!(mark.contains("as it prints"), "{mark}");
-        // the last line is not always the verdict: after a run the host does not stand by, the command runs here
-        assert!(!mark.contains("the verdict is the last line"), "{mark}");
-        assert!(mark.contains("if the host does not stand by it"), "{mark}");
-        assert_eq!(output_mark(Delivery::Buffered), None);
+        for (remote_only, then) in [(false, "it runs here"), (true, "this ends with 78")] {
+            let mark =
+                output_mark(DELIVERY, remote_only).expect("a streamed run's output is marked");
+            assert!(mark.starts_with("contextstream: "), "{mark}");
+            assert!(mark.contains("as it prints"), "{mark}");
+            // the last line is not always the verdict: after a run the host does not stand by, the command runs here
+            assert!(!mark.contains("the verdict is the last line"), "{mark}");
+            assert!(
+                mark.contains(&format!("if the host does not stand by it, {then})")),
+                "{mark}"
+            );
+            assert_eq!(output_mark(Delivery::Buffered, remote_only), None);
+        }
     }
 
     /// When the host says a failure was its own (mcd's `environment` on a streamed result), the last line says so and
@@ -2171,10 +2263,10 @@ mod tests {
         let frame = json!({"ran": true, "exit": 1, "seconds": 3.2, "environment": {
             "refused_code": "host_oom", "detail": "the host ran out of memory during the run", "stage": "after the run"}});
         match outcome(Ok(frame), true) {
-            Remote::Here(Some(Declined {
+            Remote::Here(Declined {
                 reason: said,
                 for_the_command: false,
-            })) => {
+            }) => {
                 assert!(
                     said.starts_with("the host's fault, not your change"),
                     "{said}"
@@ -2258,7 +2350,7 @@ mod tests {
         }
         // Set here: the tests it skipped may run here, so it runs here, and the line is true.
         match outcome(Ok(named("PATH", 0)), true) {
-            Remote::Here(Some(Declined { reason, .. })) => {
+            Remote::Here(Declined { reason, .. }) => {
                 assert!(
                     reason.contains("the run reads PATH, which the session sets"),
                     "{reason}"
@@ -2269,7 +2361,7 @@ mod tests {
         // A run that failed runs here as before, set here or not.
         for name in [NOT_SET, "PATH"] {
             let failed = outcome(Ok(named(name, 1)), true);
-            assert!(matches!(failed, Remote::Here(Some(_))), "{failed:?}");
+            assert!(matches!(failed, Remote::Here(_)), "{failed:?}");
         }
         // A name the host could not give, or another cause: the host's word as before.
         let unset = |_: &str| false;
@@ -2551,18 +2643,18 @@ mod tests {
         let frame = json!({"type": "result", "ran": false, "exit": 2, "refused": reason});
         assert_eq!(
             outcome(Ok(frame), false),
-            Remote::Here(Some(Declined {
+            Remote::Here(Declined {
                 reason: reason.to_string(),
                 for_the_command: true,
-            }))
+            })
         );
         // With no words of its own, the generic line, still about the command.
         assert_eq!(
             outcome(Ok(json!({"ran": false, "exit": 2})), false),
-            Remote::Here(Some(Declined {
+            Remote::Here(Declined {
                 reason: "the service declined to run it".to_string(),
                 for_the_command: true,
-            }))
+            })
         );
     }
 
@@ -2584,7 +2676,7 @@ mod tests {
             json!({"ran": false, "exit": 75, "refused_class": "session", "refused": "Node 26 here"}),
         ];
         let declined = |frame: &Value, wrote: bool| match outcome(Ok(frame.clone()), wrote) {
-            Remote::Here(Some(declined)) => declined,
+            Remote::Here(declined) => declined,
             other => panic!("{other:?}"),
         };
         for frame in &lasting {
@@ -2654,14 +2746,14 @@ mod tests {
     fn a_command_that_ran_nowhere_is_said_to_be_no_result() {
         let tmp = tempfile::tempdir().unwrap();
         let cmd = "cargo check -p mcp-server";
+        let why = "the service declined it (the repo-fddfdca1 workspace is busy), and cargo is not installed on this machine";
         let receipt = not_run_receipt(
             cmd,
             Path::new("/work/mcp"),
-            "the repo-fddfdca1 workspace is busy",
-            "cargo",
+            declined_and_not_here("the repo-fddfdca1 workspace is busy", "cargo"),
+            NOT_RUN_EXIT,
             false,
         );
-        let why = "the service declined it (the repo-fddfdca1 workspace is busy), and cargo is not installed on this machine";
         assert_eq!(receipt.exit, NOT_RUN_EXIT);
         assert_eq!(receipt.not_run_because.as_deref(), Some(why));
         assert_eq!(receipt.ran_here_because, None);
@@ -2695,6 +2787,40 @@ mod tests {
         }))
         .unwrap();
         assert!(!old.kept_here && old.not_run_because.is_none());
+    }
+
+    /// `--remote-only` ends with 78 whenever there is no result of the command's own, and says why: every way out of
+    /// a try but the command's own end and a signal.
+    #[test]
+    fn remote_only_has_a_reason_for_every_end_without_a_result() {
+        let because = |remote: Remote| why_not_there(&remote);
+        assert_eq!(
+            because(Remote::NotAsked(
+                "no hosted tool of this account takes the command".into()
+            ))
+            .as_deref(),
+            Some("no hosted tool of this account takes the command")
+        );
+        assert_eq!(
+            because(Remote::Here(Declined::for_now("no machine could be had"))).as_deref(),
+            Some("the service declined it (no machine could be had)")
+        );
+        assert_eq!(
+            because(Remote::Broken("the connection ended".into())).as_deref(),
+            Some("the remote run ended without a result (the connection ended)")
+        );
+        let credits = because(Remote::OutOfCredits).unwrap();
+        assert!(
+            credits.starts_with(CREDIT_MESSAGE) && credits.contains(ADD_CREDITS),
+            "{credits}"
+        );
+        assert_eq!(because(Remote::Ran(1, "[ran remotely]".into(), None)), None);
+        assert_eq!(because(Remote::Stopped), None);
+        // The reason ends the line: it can end with a command to copy.
+        assert_eq!(
+            kept_off("the service declined it (no machine could be had)"),
+            "--remote-only keeps it off this machine, and the service declined it (no machine could be had)"
+        );
     }
 
     /// The hook said "this command will run here for the next day" after every refusal; only after one about the

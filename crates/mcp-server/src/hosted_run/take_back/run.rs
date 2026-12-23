@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use mcp_client::{check_routing, command_hints};
 
 use super::super::{
-    conclude, now_unix_ms, status_code, try_remote, write_remote_receipt, write_stderr_line,
-    RemoteRunReceipt, NOT_RUN_EXIT,
+    conclude, not_run, now_unix_ms, status_code, try_remote, write_remote_receipt,
+    write_stderr_line, RemoteRunReceipt, RunOptions, NOT_RUN_EXIT, REMOTE_ONLY_EXIT,
 };
 use super::bound;
 use super::line::TestLine;
@@ -20,9 +20,9 @@ use super::taking::{Host, Taken, Taking, Verdict};
 use super::{here_as_typed, RUNNING};
 
 /// Run `command`, a `cargo test` line, with its tests compiled remotely and run here.
-pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: bool) -> i32 {
+pub(super) async fn tests_here(tool: Option<String>, command: String, options: RunOptions) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    let here = |reason: String, shown: bool| here_as_typed(&command, &cwd, reason, shown);
+    let here = |reason: String, shown: bool| here_as_typed(&command, &cwd, reason, shown, options);
     let line = match TestLine::read(&command) {
         Ok(line) => line,
         Err(why) => return here(why, false),
@@ -44,6 +44,10 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: b
         Ok(store) => store,
         Err(why) => return here(why, false),
     };
+    if let Err(why) = can_run_what_comes(&store, &root, &line) {
+        drop(store);
+        return here(why, false);
+    }
     let mut asked_again = false;
     loop {
         let mut taking = Taking::new(host.clone(), store.have(), store.held().to_path_buf());
@@ -54,14 +58,16 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: b
             &line.remote,
             &mut wrappers,
             &cwd,
-            verbose,
+            options,
             Some(&mut taking),
         )
         .await;
         // The folder is let go of before the line runs here: another run in this checkout need
         // not wait for that.
         match taking.verdict(remote, shown) {
-            Verdict::Run(taken) => return run_taken(taken, &line, &root, store, &command, &cwd),
+            Verdict::Run(taken) => {
+                return run_taken(taken, &line, &root, store, &command, &cwd, options)
+            }
             Verdict::Again(why) if !asked_again => {
                 write_stderr_line(&format!(
                     "contextstream: {why}; asking the service once more"
@@ -89,10 +95,47 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, verbose: b
                     cwd.clone(),
                     &wrappers,
                     Instant::now(),
+                    options,
                 );
             }
         }
     }
+}
+
+/// Before anything is built: why its executables could not run here, as far as that is known.
+/// They carry the path the service builds this checkout at, which the last build told. Where it
+/// is not this checkout and the kernel does not let this user bind it, the build would be for
+/// nothing. Where no path is known yet, only a build tells it, and with it what an administrator
+/// can do: a line says so where the kernel refuses, and the build goes on.
+fn can_run_what_comes(store: &Store, root: &Path, line: &TestLine) -> Result<(), String> {
+    match store.built_at() {
+        Some(at) if bound::resolves_to(&at, root) => Ok(()),
+        Some(at) => can_bind(&at, root, &[], store.dir(), &line.assignments)
+            .map_err(|why| cannot_bind(&why, &at, root)),
+        None => {
+            // Asked with any path: what matters is whether the kernel lets this user in at all.
+            let any = std::env::temp_dir().join("contextstream-take-back/tree");
+            let refused = bound::probe(&any, root, root, &line.assignments)
+                .err()
+                .filter(|why| why.starts_with(bound::REFUSED));
+            if let Some(why) = refused {
+                write_stderr_line(&format!(
+                    "contextstream: {why}: the tests can run here only where the path they are \
+                     built at leads to this checkout, and this build tells that path"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Why the tests cannot run at `at`, the path they are built at, and what an administrator can do.
+fn cannot_bind(why: &str, at: &Path, root: &Path) -> String {
+    format!(
+        "the tests cannot run at the path they were built at: {why}; for them to run here with \
+         no namespace, an administrator can run once: {}",
+        bound::advice(at, root)
+    )
 }
 
 /// Run the executables a call brought back, in cargo's order.
@@ -103,7 +146,9 @@ fn run_taken(
     store: Store,
     command: &str,
     cwd: &Path,
+    options: RunOptions,
 ) -> i32 {
+    store.keep_built_at(&taken.tree_at);
     let names: BTreeSet<&str> = taken
         .executables
         .iter()
@@ -130,23 +175,26 @@ fn run_taken(
         }
     }
     if !missing.is_empty() {
-        return not_run(command, cwd, &missing);
+        // Compiling the tests here would not give them any.
+        let why = format!(
+            "the test executables need what this machine does not have: {}; install it, then run \
+             the line again",
+            missing.join(", ")
+        );
+        let exit = if options.remote_only {
+            REMOTE_ONLY_EXIT
+        } else {
+            NOT_RUN_EXIT
+        };
+        return not_run(command, cwd, why, exit, true);
     }
     let bound_at = if runs.is_empty() || bound::resolves_to(&taken.tree_at, root) {
         None
     } else {
         if let Err(why) = can_bind(&taken.tree_at, root, &runs, store.dir(), &line.assignments) {
             drop(store);
-            let advice = bound::advice(&taken.tree_at, root);
-            return here_as_typed(
-                command,
-                cwd,
-                format!(
-                    "the tests cannot run at the path they were built at: {why}; for them to run \
-                     here with no namespace, an administrator can run once: {advice}"
-                ),
-                taken.shown,
-            );
+            let why = cannot_bind(&why, &taken.tree_at, root);
+            return here_as_typed(command, cwd, why, taken.shown, options);
         }
         Some(taken.tree_at.as_path())
     };
@@ -280,32 +328,6 @@ fn ended(
     }
     write_stderr_line(said);
     status
-}
-
-/// End without running anything: the executables need libraries this machine does not have, and
-/// compiling the tests here would not give them any.
-fn not_run(command: &str, cwd: &Path, missing: &[String]) -> i32 {
-    let why = format!(
-        "the test executables need what this machine does not have: {}; install it, then run \
-         the line again",
-        missing.join(", ")
-    );
-    write_stderr_line(&format!("contextstream: not run: {why}"));
-    write_remote_receipt(&RemoteRunReceipt {
-        written_at_ms: now_unix_ms(),
-        cwd: cwd.to_string_lossy().to_string(),
-        command: command.to_string(),
-        exit: NOT_RUN_EXIT,
-        seconds: None,
-        ran_seconds: None,
-        cached: false,
-        line: format!("[not run: {why}; exit {NOT_RUN_EXIT}]"),
-        ran_here_because: None,
-        hosted_output_shown: true,
-        kept_here: false,
-        not_run_because: Some(why),
-    });
-    NOT_RUN_EXIT
 }
 
 /// The root of the checkout `cwd` is in, as git names it: the root the snapshot is taken from.

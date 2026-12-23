@@ -346,7 +346,7 @@ enum Commands {
 
     /// Run a command through the tool your account has for it, or here
     #[command(
-        long_about = "Run a command. When a tool your ContextStream account has says it takes the command, the command goes to that tool (a description of your checkout's changes goes with it; see docs/data-handling.md), its output is printed as it arrives, and this process ends with the command's own exit status. Otherwise, or when that tool does not run it or cannot be reached, the command runs here in the current folder with your shell, exactly as if you had typed it. CONTEXTSTREAM_HOSTED_TOOLS=off always runs it here. A command behind a local queue wrapper named in CONTEXTSTREAM_QUEUE_WRAPPERS (comma-separated program names; none by default) is sent without the wrapper, and runs here as typed. The editor hook for Claude Code hands matching shell commands to this command.\n\nWith --tests-here, a line that is one `cargo test` is compiled by that tool, and the test executables come back and run here, where the services they need are (a database in Docker, say): `contextstream-mcp run --tests-here -- cargo test -p api -- --nocapture`. They are kept in target/take-back/ of the checkout. It needs Linux on x86_64 or aarch64 with glibc, and an account that may take test executables back; otherwise, or when anything on the way fails, a line says why and the command runs here as typed. See docs/clients.md."
+        long_about = "Run a command. When a tool your ContextStream account has says it takes the command, the command goes to that tool (a description of your checkout's changes goes with it; see docs/data-handling.md), its output is printed as it arrives, and this process ends with the command's own exit status. Otherwise, or when that tool does not run it or cannot be reached, the command runs here in the current folder with your shell, exactly as if you had typed it. CONTEXTSTREAM_HOSTED_TOOLS=off always runs it here. A command behind a local queue wrapper named in CONTEXTSTREAM_QUEUE_WRAPPERS (comma-separated program names; none by default) is sent without the wrapper, and runs here as typed. The editor hook for Claude Code hands matching shell commands to this command.\n\nWith --tests-here, a line that is one `cargo test` is compiled by that tool, and the test executables come back and run here, where the services they need are (a database in Docker, say): `contextstream-mcp run --tests-here -- cargo test -p api -- --nocapture`. They are kept in target/take-back/ of the checkout. It needs Linux on x86_64 or aarch64 with glibc, and an account that may take test executables back; otherwise, or when anything on the way fails, a line says why and the command runs here as typed.\n\nWith --remote-only, the command never runs here. Your account's tool is asked whatever your machine's own times say, and where it gives no result of the command (remote checks are off, no tool takes it, it was declined, or the run broke off), a line says why and this process ends with 78. Together with --tests-here, the test executables that come back still run here, and nothing is compiled here.\n\n-v says why a command runs here, and names the remote call of one that does not. See docs/clients.md."
     )]
     Run {
         /// The tool to use, when not the one whose hints match the command
@@ -356,6 +356,10 @@ enum Commands {
         /// For one `cargo test` line: compile the tests remotely and run their executables here
         #[arg(long)]
         tests_here: bool,
+
+        /// Never run the command here: without a remote result, say why and end with 78
+        #[arg(long)]
+        remote_only: bool,
 
         /// The command (a single quoted word is read as a shell command line; several are the words of one command)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, num_args = 1..)]
@@ -1210,6 +1214,7 @@ fn main() -> Result<()> {
         Some(Commands::Run {
             tool,
             tests_here,
+            remote_only,
             command,
         }) => {
             // A one-shot that is a stand-in for the command it runs: its exit status is
@@ -1218,18 +1223,16 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()?;
             let command = mcp_server::hosted_run::command_line(&command);
+            let options = mcp_server::hosted_run::RunOptions {
+                verbose: cli.verbose,
+                remote_only,
+            };
             let status = if tests_here {
                 runtime.block_on(mcp_server::hosted_run::run_tests_here(
-                    tool,
-                    command,
-                    cli.verbose,
+                    tool, command, options,
                 ))
             } else {
-                runtime.block_on(mcp_server::hosted_run::run_with_verbosity(
-                    tool,
-                    command,
-                    cli.verbose,
-                ))
+                runtime.block_on(mcp_server::hosted_run::run_with(tool, command, options))
             };
             std::process::exit(status);
         }

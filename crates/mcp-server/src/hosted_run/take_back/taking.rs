@@ -174,16 +174,11 @@ impl Taking {
     pub fn verdict(self, remote: Remote, shown: bool) -> Verdict {
         match remote {
             Remote::Stopped | Remote::OutOfCredits => Verdict::AsRun(remote, shown),
-            Remote::Here(None) => Verdict::Here(
-                "no hosted tool of this account takes the line".to_string(),
-                shown,
-            ),
+            Remote::NotAsked(why) => Verdict::Here(why, shown),
             // A call that passes its deadline while the executables come back ends 75: the run
             // was over, and the call made again is only bytes.
-            Remote::Here(Some(declined)) if self.cut || self.began => {
-                Verdict::Again(declined.reason)
-            }
-            Remote::Here(Some(declined)) => Verdict::Here(declined.reason, shown),
+            Remote::Here(declined) if self.cut || self.began => Verdict::Again(declined.reason),
+            Remote::Here(declined) => Verdict::Here(declined.reason, shown),
             Remote::Broken(how) => {
                 Verdict::Again(format!("the remote run ended without a result ({how})"))
             }
@@ -810,7 +805,7 @@ mod tests {
         let mut early = taking(&dir);
         early.ended(&Err(cut()), false);
         assert!(matches!(
-            early.verdict(Remote::Here(Some(Declined::for_now("gone"))), false),
+            early.verdict(Remote::Here(Declined::for_now("gone")), false),
             Verdict::Again(_)
         ));
         // The call passed its deadline while the executables came back: it ends 75, and the call
@@ -827,7 +822,7 @@ mod tests {
             false,
         );
         assert!(!dir.path().join("api-1.part").exists());
-        let deadline = || Remote::Here(Some(Declined::for_now("the call passed its deadline")));
+        let deadline = || Remote::Here(Declined::for_now("the call passed its deadline"));
         assert!(matches!(late.verdict(deadline(), false), Verdict::Again(_)));
         assert!(matches!(
             taking(&dir).verdict(deadline(), false),
@@ -1125,13 +1120,14 @@ mod tests {
         // Declined (another host, the account, the gateway), or no tool takes it.
         let declined = "take-back: this machine builds for x86_64-unknown-linux-gnu glibc 2.41";
         assert_eq!(
-            taking(&dir).verdict(Remote::Here(Some(Declined::for_now(declined))), true),
+            taking(&dir).verdict(Remote::Here(Declined::for_now(declined)), true),
             Verdict::Here(declined.to_string(), true)
         );
-        assert!(matches!(
-            taking(&dir).verdict(Remote::Here(None), false),
-            Verdict::Here(_, false)
-        ));
+        let none = "no hosted tool of this account takes the command";
+        assert_eq!(
+            taking(&dir).verdict(Remote::NotAsked(none.into()), false),
+            Verdict::Here(none.to_string(), false)
+        );
         // Cargo failed on the runner: its own exit and line, and nothing runs here.
         assert_eq!(
             taking(&dir).verdict(

@@ -24,6 +24,8 @@ pub(super) const SUBCOMMAND: &str = "__bound-exec";
 pub(super) const REFUSE_FOR_TESTS: &str = "CONTEXTSTREAM_TEST_REFUSE_NAMESPACES";
 /// This program as the kernel holds it, even when its file was replaced since it started.
 pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
+/// What the kernel's refusal of the namespaces begins with, in words.
+pub(super) const REFUSED: &str = "user namespaces are refused here";
 /// The helper's exit when it could not enter the namespaces or start the executable.
 const NOT_STARTED: i32 = 125;
 
@@ -301,9 +303,7 @@ pub(super) fn main_if_asked() -> Option<i32> {
 /// in that, and `tree` bound there with what is mounted under it.
 fn enter(at: &Path, tree: &Path) -> Result<(), String> {
     if std::env::var_os(REFUSE_FOR_TESTS).is_some_and(|value| !value.is_empty()) {
-        return Err(format!(
-            "user namespaces are refused here ({REFUSE_FOR_TESTS} is set)"
-        ));
+        return Err(format!("{REFUSED} ({REFUSE_FOR_TESTS} is set)"));
     }
     let cover =
         cover_of(at).ok_or_else(|| format!("{} is not a path this client binds", at.display()))?;
@@ -322,7 +322,7 @@ fn enter(at: &Path, tree: &Path) -> Result<(), String> {
     // thread.
     if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
         return Err(format!(
-            "user namespaces are refused here (unshare: {})",
+            "{REFUSED} (unshare: {})",
             std::io::Error::last_os_error()
         ));
     }
@@ -352,7 +352,7 @@ fn enter(at: &Path, tree: &Path) -> Result<(), String> {
 
 /// A step of [`enter`] the kernel refused.
 fn refused(what: &str, error: &std::io::Error) -> String {
-    format!("user namespaces are refused here ({what}: {error})")
+    format!("{REFUSED} ({what}: {error})")
 }
 
 /// mount(2), its errors in words.

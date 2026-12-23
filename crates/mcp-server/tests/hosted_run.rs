@@ -254,13 +254,210 @@ async fn hosted_run_verbose_shows_the_call_id_and_the_decline() {
             "{text}"
         );
     }
-    // A command the host declined is not sent to it again for a day: it runs
-    // here at once, with no call (the worker has no third answer to give) and
-    // nothing to explain.
+    // It took a moment here, so it is not sent again: it runs here at once,
+    // with no call (the worker has no third answer to give), and `-v` says why.
     let again = cli.run(&["-v"]).output().await.unwrap();
     assert_local(&again);
-    assert!(again.stderr.is_empty(), "{again:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&again.stderr),
+        "contextstream: running it here: its last run took 0.0 s here\n"
+    );
+    let quiet = cli.run(&[]).output().await.unwrap();
+    assert_local(&quiet);
+    assert!(quiet.stderr.is_empty(), "{quiet:?}");
     worker.await.unwrap();
+}
+
+/// A command nothing was asked about runs here without a word, as ever; `-v` says why it does.
+#[tokio::test]
+async fn verbose_says_why_a_command_the_service_was_not_asked_about_runs_here() {
+    let (worker_url, _) = scripted_worker(Vec::new()).await;
+    let (api, calls) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    let other = "printf other";
+    for (command, switch, why) in [
+        (
+            other,
+            "",
+            "no hosted tool of this account takes the command",
+        ),
+        (
+            COMMAND,
+            "off",
+            "hosted tools are off (CONTEXTSTREAM_HOSTED_TOOLS=off)",
+        ),
+    ] {
+        for verbose in [false, true] {
+            let options = if verbose { &["-v"][..] } else { &[] };
+            let ran = cli
+                .run_command(options, command)
+                .env(command_hints::ENV_SWITCH, switch)
+                .output()
+                .await
+                .unwrap();
+            let expected = if verbose {
+                vec![format!("contextstream: running it here: {why}")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(stderr_lines(&ran), expected, "{command}: {ran:?}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+// ---- A command that is never to run here ------------------------------------------------------
+
+/// The end of `--remote-only` without a result: 78, nothing run here, no time kept, and a last
+/// line that says why.
+fn assert_not_run(cli: &Cli, output: &Output, why: &str) {
+    assert_eq!(output.status.code(), Some(78), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("local-output"), "it ran here: {output:?}");
+    let lines = stderr_lines(output);
+    let last = lines.last().map(String::as_str).unwrap_or_default();
+    assert!(
+        last.starts_with(&format!(
+            "contextstream: not run: --remote-only keeps it off this machine, and {why}"
+        )),
+        "{why}: {lines:?}"
+    );
+    let times = std::fs::read_to_string(cli.hints_dir().join("check-times.json"));
+    assert!(
+        !times.unwrap_or_default().contains("local-output"),
+        "a time was kept"
+    );
+}
+
+#[tokio::test]
+async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothing_here() {
+    let declined = json!({"type": "result", "ran": false, "exit": 75,
+        "refused": "every machine is taken, so it runs in the session"});
+    let fault = json!({"type": "result", "ran": true, "exit": 1, "environment": {
+        "refused_code": "host_oom", "detail": "the host ran out of memory during the run"}});
+    for (acts, shown, why) in [
+        (
+            vec![json_frame(declined)],
+            "",
+            "the service declined it (every machine is taken",
+        ),
+        (
+            vec![accepted(), output("remote-output"), json_frame(fault)],
+            "remote-output",
+            "the service declined it (the host's fault, not your change: the host ran out of memory",
+        ),
+        (
+            vec![accepted(), output("remote-output"), Act::Cut],
+            "remote-output",
+            "the remote run ended without a result (the stream was cut ",
+        ),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![acts]).await;
+        let (api, calls) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let ran = cli.run(&["--remote-only"]).output().await.unwrap();
+        assert_not_run(&cli, &ran, why);
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), shown, "{why}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{why}");
+        // What is said before the output does not promise a run here.
+        let promised = stderr_lines(&ran)
+            .iter()
+            .any(|line| line.contains("it runs here"));
+        assert!(!promised, "{ran:?}");
+    }
+}
+
+#[tokio::test]
+async fn remote_only_ends_with_78_where_the_service_is_not_asked() {
+    let (worker_url, _) = scripted_worker(Vec::new()).await;
+    let (api, calls) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    let off = cli
+        .run(&["--remote-only"])
+        .env(command_hints::ENV_SWITCH, "off")
+        .output()
+        .await
+        .unwrap();
+    assert_not_run(
+        &cli,
+        &off,
+        "hosted tools are off (CONTEXTSTREAM_HOSTED_TOOLS=off)",
+    );
+    let not_taken = cli
+        .run_command(&["--remote-only"], "printf 'local-output, of no tool'")
+        .output()
+        .await
+        .unwrap();
+    assert_not_run(
+        &cli,
+        &not_taken,
+        "no hosted tool of this account takes the command",
+    );
+    let unknown = cli
+        .run(&["--remote-only", "--tool", "other"])
+        .output()
+        .await
+        .unwrap();
+    assert_not_run(
+        &cli,
+        &unknown,
+        "this account has no hosted tool named other",
+    );
+    let mut nobody = cli.run(&["--remote-only"]);
+    nobody.env_remove("CONTEXTSTREAM_API_KEY");
+    let nobody = nobody.output().await.unwrap();
+    assert_not_run(
+        &cli,
+        &nobody,
+        "no ContextStream account is set up for this folder",
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// A check that is fast here stays here; with `--remote-only` the service is asked all the same,
+/// and the command's end there is the end.
+#[tokio::test]
+async fn remote_only_asks_the_service_whatever_was_timed_here() {
+    let declined = json!({"type": "result", "ran": false, "exit": 75, "refused": "busy"});
+    let ran = json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5});
+    let (worker_url, _) = scripted_worker(vec![
+        vec![json_frame(declined)],
+        vec![accepted(), output("remote-output"), json_frame(ran)],
+    ])
+    .await;
+    let (api, calls) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    // Declined once, it ran here in a moment; after that it is not sent.
+    assert_local(&cli.run(&[]).output().await.unwrap());
+    assert_local(&cli.run(&[]).output().await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let there = cli.run(&["--remote-only"]).output().await.unwrap();
+    assert_eq!(there.status.code(), Some(23), "{there:?}");
+    assert_eq!(there.stdout, b"remote-output");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// A stand-in that turns a command away ends in a moment. That is no time of the check, or the
+/// next run would stay here for being fast.
+#[tokio::test]
+async fn a_command_that_did_not_get_to_run_here_is_sent_again() {
+    for (check, asked) in [
+        ("sh -c 'exit 78'", 2),
+        ("sh -c 'exit 75'", 2),
+        ("sh -c 'exit 126'", 2),
+        ("sh -c 'exit 127'", 2),
+        ("sh -c 'exit 1'", 1),
+    ] {
+        let declined =
+            || json_frame(json!({"type": "result", "ran": false, "exit": 75, "refused": "busy"}));
+        let (worker_url, _) = scripted_worker(vec![vec![declined()], vec![declined()]]).await;
+        let (api, sent) = queue_api_taking(worker_url, check).await;
+        let cli = Cli::new(api);
+        for _ in 0..2 {
+            cli.run_command(&[], check).output().await.unwrap();
+        }
+        assert_eq!(sent.lock().unwrap().len(), asked, "{check}");
+    }
 }
 
 #[tokio::test]
@@ -2262,6 +2459,113 @@ mod tests_here {
             tree_at.display()
         );
         assert!(said.contains(&link), "{said}");
+    }
+
+    /// The first build tells the path. Until something here leads to it, the next runs end before
+    /// anything is built; once an administrator linked it, the tests are built and run again.
+    #[tokio::test]
+    async fn tests_here_says_before_the_next_build_that_its_executables_could_not_run() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let file = script("api", &tree_at, 3);
+        let once = [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat();
+        let again = [same(EXE, &file), vec![built(&tree_at, &[&file])]].concat();
+        let (worker_url, _) = scripted_worker(vec![once, again]).await;
+        let (api, bodies) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let link = format!(
+            "mkdir -p {} && ln -s {} {}",
+            tree_at.parent().unwrap().display(),
+            checkout.root().display(),
+            tree_at.display()
+        );
+        let first_of_all = "and this build tells that path";
+        for (options, builds) in [
+            (&["--remote-only"][..], 1),
+            (&["--remote-only"], 1),
+            (&[], 1),
+        ] {
+            let output = checkout
+                .run(LINE, options)
+                .env(REFUSE, "1")
+                .output()
+                .await
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(said.contains(&link), "{said}");
+            let calls = checkout.cargo_calls().len();
+            if options.is_empty() {
+                assert_ran_as_typed(&checkout, &output);
+            } else {
+                assert_eq!(output.status.code(), Some(78), "{output:?}");
+                assert_eq!(calls, 0, "{output:?}");
+            }
+            assert_eq!(bodies.lock().unwrap().len(), builds, "{said}");
+        }
+        // Said by the first run alone, before the build that told the path.
+        let mut fresh = Checkout::new();
+        fresh.cli.url = checkout.cli.url.clone();
+        std::fs::create_dir_all(tree_at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(checkout.root(), &tree_at).unwrap();
+        let linked = checkout
+            .run(LINE, &["--remote-only"])
+            .env(REFUSE, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(linked.status.code(), Some(3), "{linked:?}");
+        assert!(
+            String::from_utf8_lossy(&linked.stdout).contains(&format!("api through={MARKER}")),
+            "{linked:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&linked.stderr).contains(first_of_all),
+            "{linked:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+    }
+
+    /// `--remote-only` keeps cargo off this machine and the tests on it.
+    #[tokio::test]
+    async fn tests_here_with_remote_only_runs_the_executables_here_and_compiles_nothing_here() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) =
+            scripted_worker(vec![
+                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+            ])
+            .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &["--remote-only"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("api args=--exact one"),
+            "{output:?}"
+        );
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+
+        // An account that may not take them back: nothing runs, and it says so.
+        let mut checkout = Checkout::new();
+        let (worker_url, _) = scripted_worker(Vec::new()).await;
+        let (api, _) = take_api(worker_url, false).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &["--remote-only"])
+            .output()
+            .await
+            .unwrap();
+        assert_not_run(
+            &checkout.cli,
+            &output,
+            "take-back is not on for this account",
+        );
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
     }
 
     /// The test switch that refuses namespaces, given as one of the line's own variables: the

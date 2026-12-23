@@ -5089,7 +5089,7 @@ async fn authenticate_api_key() -> Result<(String, String)> {
     ui::say(
         ui::Mark::Info,
         "Create or copy a key",
-        Some("https://contextstream.io/settings/api-keys"),
+        Some("https://contextstream.io/account/api-keys"),
     );
 
     loop {

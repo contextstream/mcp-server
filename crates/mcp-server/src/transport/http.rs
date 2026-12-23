@@ -11638,6 +11638,11 @@ mod initialize_key_tests {
         asked: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         saved: Arc<std::sync::Mutex<Vec<Saved>>>,
         scopes: Arc<std::sync::Mutex<ScopeRoute>>,
+        /// The projects it has: the workspace of each and the folder it was
+        /// indexed from.
+        projects: Arc<std::sync::Mutex<HashMap<String, (Uuid, String)>>>,
+        /// The project a search finds something in.
+        found_in: Arc<std::sync::Mutex<Option<Uuid>>>,
     }
 
     /// `/session/scope` of the API.
@@ -11660,7 +11665,9 @@ mod initialize_key_tests {
         Works,
         /// Reads what `init` stored, and takes no scope from the gateway.
         OnlyInit,
-        Unavailable,
+        /// Answers with this status, and keeps nothing. With 403 for a scope
+        /// given to it, it drops the one it had.
+        Answers(u16),
         Hangs,
     }
 
@@ -11690,6 +11697,9 @@ mod initialize_key_tests {
             let config = Config {
                 api_url,
                 is_http_transport: true,
+                // As the hosted gateway: without it `search` asks for a key
+                // of the process.
+                allow_header_auth: true,
                 ..Config::default()
             };
             hosted_gateway_of(config, 40)
@@ -11737,6 +11747,21 @@ mod initialize_key_tests {
                 }
                 json!({"status": "connected", "workspace_id": body["workspace_id"],
                        "workspace_name": "One", "session_id": body["session_id"]})
+            } else if path.contains("/search/") {
+                let found_in = json!(*self.found_in.lock().unwrap());
+                let found = found_in.is_string() && body["project_id"] == found_in;
+                let row = json!({"id": "1", "file_path": "src/a.rs", "content": "found",
+                                 "start_line": 1, "score": 1.0});
+                json!({"results": vec![row; found.into()], "total": usize::from(found)})
+            } else if let Some(id) = path.split("/projects/").nth(1) {
+                let id = id.split(['/', '?']).next().unwrap();
+                let known = self.projects.lock().unwrap().get(id).cloned();
+                let Some((workspace, folder)) = known else {
+                    return refused(StatusCode::NOT_FOUND);
+                };
+                json!({"id": id, "name": "Two", "workspace_id": workspace,
+                       "path": folder,
+                       "created_at": when, "updated_at": when})
             } else if path.contains("/workspaces/") {
                 let id = path.split('/').next_back().unwrap().split('?').next();
                 json!({"id": id, "name": "One", "created_at": when, "updated_at": when})
@@ -11766,7 +11791,12 @@ mod initialize_key_tests {
             };
             match does {
                 ScopeDoes::Missing => return refused(StatusCode::NOT_FOUND),
-                ScopeDoes::Unavailable => return refused(StatusCode::SERVICE_UNAVAILABLE),
+                ScopeDoes::Answers(status) => {
+                    if status == 403 && !reads {
+                        self.scopes.lock().unwrap().kept.remove(&(account, session));
+                    }
+                    return refused(StatusCode::from_u16(status).unwrap());
+                }
                 ScopeDoes::Hangs => tokio::time::sleep(Duration::from_secs(60)).await,
                 ScopeDoes::Works | ScopeDoes::OnlyInit => {}
             }
@@ -12149,8 +12179,12 @@ mod initialize_key_tests {
         for does in [
             ScopeDoes::Missing,
             ScopeDoes::OnlyInit,
-            ScopeDoes::Unavailable,
             ScopeDoes::Hangs,
+            ScopeDoes::Answers(402),
+            ScopeDoes::Answers(403),
+            ScopeDoes::Answers(429),
+            ScopeDoes::Answers(500),
+            ScopeDoes::Answers(503),
         ] {
             let api = Accounts::default();
             api.scope_route(if does == ScopeDoes::OnlyInit {
@@ -12228,9 +12262,60 @@ mod initialize_key_tests {
         }
     }
 
-    /// A move the API could not take is given to it again with a later call.
+    /// The scope the API keeps for the session `s` of `person`, of the kind
+    /// the gateway gave it: the workspace and the project.
+    fn kept_scope(api: &Accounts, person: Uuid) -> Option<(Value, Value)> {
+        let route = api.scopes.lock().unwrap();
+        let kept = route.kept.get(&(person, "s".to_string()))?;
+        Some((kept["workspace_id"].clone(), kept["project_id"].clone()))
+    }
+
+    /// A move the API does not take, whatever it answers, and while it still
+    /// has the scope before the move (a 503 can leave it): the session goes on
+    /// where it moved to, the API is not given the move with every call, and
+    /// it gets it with the first call five seconds later. From then on the
+    /// next process goes on there too.
     #[tokio::test]
     async fn a_move_the_api_missed_reaches_it_later() {
+        let missed = [402, 409, 429, 500, 503].map(|status| async move {
+            let api = Accounts::default();
+            api.scope_route(ScopeDoes::Works);
+            let (person, first, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let token = token_of(person, "own");
+            api.say(&token, Says::Account(person));
+            let (before, _) = api.start().await;
+            api.open(&before, &token, "s", first).await;
+            api.scope_route(ScopeDoes::Answers(status));
+            api.scopes.lock().unwrap().asked.clear();
+            api.open(&before, &token, "s", second).await;
+            for _ in 0..3 {
+                save(&before, &token, "s", &SAVES[0]).await;
+            }
+            let moved = ("/todos".to_string(), Some(second.to_string()));
+            assert_eq!(api.take_saved(), vec![moved; 3], "{status}");
+            assert_eq!(api.scopes.lock().unwrap().asked.len(), 1, "{status}");
+            let was = Some((json!(first), Value::Null));
+            assert_eq!(kept_scope(&api, person), was, "{status}");
+
+            api.scope_route(ScopeDoes::Works);
+            tokio::time::sleep(Duration::from_millis(5_200)).await;
+            save(&before, &token, "s", &SAVES[0]).await;
+            let is = Some((json!(second), Value::Null));
+            assert_eq!(kept_scope(&api, person), is, "{status}");
+            api.take_saved();
+            let (after, _) = api.start().await;
+            save(&after, &token, "s", &SAVES[0]).await;
+            let there = ("/todos".to_string(), Some(second.to_string()));
+            assert_eq!(api.take_saved(), [there], "{status}");
+        });
+        futures::future::join_all(missed).await;
+    }
+
+    /// The API refuses the scope a session moved to and drops the one before:
+    /// this process goes on, and the next one asks for `init` instead of
+    /// going back.
+    #[tokio::test]
+    async fn after_a_move_the_api_refuses_the_next_process_does_not_go_back() {
         let api = Accounts::default();
         api.scope_route(ScopeDoes::Works);
         let (person, first, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -12238,18 +12323,102 @@ mod initialize_key_tests {
         api.say(&token, Says::Account(person));
         let (before, _) = api.start().await;
         api.open(&before, &token, "s", first).await;
-        api.scope_route(ScopeDoes::Unavailable);
+        api.scope_route(ScopeDoes::Answers(403));
+        api.scopes.lock().unwrap().asked.clear();
         api.open(&before, &token, "s", second).await;
-        let kept = |api: &Accounts| {
-            let route = api.scopes.lock().unwrap();
-            route.kept[&(person, "s".to_string())]["workspace_id"].clone()
-        };
+        for _ in 0..3 {
+            save(&before, &token, "s", &SAVES[0]).await;
+        }
+        assert_eq!(api.take_saved().len(), 3);
+        assert_eq!(api.scopes.lock().unwrap().asked.len(), 1);
+        assert_eq!(kept_scope(&api, person), None);
+
         api.scope_route(ScopeDoes::Works);
-        save(&before, &token, "s", &SAVES[0]).await;
-        assert_eq!(kept(&api), json!(first), "not tried for every call");
-        tokio::time::sleep(Duration::from_millis(5_200)).await;
-        save(&before, &token, "s", &SAVES[0]).await;
-        assert_eq!(kept(&api), json!(second));
+        let (after, _) = api.start().await;
+        let answer = save(&after, &token, "s", &SAVES[0]).await;
+        assert!(answer.to_string().contains("Run init"), "{answer}");
+        assert_eq!(api.take_saved(), vec![]);
+    }
+
+    /// A session that never ran `init` is given a scope by the first project
+    /// it reads, and the next process goes on in it.
+    #[tokio::test]
+    async fn the_scope_a_project_action_gives_a_session_is_carried_on() {
+        let api = Accounts::default();
+        api.scope_route(ScopeDoes::Works);
+        let (person, workspace, project) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let token = token_of(person, "own");
+        api.say(&token, Says::Account(person));
+        let known = (project.to_string(), (workspace, "/example".to_string()));
+        api.projects.lock().unwrap().extend([known]);
+        let (before, _) = api.start().await;
+        let overview = json!({"action": "overview", "project_id": project});
+        call_tool(&before, &token, "s", "project", overview).await;
+        let given = Some((json!(workspace), json!(project)));
+        assert_eq!(kept_scope(&api, person), given);
+
+        let (after, session) = api.start().await;
+        save(&after, &token, "s", &SAVES[0]).await;
+        let saved = ("/todos".to_string(), Some(workspace.to_string()));
+        assert_eq!(api.take_saved(), [saved]);
+        let key = SessionKey::for_http_api_account(person, "s");
+        let scope = run_with_session_key(key, || session.state()).await;
+        assert_eq!(scope.project_id, Some(project));
+    }
+
+    /// A search that finds nothing in the session's project and something in
+    /// a related one. It moves the session there when this process has that
+    /// project's folder, as a gateway on its user's own machine can, and leaves
+    /// the session where it is otherwise, as the hosted one. The next process
+    /// goes on in the project the session is in.
+    #[tokio::test]
+    async fn the_scope_a_search_leaves_a_session_in_is_carried_on() {
+        let here = tempfile::tempdir().unwrap();
+        let here = here.path().to_string_lossy().into_owned();
+        for (folder, moves) in [(here, true), ("/example/second".to_string(), false)] {
+            let api = Accounts::default();
+            api.scope_route(ScopeDoes::Works);
+            let (person, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+            let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+            let token = token_of(person, "own");
+            api.say(&token, Says::Account(person));
+            api.projects.lock().unwrap().extend([
+                (first.to_string(), (workspace, "/example/first".to_string())),
+                (second.to_string(), (workspace, folder.clone())),
+            ]);
+            *api.found_in.lock().unwrap() = Some(second);
+
+            let (before, session) = api.start().await;
+            let open = json!({"action": "overview", "project_id": first});
+            call_tool(&before, &token, "s", "project", open).await;
+            let key = SessionKey::for_http_api_account(person, "s");
+            let related = mcp_session::RelatedProjectInfo {
+                project_id: second.to_string(),
+                name: "Two".to_string(),
+                path: folder,
+                relation: mcp_session::ProjectRelationKind::Sibling,
+            };
+            let related = HashMap::from([("two".to_string(), related)]);
+            run_with_session_key(key.clone(), || session.set_project_relations(related)).await;
+            let search = json!({"query": "where is it", "mode": "keyword"});
+            let answer = call_tool(&before, &token, "s", "search", search).await;
+            assert!(answer.to_string().contains("src/a.rs"), "{answer}");
+
+            let expected = if moves { second } else { first };
+            let scope = run_with_session_key(key.clone(), || session.state()).await;
+            assert_eq!(scope.project_id, Some(expected), "{moves}: {answer}");
+            let kept = Some((json!(workspace), json!(expected)));
+            assert_eq!(kept_scope(&api, person), kept, "{moves}");
+
+            let (after, session) = api.start().await;
+            save(&after, &token, "s", &SAVES[0]).await;
+            let scope = run_with_session_key(key, || session.state()).await;
+            assert_eq!(
+                scope.project_id,
+                Some(expected),
+                "{moves}: the next process"
+            );
+        }
     }
 
     #[tokio::test]

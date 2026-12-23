@@ -303,8 +303,9 @@ enum Commands {
     /// Run HTTP gateway mode
     #[command(hide = true)]
     Http {
-        /// Host to bind to
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Host to bind to. Other machines reach the gateway only with an
+        /// address of this one, or 0.0.0.0 for every address
+        #[arg(long, default_value = "127.0.0.1")]
         host: String,
 
         /// Port to listen on
@@ -5507,9 +5508,18 @@ async fn run_http_server(host: &str, port: u16) -> Result<()> {
 
     // Get auth settings from environment
     let jwt_secret = std::env::var("CONTEXTSTREAM_JWT_SECRET").ok();
-    let require_auth = std::env::var("MCP_HTTP_REQUIRE_AUTH")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
+    let require_auth = transport::http::caller_credential_required(
+        std::env::var("MCP_HTTP_REQUIRE_AUTH").ok().as_deref(),
+        host,
+    );
+    if !require_auth
+        && !transport::http::is_loopback_host(host)
+        && (config.api_key.is_some() || config.jwt.is_some())
+    {
+        eprintln!(
+            "⚠ MCP_HTTP_REQUIRE_AUTH=false: anyone who can reach {host}:{port} uses this gateway's own ContextStream credential."
+        );
+    }
 
     // Run HTTP server
     transport::http::run_http_server(
@@ -5688,6 +5698,19 @@ mod tests {
             .expect("run_http_server");
         let body = &source[start..start + source[start..].find("\n}\n").expect("end")];
         assert!(body.contains("mcp_client::set_runtime_self_update_disabled(true);"));
+    }
+
+    #[test]
+    fn the_http_gateway_is_for_this_machine_unless_told_otherwise() {
+        let host_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Some(Commands::Http { host, .. }) => host,
+            _ => panic!("http parses as the gateway command"),
+        };
+        assert_eq!(host_of(&["contextstream-mcp", "http"]), "127.0.0.1");
+        assert_eq!(
+            host_of(&["contextstream-mcp", "http", "--host", "0.0.0.0"]),
+            "0.0.0.0"
+        );
     }
 
     #[test]

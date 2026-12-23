@@ -781,6 +781,26 @@ pub fn create_router(state: HttpState) -> Router {
         .with_state(state)
 }
 
+/// Whether a server bound to `host` is reached from this machine only.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether every caller must bring a credential of its own. A call without one
+/// uses the gateway's, so unless `setting` (`MCP_HTTP_REQUIRE_AUTH`) says
+/// otherwise, only a gateway that other machines cannot reach allows that.
+pub fn caller_credential_required(setting: Option<&str>, host: &str) -> bool {
+    match setting.map(|value| value.trim().to_ascii_lowercase()) {
+        Some(value) if value == "true" || value == "1" => true,
+        Some(value) if value == "false" || value == "0" => false,
+        _ => !is_loopback_host(host),
+    }
+}
+
 /// Run the HTTP server.
 pub async fn run_http_server(
     registry: Arc<ToolRegistry>,
@@ -4272,12 +4292,23 @@ pub async fn auth_middleware(
         }
     }
 
+    let brings_no_credential = auth
+        .as_ref()
+        .is_none_or(|a| a.api_key.is_none() && a.jwt.is_none() && a.capsule_credential.is_none());
+
+    // A call without a credential uses the gateway's own, which a web page of
+    // another site must not get to do. The MCP endpoints checked the origin
+    // above; a caller with its own credential may call the rest from anywhere.
+    if brings_no_credential && !mcp_origin_is_allowed(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Origin is not allowed" })),
+        )
+            .into_response());
+    }
+
     // If auth is required, reject requests without credentials
-    if state.require_auth
-        && auth.as_ref().is_none_or(|a| {
-            a.api_key.is_none() && a.jwt.is_none() && a.capsule_credential.is_none()
-        })
-    {
+    if state.require_auth && brings_no_credential {
         return Err(oauth_unauthorized_response(
             &headers,
             path,
@@ -7753,6 +7784,66 @@ mod tests {
                 std::env::set_var("CONTEXTSTREAM_PUBLIC_MCP_ORIGIN", value);
             } else {
                 std::env::remove_var("CONTEXTSTREAM_PUBLIC_MCP_ORIGIN");
+            }
+        }
+
+        #[test]
+        fn only_a_gateway_for_this_machine_lends_its_credential() {
+            for host in ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2"] {
+                assert!(!caller_credential_required(None, host), "{host}");
+            }
+            for host in ["0.0.0.0", "::", "192.168.1.5", "gateway.example", ""] {
+                assert!(caller_credential_required(None, host), "{host}");
+                assert!(caller_credential_required(Some("maybe"), host), "{host}");
+                assert!(!caller_credential_required(Some("false"), host), "{host}");
+                assert!(!caller_credential_required(Some("0"), host), "{host}");
+            }
+            for setting in ["true", "1", " TRUE "] {
+                assert!(caller_credential_required(Some(setting), "127.0.0.1"));
+            }
+        }
+
+        #[tokio::test]
+        async fn another_sites_page_cannot_use_the_gateways_credential() {
+            let app = create_router(create_auth_state(false, None));
+            let send =
+                |path: &'static str, origin: Option<&'static str>, key: Option<&'static str>| {
+                    let mut request = Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("host", "127.0.0.1:8787")
+                        .header("content-type", "application/json");
+                    if let Some(origin) = origin {
+                        request = request.header("origin", origin);
+                    }
+                    if let Some(key) = key {
+                        request = request.header("x-api-key", key);
+                    }
+                    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+                    app.clone().oneshot(request.body(Body::from(body)).unwrap())
+                };
+
+            for path in [
+                "/api/v1/rpc",
+                "/api/v1/initialize",
+                "/api/v1/tools/call",
+                "/api/v1/tools/workspace",
+                "/mcp",
+            ] {
+                for origin in ["https://site.example", "http://site.example:8787", "null"] {
+                    let response = send(path, Some(origin), None).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {origin}");
+                }
+            }
+
+            let path = "/api/v1/rpc";
+            for (origin, key) in [
+                (None, None),
+                (Some("http://localhost:3000"), None),
+                (Some("https://site.example"), Some("callers-own-key")),
+            ] {
+                let response = send(path, origin, key).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{origin:?} {key:?}");
             }
         }
 

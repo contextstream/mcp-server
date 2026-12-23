@@ -9926,6 +9926,9 @@ fn extract_local_match_snippet(
     snippet
 }
 
+/// Where a result's file is in the checkout at `folder_path`, or `None` when it
+/// is not a file of that checkout: a path with `..` in it, an absolute path
+/// elsewhere, or one that a symlink takes out of the folder.
 fn local_result_path(folder_path: &Path, file_path: &str) -> Option<PathBuf> {
     let normalized = strip_trailing_line_suffix(&file_path.replace('\\', "/"));
     let trimmed = normalized.trim();
@@ -9934,12 +9937,6 @@ fn local_result_path(folder_path: &Path, file_path: &str) -> Option<PathBuf> {
     }
 
     let candidate = Path::new(trimmed);
-    if candidate.is_absolute() {
-        return candidate
-            .starts_with(folder_path)
-            .then(|| candidate.to_path_buf());
-    }
-
     if candidate
         .components()
         .any(|component| matches!(component, std::path::Component::ParentDir))
@@ -9947,7 +9944,52 @@ fn local_result_path(folder_path: &Path, file_path: &str) -> Option<PathBuf> {
         return None;
     }
 
-    Some(folder_path.join(candidate))
+    let path = if candidate.is_absolute() {
+        candidate
+            .starts_with(folder_path)
+            .then(|| candidate.to_path_buf())?
+    } else {
+        folder_path.join(candidate)
+    };
+    resolves_inside(&path, folder_path).then_some(path)
+}
+
+/// Whether `path` is inside `root` once symlinks are followed, on both sides:
+/// the root is often reached through a symlink itself. A path that is not on
+/// disk, such as a deleted file, is judged by its nearest folder that is.
+fn resolves_inside(path: &Path, root: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    let Ok(root) = root.canonicalize() else {
+        // No folder, so no file in it to read either.
+        return !path.exists();
+    };
+    for place in path.ancestors() {
+        match place.canonicalize() {
+            Ok(real) => return real.starts_with(&root),
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether `path` is a symlink to a file that ingest leaves out, by its rules
+/// or because its name is one that holds credentials. The link's own name does
+/// not say so.
+fn links_to_withheld_file(folder_path: &Path, path: &Path) -> bool {
+    let (Ok(root), Ok(real)) = (folder_path.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    let Ok(real) = real.strip_prefix(&root) else {
+        return true;
+    };
+    if path.strip_prefix(folder_path) == Ok(real) {
+        return false;
+    }
+    real.file_name()
+        .is_some_and(|name| ContextStreamClient::is_secret_file_name(&name.to_string_lossy()))
+        || ContextStreamClient::ingest_ignores_relative_path(folder_path, &real.to_string_lossy())
 }
 
 fn local_snippet_query_tokens(query: &str) -> Vec<String> {
@@ -10130,6 +10172,9 @@ fn refresh_indexed_result_snippets_from_local_files(
             continue;
         };
         if !metadata.is_file() || metadata.len() > LOCAL_KEYWORD_MAX_FILE_SIZE {
+            continue;
+        }
+        if links_to_withheld_file(folder_path, &local_path) {
             continue;
         }
 

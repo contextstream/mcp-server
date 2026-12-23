@@ -7892,6 +7892,111 @@ mod search_quality_tests {
     }
 
     #[test]
+    fn local_result_path_rejects_parent_traversal_in_an_absolute_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(temp.path().join("outside.txt"), "needle").unwrap();
+
+        let absolute = format!("{}/../outside.txt", root.display());
+        assert!(local_result_path(&root, &absolute).is_none());
+        let inside = format!("{}/src/../a.rs", root.display());
+        assert!(local_result_path(&root, &inside).is_none());
+    }
+
+    #[test]
+    fn local_result_path_keeps_deleted_files_and_unknown_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("was_a_folder"), "").unwrap();
+        // Rows of deleted files are pruned by their path, so it must resolve.
+        for deleted in ["gone.rs", "gone/deeper/file.rs", "was_a_folder/file.rs"] {
+            assert_eq!(
+                local_result_path(temp.path(), deleted),
+                Some(temp.path().join(deleted))
+            );
+        }
+        let missing = temp.path().join("no-such-root");
+        assert!(local_result_path(&missing, "a.rs").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_result_path_follows_symlinks_before_it_judges() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(root.join("src/a.rs"), "needle").unwrap();
+        std::fs::write(outside.join("private.txt"), "needle").unwrap();
+        symlink(outside.join("private.txt"), root.join("file_link.txt")).unwrap();
+        symlink(&outside, root.join("dir_link")).unwrap();
+        symlink("src/a.rs", root.join("inner_link.rs")).unwrap();
+        symlink("no-such-file", root.join("dangling.rs")).unwrap();
+
+        assert!(local_result_path(&root, "file_link.txt").is_none());
+        assert!(local_result_path(&root, "dir_link/private.txt").is_none());
+        assert!(local_result_path(&root, "dir_link/deleted.txt").is_none());
+        let absolute = root.join("file_link.txt");
+        assert!(local_result_path(&root, &absolute.to_string_lossy()).is_none());
+
+        assert!(local_result_path(&root, "inner_link.rs").is_some());
+        assert!(local_result_path(&root, "dangling.rs").is_some());
+        // The root itself may be reached through a symlink.
+        let alias = temp.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        assert_eq!(
+            local_result_path(&alias, "src/a.rs"),
+            Some(alias.join("src/a.rs"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snippet_refresh_reads_only_the_checkouts_own_files() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(temp.path().join("private.txt"), "needle OUTSIDE_TEXT").unwrap();
+        std::fs::write(root.join(".env"), "needle ENV_TEXT").unwrap();
+        std::fs::write(root.join(".gitignore"), "local.txt\n").unwrap();
+        std::fs::write(root.join("local.txt"), "needle IGNORED_TEXT").unwrap();
+        std::fs::write(root.join("a.txt"), "needle INSIDE_TEXT").unwrap();
+        symlink("local.txt", root.join("ignored_link.txt")).unwrap();
+        symlink("../private.txt", root.join("outside_link.txt")).unwrap();
+        symlink(".env", root.join("env_link.txt")).unwrap();
+        symlink("a.txt", root.join("inside_link.txt")).unwrap();
+
+        let row = |path: String| mcp_types::api::SearchResult {
+            id: path.clone(),
+            file_path: Some(path),
+            start_line: Some(1),
+            content: Some("needle INDEXED_TEXT".into()),
+            ..Default::default()
+        };
+        let mut response = mcp_types::api::SearchResponse {
+            results: vec![
+                row("outside_link.txt".into()),
+                row(format!("{}/../private.txt", root.display())),
+                row("env_link.txt".into()),
+                row("ignored_link.txt".into()),
+                row("inside_link.txt".into()),
+            ],
+            total: Some(5),
+            ..Default::default()
+        };
+        refresh_indexed_result_snippets_from_local_files(&mut response, &root, "needle", 0, 200);
+
+        let shown = serde_json::to_string(&response).unwrap();
+        assert!(!shown.contains("OUTSIDE_TEXT"), "{shown}");
+        assert!(!shown.contains("ENV_TEXT"), "{shown}");
+        assert!(!shown.contains("IGNORED_TEXT"), "{shown}");
+        assert!(shown.contains("INSIDE_TEXT"), "{shown}");
+    }
+
+    #[test]
     fn search_cache_gating_for_folder_scope() {
         // Workspace-scoped (no folder) is always cacheable, drift irrelevant.
         assert!(should_use_search_cache(None, false));

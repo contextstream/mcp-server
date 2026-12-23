@@ -226,6 +226,7 @@ that runs the check.
 | `CONTEXTSTREAM_GIT_CAPTURE_DEFAULT` | On | Sets the fallback for Git capture when the repository and `CONTEXTSTREAM_GIT_CAPTURE` leave it unset. |
 | `CONTEXTSTREAM_CAPSULE_ENABLED` | On for regular sessions | `off` hides the capsule tool in those sessions, including Review Capsule creation. |
 | `CONTEXTSTREAM_SEARCH_AUTO_ROUTE` | Server | First-page auto code searches in a project use `/search/explore` and keep its order. Set `client` and restart the process serving search to restore client routing. For hosted HTTP set it on the gateway. For local stdio set it on the local MCP process. |
+| `MCP_HTTP_REQUIRE_AUTH` | On, except on a loopback address | For a self-hosted HTTP gateway. When on, every caller must send its own API key or token. `false` lets callers without one use the gateway's own ContextStream credential. |
 | `CONTEXTSTREAM_HTTP_LOCAL_FILES` | Off for HTTP connections | `allow` is a self-hosted gateway setting for access to the gateway's own filesystem. Use a local client to check your checkout. |
 
 The hooks also read the usual connection settings. `CONTEXTSTREAM_API_KEY`,

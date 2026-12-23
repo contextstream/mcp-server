@@ -208,8 +208,7 @@ fn here_as_typed(
     options: RunOptions,
 ) -> i32 {
     if options.remote_only {
-        let why = super::kept_off(&reason);
-        return super::not_run(command, cwd, why, super::REMOTE_ONLY_EXIT, shown);
+        return super::remote_only_end(&super::not_run_line(&super::kept_off(&reason)));
     }
     super::conclude(
         Remote::Here(Declined {

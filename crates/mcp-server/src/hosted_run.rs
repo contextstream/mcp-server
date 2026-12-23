@@ -17,8 +17,11 @@
 //! installed here: then nothing runs, a line says so, and it ends with 75.
 //!
 //! With `--remote-only` the command never runs here. The service is asked
-//! whatever the times kept for the command say, and where there is no result
-//! of the command's own a line says why and the process ends with 78.
+//! whatever the times kept for the command say, and what the command came to
+//! there is the end, also where the host says a failure may be its own
+//! ([`outcome_there`]). Where there is no result of the command's own, a line
+//! says why and the process ends with 78. No receipt is left: the editor hooks
+//! read one only after a line they wrote, and those never have the flag.
 //!
 //! A run whose stream breaks before its result is joined again when the
 //! service kept it (`mcp_tools::domains::hosted_tools::drive_run`): one line
@@ -38,12 +41,13 @@ use mcp_client::check_routing::{self, Outcome, Route};
 use mcp_client::command_hints::{self, CachedTool};
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::grant_session;
+use mcp_client::type_check_inputs;
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_tools::domains::hosted_tools::{
-    begin_snapshot, call_api, command_hints_for_run, drive_run_noting, format_diagnostic_report,
-    stream_call, Attachment, CallRefusal, Driven, HostedTool, NoResult, SessionGrant, Transport,
-    ADD_CREDITS, CREDIT_MESSAGE,
+    begin_snapshot, call_api, command_hints_for_remote_only, command_hints_for_run,
+    drive_run_noting, format_diagnostic_report, stream_call, Attachment, CallRefusal, Driven,
+    HostedTool, NoResult, SessionGrant, Transport, ADD_CREDITS, CREDIT_MESSAGE,
 };
 use mcp_types::tool::ContentItem;
 use serde_json::Value;
@@ -54,6 +58,8 @@ pub use take_back::{helper_if_asked, run_tests_here};
 
 /// How long a command will wait to discover the caller's hosted tools.
 const HINTS_BUDGET: Duration = Duration::from_millis(1500);
+/// The same with `--remote-only`: the command has nowhere else to go, so a slow answer is waited for.
+const REMOTE_ONLY_HINTS_BUDGET: Duration = Duration::from_secs(10);
 
 /// Maximum age of a local remote-run receipt consumed by PostToolUse / PostToolUseFailure.
 const RECEIPT_MAX_AGE_MS: u64 = 30_000;
@@ -85,9 +91,8 @@ pub struct RemoteRunReceipt {
     /// itself, so for the next day it runs here without asking the service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept_here: bool,
-    /// Set when the command ran nowhere: the service did not run it, and a
-    /// program it needs is not installed here (its exit is [`NOT_RUN_EXIT`])
-    /// or `--remote-only` was given ([`REMOTE_ONLY_EXIT`]).
+    /// Set when the command ran nowhere: the service did not run it and a
+    /// program it needs is not installed here. Its exit is [`NOT_RUN_EXIT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_run_because: Option<String>,
 }
@@ -142,15 +147,16 @@ impl Declined {
 /// How a try at running the command on the service came out.
 #[derive(Debug, PartialEq)]
 enum Remote {
-    /// The service ran it: its exit status, the line said after its output, and metadata for the receipt.
+    /// The service ran it: its exit status, the line said after its output, and metadata for the receipt (`None`
+    /// where the run leaves neither a receipt nor a time).
     Ran(i32, String, Option<RemoteRunReceipt>),
     /// The service was not asked to run it: why, in words for the person. It runs here as it
     /// would without ContextStream.
     NotAsked(String),
     /// The service was asked and did not run it, or does not stand by the run: it runs here.
     Here(Declined),
-    /// It started on the service and ended there without a result, its output already written:
-    /// how it ended, and why it was not joined again when that was tried.
+    /// It started on the service and ended there without a result, its output already written (or,
+    /// with `--remote-only`, none): how it ended, and why it was not joined again when that was tried.
     Broken(String),
     /// A signal asked this process to stop while the command ran on the service: its stream was closed.
     Stopped,
@@ -296,7 +302,7 @@ fn here_line(why: &str) -> String {
 
 /// End `run` as its try on the service came out: the command's own status, its receipt and its
 /// last line. The command runs here when the service did not run it, unless `options` say that
-/// it never does ([`remote_only_end`]). `wrappers` are the local queue wrappers that apply to the
+/// it never does ([`without_result`]). `wrappers` are the local queue wrappers that apply to the
 /// line, as [`try_remote`] left them.
 fn conclude(
     remote: Remote,
@@ -308,8 +314,14 @@ fn conclude(
     options: RunOptions,
 ) -> i32 {
     if options.remote_only {
-        if let Some(why) = why_not_there(&remote) {
-            return remote_only_end(&remote, &why, &command, &cwd, hosted_output_shown);
+        if let Some(line) = without_result(&remote, hosted_output_shown) {
+            // A refusal about the command itself is remembered as always.
+            if let Remote::Here(declined) = &remote {
+                if let Some(outcome) = refusal_to_remember(declined.for_the_command) {
+                    check_routing::remember(&cwd, &command, outcome);
+                }
+            }
+            return remote_only_end(&line);
         }
     }
     match remote {
@@ -319,9 +331,11 @@ fn conclude(
                 if !receipt.cached {
                     check_routing::remember(&cwd, &command, Outcome::RanHosted(started.elapsed()));
                 }
-                receipt.cwd = cwd.to_string_lossy().to_string();
-                receipt.command = command.clone();
-                write_remote_receipt(&receipt);
+                if !options.remote_only {
+                    receipt.cwd = cwd.to_string_lossy().to_string();
+                    receipt.command = command.clone();
+                    write_remote_receipt(&receipt);
+                }
             }
             write_stderr_line(&said);
             status
@@ -330,7 +344,7 @@ fn conclude(
             if let Some(program) = missing_program(&command, wrappers) {
                 let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
                 let why = declined_and_not_here(&reason, &program);
-                return not_run(&command, &cwd, why, NOT_RUN_EXIT, false);
+                return not_run(&command, &cwd, why, false);
             }
             write_stderr_line(&out_of_credits_line());
             run_here_timed(&command, &cwd)
@@ -353,7 +367,7 @@ fn conclude(
             // the shell's 127, which reads as a broken build: nothing runs.
             if let Some(program) = missing_program(&command, wrappers) {
                 let why = declined_and_not_here(&declined.reason, &program);
-                return not_run(&command, &cwd, why, NOT_RUN_EXIT, hosted_output_shown);
+                return not_run(&command, &cwd, why, hosted_output_shown);
             }
             let reason = declined.reason;
             write_stderr_line(&format!(
@@ -386,35 +400,32 @@ fn refusal_to_remember(for_the_command: bool) -> Option<Outcome> {
     for_the_command.then_some(Outcome::HostRefused)
 }
 
-/// Why the service gave no result of the command's own, in words for the person: what
-/// `--remote-only` says where `run` runs the command here, or ends without a result.
-fn why_not_there(remote: &Remote) -> Option<String> {
-    match remote {
-        Remote::NotAsked(why) => Some(why.clone()),
-        Remote::Here(declined) => Some(format!("the service declined it ({})", declined.reason)),
-        Remote::OutOfCredits => Some(format!("{CREDIT_MESSAGE} {ADD_CREDITS}")),
-        Remote::Broken(how) => Some(format!("the remote run ended without a result ({how})")),
-        Remote::Ran(..) | Remote::Stopped => None,
-    }
+/// The last line of `--remote-only` where the service gave no result of the command's own; `None`
+/// for the command's own end there and for a signal. It says "not run" where nothing is known to
+/// have run, and "no result" where a run had begun: its output was shown (`shown`) and then
+/// dropped, or its stream ended before a result.
+fn without_result(remote: &Remote, shown: bool) -> Option<String> {
+    let no_result = |why: &str| format!("contextstream: no result: {}", kept_off(why));
+    Some(match remote {
+        Remote::Ran(..) | Remote::Stopped => return None,
+        Remote::NotAsked(why) => not_run_line(&kept_off(why)),
+        Remote::OutOfCredits => not_run_line(&kept_off(&format!("{CREDIT_MESSAGE} {ADD_CREDITS}"))),
+        Remote::Here(declined) if shown => no_result(&declined.reason),
+        Remote::Here(declined) => not_run_line(&kept_off(&format!(
+            "the service gave no result ({})",
+            declined.reason
+        ))),
+        Remote::Broken(how) => no_result(&format!(
+            "the remote run ended without one, so its outcome is not known ({how})"
+        )),
+    })
 }
 
-/// End `--remote-only` without a result of the command's own: a line says `why`, and nothing runs
-/// here. A refusal about the command itself is remembered as always. No time is: none was taken.
-fn remote_only_end(
-    remote: &Remote,
-    why: &str,
-    command: &str,
-    cwd: &Path,
-    hosted_output_shown: bool,
-) -> i32 {
-    if let Remote::Here(declined) = remote {
-        if let Some(outcome) = refusal_to_remember(declined.for_the_command) {
-            check_routing::remember(cwd, command, outcome);
-        }
-    }
-    // A run that broke off had begun and shown its output.
-    let shown = hosted_output_shown || matches!(remote, Remote::Broken(_));
-    not_run(command, cwd, kept_off(why), REMOTE_ONLY_EXIT, shown)
+/// End `--remote-only` without a result of the command's own: `line` says why. Nothing runs here,
+/// no time is kept, since none was taken, and no receipt is left.
+fn remote_only_end(line: &str) -> i32 {
+    write_stderr_line(line);
+    REMOTE_ONLY_EXIT
 }
 
 /// What `--remote-only` says of a command without a result, and `why` there is none: the reason
@@ -423,23 +434,22 @@ fn kept_off(why: &str) -> String {
     format!("--remote-only keeps it off this machine, and {why}")
 }
 
+/// The last line of a command that ran nowhere, and `why`.
+fn not_run_line(why: &str) -> String {
+    format!("contextstream: not run: {why}")
+}
+
 /// Why a command the service declined does not run here either: `program`, which it needs, is
 /// not installed here.
 fn declined_and_not_here(reason: &str, program: &str) -> String {
     format!("the service declined it ({reason}), and {program} is not installed on this machine")
 }
 
-/// End a command that ran nowhere with `exit`, saying `why`. Nothing is remembered for its routing.
-fn not_run(command: &str, cwd: &Path, why: String, exit: i32, hosted_output_shown: bool) -> i32 {
-    write_stderr_line(&format!("contextstream: not run: {why}"));
-    write_remote_receipt(&not_run_receipt(
-        command,
-        cwd,
-        why,
-        exit,
-        hosted_output_shown,
-    ));
-    exit
+/// End a command that ran nowhere, saying `why`. Nothing is remembered for its routing.
+fn not_run(command: &str, cwd: &Path, why: String, hosted_output_shown: bool) -> i32 {
+    write_stderr_line(&not_run_line(&why));
+    write_remote_receipt(&not_run_receipt(command, cwd, why, hosted_output_shown));
+    NOT_RUN_EXIT
 }
 
 /// The receipt of a command that ran nowhere, and `why`.
@@ -447,18 +457,17 @@ fn not_run_receipt(
     command: &str,
     cwd: &Path,
     why: String,
-    exit: i32,
     hosted_output_shown: bool,
 ) -> RemoteRunReceipt {
     RemoteRunReceipt {
         written_at_ms: now_unix_ms(),
         cwd: cwd.to_string_lossy().to_string(),
         command: command.to_string(),
-        exit,
+        exit: NOT_RUN_EXIT,
         seconds: None,
         ran_seconds: None,
         cached: false,
-        line: format!("[not run: {why}; exit {exit}]"),
+        line: format!("[not run: {why}; exit {NOT_RUN_EXIT}]"),
         ran_here_because: None,
         hosted_output_shown,
         kept_here: false,
@@ -745,11 +754,8 @@ async fn try_remote_inner(
     mut take: Option<&mut dyn TakeBack>,
     wrote_output: &mut bool,
 ) -> Remote {
-    if command_hints::off_in_env() || command_hints::off_in_command(command) {
-        return Remote::NotAsked(format!(
-            "hosted tools are off ({}=off)",
-            command_hints::ENV_SWITCH
-        ));
+    if let Some(why) = switched_off(command) {
+        return Remote::NotAsked(why);
     }
     let config = crate::hook_handlers::common::load_config(&cwd.to_string_lossy());
     if !config.is_configured() {
@@ -771,8 +777,12 @@ async fn try_remote_inner(
     };
     let client = ContextStreamClient::new(client_config.clone());
     let session = SessionManager::new(client.clone(), client_config);
-    let Some(cache) = command_hints_for_run(&client, &session, &identity, HINTS_BUDGET).await
-    else {
+    let hints = if options.remote_only {
+        command_hints_for_remote_only(&client, &session, &identity, REMOTE_ONLY_HINTS_BUDGET).await
+    } else {
+        command_hints_for_run(&client, &session, &identity, HINTS_BUDGET).await
+    };
+    let Some(cache) = hints else {
         return Remote::NotAsked("the service could not be asked what it takes".into());
     };
     // The service is sent the check: a local queue wrapper has no queue there, and is no command it takes.
@@ -1034,8 +1044,17 @@ async fn try_remote_inner(
             }
             Err(failure) => Err(failure),
         };
-        return outcome(result, wrote);
+        return if options.remote_only {
+            outcome_there(result, wrote)
+        } else {
+            outcome(result, wrote)
+        };
     }
+}
+
+/// Why the service is not asked to run `command`, when a switch turns that off: the one that is set.
+fn switched_off(command: &str) -> Option<String> {
+    command_hints::off_switch(command).map(|switch| format!("hosted tools are off ({switch})"))
 }
 
 /// Stream output so a failure is visible while the check runs. If the host later
@@ -1043,10 +1062,10 @@ async fn try_remote_inner(
 const DELIVERY: Delivery = Delivery::Streamed;
 
 /// The line said on stderr before the first byte of the run's output, when it is shown as it prints: also what
-/// follows output the host does not stand by, which is a run here or, with `--remote-only`, an end without a result.
+/// follows output that is not the result, which is a run here or, with `--remote-only`, an end with 78.
 fn output_mark(delivery: Delivery, remote_only: bool) -> Option<&'static str> {
     (delivery == Delivery::Streamed).then_some(if remote_only {
-        "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, this ends with 78)"
+        "contextstream: running remotely on MachineStream (output as it prints; without a result this ends with 78)"
     } else {
         "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, it runs here)"
     })
@@ -1082,15 +1101,19 @@ fn host_fault(frame: &Value) -> Option<String> {
     {
         return None;
     }
-    let reason = ["detail", "refused_code"].into_iter().find_map(|key| {
+    Some(match cause_in_words(cause) {
+        Some(why) => format!("the host's fault, not your change: {why}"),
+        None => "the host's fault, not your change".to_string(),
+    })
+}
+
+/// The host's `cause` for a failure of its own, as it says it: its detail, else its code.
+fn cause_in_words(cause: &Value) -> Option<String> {
+    ["detail", "refused_code"].into_iter().find_map(|key| {
         cause
             .get(key)
             .and_then(Value::as_str)
             .and_then(frames::display_text)
-    });
-    Some(match reason {
-        Some(why) => format!("the host's fault, not your change: {why}"),
-        None => "the host's fault, not your change".to_string(),
     })
 }
 
@@ -1200,40 +1223,20 @@ fn an_env_file_names(folder: &Path, name: &str) -> bool {
     })
 }
 
+/// Why a `result` frame that says the command ran, and names no exit status, is no result.
+const NO_EXIT: &str = "the service said that it ran, and not how it ended";
+
 /// What the service's `result` frame (or the reason there is none) comes to, and whether output was already written.
 fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
     match result {
-        Ok(frame) if frame.get("ran").and_then(Value::as_bool) == Some(true) => {
-            match host_fault(&frame) {
-                // The output shown is not the verdict: the command runs here, after a last line that says why.
-                Some(said) => Remote::Here(Declined::for_now(said)),
-                None => {
-                    let exit = exit_status(&frame);
-                    let summary_line = ran_line(&frame);
-                    let receipt = RemoteRunReceipt {
-                        written_at_ms: now_unix_ms(),
-                        cwd: String::new(),
-                        command: String::new(),
-                        exit,
-                        seconds: frame.get("seconds").and_then(Value::as_f64),
-                        ran_seconds: frame.get("ran_seconds").and_then(Value::as_f64),
-                        cached: frame.get("cache").and_then(Value::as_str) == Some("hit"),
-                        line: summary_line.clone(),
-                        ran_here_because: None,
-                        hosted_output_shown: false,
-                        kept_here: false,
-                        not_run_because: None,
-                    };
-                    let mut line = summary_line;
-                    if exit != 0 {
-                        if let Some(diag) = format_diagnostic_report(&frame, "") {
-                            line = format!("{diag}\n{line}");
-                        }
-                    }
-                    Remote::Ran(exit, line, Some(receipt))
-                }
-            }
-        }
+        Ok(frame) if says_it_ran(&frame) => match (host_fault(&frame), exit_status(&frame)) {
+            // The output shown is not the verdict: the command runs here, after a last line that says why.
+            (Some(said), _) => Remote::Here(Declined::for_now(said)),
+            (None, Some(exit)) => ran(exit, &frame),
+            // As where the stream was cut before the result.
+            (None, None) if wrote => Remote::Broken(NO_EXIT.to_string()),
+            (None, None) => Remote::Here(Declined::for_now(NO_EXIT)),
+        },
         // Refused after its output was shown (mcd's checks after the run): the output does not count; it runs here.
         Ok(frame) if wrote => Remote::Here(Declined::of_frame(
             format!(
@@ -1251,6 +1254,73 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
         Err(failure) if failure.stopped => Remote::Stopped,
         Err(failure) if wrote => Remote::Broken(failure.how()),
         Err(failure) => Remote::Here(Declined::for_now(failure.words())),
+    }
+}
+
+/// [`outcome`] with `--remote-only`. No run here can settle what the host says of a failure, so the run there stands
+/// as it ended, and nothing of this machine (its `PATH`, its variables, its `.env` files) is asked: a pass is a pass,
+/// and a failure has its own exit, with the host's word in its line. A stream that was open and ended before a result
+/// is no refusal, whether or not output came: the command may have run. Nor is an answer that is not believed: it did.
+fn outcome_there(result: Result<Value, NoResult>, wrote: bool) -> Remote {
+    match result {
+        Ok(frame) if says_it_ran(&frame) => {
+            let cause = frame.get("environment").filter(|cause| cause.is_object());
+            match (exit_status(&frame), cause) {
+                (Some(exit), Some(cause)) if exit != 0 => {
+                    let line = doubted_line(exit, &frame, cause);
+                    // No receipt: how long a run took that its host doubts is no time of the command.
+                    Remote::Ran(exit, with_diagnostics(exit, &frame, line), None)
+                }
+                (Some(exit), _) => ran(exit, &frame),
+                (None, cause) => Remote::Broken(match cause.and_then(cause_in_words) {
+                    Some(why) => format!("{NO_EXIT}: {why}"),
+                    None => NO_EXIT.to_string(),
+                }),
+            }
+        }
+        Err(failure)
+            if !failure.stopped
+                && (failure.ended.is_some() || failure.reason == type_check_inputs::UNHEARD) =>
+        {
+            Remote::Broken(failure.how())
+        }
+        result => outcome(result, wrote),
+    }
+}
+
+/// Whether the service's `result` frame says that the command ran.
+fn says_it_ran(frame: &Value) -> bool {
+    frame.get("ran").and_then(Value::as_bool) == Some(true)
+}
+
+/// A run the service made and stands by: the command's own `exit`, the last line, and the receipt.
+fn ran(exit: i32, frame: &Value) -> Remote {
+    let line = ran_line(frame);
+    let receipt = RemoteRunReceipt {
+        written_at_ms: now_unix_ms(),
+        cwd: String::new(),
+        command: String::new(),
+        exit,
+        seconds: frame.get("seconds").and_then(Value::as_f64),
+        ran_seconds: frame.get("ran_seconds").and_then(Value::as_f64),
+        cached: frame.get("cache").and_then(Value::as_str) == Some("hit"),
+        line: line.clone(),
+        ran_here_because: None,
+        hosted_output_shown: false,
+        kept_here: false,
+        not_run_because: None,
+    };
+    Remote::Ran(exit, with_diagnostics(exit, frame, line), Some(receipt))
+}
+
+/// The last `line` of a run, after what the service found of its failures.
+fn with_diagnostics(exit: i32, frame: &Value, line: String) -> String {
+    let found = (exit != 0)
+        .then(|| format_diagnostic_report(frame, ""))
+        .flatten();
+    match found {
+        Some(found) => format!("{found}\n{line}"),
+        None => line,
     }
 }
 
@@ -1276,13 +1346,13 @@ fn hosted_tool(cached: &CachedTool) -> Option<HostedTool> {
     })
 }
 
-/// The command's own exit status, from the service's `result` frame.
-fn exit_status(frame: &Value) -> i32 {
-    match frame.get("exit").and_then(Value::as_i64) {
-        Some(status) if (0..=255).contains(&status) => status as i32,
-        Some(_) => 1,
-        None => 0,
-    }
+/// The command's own exit status, from the service's `result` frame; `None` when it names none.
+fn exit_status(frame: &Value) -> Option<i32> {
+    let status = frame.get("exit")?.as_i64()?;
+    Some(match status {
+        0..=255 => status as i32,
+        _ => 1,
+    })
 }
 
 /// One line, after the output, that says where it ran and how long it took.
@@ -1300,6 +1370,16 @@ fn ran_line(frame: &Value) -> String {
         (Some(seconds), false, _) => format!("[ran remotely: {seconds:.1} s]"),
         (None, _, _) => "[ran remotely]".to_string(),
     }
+}
+
+/// [`ran_line`] of a run that failed for a `cause` the host names as its own: also how it ended, and the host's word.
+fn doubted_line(exit: i32, frame: &Value, cause: &Value) -> String {
+    let ran = ran_line(frame);
+    let why = cause_in_words(cause).map_or_else(String::new, |why| format!(": {why}"));
+    format!(
+        "{}; exit {exit} may be the host's fault, not your change's{why}]",
+        ran.trim_end_matches(']')
+    )
 }
 
 fn now_unix_ms() -> u64 {
@@ -2230,29 +2310,31 @@ mod tests {
 
     #[test]
     fn the_commands_own_status_is_the_services() {
-        assert_eq!(exit_status(&json!({"exit": 0})), 0);
-        assert_eq!(exit_status(&json!({"exit": 101})), 101);
-        assert_eq!(exit_status(&json!({"exit": 255})), 255);
-        assert_eq!(exit_status(&json!({"exit": 256})), 1);
-        assert_eq!(exit_status(&json!({"exit": -1})), 1);
-        assert_eq!(exit_status(&json!({})), 0);
+        assert_eq!(exit_status(&json!({"exit": 0})), Some(0));
+        assert_eq!(exit_status(&json!({"exit": 101})), Some(101));
+        assert_eq!(exit_status(&json!({"exit": 255})), Some(255));
+        assert_eq!(exit_status(&json!({"exit": 256})), Some(1));
+        assert_eq!(exit_status(&json!({"exit": -1})), Some(1));
+        // One that is not named is not a success.
+        assert_eq!(exit_status(&json!({})), None);
+        assert_eq!(exit_status(&json!({"exit": null})), None);
     }
 
     /// Mark streamed output so the caller knows when it can see failures and when a local retry may follow.
     #[test]
     fn the_output_comes_as_it_prints_under_a_mark_that_says_so() {
         assert_eq!(DELIVERY, Delivery::Streamed);
-        for (remote_only, then) in [(false, "it runs here"), (true, "this ends with 78")] {
+        for (remote_only, then) in [
+            (false, "if the host does not stand by it, it runs here)"),
+            (true, "without a result this ends with 78)"),
+        ] {
             let mark =
                 output_mark(DELIVERY, remote_only).expect("a streamed run's output is marked");
             assert!(mark.starts_with("contextstream: "), "{mark}");
             assert!(mark.contains("as it prints"), "{mark}");
             // the last line is not always the verdict: after a run the host does not stand by, the command runs here
             assert!(!mark.contains("the verdict is the last line"), "{mark}");
-            assert!(
-                mark.contains(&format!("if the host does not stand by it, {then})")),
-                "{mark}"
-            );
+            assert!(mark.ends_with(then), "{mark}");
             assert_eq!(output_mark(Delivery::Buffered, remote_only), None);
         }
     }
@@ -2476,6 +2558,131 @@ mod tests {
         assert_eq!(
             outcome(Err(gone), false),
             Remote::Here(for_now("gone".to_string()))
+        );
+    }
+
+    /// A result that says the command ran and names no exit status was taken for a success. It is no result, and ends
+    /// as a stream that was cut does: without a result where output was shown, here where none was.
+    #[test]
+    fn a_run_whose_end_is_not_named_is_no_success() {
+        for frame in [
+            json!({"ran": true}),
+            json!({"ran": true, "exit": null, "seconds": 2.0}),
+        ] {
+            assert_eq!(
+                outcome(Ok(frame.clone()), true),
+                Remote::Broken(NO_EXIT.to_string()),
+                "{frame}"
+            );
+            assert_eq!(
+                outcome(Ok(frame.clone()), false),
+                Remote::Here(for_now(NO_EXIT.to_string())),
+                "{frame}"
+            );
+            // Never here with `--remote-only`, and never "not run": it ran there.
+            for wrote in [true, false] {
+                assert_eq!(
+                    outcome_there(Ok(frame.clone()), wrote),
+                    Remote::Broken(NO_EXIT.to_string()),
+                    "{frame}"
+                );
+            }
+        }
+        // Where the host names a cause of its own, that is what is said, as before.
+        let frame = json!({"ran": true, "environment": {"refused_code": "host_oom", "detail": "out of memory"}});
+        assert_eq!(
+            outcome(Ok(frame.clone()), true),
+            Remote::Here(for_now(
+                "the host's fault, not your change: out of memory".to_string()
+            ))
+        );
+        assert_eq!(
+            outcome_there(Ok(frame), true),
+            Remote::Broken(format!("{NO_EXIT}: out of memory"))
+        );
+    }
+
+    /// With `--remote-only` nothing runs here to settle what the host says of a failure: the run there stands as it
+    /// ended, whatever this machine has. `sh` and `PATH` are here, which sends the same results here without the flag.
+    #[test]
+    fn with_remote_only_the_run_there_stands_whatever_this_machine_has() {
+        let frame = |exit: i64, code: &str, detail: &str| {
+            json!({"ran": true, "exit": exit, "seconds": 3.2,
+                "environment": {"refused_code": code, "detail": detail}})
+        };
+        let sh = "sh is not on the host";
+        let path = "the run reads PATH, which the session sets and the host doesn't";
+        for (code, detail) in [
+            ("env_var_needed", path),
+            ("command_missing", sh),
+            ("host_oom", "the host ran out of memory"),
+        ] {
+            let pass = frame(0, code, detail);
+            assert!(matches!(outcome(Ok(pass.clone()), true), Remote::Here(_)));
+            match outcome_there(Ok(pass), true) {
+                Remote::Ran(0, line, Some(receipt)) => {
+                    assert_eq!(line, "[ran remotely: 3.2 s]");
+                    assert_eq!(receipt.exit, 0);
+                }
+                other => panic!("{code}: {other:?}"),
+            }
+            // A failure has its own exit. How long it took is not kept, as where it runs here again.
+            assert_eq!(
+                outcome_there(Ok(frame(101, code, detail)), true),
+                Remote::Ran(
+                    101,
+                    format!("[ran remotely: 3.2 s; exit 101 may be the host's fault, not your change's: {detail}]"),
+                    None
+                )
+            );
+        }
+        // With no words of the host's.
+        assert_eq!(
+            outcome_there(Ok(json!({"ran": true, "exit": 1, "environment": {}})), true),
+            Remote::Ran(
+                1,
+                "[ran remotely; exit 1 may be the host's fault, not your change's]".to_string(),
+                None
+            )
+        );
+        // Everything else is as without the flag, but for a stream that was open and ended with nothing shown, and an
+        // answer that is not believed: the service said that it ran.
+        let open = |ended: Option<&str>| NoResult {
+            reason: "the connection ended before a result".to_string(),
+            ended: ended.map(str::to_string),
+            not_joined: None,
+            stopped: false,
+        };
+        assert_eq!(
+            outcome_there(
+                Err(open(Some("the stream was cut 3 s into the call"))),
+                false
+            ),
+            Remote::Broken("the stream was cut 3 s into the call".to_string())
+        );
+        let unheard = NoResult {
+            reason: type_check_inputs::UNHEARD.to_string(),
+            ..open(None)
+        };
+        assert_eq!(
+            outcome_there(Err(unheard), false),
+            Remote::Broken(type_check_inputs::UNHEARD.to_string())
+        );
+        assert_eq!(
+            outcome_there(Err(open(None)), false),
+            Remote::Here(for_now("the connection ended before a result".to_string()))
+        );
+        let stopped = NoResult {
+            stopped: true,
+            ..open(Some("the stream was cut 3 s into the call"))
+        };
+        assert_eq!(outcome_there(Err(stopped), false), Remote::Stopped);
+        assert_eq!(
+            outcome_there(
+                Ok(json!({"ran": false, "exit": 75, "refused": "busy"})),
+                false
+            ),
+            Remote::Here(for_now("busy".to_string()))
         );
     }
 
@@ -2752,7 +2959,6 @@ mod tests {
             cmd,
             Path::new("/work/mcp"),
             declined_and_not_here("the repo-fddfdca1 workspace is busy", "cargo"),
-            NOT_RUN_EXIT,
             false,
         );
         assert_eq!(receipt.exit, NOT_RUN_EXIT);
@@ -2791,37 +2997,49 @@ mod tests {
     }
 
     /// `--remote-only` ends with 78 whenever there is no result of the command's own, and says why: every way out of
-    /// a try but the command's own end and a signal.
+    /// a try but the command's own end and a signal. "not run" is said only where no run is known to have begun.
     #[test]
-    fn remote_only_has_a_reason_for_every_end_without_a_result() {
-        let because = |remote: Remote| why_not_there(&remote);
-        assert_eq!(
-            because(Remote::NotAsked(
-                "no hosted tool of this account takes the command".into()
-            ))
-            .as_deref(),
-            Some("no hosted tool of this account takes the command")
-        );
-        assert_eq!(
-            because(Remote::Here(Declined::for_now("no machine could be had"))).as_deref(),
-            Some("the service declined it (no machine could be had)")
-        );
-        assert_eq!(
-            because(Remote::Broken("the connection ended".into())).as_deref(),
-            Some("the remote run ended without a result (the connection ended)")
-        );
-        let credits = because(Remote::OutOfCredits).unwrap();
-        assert!(
-            credits.starts_with(CREDIT_MESSAGE) && credits.contains(ADD_CREDITS),
-            "{credits}"
-        );
-        assert_eq!(because(Remote::Ran(1, "[ran remotely]".into(), None)), None);
-        assert_eq!(because(Remote::Stopped), None);
-        // The reason ends the line: it can end with a command to copy.
-        assert_eq!(
-            kept_off("the service declined it (no machine could be had)"),
-            "--remote-only keeps it off this machine, and the service declined it (no machine could be had)"
-        );
+    fn remote_only_has_a_line_for_every_end_without_a_result() {
+        const KEPT_OFF: &str = "--remote-only keeps it off this machine, and";
+        let credits = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
+        for (remote, shown, what, why) in [
+            (
+                Remote::NotAsked("no hosted tool of this account takes the command".into()),
+                false,
+                "not run",
+                "no hosted tool of this account takes the command",
+            ),
+            (Remote::OutOfCredits, false, "not run", credits.as_str()),
+            (
+                Remote::Here(Declined::for_now("no machine could be had")),
+                false,
+                "not run",
+                "the service gave no result (no machine could be had)",
+            ),
+            (
+                Remote::Here(Declined::for_now(
+                    "the host did not stand by the output above: run_wrote_tree",
+                )),
+                true,
+                "no result",
+                "the host did not stand by the output above: run_wrote_tree",
+            ),
+            (
+                Remote::Broken("the stream was cut".into()),
+                false,
+                "no result",
+                "the remote run ended without one, so its outcome is not known (the stream was cut)",
+            ),
+        ] {
+            assert_eq!(
+                without_result(&remote, shown),
+                Some(format!("contextstream: {what}: {KEPT_OFF} {why}")),
+                "{remote:?}"
+            );
+        }
+        let ran = Remote::Ran(78, "[ran remotely]".into(), None);
+        assert_eq!(without_result(&ran, false), None);
+        assert_eq!(without_result(&Remote::Stopped, false), None);
     }
 
     /// The hook said "this command will run here for the next day" after every refusal; only after one about the

@@ -542,6 +542,28 @@ pub async fn command_hints_for_run(
     identity: &str,
     budget: Duration,
 ) -> Option<command_hints::Cache> {
+    hints_within(client, session, identity, budget, true).await
+}
+
+/// [`command_hints_for_run`] for a run that has nowhere else to go (`run --remote-only`): a
+/// refresh that failed for an earlier invocation does not answer for this one, which asks again.
+pub async fn command_hints_for_remote_only(
+    client: &ContextStreamClient,
+    session: &SessionManager,
+    identity: &str,
+    budget: Duration,
+) -> Option<command_hints::Cache> {
+    hints_within(client, session, identity, budget, false).await
+}
+
+/// The hints of both, `heed_failure` being whether a refresh that failed lately is not tried again.
+async fn hints_within(
+    client: &ContextStreamClient,
+    session: &SessionManager,
+    identity: &str,
+    budget: Duration,
+    heed_failure: bool,
+) -> Option<command_hints::Cache> {
     let config = client.config().await;
     let api_url = &config.api_url;
     let settings_changed = || CheckMarker::SettingsChanged.modified(identity, api_url);
@@ -556,11 +578,12 @@ pub async fn command_hints_for_run(
     // of the next five minutes (2026-12-21: a host's hints held no tools after the API's restart,
     // and its sessions ran their cargo locally).
     let last_good = || last_good_hints(command_hints::read(identity, api_url), changed);
-    if CheckMarker::CatalogUnreachable
-        .modified(identity, api_url)
-        .filter(|failed| changed.is_none_or(|changed| *failed >= changed))
-        .and_then(|failed| failed.elapsed().ok())
-        .is_some_and(|age| age < UNREACHABLE_RETRY)
+    if heed_failure
+        && CheckMarker::CatalogUnreachable
+            .modified(identity, api_url)
+            .filter(|failed| changed.is_none_or(|changed| *failed >= changed))
+            .and_then(|failed| failed.elapsed().ok())
+            .is_some_and(|age| age < UNREACHABLE_RETRY)
     {
         return last_good();
     }

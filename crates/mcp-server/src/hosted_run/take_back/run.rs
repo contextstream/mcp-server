@@ -7,11 +7,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use mcp_client::{check_routing, command_hints};
+use mcp_client::check_routing;
 
 use super::super::{
-    conclude, not_run, now_unix_ms, status_code, try_remote, write_remote_receipt,
-    write_stderr_line, RemoteRunReceipt, RunOptions, NOT_RUN_EXIT, REMOTE_ONLY_EXIT,
+    conclude, not_run, not_run_line, now_unix_ms, remote_only_end, status_code, switched_off,
+    try_remote, write_remote_receipt, write_stderr_line, RemoteRunReceipt, RunOptions,
 };
 use super::bound;
 use super::line::TestLine;
@@ -27,11 +27,8 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
         Ok(line) => line,
         Err(why) => return here(why, false),
     };
-    if command_hints::off_in_env() || command_hints::off_in_command(&command) {
-        return here(
-            format!("hosted tools are off ({}=off)", command_hints::ENV_SWITCH),
-            false,
-        );
+    if let Some(why) = switched_off(&command) {
+        return here(why, false);
     }
     let host = match Host::here() {
         Ok(host) => host,
@@ -84,7 +81,7 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
             }
             Verdict::Failed(status, said, receipt) => {
                 drop(store);
-                return ended(&command, &cwd, receipt, &said, status);
+                return ended(&command, &cwd, receipt, &said, status, options);
             }
             Verdict::AsRun(remote, shown) => {
                 drop(store);
@@ -181,12 +178,11 @@ fn run_taken(
              the line again",
             missing.join(", ")
         );
-        let exit = if options.remote_only {
-            REMOTE_ONLY_EXIT
+        return if options.remote_only {
+            remote_only_end(&not_run_line(&why))
         } else {
-            NOT_RUN_EXIT
+            not_run(command, cwd, why, true)
         };
-        return not_run(command, cwd, why, exit, true);
     }
     let bound_at = if runs.is_empty() || bound::resolves_to(&taken.tree_at, root) {
         None
@@ -236,7 +232,7 @@ fn run_taken(
         kept_here: false,
         not_run_because: None,
     };
-    ended(command, cwd, Some(receipt), &said, exit)
+    ended(command, cwd, Some(receipt), &said, exit, options)
 }
 
 /// Whether the executables can run with the checkout bound at `at`: the folders they need stay
@@ -313,15 +309,17 @@ fn run_one(mut run: Command, executable: &Path) -> i32 {
     }
 }
 
-/// The end of a call whose result is the command's: its receipt, then its last line.
+/// The end of a call whose result is the command's: its receipt, which `--remote-only` leaves
+/// none of, then its last line.
 fn ended(
     command: &str,
     cwd: &Path,
     receipt: Option<RemoteRunReceipt>,
     said: &str,
     status: i32,
+    options: RunOptions,
 ) -> i32 {
-    if let Some(mut receipt) = receipt {
+    if let Some(mut receipt) = receipt.filter(|_| !options.remote_only) {
         receipt.cwd = cwd.to_string_lossy().to_string();
         receipt.command = command.to_string();
         write_remote_receipt(&receipt);

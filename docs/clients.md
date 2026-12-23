@@ -194,12 +194,27 @@ its program wasn't found, so how long that took says nothing about the check.
 
 Use `contextstream-mcp run --remote-only -- <command>` on a machine that must
 not do the work, such as a small or a shared one. The command never runs
-there. Your account's hosted tool is asked whatever times are kept, and the
-command's exit status is `run`'s. Without a result of the command's own, `run`
-prints `contextstream: not run: ...` with the reason and exits with status 78:
-when remote checks are off, no account is set up, no hosted tool takes the
-command, the service declined it or doesn't stand by the run, or the
-connection broke and the run couldn't be joined again.
+there. Your account's hosted tool is asked whatever times are kept, and how the
+command ended remotely is how `run` ends: with 0 for a pass, and with the
+command's own status for a failure. That holds for a failure that may be the
+host's own fault too, and the last line then says so.
+
+Put the flag before the command, as above. Anywhere later it is one of the
+command's own words, and the command can run on your machine. The flag needs
+client 1.0.206 or newer. An older client takes it for the command, and fails
+without running anything.
+
+Without a result, `run --remote-only` exits with status 78 and says why. A
+command can end with 78 itself. The last line on stderr tells the two apart:
+
+- `[ran remotely: ...]`, or `[built remotely: ...; ran here: ...]` with
+  `--tests-here`: the status is the command's own.
+- `contextstream: not run: ...`: nothing is known to have run. Remote checks
+  are off, no account is set up, no hosted tool takes the command, the account
+  is out of credits, or the service declined the command or couldn't be reached.
+- `contextstream: no result: ...`: the command ran remotely, or may have. The
+  connection broke and the run couldn't be joined again, so its outcome isn't
+  known, or the host doesn't stand by the output it sent.
 
 A check you have run before can go straight to the hosted runner on a session
 grant, without asking the API. `contextstream-mcp run` and the local MCP

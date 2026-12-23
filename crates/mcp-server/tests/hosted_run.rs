@@ -104,10 +104,32 @@ impl Cli {
 }
 
 async fn serve(api: Router) -> String {
+    serve_until_ended(api).await.0
+}
+
+/// [`serve`], with the task that serves, for [`end_service`].
+async fn serve_until_ended(api: Router) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-    url
+    let serving = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    (url, serving)
+}
+
+/// End the service at `url`. Its port stays taken, or it could become that of another test's service, which would
+/// answer: whoever connects there is turned away at once.
+async fn end_service(url: &str, serving: JoinHandle<()>) {
+    serving.abort();
+    let _ = serving.await;
+    let at = url.trim_start_matches("http://");
+    for _ in 0..500 {
+        // A process that another test starts at this moment holds the old socket until it runs.
+        if let Ok(door) = TcpListener::bind(at).await {
+            tokio::spawn(async move { while door.accept().await.is_ok() {} });
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{at} was not let go");
 }
 
 fn catalog() -> Value {
@@ -308,9 +330,14 @@ async fn verbose_says_why_a_command_the_service_was_not_asked_about_runs_here() 
 
 // ---- A command that is never to run here ------------------------------------------------------
 
-/// The end of `--remote-only` without a result: 78, nothing run here, no time kept, and a last
-/// line that says why.
+/// The end of `--remote-only` without a result, where no run is known to have begun ([`assert_no_result`]).
 fn assert_not_run(cli: &Cli, output: &Output, why: &str) {
+    assert_no_result(cli, output, "not run", why);
+}
+
+/// The end of `--remote-only` without a result: 78, nothing run here, neither a time nor a receipt
+/// kept, and a last line that says `what` there was and why.
+fn assert_no_result(cli: &Cli, output: &Output, what: &str, why: &str) {
     assert_eq!(output.status.code(), Some(78), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("local-output"), "it ran here: {output:?}");
@@ -318,45 +345,81 @@ fn assert_not_run(cli: &Cli, output: &Output, why: &str) {
     let last = lines.last().map(String::as_str).unwrap_or_default();
     assert!(
         last.starts_with(&format!(
-            "contextstream: not run: --remote-only keeps it off this machine, and {why}"
+            "contextstream: {what}: --remote-only keeps it off this machine, and {why}"
         )),
         "{why}: {lines:?}"
     );
-    let times = std::fs::read_to_string(cli.hints_dir().join("check-times.json"));
-    assert!(
-        !times.unwrap_or_default().contains("local-output"),
-        "a time was kept"
-    );
+    assert!(!time_kept(cli), "a time was kept");
+    assert_eq!(receipts(cli), 0, "a receipt was left");
+}
+
+/// Whether a time is on record for a command that names `local-output`.
+fn time_kept(cli: &Cli) -> bool {
+    std::fs::read_to_string(cli.hints_dir().join("check-times.json"))
+        .unwrap_or_default()
+        .contains("local-output")
+}
+
+/// How many receipts for the editor hooks are on disk.
+fn receipts(cli: &Cli) -> usize {
+    std::fs::read_dir(cli.hints_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("remote-run-receipt-")
+        })
+        .count()
 }
 
 #[tokio::test]
 async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothing_here() {
     let declined = json!({"type": "result", "ran": false, "exit": 75,
         "refused": "every machine is taken, so it runs in the session"});
-    let fault = json!({"type": "result", "ran": true, "exit": 1, "environment": {
-        "refused_code": "host_oom", "detail": "the host ran out of memory during the run"}});
-    for (acts, shown, why) in [
+    let dropped =
+        json!({"type": "result", "ran": false, "exit": 75, "refused_code": "run_wrote_tree"});
+    let no_exit = json!({"type": "result", "ran": true});
+    let not_known = "the remote run ended without one, so its outcome is not known (";
+    for (acts, shown, what, why) in [
         (
             vec![json_frame(declined)],
             "",
-            "the service declined it (every machine is taken",
+            "not run",
+            "the service gave no result (every machine is taken)".to_string(),
         ),
         (
-            vec![accepted(), output("remote-output"), json_frame(fault)],
+            vec![accepted(), output("remote-output"), json_frame(dropped)],
             "remote-output",
-            "the service declined it (the host's fault, not your change: the host ran out of memory",
+            "no result",
+            "the host did not stand by the output above: run_wrote_tree".to_string(),
         ),
         (
             vec![accepted(), output("remote-output"), Act::Cut],
             "remote-output",
-            "the remote run ended without a result (the stream was cut ",
+            "no result",
+            format!("{not_known}the stream was cut "),
+        ),
+        (
+            vec![accepted(), Act::Cut],
+            "",
+            "no result",
+            format!("{not_known}the stream was cut "),
+        ),
+        (
+            vec![accepted(), output("remote-output"), json_frame(no_exit)],
+            "remote-output",
+            "no result",
+            format!("{not_known}the service said that it ran, and not how it ended)"),
         ),
     ] {
         let (worker_url, _) = scripted_worker(vec![acts]).await;
         let (api, calls) = calls_api(worker_url).await;
         let cli = Cli::new(api);
         let ran = cli.run(&["--remote-only"]).output().await.unwrap();
-        assert_not_run(&cli, &ran, why);
+        assert_no_result(&cli, &ran, what, &why);
         assert_eq!(String::from_utf8_lossy(&ran.stdout), shown, "{why}");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{why}");
         // What is said before the output does not promise a run here.
@@ -367,22 +430,127 @@ async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothi
     }
 }
 
+/// What the command came to there is the end, whatever its host says of it and whatever this machine has: `sh` and
+/// `PATH` are here, for which the same results are run here again without the flag. The command's own 78 is told from
+/// an end without a result by the last line.
+#[tokio::test]
+async fn remote_only_ends_as_the_command_ended_there() {
+    let named = |exit: i64, code: &str, detail: &str| {
+        json!({"type": "result", "ran": true, "exit": exit, "seconds": 3.2,
+            "environment": {"refused_code": code, "detail": detail}})
+    };
+    let oom = "the host ran out of memory during the run";
+    for (result, status, last, timed) in [
+        (
+            named(
+                0,
+                "env_var_needed",
+                "the run reads PATH, which the session sets and the host doesn't",
+            ),
+            0,
+            "[ran remotely: 3.2 s]".to_string(),
+            true,
+        ),
+        (
+            named(0, "command_missing", "sh is not on the host"),
+            0,
+            "[ran remotely: 3.2 s]".to_string(),
+            true,
+        ),
+        (
+            named(1, "host_oom", oom),
+            1,
+            format!("[ran remotely: 3.2 s; exit 1 may be the host's fault, not your change's: {oom}]"),
+            false,
+        ),
+        (
+            json!({"type": "result", "ran": true, "exit": 78, "seconds": 1.0}),
+            78,
+            "[ran remotely: 1.0 s]".to_string(),
+            true,
+        ),
+        // An answer from the host's cache.
+        (
+            json!({"type": "result", "ran": true, "exit": 0, "seconds": 0.3, "cache": "hit"}),
+            0,
+            "[ran remotely: 0.3 s, verified exact-tree cache hit (identical git tree and command, no rerun needed)]"
+                .to_string(),
+            false,
+        ),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![vec![
+            accepted(),
+            output("remote-output"),
+            json_frame(result.clone()),
+        ]])
+        .await;
+        let (api, _) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let ran = cli.run(&["--remote-only"]).output().await.unwrap();
+        assert_eq!(ran.status.code(), Some(status), "{result}: {ran:?}");
+        assert_eq!(ran.stdout, b"remote-output", "{result}");
+        assert_eq!(stderr_lines(&ran).last(), Some(&last), "{result}");
+        // How long it took there is kept only where it is a time of the command, and no receipt ever is.
+        assert_eq!(time_kept(&cli), timed, "{result}");
+        assert_eq!(receipts(&cli), 0, "{result}");
+    }
+}
+
+/// Without the flag a result that names no exit ends as a stream that was cut: with 1 after its output, here where
+/// none was shown. It was taken for a success.
+#[tokio::test]
+async fn a_run_whose_exit_is_not_named_is_no_success() {
+    let no_exit = || json_frame(json!({"type": "result", "ran": true, "exit": null}));
+    let (worker_url, _) = scripted_worker(vec![
+        vec![accepted(), output("remote-output"), no_exit()],
+        vec![accepted(), no_exit()],
+    ])
+    .await;
+    let (api, _) = calls_api(worker_url).await;
+    let cli = Cli::new(api);
+    let shown = cli.run(&[]).output().await.unwrap();
+    assert_eq!(shown.status.code(), Some(1), "{shown:?}");
+    assert_eq!(shown.stdout, b"remote-output");
+    assert_eq!(
+        stderr_lines(&shown).last().map(String::as_str),
+        Some("contextstream: the remote run ended without a result (the service said that it ran, and not how it ended)")
+    );
+    let quiet = cli.run(&[]).output().await.unwrap();
+    assert_local(&quiet);
+    assert_eq!(
+        stderr_lines(&quiet),
+        ["contextstream: running it here instead (the service said that it ran, and not how it ended)"]
+    );
+}
+
 #[tokio::test]
 async fn remote_only_ends_with_78_where_the_service_is_not_asked() {
     let (worker_url, _) = scripted_worker(Vec::new()).await;
     let (api, calls) = calls_api(worker_url).await;
     let cli = Cli::new(api);
-    let off = cli
-        .run(&["--remote-only"])
-        .env(command_hints::ENV_SWITCH, "off")
-        .output()
-        .await
-        .unwrap();
-    assert_not_run(
-        &cli,
-        &off,
-        "hosted tools are off (CONTEXTSTREAM_HOSTED_TOOLS=off)",
-    );
+    // The switch that is set is the one named, and nothing is asked or kept.
+    for (name, value) in [
+        (command_hints::ENV_SWITCH, "off"),
+        (command_hints::ENV_SWITCH, "0"),
+        (command_hints::ENV_SWITCH_ALSO, "off"),
+    ] {
+        let why = format!("hosted tools are off ({name}={value})");
+        let off = cli
+            .run(&["--remote-only"])
+            .env(name, value)
+            .output()
+            .await
+            .unwrap();
+        assert_not_run(&cli, &off, &why);
+        let on_the_line = format!("{name}={value} {COMMAND}");
+        let off = cli
+            .run_command(&["--remote-only"], &on_the_line)
+            .output()
+            .await
+            .unwrap();
+        assert_not_run(&cli, &off, &why);
+    }
+    assert!(!cli.hints_dir().exists());
     let not_taken = cli
         .run_command(&["--remote-only"], "printf 'local-output, of no tool'")
         .output()
@@ -435,6 +603,151 @@ async fn remote_only_asks_the_service_whatever_was_timed_here() {
     assert_eq!(there.status.code(), Some(23), "{there:?}");
     assert_eq!(there.stdout, b"remote-output");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// Offline, whether or not it is known what the service takes, and without credits.
+#[tokio::test]
+async fn remote_only_ends_with_78_offline_and_without_credits() {
+    let ran = json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5});
+    let (worker_url, _) = scripted_worker(vec![vec![
+        accepted(),
+        output("remote-output"),
+        json_frame(ran),
+    ]])
+    .await;
+    let (calls, _) = calls_route(worker_url);
+    let (url, api) =
+        serve_until_ended(calls.route(CATALOG, get(|| async { Json(catalog()) }))).await;
+    let known = Cli::new(url.clone());
+    let there = known.run(&["--remote-only"]).output().await.unwrap();
+    assert_eq!(there.status.code(), Some(23), "{there:?}");
+    std::fs::remove_file(known.hints_dir().join("check-times.json")).unwrap();
+    end_service(&url, api).await;
+    let offline = known.run(&["--remote-only"]).output().await.unwrap();
+    assert_not_run(&known, &offline, "the service gave no result (");
+    // Nobody listens there.
+    let unknown = Cli::new("http://127.0.0.1:1".to_string());
+    for _ in 0..2 {
+        let offline = unknown.run(&["--remote-only"]).output().await.unwrap();
+        assert_not_run(
+            &unknown,
+            &offline,
+            "the service could not be asked what it takes",
+        );
+    }
+
+    let api = serve(
+        Router::new()
+            .route(CATALOG, get(|| async { Json(catalog()) }))
+            .route(
+                CALL,
+                post(|| async {
+                    let error = json!({"code": "INSUFFICIENT_CREDITS", "message": "no credits"});
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"success": false, "error": error})),
+                    )
+                }),
+            ),
+    )
+    .await;
+    let cli = Cli::new(api);
+    let broke = cli.run(&["--remote-only"]).output().await.unwrap();
+    assert_not_run(
+        &cli,
+        &broke,
+        "Your account is out of Context Credits for remote checks.",
+    );
+}
+
+/// What sends a command to the service, a chain, a pipe and a local queue wrapper: declined there, nothing of the
+/// line runs here.
+#[tokio::test]
+async fn remote_only_runs_nothing_here_whatever_the_line_and_the_switch_say() {
+    let declined =
+        || json_frame(json!({"type": "result", "ran": false, "exit": 75, "refused": "busy"}));
+    let why = "the service gave no result (busy)";
+    for (line, switch) in [
+        (COMMAND, "always"),
+        (COMMAND, "force"),
+        (COMMAND, "remote"),
+        ("printf local-output | cat", ""),
+        ("printf local-output; exit 0", ""),
+        ("true && printf local-output", ""),
+        ("false || printf local-output", "always"),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![vec![declined()]]).await;
+        let (api, calls) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let ran = cli
+            .run_command(&["--remote-only", "--tool", "check"], line)
+            .env(command_hints::ENV_SWITCH, switch)
+            .output()
+            .await
+            .unwrap();
+        assert_not_run(&cli, &ran, why);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{line}");
+    }
+    let (worker_url, _) = scripted_worker(vec![vec![declined()]]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let (path, notes) = queue_wrapper(&cli);
+    let ran = cli
+        .run_command(&["--remote-only"], QUEUED)
+        .env("PATH", &path)
+        .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
+        .output()
+        .await
+        .unwrap();
+    assert_not_run(&cli, &ran, why);
+    assert_eq!(*sent.lock().unwrap(), [CHECK]);
+    assert!(!notes.exists(), "its wrapper ran here");
+}
+
+/// A plain run gives a slow service a second and a half to say what it takes, then runs here, and the next one does
+/// not ask at all for a while. A command that has nowhere else to go asks again and waits longer.
+#[tokio::test]
+async fn remote_only_asks_a_slow_service_again_and_waits_for_its_answer() {
+    let ran = json!({"type": "result", "ran": true, "exit": 23, "seconds": 1.5});
+    let (worker_url, _) = scripted_worker(vec![vec![
+        accepted(),
+        output("remote-output"),
+        json_frame(ran),
+    ]])
+    .await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let slow = get(move || async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        Json(catalog())
+    });
+    let (calls, _) = calls_route(worker_url);
+    let cli = Cli::new(serve(calls.route(CATALOG, slow)).await);
+    for _ in 0..2 {
+        assert_local(&cli.run(&[]).output().await.unwrap());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+    let there = cli.run(&["--remote-only"]).output().await.unwrap();
+    assert_eq!(there.status.code(), Some(23), "{there:?}");
+    assert_eq!(there.stdout, b"remote-output");
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// The wait has an end: ten seconds for a service that never says what it takes.
+#[tokio::test]
+async fn remote_only_does_not_wait_for_ever_for_what_the_service_takes() {
+    let never = get(|| async { std::future::pending::<Json<Value>>().await });
+    let cli = Cli::new(serve(Router::new().route(CATALOG, never)).await);
+    // Well under the API client's own thirty seconds, with room for a busy host to start the process.
+    let ran = tokio::time::timeout(
+        Duration::from_secs(25),
+        cli.run(&["--remote-only"]).output(),
+    )
+    .await
+    .expect("the wait was bounded")
+    .unwrap();
+    assert_not_run(&cli, &ran, "the service could not be asked what it takes");
 }
 
 /// A stand-in that turns a command away ends in a moment. That is no time of the check, or the
@@ -1463,31 +1776,31 @@ async fn scripted_worker(scripts: Vec<Vec<Act>>) -> (String, Arc<Mutex<Vec<Opene
 
 /// An API that answers every call to `check` with a stream at `worker_url`, and counts them.
 async fn calls_api(worker_url: String) -> (String, Arc<AtomicUsize>) {
+    let (calls, count) = calls_route(worker_url);
+    let catalog = get(|| async { Json(json!({"success": true, "data": catalog()})) });
+    let url = serve(calls.route(CATALOG, catalog)).await;
+    (url, count)
+}
+
+/// [`calls_api`] without its catalog.
+fn calls_route(worker_url: String) -> (Router, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let url = serve(
-        Router::new()
-            .route(
-                CATALOG,
-                get(|| async { Json(json!({"success": true, "data": catalog()})) }),
-            )
-            .route(
-                CALL,
-                post(move |Json(body): Json<Value>| async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({
-                        "call": {"id": CALL_ID},
-                        "stream": {
-                            "url": worker_url, "token": "one-call", "protocol": "frames/1",
-                            "request": {"id": CALL_ID, "repo_key": "test-repo",
-                                "command": body["arguments"]["command"], "timeout_s": 60, "wait_s": 5}
-                        }
-                    }))
-                }),
-            ),
-    )
-    .await;
-    (url, calls)
+    let route = Router::new().route(
+        CALL,
+        post(move |Json(body): Json<Value>| async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            Json(json!({
+                "call": {"id": CALL_ID},
+                "stream": {
+                    "url": worker_url, "token": "one-call", "protocol": "frames/1",
+                    "request": {"id": CALL_ID, "repo_key": "test-repo",
+                        "command": body["arguments"]["command"], "timeout_s": 60, "wait_s": 5}
+                }
+            }))
+        }),
+    );
+    (route, calls)
 }
 
 fn stderr_lines(output: &Output) -> Vec<String> {
@@ -1656,13 +1969,17 @@ async fn wait_until_handled(pid: u32, number: i32) {
 async fn hosted_run_stopped_by_a_signal_closes_its_stream_and_no_call_comes_back() {
     use std::os::unix::process::ExitStatusExt;
     // Ctrl-C, and the signal a caller's timeout sends.
-    for (name, number) in [("INT", 2), ("TERM", 15)] {
+    for (options, name, number) in [
+        (&["--tool", "check"][..], "INT", 2),
+        (&["--tool", "check"], "TERM", 15),
+        (&["--remote-only"], "TERM", 15),
+    ] {
         let (worker_url, opened) =
             scripted_worker(vec![vec![accepted(), kept(), output("one\n")]]).await;
         let (api, calls) = calls_api(worker_url).await;
         let cli = Cli::new(api);
         let mut child = cli
-            .run(&["--tool", "check"])
+            .run(options)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1678,6 +1995,10 @@ async fn hosted_run_stopped_by_a_signal_closes_its_stream_and_no_call_comes_back
         // It ends as that signal ends a process, after closing its stream with a normal close:
         // the worker reads that as a stop, never as a stream that broke, and keeps no run.
         assert_eq!(status.signal(), Some(number), "{name}: {status:?}");
+        // Nothing runs here after it.
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "", "{name}");
         wait_until_ended(&opened, 0).await;
         let opened = opened.lock().unwrap().clone();
         assert_eq!(opened.len(), 1, "{name}");
@@ -2525,6 +2846,39 @@ mod tests_here {
         assert_eq!(bodies.lock().unwrap().len(), 2);
     }
 
+    /// A library an executable needs that is not here, as `ldd` says it: nothing runs, and the status is `run`'s own,
+    /// 75, or 78 with `--remote-only`.
+    #[tokio::test]
+    async fn tests_here_runs_nothing_where_a_library_is_missing() {
+        for (options, status, left) in [(&[][..], 75, 1), (&["--remote-only"], 78, 0)] {
+            let mut checkout = Checkout::new();
+            let tree_at = checkout.root();
+            let ldd = checkout.bin.path().join("ldd");
+            std::fs::write(&ldd, "#!/bin/sh\necho '\tlibpq.so.5 => not found'\n").unwrap();
+            std::fs::set_permissions(&ldd, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let file = script("api", &tree_at, 3);
+            let (worker_url, _) =
+                scripted_worker(vec![
+                    [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
+                ])
+                .await;
+            let (api, _) = take_api(worker_url, true).await;
+            checkout.cli.url = api;
+            let output = checkout.run(LINE, options).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(status), "{output:?}");
+            assert_eq!(
+                stderr_lines(&output).last().map(String::as_str),
+                Some(
+                    "contextstream: not run: the test executables need what this machine does not \
+                     have: libpq.so.5; install it, then run the line again"
+                )
+            );
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+            assert_eq!(receipts(&checkout.cli), left, "{options:?}");
+        }
+    }
+
     /// `--remote-only` keeps cargo off this machine and the tests on it.
     #[tokio::test]
     async fn tests_here_with_remote_only_runs_the_executables_here_and_compiles_nothing_here() {
@@ -2549,6 +2903,30 @@ mod tests_here {
             "{output:?}"
         );
         assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        assert_eq!(receipts(&checkout.cli), 0);
+
+        // Cargo fails there, and the host says that this may be its own fault: cargo's end is the end.
+        let mut checkout = Checkout::new();
+        let (worker_url, _) = scripted_worker(vec![vec![
+            super::output("error: could not compile `api`\n"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 101, "seconds": 3.0,
+                "environment": {"refused_code": "host_oom", "detail": "the host ran out of memory"}})),
+        ]])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &["--remote-only"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        assert_eq!(
+            stderr_lines(&output).last().map(String::as_str),
+            Some("[ran remotely: 3.0 s; exit 101 may be the host's fault, not your change's: the host ran out of memory]")
+        );
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        assert_eq!(receipts(&checkout.cli), 0);
 
         // An account that may not take them back: nothing runs, and it says so.
         let mut checkout = Checkout::new();

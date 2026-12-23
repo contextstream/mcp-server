@@ -86,19 +86,34 @@ pub fn switched_off(value: Option<&str>) -> bool {
 /// test ./...`): read as [`ENV_SWITCH`] is, in the environment and on a command.
 pub const ENV_SWITCH_ALSO: &str = "CONTEXTSTREAM_REMOTE_CHECKS";
 
+/// The switch that turns the feature off for `command`, as it was set (`NAME=value`): in this process's environment,
+/// else on the line itself. `None` when neither turns it off.
+pub fn off_switch(command: &str) -> Option<String> {
+    off_switch_in_env().or_else(|| off_switch_in_command(command))
+}
+
 /// Whether this process's environment turns the feature off, under either name.
 pub fn off_in_env() -> bool {
-    [ENV_SWITCH, ENV_SWITCH_ALSO]
-        .iter()
-        .any(|name| switched_off(std::env::var(name).ok().as_deref()))
+    off_switch_in_env().is_some()
+}
+
+fn off_switch_in_env() -> Option<String> {
+    [ENV_SWITCH, ENV_SWITCH_ALSO].into_iter().find_map(|name| {
+        let value = std::env::var(name).ok()?;
+        switched_off(Some(&value)).then(|| format!("{name}={}", value.trim()))
+    })
 }
 
 /// Whether a command line names the switch as off anywhere (`NAME=off cmd`, `export NAME=off; cmd`): the hook reads its
 /// own environment, never one a command sets, so the line itself is asked. A line that says so runs as typed.
 pub fn off_in_command(command: &str) -> bool {
-    [ENV_SWITCH, ENV_SWITCH_ALSO].iter().any(|name| {
+    off_switch_in_command(command).is_some()
+}
+
+fn off_switch_in_command(command: &str) -> Option<String> {
+    [ENV_SWITCH, ENV_SWITCH_ALSO].into_iter().find_map(|name| {
         let needle = format!("{name}=");
-        command.match_indices(&needle).any(|(at, _)| {
+        command.match_indices(&needle).find_map(|(at, _)| {
             let own_name = command[..at]
                 .bytes()
                 .next_back()
@@ -107,7 +122,8 @@ pub fn off_in_command(command: &str) -> bool {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | ')'))
                 .collect();
-            own_name && switched_off(Some(value.trim_matches(|c| c == '\'' || c == '"')))
+            let value = value.trim_matches(|c| c == '\'' || c == '"');
+            (own_name && switched_off(Some(value))).then(|| format!("{name}={value}"))
         })
     })
 }

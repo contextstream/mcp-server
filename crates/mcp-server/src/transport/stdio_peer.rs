@@ -158,6 +158,10 @@ pub(crate) fn as_answer(message: &Value) -> Option<(String, Answer)> {
     ))
 }
 
+/// What is queued for a line that is not UTF-8: no JSON, so it is answered as
+/// a parse error.
+const NOT_UTF8: &str = "\u{fffd}";
+
 /// Read the client's lines until it closes stdin: answers to this server's requests go to
 /// `pending`, every other non-empty line to `queue`. A client that says its roots changed
 /// is also told to `roots_changed` at once, for a listing that waits for its roots while
@@ -168,17 +172,22 @@ pub(crate) async fn read_client<R: AsyncBufRead + Unpin>(
     queue: mpsc::Sender<String>,
     roots_changed: Arc<tokio::sync::Notify>,
 ) {
-    let mut lines = reader.lines();
+    let mut reader = reader;
+    let mut bytes = Vec::new();
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
+        // Read as bytes: a line that is not UTF-8 is one bad message, which
+        // the loop answers with a parse error, not the end of the session.
+        bytes.clear();
+        match reader.read_until(b'\n', &mut bytes).await {
+            Ok(0) => break,
+            Ok(_) => {}
             Err(error) => {
                 debug!(%error, "stdio: reading the client stopped");
                 break;
             }
-        };
-        let line = line.trim();
+        }
+        // Never repaired into a message the client did not send.
+        let line = std::str::from_utf8(&bytes).unwrap_or(NOT_UTF8).trim();
         if line.is_empty() {
             continue;
         }
@@ -326,6 +335,31 @@ mod tests {
         // Closing stdin ends the reader and the queue.
         drop(client_out);
         assert!(queue_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_is_one_bad_message_and_the_next_is_read() {
+        let (mut client_out, server_in) = tokio::io::duplex(1024);
+        let (queue_tx, mut queue_rx) = mpsc::channel::<String>(4);
+        let (server_out, _client_in) = tokio::io::duplex(1024);
+        let peer = StdioPeer::new(Arc::new(LineWriter::new(server_out)));
+        tokio::spawn(read_client(
+            tokio::io::BufReader::new(server_in),
+            peer.pending(),
+            queue_tx,
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        client_out
+            .write_all(b"\xff\xfe\n{\"id\":1}\r\n{\"id\":2}")
+            .await
+            .unwrap();
+        drop(client_out);
+        let bad = queue_rx.recv().await.expect("the bad line is answered");
+        assert!(serde_json::from_str::<Value>(&bad).is_err(), "{bad}");
+        assert_eq!(queue_rx.recv().await.as_deref(), Some("{\"id\":1}"));
+        // A last line without its newline is read too, as before.
+        assert_eq!(queue_rx.recv().await.as_deref(), Some("{\"id\":2}"));
+        assert_eq!(queue_rx.recv().await, None);
     }
 
     #[tokio::test]

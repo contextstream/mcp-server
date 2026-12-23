@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.207
+
+- **Checks without a result.** The `check` tool, and the check of the projects that use a contract, no longer count a remote run as passed when its answer does not say how it ended. They say that the result did not arrive and which command to run.
+- **Your client's name on the Agents board.** A session that starts with a tool call, before any `init`, now shows the name of your client instead of "Agent".
+
 ## 1.0.206
 
 - **Checks that must not run on this machine.** `contextstream-mcp run --remote-only -- <command>` never runs the command here. A remote result keeps its own exit status. Without one, it says why in one line and exits with status 78.

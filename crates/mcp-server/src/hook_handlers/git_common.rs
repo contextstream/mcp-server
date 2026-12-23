@@ -38,7 +38,7 @@ pub const EVENT_MERGE: &str = "merge.local";
 pub async fn run_git(root: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let output = tokio::time::timeout(
         timeout,
-        Command::new("git")
+        Command::from(mcp_types::git::command())
             .arg("-C")
             .arg(root)
             .args(args)

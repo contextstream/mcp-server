@@ -310,7 +310,7 @@ fn not_run(command: &str, cwd: &Path, missing: &[String]) -> i32 {
 
 /// The root of the checkout `cwd` is in, as git names it: the root the snapshot is taken from.
 fn checkout_root(cwd: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = mcp_types::git::command()
         .args(["rev-parse", "--show-toplevel"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(cwd)

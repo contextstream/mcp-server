@@ -153,7 +153,7 @@ fn run_git_output_bounded(folder: &str, args: &[&str]) -> Option<Vec<u8>> {
 fn run_git_output_until(folder: &str, args: &[&str], deadline: Instant) -> Option<Vec<u8>> {
     use std::process::Stdio;
 
-    let mut child = Command::new("git")
+    let mut child = mcp_types::git::command()
         .args(args)
         .current_dir(folder)
         .env("GIT_OPTIONAL_LOCKS", "0")

@@ -760,7 +760,7 @@ impl RepoFacts {
         if self.last_tag.is_some() {
             return self.last_tag.clone();
         }
-        let output = std::process::Command::new("git")
+        let output = mcp_types::git::command()
             // Reading a checkout never takes its index lock (ticket 1c22b5c1).
             .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")

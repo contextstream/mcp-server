@@ -6081,7 +6081,7 @@ pub(super) fn protect_non_git_secret_project_config(
     api_key: &str,
     remote_auth_api_key: Option<&str>,
 ) -> Result<Option<String>> {
-    let inside_git_worktree = std::process::Command::new("git")
+    let inside_git_worktree = mcp_types::git::command()
         // Reading a checkout never takes its index lock (ticket 1c22b5c1).
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")

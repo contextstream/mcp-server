@@ -3563,7 +3563,7 @@ pub(crate) fn git_tracking(root: &Path, file: &Path) -> GitTracking {
         Ok(Some(target)) => target,
         Err(_) => return GitTracking::Unknown,
     };
-    let status = std::process::Command::new("git")
+    let status = mcp_types::git::command()
         .arg("-C")
         .arg(folder)
         .args(["ls-files", "--error-unmatch", "--"])

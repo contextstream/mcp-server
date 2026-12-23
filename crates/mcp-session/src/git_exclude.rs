@@ -14,7 +14,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 /// The fields that tie `.contextstream/config.json` to one checkout on one
@@ -246,7 +246,7 @@ struct GitProbe {
 /// Without `git` both answers are "no", which only means the entry is written.
 fn probe_with_git(repository_root: &Path, relative: &str) -> GitProbe {
     let run = |args: &[&str]| {
-        Command::new("git")
+        mcp_types::git::command()
             // Reading a checkout never takes its index lock (ticket 1c22b5c1).
             .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
@@ -280,6 +280,7 @@ fn probe_with_git(repository_root: &Path, relative: &str) -> GitProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn git_available() -> bool {
         Command::new("git")

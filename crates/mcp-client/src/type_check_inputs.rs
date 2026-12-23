@@ -508,7 +508,7 @@ pub fn included_paths(config: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
 /// end) git ignores in the checkout at `top`, each without its `/`. `None`
 /// when git could not say.
 async fn ignored_by_git(top: &Path, paths: &[String]) -> Option<BTreeSet<String>> {
-    let mut child = Command::new("git")
+    let mut child = Command::from(mcp_types::git::command())
         .args(["check-ignore", "--stdin"])
         .current_dir(top)
         .env("GIT_OPTIONAL_LOCKS", "0")

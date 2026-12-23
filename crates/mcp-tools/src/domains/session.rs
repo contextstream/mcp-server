@@ -331,7 +331,7 @@ async fn git_commits_after_index(
 ) -> Option<usize> {
     let output = tokio::time::timeout(
         Duration::from_millis(800),
-        Command::new("git")
+        Command::from(mcp_types::git::command())
             .arg("-C")
             .arg(folder_path)
             .args([
@@ -369,7 +369,7 @@ async fn local_delta_summary(folder_path: Option<&str>) -> Option<LocalDeltaSumm
 
     let output = tokio::time::timeout(
         Duration::from_millis(1200),
-        Command::new("git")
+        Command::from(mcp_types::git::command())
             .arg("-C")
             .arg(folder_path)
             .args([
@@ -8407,7 +8407,7 @@ async fn proactive_recent_changes(folder_path: &str) -> Option<String> {
         current = current.parent()?;
     };
 
-    let output = Command::new("git")
+    let output = Command::from(mcp_types::git::command())
         // Reading a checkout never takes its index lock (ticket 1c22b5c1).
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["log", "--oneline", "--format=%h %s (%ar)", "-n5"])

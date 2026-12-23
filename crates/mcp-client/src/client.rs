@@ -4499,7 +4499,7 @@ impl ContextStreamClient {
         {
             return Vec::new();
         }
-        let Ok(output) = Command::new("git")
+        let Ok(output) = mcp_types::git::command()
             // Reading a checkout never takes its index lock (ticket 1c22b5c1).
             .env("GIT_OPTIONAL_LOCKS", "0")
             .args(["ls-files", "-z"])
@@ -4553,7 +4553,7 @@ impl ContextStreamClient {
         {
             return false;
         }
-        Command::new("git")
+        mcp_types::git::command()
             // Reading a checkout never takes its index lock (ticket 1c22b5c1).
             .env("GIT_OPTIONAL_LOCKS", "0")
             .args([
@@ -12778,7 +12778,10 @@ impl ContextStreamClient {
         if let Some(stand_in) = GIT_READ_STAND_IN.with(|stand_in| stand_in.borrow().clone()) {
             return stand_in;
         }
-        ("git".into(), Vec::new())
+        (
+            "git".into(),
+            mcp_types::git::READ_ARGS.map(Into::into).to_vec(),
+        )
     }
 
     /// How long a read of a checkout's Git state whose own wait is `wait`

@@ -137,7 +137,9 @@ fn the_indexers_dirty_check_never_leaves_an_index_lock_when_git_is_killed() {
 
 /// Every git command the product starts, in any crate, turns git's optional locks off, so none
 /// of them can leave `.git/index.lock` behind when it is killed or its process dies: reading a
-/// checkout never needs the lock. Test code builds its own fixtures and is not looked at.
+/// checkout never needs the lock. Each is started by `mcp_types::git::command`, which also
+/// keeps a folder of a checkout's content from being used as a repository. Test code builds its
+/// own fixtures and is not looked at.
 #[test]
 fn every_git_command_the_product_starts_turns_optional_locks_off() {
     fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -164,8 +166,10 @@ fn every_git_command_the_product_starts_turns_optional_locks_off() {
     assert!(files.len() > 50, "the workspace's sources were not found");
 
     let spawn = ["Command::new(", "\"git\")"].concat();
+    let shared = "mcp_types::git::command()";
     let mut seen = 0;
     let mut without = Vec::new();
+    let mut by_itself = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -177,7 +181,10 @@ fn every_git_command_the_product_starts_turns_optional_locks_off() {
             })
             .unwrap_or(lines.len());
         for (index, line) in lines[..end].iter().enumerate() {
-            if !line.contains(&spawn) {
+            if line.contains(&spawn) && !file.ends_with("mcp-types/src/git.rs") {
+                by_itself.push(format!("{}:{}", file.display(), index + 1));
+            }
+            if !line.contains(&spawn) && !line.contains(shared) {
                 continue;
             }
             seen += 1;
@@ -193,6 +200,10 @@ fn every_git_command_the_product_starts_turns_optional_locks_off() {
         }
     }
     assert!(seen >= 15, "only {seen} git commands were found");
+    assert!(
+        by_itself.is_empty(),
+        "git commands not started by {shared}: {by_itself:?}"
+    );
     assert!(
         without.is_empty(),
         "git commands that may take the user's index lock (add .env(\"GIT_OPTIONAL_LOCKS\", \"0\")): {without:?}"

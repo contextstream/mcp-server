@@ -212,7 +212,7 @@ async fn git(
     stdin: Option<Vec<u8>>,
     args: &[&str],
 ) -> Result<Vec<u8>, SnapshotError> {
-    let mut command = Command::new("git");
+    let mut command = Command::from(mcp_types::git::command());
     command
         .args(args)
         .current_dir(dir)

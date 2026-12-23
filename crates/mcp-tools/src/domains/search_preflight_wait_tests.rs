@@ -69,7 +69,7 @@ fn watch_git(marks: &Path) {
     std::fs::write(
         &stand_in,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = rev-parse ] && [ \"$2\" = HEAD ]; then\n  here=$(pwd -P)\n  : > '{}/'\"${{here##*/}}\"\nfi\nexec \"$REAL_GIT\" \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *' rev-parse HEAD '*)\n  here=$(pwd -P)\n  : > '{}/'\"${{here##*/}}\" ;;\nesac\nexec \"$REAL_GIT\" \"$@\"\n",
             marks.display()
         ),
     )

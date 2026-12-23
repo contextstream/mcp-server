@@ -19,4 +19,5 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tiktoken-rs = { workspace = true }

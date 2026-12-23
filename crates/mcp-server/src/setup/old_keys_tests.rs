@@ -4,6 +4,7 @@
 use super::*;
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 const OLD: &str = "csk_test_old_key_0000000000000000";

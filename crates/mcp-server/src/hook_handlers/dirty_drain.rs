@@ -1277,7 +1277,7 @@ async fn git_changed_paths(root: &str, timeout: Duration) -> GitChanges {
         return GitChanges::Unavailable;
     };
     let toplevel = PathBuf::from(toplevel.trim());
-    let Ok(mut child) = tokio::process::Command::new("git")
+    let Ok(mut child) = tokio::process::Command::from(mcp_types::git::command())
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(root)

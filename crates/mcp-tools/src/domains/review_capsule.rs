@@ -820,7 +820,7 @@ fn compile_exclude_globs(patterns: Option<&[String]>) -> Result<Option<globset::
 // ============================================================================
 
 async fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::from(mcp_types::git::command());
     cmd.args(args)
         .current_dir(dir)
         .env_remove("GIT_DIR")

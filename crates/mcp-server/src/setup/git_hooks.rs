@@ -15,7 +15,6 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::safe_edit;
 
@@ -31,7 +30,7 @@ const DEFAULT_SHEBANG: &str = "#!/bin/sh";
 
 /// Resolve the repository root (worktree top level) starting from `start`.
 pub fn resolve_repo_root(start: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = mcp_types::git::command()
         .arg("-C")
         .arg(start)
         .args(["rev-parse", "--show-toplevel"])
@@ -61,7 +60,7 @@ pub fn resolve_hooks_dir(repo_root: &Path) -> Option<PathBuf> {
         return Some(path);
     }
 
-    let output = Command::new("git")
+    let output = mcp_types::git::command()
         .arg("-C")
         .arg(repo_root)
         .args(["rev-parse", "--git-path", "hooks"])
@@ -84,7 +83,7 @@ pub fn resolve_hooks_dir(repo_root: &Path) -> Option<PathBuf> {
 }
 
 fn git_config_value(repo_root: &Path, key: &str) -> Option<String> {
-    let output = Command::new("git")
+    let output = mcp_types::git::command()
         // Reading a checkout never takes its index lock (ticket 1c22b5c1).
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")

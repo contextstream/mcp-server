@@ -14,6 +14,7 @@ pub mod api;
 pub mod atlas_layer;
 pub mod config;
 pub mod error;
+pub mod git;
 pub mod harness;
 pub mod harness_teaching;
 pub mod protocol;

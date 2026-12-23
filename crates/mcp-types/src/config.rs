@@ -827,6 +827,19 @@ impl SessionKey {
         ))
     }
 
+    /// Build the HTTP session partition for a bearer token this process does
+    /// not verify (the API does, on every request sent with it). It is bound to
+    /// the whole token: the subject it names is only a claim, and a session id
+    /// is the caller's to choose, so neither may select another caller's
+    /// session. Never cacheable, like an anonymous one.
+    pub fn for_http_unverified_bearer(token: &str, partition_id: &str) -> Self {
+        Self::AnonymousHttp(http_session_partition_digest(
+            "unverified_bearer",
+            token,
+            Some(partition_id),
+        ))
+    }
+
     /// Build the HTTP session partition for an API key without retaining the
     /// credential. Variant/domain framing prevents cross-protocol reuse.
     pub fn for_http_api_key(api_key: &str, mcp_session_id: Option<&str>) -> Self {

@@ -365,6 +365,18 @@ fn canonical_http_origin(value: &str) -> Option<(String, String)> {
     Some((parsed.origin().ascii_serialization(), host))
 }
 
+/// The origin a browser page of this server's own has: the configured public
+/// one, else the one the `Host` header names. `X-Forwarded-Host` is not read:
+/// a page can set it on its own requests, and `Host` it cannot. Behind a proxy
+/// that rewrites `Host`, `CONTEXTSTREAM_PUBLIC_MCP_ORIGIN` says it.
+fn own_browser_origin(headers: &HeaderMap) -> String {
+    configured_public_origin().unwrap_or_else(|| match header_value(headers, "host") {
+        Some(host) if host_is_local_or_private(host) => format!("http://{host}"),
+        Some(host) => format!("https://{host}"),
+        None => DEFAULT_PUBLIC_MCP_ORIGIN.to_string(),
+    })
+}
+
 fn mcp_origin_is_allowed(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
@@ -376,8 +388,8 @@ fn mcp_origin_is_allowed(headers: &HeaderMap) -> bool {
         return false;
     };
 
-    if canonical_http_origin(&request_origin(headers))
-        .is_some_and(|(request_origin, _)| request_origin == origin)
+    if canonical_http_origin(&own_browser_origin(headers))
+        .is_some_and(|(own_origin, _)| own_origin == origin)
     {
         return true;
     }
@@ -407,9 +419,7 @@ fn mcp_origin_is_allowed(headers: &HeaderMap) -> bool {
         return true;
     }
 
-    let request_host = header_value(headers, "x-forwarded-host")
-        .or_else(|| header_value(headers, "host"))
-        .map(host_without_port);
+    let request_host = header_value(headers, "host").map(host_without_port);
     request_host.is_some_and(host_is_local_or_private) && host_is_local_or_private(&origin_host)
 }
 
@@ -1547,6 +1557,7 @@ async fn serve_mcp_streamable(
         log_failed_tool_call(
             &headers,
             name,
+            state.registry.is_known_name(name),
             tool_action.as_deref().unwrap_or("other"),
             call_failure_argument.as_deref(),
             failure,
@@ -3095,9 +3106,13 @@ fn tool_call_failure_text(result: &Result<Value, JsonRpcError>) -> Option<String
     }
 }
 
+/// A name that is no tool's (`known`) is the caller's own text: it is logged
+/// in its short form and never becomes a metric label, which is kept for the
+/// life of the process and shown to whoever may read `/metrics`.
 fn log_failed_tool_call(
     headers: &HeaderMap,
     tool: &str,
+    known: bool,
     action: &str,
     argument: Option<&str>,
     failure: &ToolCallFailure,
@@ -3107,7 +3122,7 @@ fn log_failed_tool_call(
     let tool = loggable_client_token(tool).unwrap_or_else(|| "unknown".to_string());
     metrics::counter!(
         "mcp_tool_call_errors_total",
-        "tool" => tool.clone(),
+        "tool" => if known { tool.clone() } else { "unknown".to_string() },
         "class" => class.clone(),
     )
     .increment(1);
@@ -4033,12 +4048,15 @@ fn authorization_server_origin() -> String {
     normalized_public_origin(&api_url, DEFAULT_PUBLIC_API_ORIGIN)
 }
 
+fn configured_public_origin() -> Option<String> {
+    let public_mcp_origin = std::env::var("CONTEXTSTREAM_PUBLIC_MCP_ORIGIN").ok()?;
+    let origin = normalized_public_origin(&public_mcp_origin, DEFAULT_PUBLIC_MCP_ORIGIN);
+    (!origin.is_empty()).then_some(origin)
+}
+
 fn request_origin(headers: &HeaderMap) -> String {
-    if let Ok(public_mcp_origin) = std::env::var("CONTEXTSTREAM_PUBLIC_MCP_ORIGIN") {
-        let origin = normalized_public_origin(&public_mcp_origin, DEFAULT_PUBLIC_MCP_ORIGIN);
-        if !origin.is_empty() {
-            return origin;
-        }
+    if let Some(origin) = configured_public_origin() {
+        return origin;
     }
 
     let host = header_str(headers, "x-forwarded-host")
@@ -4321,7 +4339,9 @@ pub async fn auth_middleware(
     // callers. Precedence:
     //   1. JWT sub (verified above)               — hosted multi-tenant
     //   2. Domain-separated SHA-256 of API key    — api-key auth
-    //   3. AnonymousHttp(MCP session/request id)  — unauthenticated HTTP
+    //   3. SHA-256 of a bearer token and the MCP session/request id, where
+    //      only the API verifies the token (no JWT secret here)
+    //   4. AnonymousHttp(MCP session/request id)  — unauthenticated HTTP
     // Without this, SessionManager's state would be a process-wide
     // singleton and one caller's folder_path / workspace_id / project_id
     // would bleed into another caller's session.
@@ -4369,12 +4389,16 @@ pub async fn auth_middleware(
         derive_http_session_context(
             jwt_subject.as_deref(),
             auth.as_ref().and_then(|a| a.api_key.as_deref()),
+            auth.as_ref().and_then(|a| a.jwt.as_deref()),
             mcp_session_id.as_deref(),
             &request_nonce,
         )
     };
-    let transient_session_key =
-        (stateless_transport || review_cred_only).then(|| session_key.clone());
+    // A key made from this request's own nonce is never seen again.
+    let request_unique = stateless_transport
+        || review_cred_only
+        || (mcp_session_id.is_none() && matches!(session_key, SessionKey::AnonymousHttp(_)));
+    let transient_session_key = request_unique.then(|| session_key.clone());
     let caller_cache_identity = if review_cred_only {
         None
     } else {
@@ -4616,6 +4640,28 @@ fn http_notice_buckets() -> &'static std::sync::Mutex<HashMap<String, HttpNotice
     BUCKETS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Keeps at most [`HTTP_NOTICE_MAX_BUCKETS`]: once full, a new bucket takes
+/// the place of the expired ones, else of the one touched longest ago.
+fn make_room_for_notice_bucket(
+    map: &mut HashMap<String, HttpNoticeBucket>,
+    key: &str,
+    now_ms: u64,
+) {
+    if map.len() < HTTP_NOTICE_MAX_BUCKETS || map.contains_key(key) {
+        return;
+    }
+    map.retain(|_, b| now_ms.saturating_sub(b.last_touch_ms) <= HTTP_NOTICE_BUCKET_TTL_MS);
+    if map.len() >= HTTP_NOTICE_MAX_BUCKETS {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, bucket)| bucket.last_touch_ms)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            map.remove(&oldest);
+        }
+    }
+}
+
 fn http_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4672,6 +4718,7 @@ async fn attach_http_mid_run_notices(
         let ids = mcp_tools::domains::coordination::extract_notice_ids_from_text(&shown);
         if !ids.is_empty() {
             let mut map = buckets.lock().unwrap_or_else(|e| e.into_inner());
+            make_room_for_notice_bucket(&mut map, &bucket_key, now_ms);
             let bucket = map.entry(bucket_key).or_default();
             bucket.last_touch_ms = now_ms;
             for id in ids {
@@ -4697,9 +4744,7 @@ async fn attach_http_mid_run_notices(
     let poll_interval = crate::hook_handlers::mid_run_notices::poll_interval_ms();
     let (notices, start_poll, prior_cursor) = {
         let mut map = buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > HTTP_NOTICE_MAX_BUCKETS {
-            map.retain(|_, b| now_ms.saturating_sub(b.last_touch_ms) <= HTTP_NOTICE_BUCKET_TTL_MS);
-        }
+        make_room_for_notice_bucket(&mut map, &bucket_key, now_ms);
         let bucket = map.entry(bucket_key.clone()).or_default();
         bucket.last_touch_ms = now_ms;
         let due = !bucket.polling && now_ms.saturating_sub(bucket.last_poll_ms) >= poll_interval;
@@ -5230,10 +5275,13 @@ fn derive_stateless_http_request_key(
 /// Resolve the HTTP task-local session context without ever representing an
 /// anonymous request as `SessionKey::Local`. Anonymous requests with a valid
 /// MCP session header are stable only within that session; when the header is
-/// absent the transport-provided nonce creates a one-request partition.
+/// absent the transport-provided nonce creates a one-request partition. A
+/// request with a bearer token this gateway does not verify is partitioned the
+/// same way, by its token as well.
 fn derive_http_session_context(
     jwt_subject: Option<&str>,
     api_key: Option<&str>,
+    unverified_bearer: Option<&str>,
     mcp_session_id: Option<&str>,
     anonymous_request_nonce: &str,
 ) -> (SessionKey, Option<String>) {
@@ -5253,10 +5301,11 @@ fn derive_http_session_context(
     let effective_session_id = mcp_session_id
         .map(str::to_string)
         .unwrap_or_else(|| format!("anonymous-request:{anonymous_request_nonce}"));
-    (
-        SessionKey::for_anonymous_http(&effective_session_id),
-        Some(effective_session_id),
-    )
+    let session_key = match unverified_bearer {
+        Some(token) => SessionKey::for_http_unverified_bearer(token, &effective_session_id),
+        None => SessionKey::for_anonymous_http(&effective_session_id),
+    };
+    (session_key, Some(effective_session_id))
 }
 
 // ============================================================================
@@ -5929,6 +5978,32 @@ mod tests {
 
         headers.insert(header::ORIGIN, "https://attacker.example".parse().unwrap());
         assert!(!mcp_origin_is_allowed(&headers));
+    }
+
+    /// A page may send any header but `Host` and `Origin` with its requests
+    /// (the CORS layer allows them all), so none of the others can say that
+    /// the page is this server's own.
+    #[test]
+    fn a_page_cannot_vouch_for_its_own_origin() {
+        for host in ["127.0.0.1:8787", "localhost:8787", "mcp.internal.example"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", host.parse().unwrap());
+            headers.insert(header::ORIGIN, "https://attacker.example".parse().unwrap());
+            headers.insert("x-forwarded-host", "attacker.example".parse().unwrap());
+            headers.insert("x-forwarded-proto", "https".parse().unwrap());
+            assert!(!mcp_origin_is_allowed(&headers), "{host}");
+        }
+        // Pages on this machine, and the server's own, keep working.
+        for (host, origin) in [
+            ("127.0.0.1:8787", "http://localhost:5173"),
+            ("127.0.0.1:8787", "http://127.0.0.1:8787"),
+            ("mcp.internal.example", "https://mcp.internal.example"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", host.parse().unwrap());
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(mcp_origin_is_allowed(&headers), "{origin} at {host}");
+        }
     }
 
     #[test]
@@ -7445,11 +7520,11 @@ mod tests {
         #[test]
         fn anonymous_http_sessions_are_partitioned_and_non_cacheable() {
             let (session_a, effective_a) =
-                derive_http_session_context(None, None, Some("mcp-session-a"), "unused-a");
+                derive_http_session_context(None, None, None, Some("mcp-session-a"), "unused-a");
             let (session_a_repeat, effective_a_repeat) =
-                derive_http_session_context(None, None, Some("mcp-session-a"), "unused-b");
+                derive_http_session_context(None, None, None, Some("mcp-session-a"), "unused-b");
             let (session_b, effective_b) =
-                derive_http_session_context(None, None, Some("mcp-session-b"), "unused-c");
+                derive_http_session_context(None, None, None, Some("mcp-session-b"), "unused-c");
 
             assert_eq!(session_a, session_a_repeat);
             assert_eq!(effective_a.as_deref(), Some("mcp-session-a"));
@@ -7461,12 +7536,37 @@ mod tests {
         }
 
         #[test]
+        fn an_unverified_bearer_selects_only_its_own_session() {
+            let session = |token: &str| {
+                derive_http_session_context(None, None, Some(token), Some("shared-id"), "unused").0
+            };
+            assert_eq!(session("a.token.one"), session("a.token.one"));
+            assert_ne!(session("a.token.one"), session("a.token.two"));
+            let (anonymous, _) =
+                derive_http_session_context(None, None, None, Some("shared-id"), "unused");
+            assert_ne!(session("a.token.one"), anonymous);
+            // As before, nothing is cached for a caller only the API can name.
+            assert_eq!(session("a.token.one").atlas_user_scope_token(), None);
+            assert!(!format!("{:?}", session("a.token.one")).contains("token"));
+        }
+
+        #[test]
         fn authenticated_cache_identity_is_stable_across_mcp_sessions() {
             let api_key = "api-key-that-must-not-enter-cache-identities";
-            let (session_a, _) =
-                derive_http_session_context(None, Some(api_key), Some("session-a"), "unused-a");
-            let (session_b, _) =
-                derive_http_session_context(None, Some(api_key), Some("session-b"), "unused-b");
+            let (session_a, _) = derive_http_session_context(
+                None,
+                Some(api_key),
+                None,
+                Some("session-a"),
+                "unused-a",
+            );
+            let (session_b, _) = derive_http_session_context(
+                None,
+                Some(api_key),
+                None,
+                Some("session-b"),
+                "unused-b",
+            );
             assert_ne!(
                 session_a, session_b,
                 "mutable session state must remain isolated"
@@ -7502,9 +7602,9 @@ mod tests {
         #[test]
         fn anonymous_http_without_session_header_is_unique_per_request() {
             let (first, first_effective) =
-                derive_http_session_context(None, None, None, "request-nonce-a");
+                derive_http_session_context(None, None, None, None, "request-nonce-a");
             let (second, second_effective) =
-                derive_http_session_context(None, None, None, "request-nonce-b");
+                derive_http_session_context(None, None, None, None, "request-nonce-b");
 
             assert_ne!(first, second);
             assert_ne!(first_effective, second_effective);
@@ -7526,9 +7626,9 @@ mod tests {
             let api_key = "api-key-sensitive";
             let session_id = "mcp-session-sensitive";
             let (jwt, _) =
-                derive_http_session_context(Some(subject), None, Some(session_id), "unused");
+                derive_http_session_context(Some(subject), None, None, Some(session_id), "unused");
             let (api, _) =
-                derive_http_session_context(None, Some(api_key), Some(session_id), "unused");
+                derive_http_session_context(None, Some(api_key), None, Some(session_id), "unused");
 
             let jwt_debug = format!("{jwt:?}");
             let api_debug = format!("{api:?}");
@@ -9291,6 +9391,46 @@ mod tests {
         assert_eq!(argument(&Ok(serde_json::json!({"content": []}))), None);
     }
 
+    #[test]
+    fn a_name_that_is_no_tools_never_becomes_a_metric_label() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let config = Config::default();
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
+        let registry = build_registry(&config, client, session);
+        let failure = ToolCallFailure {
+            class: "unknown_tool".to_string(),
+            code: Some(-32602),
+        };
+        metrics::with_local_recorder(&recorder, || {
+            for name in ["search", "execute_operation", "words-of-the-caller"] {
+                let known = registry.is_known_name(name);
+                log_failed_tool_call(&HeaderMap::new(), name, known, "other", None, &failure);
+            }
+        });
+        let shown = handle.render();
+        for label in ["search", "execute_operation", "unknown"] {
+            assert!(shown.contains(&format!("tool=\"{label}\"")), "{shown}");
+        }
+        assert!(!shown.contains("words-of-the-caller"), "{shown}");
+    }
+
+    #[test]
+    fn notice_buckets_are_bounded_and_the_longest_idle_one_goes_first() {
+        let mut map = HashMap::new();
+        for n in 0..HTTP_NOTICE_MAX_BUCKETS as u64 * 2 {
+            let key = format!("caller:{n}");
+            make_room_for_notice_bucket(&mut map, &key, n);
+            map.entry(key)
+                .or_insert(HttpNoticeBucket::default())
+                .last_touch_ms = n;
+            assert!(map.len() <= HTTP_NOTICE_MAX_BUCKETS);
+        }
+        assert!(!map.contains_key("caller:0"));
+        assert!(map.contains_key(&format!("caller:{}", HTTP_NOTICE_MAX_BUCKETS * 2 - 1)));
+    }
+
     #[tokio::test]
     async fn an_is_error_answer_is_a_failure_with_the_class_of_its_error() {
         // #490: a tool call answered with `isError` was counted as ok, and the
@@ -10488,26 +10628,60 @@ mod initialize_key_tests {
 
     /// The hosted gateway: credentials come with each request.
     fn hosted_gateway(api_url: String) -> axum::Router {
-        let config = Config {
+        hosted_gateway_with(Config {
             api_url,
             api_key: None,
             is_http_transport: true,
             ..Config::default()
-        };
+        })
+        .0
+    }
+
+    /// A gateway that asks for credentials and holds no JWT secret, with the
+    /// sessions it keeps.
+    fn hosted_gateway_with(config: Config) -> (axum::Router, Arc<SessionManager>) {
         let client = ContextStreamClient::new(config.clone());
         let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
         let registry = build_registry(&config, client.clone(), session.clone());
-        create_router(HttpState {
+        let router = create_router(HttpState {
             registry: Arc::new(registry),
             client: client.clone(),
             session: session.clone(),
             jwt_secret: None,
             require_auth: true,
-            telemetry: AgenticTelemetry::new(client, session),
+            telemetry: AgenticTelemetry::new(client, session.clone()),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
             concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             metrics_handle: None,
-        })
+        });
+        (router, session)
+    }
+
+    /// `tool(action="list")` on the session-id contract, in `session_id`
+    /// (empty: the request names no session).
+    async fn call_in_session(
+        router: axum::Router,
+        tool: &str,
+        session_id: &str,
+        headers: &[(&str, String)],
+    ) -> Response {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if !session_id.is_empty() {
+            builder = builder.header("mcp-session-id", session_id);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, value.as_str());
+        }
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": {"action": "list"}}});
+        router
+            .oneshot(builder.body(Body::from(body.to_string())).expect("request"))
+            .await
+            .expect("response")
     }
 
     async fn initialize(router: axum::Router, api_key: &str) -> Value {
@@ -11080,6 +11254,73 @@ mod initialize_key_tests {
         assert_eq!(response.status(), StatusCode::OK);
         sent_with(&seen, "x-api-key", key, &["authorization"]);
         assert_eq!(checks_with(&seen, "authorization", &bearer(&token)), 0);
+    }
+
+    /// A gateway that asks for a credential, on a machine whose own key is
+    /// saved: what the caller sent is what the API is asked with, so a token
+    /// the API refuses gets nothing.
+    #[tokio::test]
+    async fn a_callers_token_is_never_replaced_by_the_gateways_own_key() {
+        let own_key = "key-of-the-machine-the-gateway-runs-on";
+        let (api_url, seen) = api_accepting(&[own_key], &[]).await;
+        let config = Config {
+            api_url,
+            api_key: Some(own_key.to_string()),
+            is_http_transport: true,
+            ..Config::default()
+        };
+        let headers = [("authorization", bearer("not.a.token-of-anyone"))];
+
+        let router = hosted_gateway_with(config.clone()).0;
+        let response = list_workspaces(router, &headers).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // Nor on the session-id contract, whose calls are not checked first.
+        let router = hosted_gateway_with(config).0;
+        let answer = json_body(call_in_session(router, "workspace", "s", &headers).await).await;
+        assert_eq!(answer["result"]["isError"], json!(true), "{answer}");
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        for (path, sent) in seen.iter() {
+            assert!(!sent.contains_key("x-api-key"), "{path}");
+        }
+    }
+
+    /// Two OAuth callers of a gateway that holds no JWT secret, one of them
+    /// sending the other's session id.
+    #[tokio::test]
+    async fn a_session_id_does_not_open_another_token_holders_session() {
+        let (one, two) = (live_token("holder-one"), live_token("holder-two"));
+        let (api_url, _) = api_accepting(&[], &[&one, &two]).await;
+        let (router, session) = hosted_gateway_with(Config {
+            api_url,
+            is_http_transport: true,
+            ..Config::default()
+        });
+        for token in [&one, &one, &two] {
+            let headers = [("authorization", bearer(token))];
+            let answer = call_in_session(router.clone(), "workspace", "one-id", &headers).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+        }
+        assert_eq!(session.session_count(), 2);
+    }
+
+    /// Requests that name no session leave nothing behind, whoever sends them.
+    #[tokio::test]
+    async fn a_request_without_a_session_keeps_no_session() {
+        let token = live_token("no-session");
+        let (api_url, _) = api_accepting(&[], &[&token]).await;
+        let (router, session) = hosted_gateway_with(Config {
+            api_url,
+            is_http_transport: true,
+            ..Config::default()
+        });
+        for _ in 0..3 {
+            let headers = [("authorization", bearer(&token))];
+            let answer = call_in_session(router.clone(), "workspace", "", &headers).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+        }
+        assert_eq!(session.session_count(), 0);
     }
 
     #[test]

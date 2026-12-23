@@ -58,7 +58,12 @@ struct GroundingEntry {
     updated_at: String,
 }
 
+/// `None` where a process serves callers of other machines: the folder is one
+/// of theirs, no hook here reads the state, and it is not written down.
 fn state_path() -> Option<PathBuf> {
+    if mcp_client::local_files_denied() {
+        return None;
+    }
     std::env::var_os("CONTEXTSTREAM_GROUNDING_STATE_FILE")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".contextstream").join("grounding-state.json")))

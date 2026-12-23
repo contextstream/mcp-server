@@ -9,6 +9,7 @@ use mcp_client::{
 use mcp_types::{AccountContextSnapshot, AccountModePreference, ExecutionMode};
 use mcp_types::{Config, SessionKey};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -307,6 +308,40 @@ struct CachedMapping {
 /// TTL for cached workspace mappings (5 minutes).
 const WORKSPACE_CACHE_TTL_SECS: i64 = 300;
 
+/// The most callers' sessions one process keeps in memory. A gateway sees a
+/// new one for every session of every caller, accepted by the API or not, and
+/// none says when it ends.
+const MAX_SESSION_BUCKETS: usize = 20_000;
+
+/// What one caller's session keeps in this process.
+struct SessionBucket {
+    state: Arc<RwLock<SessionState>>,
+    cached_workspace: Arc<RwLock<Option<CachedMapping>>>,
+    /// The manager's clock when the bucket was last read or written.
+    used_at: AtomicU64,
+}
+
+impl SessionBucket {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(RwLock::new(SessionState::default())),
+            cached_workspace: Arc::new(RwLock::new(None)),
+            used_at: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether a call holds the bucket now: what it writes would be lost.
+    fn in_use(&self) -> bool {
+        Arc::strong_count(&self.state) > 1 || Arc::strong_count(&self.cached_workspace) > 1
+    }
+
+    fn initialized(&self) -> bool {
+        self.state
+            .try_read()
+            .map_or(true, |state| state.initialized)
+    }
+}
+
 /// Session manager for tracking session state.
 ///
 /// **Multi-tenant isolation contract.** Every mutable piece of session
@@ -323,11 +358,14 @@ const WORKSPACE_CACHE_TTL_SECS: i64 = 300;
 /// when the task-local marker is absent.
 #[derive(Clone)]
 pub struct SessionManager {
-    /// Per-subject session state. The DashMap keeps per-key locks
-    /// independent so contention stays local to a single caller.
-    states: Arc<DashMap<SessionKey, Arc<RwLock<SessionState>>>>,
-    /// Per-subject workspace-mapping cache, same isolation as `states`.
-    cached_workspaces: Arc<DashMap<SessionKey, Arc<RwLock<Option<CachedMapping>>>>>,
+    /// Per-subject session state and workspace-mapping cache. The DashMap
+    /// keeps per-key locks independent so contention stays local to a single
+    /// caller.
+    buckets: Arc<DashMap<SessionKey, SessionBucket>>,
+    /// The most buckets kept ([`MAX_SESSION_BUCKETS`]).
+    max_buckets: usize,
+    /// Counts bucket reads and writes, to tell which was used longest ago.
+    clock: Arc<AtomicU64>,
     client: ContextStreamClient,
     #[allow(dead_code)]
     config: Arc<RwLock<Config>>,
@@ -337,8 +375,9 @@ impl SessionManager {
     /// Create a new session manager.
     pub fn new(client: ContextStreamClient, config: Config) -> Self {
         Self {
-            states: Arc::new(DashMap::new()),
-            cached_workspaces: Arc::new(DashMap::new()),
+            buckets: Arc::new(DashMap::new()),
+            max_buckets: MAX_SESSION_BUCKETS,
+            clock: Arc::default(),
             client,
             config: Arc::new(RwLock::new(config)),
         }
@@ -348,34 +387,65 @@ impl SessionManager {
     ///
     /// Callers must only pass keys that are unique to one completed request;
     /// persistent stdio and initialize-era HTTP keys intentionally remain in
-    /// the manager. Removing both maps prevents modern round-robin traffic
-    /// from accumulating hidden session state or an unbounded set of buckets.
+    /// the manager. Removing the bucket prevents modern round-robin traffic
+    /// from accumulating hidden session state.
     pub fn discard_transient_state(&self, key: &SessionKey) -> bool {
-        let removed_state = self.states.remove(key).is_some();
-        let removed_workspace = self.cached_workspaces.remove(key).is_some();
-        removed_state || removed_workspace
+        self.buckets.remove(key).is_some()
     }
 
-    /// Resolve the session-state bucket for the current request, creating
-    /// an empty one if the caller hasn't been seen before. The bucket key
-    /// comes from the tokio task-local set by HTTP or stdio. Legacy direct
-    /// library callers fall back to `SessionKey::Local`; cache eligibility
-    /// never infers stdio from that absence.
-    fn state_for_current(&self) -> Arc<RwLock<SessionState>> {
+    /// How many callers' sessions this process keeps.
+    pub fn session_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// The bucket of the current request, made when the caller hasn't been
+    /// seen before. The bucket key comes from the tokio task-local set by HTTP
+    /// or stdio. Legacy direct library callers fall back to
+    /// `SessionKey::Local`; cache eligibility never infers stdio from that
+    /// absence.
+    fn with_current_bucket<T>(&self, read: impl FnOnce(&SessionBucket) -> T) -> T {
         let key = get_task_session_key().unwrap_or(SessionKey::Local);
-        self.states
-            .entry(key)
-            .or_insert_with(|| Arc::new(RwLock::new(SessionState::default())))
-            .clone()
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        if self.buckets.len() >= self.max_buckets && !self.buckets.contains_key(&key) {
+            self.make_room();
+        }
+        let bucket = self.buckets.entry(key).or_insert_with(SessionBucket::new);
+        bucket.used_at.store(now, Ordering::Relaxed);
+        read(&bucket)
+    }
+
+    /// Drops a tenth of the buckets: first those of sessions that never
+    /// resolved a scope (all a caller the API refuses can make), then the ones
+    /// used longest ago. A session that comes back starts over, as it does on
+    /// another gateway process. The process's own bucket and one a call holds
+    /// stay.
+    fn make_room(&self) {
+        let mut idle: Vec<(bool, u64, SessionKey)> = self
+            .buckets
+            .iter()
+            .filter(|entry| *entry.key() != SessionKey::Local && !entry.value().in_use())
+            .map(|entry| {
+                (
+                    entry.value().initialized(),
+                    entry.value().used_at.load(Ordering::Relaxed),
+                    entry.key().clone(),
+                )
+            })
+            .collect();
+        idle.sort_unstable_by_key(|(initialized, used_at, _)| (*initialized, *used_at));
+        for (_, _, key) in idle.into_iter().take((self.max_buckets / 10).max(1)) {
+            self.buckets.remove_if(&key, |_, bucket| !bucket.in_use());
+        }
+    }
+
+    /// The session state of the current request.
+    fn state_for_current(&self) -> Arc<RwLock<SessionState>> {
+        self.with_current_bucket(|bucket| bucket.state.clone())
     }
 
     /// Same shape as [`state_for_current`] for the workspace cache.
     fn cached_workspace_for_current(&self) -> Arc<RwLock<Option<CachedMapping>>> {
-        let key = get_task_session_key().unwrap_or(SessionKey::Local);
-        self.cached_workspaces
-            .entry(key)
-            .or_insert_with(|| Arc::new(RwLock::new(None)))
-            .clone()
+        self.with_current_bucket(|bucket| bucket.cached_workspace.clone())
     }
 
     /// Register the session refresh hook on the client so that 403 workspace
@@ -1284,6 +1354,56 @@ mod tests {
                 "local/unscoped bucket must not inherit from any subject"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_sessions_kept_are_bounded_and_the_ones_in_use_stay() {
+        let mut session = test_session_manager();
+        session.max_buckets = 50;
+        let key = |name: &str| SessionKey::for_http_api_key("a-key", Some(name));
+        let folder = |name: &str| {
+            let session = session.clone();
+            run_with_session_key(
+                key(name),
+                || async move { session.state().await.folder_path },
+            )
+        };
+
+        // This process's own session, a resolved one, and one a call holds.
+        session
+            .update_scope(None, None, Some("/local".to_string()))
+            .await;
+        run_with_session_key(key("resolved"), || {
+            session.update_scope(Some(Uuid::new_v4()), None, Some("/resolved".to_string()))
+        })
+        .await;
+        let held =
+            run_with_session_key(key("held"), || async { session.state_for_current() }).await;
+
+        // Callers that come once and never resolve a scope.
+        for n in 0..1_000 {
+            run_with_session_key(key(&format!("passing-{n}")), || async {
+                session.state().await;
+                session.get_cached_workspace("/nowhere").await;
+            })
+            .await;
+            assert!(session.buckets.len() <= 50);
+        }
+
+        assert_eq!(session.state().await.folder_path.as_deref(), Some("/local"));
+        assert_eq!(folder("resolved").await.as_deref(), Some("/resolved"));
+        held.write().await.folder_path = Some("/held".to_string());
+        assert_eq!(folder("held").await.as_deref(), Some("/held"));
+
+        // Resolved sessions are bounded too: the ones used longest ago go.
+        for n in 0..1_000 {
+            run_with_session_key(key(&format!("resolved-{n}")), || {
+                session.update_scope(Some(Uuid::new_v4()), None, None)
+            })
+            .await;
+            assert!(session.buckets.len() <= 50);
+        }
+        assert_eq!(folder("resolved").await, None);
     }
 
     #[tokio::test]

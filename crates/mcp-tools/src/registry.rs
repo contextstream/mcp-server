@@ -1169,6 +1169,17 @@ impl ToolRegistry {
         }
     }
 
+    /// Whether `name` is a tool, an operation or a router tool of this
+    /// server, on any surface. A name a caller sent is its own text until
+    /// this says so.
+    pub fn is_known_name(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "operations" | "execute_operation" | "batch_operations" | "tool_search"
+        ) || self.tools.contains_key(name)
+            || self.operations.contains_key(name)
+    }
+
     /// Get a direct tool registered in this registry regardless of surface
     /// visibility filtering (used to wire read-only twins like `graph_read`
     /// on compact profiles where the mutating parent tool stays behind

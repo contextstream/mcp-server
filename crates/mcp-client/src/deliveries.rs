@@ -117,7 +117,7 @@ impl DeliveryReader {
 }
 
 /// How a key limited to one workspace begins. Nothing comes back to one.
-const WORKSPACE_KEY_PREFIX: &str = "cbiq_ws_";
+pub(crate) const WORKSPACE_KEY_PREFIX: &str = "cbiq_ws_";
 
 /// What every delivery call answers when the credential it would be sent
 /// under is not one anything can come back to ([`is_no_way_back`]).

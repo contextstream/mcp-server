@@ -1504,6 +1504,7 @@ async fn serve_mcp_streamable(
                             if let (Ok(_), Some(session_id)) = (result.as_ref(), response_session_id.as_deref())
                             {
                                 remember_session_client(session_id, &request.params);
+                                state.session.note_opened(session_id, proven);
                             }
                             if result.is_ok() && !review_cred_only {
                                 state
@@ -4604,6 +4605,18 @@ pub async fn auth_middleware(
         None => session_key,
     };
     let in_own_session = bearer.filter(|_| session_key == own_session_key);
+    // A session this process neither opened nor has a scope for: it was opened
+    // before a restart, or on another process. A save that names no workspace
+    // is refused in it (`mcp_client::session_scope`). The stateless contract
+    // and a request that names no session have none to lose.
+    let named_session = mcp_session_id
+        .clone()
+        .filter(|_| !stateless_transport && !review_cred_only);
+    let unknown_session = match named_session.as_deref() {
+        Some(id) => !state.session.knows_scope_of(id, &session_key).await,
+        None => false,
+    };
+    let known_session = named_session.map(|id| (id, session_key.clone()));
     // A key made from this request's own nonce is never seen again.
     let request_unique = stateless_transport
         || review_cred_only
@@ -4649,15 +4662,22 @@ pub async fn auth_middleware(
     // identity context. SessionManager reads the session key via
     // get_task_session_key() to pick the right in-memory bucket for this
     // caller; ContextStreamClient reads the auth override.
-    let run_inner = || async move {
-        if review_cred_only {
-            run_with_tool_surface_profile(ToolSurfaceProfile::ReviewCredential, || {
-                next.run(request)
-            })
-            .await
-        } else {
-            next.run(request).await
-        }
+    // Boxed: each scope below holds the whole request's future once more, and
+    // together they overflowed a debug build's thread stack.
+    let run_inner = || {
+        Box::pin(mcp_client::session_scope::run_in_session(
+            unknown_session,
+            || async move {
+                if review_cred_only {
+                    run_with_tool_surface_profile(ToolSurfaceProfile::ReviewCredential, || {
+                        next.run(request)
+                    })
+                    .await
+                } else {
+                    next.run(request).await
+                }
+            },
+        ))
     };
     let exec = || async move {
         match (auth, config_override) {
@@ -4775,6 +4795,10 @@ pub async fn auth_middleware(
     })
     .await;
     publish_tenant_home(response.headers_mut(), tenant_home);
+    if let Some((session_id, key)) = known_session {
+        // Notes the scope this call may have given the session.
+        state.session.knows_scope_of(&session_id, &key).await;
+    }
     if let Some((auth, _, session_id)) = in_own_session {
         give_session_to_account(&state, &auth, &session_id, &own_session_key).await;
     }
@@ -11529,6 +11553,9 @@ mod initialize_key_tests {
         Fails,
     }
 
+    /// A record created: its route, and the workspace the request names.
+    type Saved = (String, Option<String>);
+
     /// An API that names the account of each token it knows, and refuses the
     /// others. What it says of a token can change.
     #[derive(Clone, Default)]
@@ -11536,6 +11563,7 @@ mod initialize_key_tests {
         says: Arc<std::sync::Mutex<HashMap<String, Says>>>,
         /// Each request's path with its query, and the token it came with.
         asked: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        saved: Arc<std::sync::Mutex<Vec<Saved>>>,
     }
 
     impl Accounts {
@@ -11572,8 +11600,10 @@ mod initialize_key_tests {
             let path = request.uri().to_string();
             let token = value(request.headers(), "authorization")
                 .and_then(|sent| sent.strip_prefix("Bearer "))
+                .or_else(|| value(request.headers(), "x-api-key"))
                 .unwrap_or_default()
                 .to_string();
+            let post = request.method() == Method::POST;
             let body = request.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             self.asked
@@ -11602,6 +11632,11 @@ mod initialize_key_tests {
             } else if path.contains("/workspaces/") {
                 let id = path.split('/').next_back().unwrap().split('?').next();
                 json!({"id": id, "name": "One", "created_at": when, "updated_at": when})
+            } else if post && SAVES.iter().any(|save| path.ends_with(save.0)) {
+                let named = body["workspace_id"].as_str().map(str::to_string);
+                let route = path.rsplit("/api/v1").next().unwrap().to_string();
+                self.saved.lock().unwrap().push((route, named));
+                json!({"id": Uuid::new_v4(), "event_type": "manual_note", "content": "x", "title": "x", "created_at": when, "updated_at": when})
             } else {
                 json!({"items": [], "total": 0})
             };
@@ -11642,17 +11677,251 @@ mod initialize_key_tests {
     ) -> Value {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": tool, "arguments": arguments}});
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("POST")
             .uri("/mcp")
             .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-session-id", session_id)
-            .header("authorization", bearer(token))
-            .body(Body::from(body.to_string()))
-            .expect("request");
+            .header("accept", "application/json, text/event-stream");
+        if !session_id.is_empty() {
+            request = request.header("mcp-session-id", session_id);
+        }
+        request = match token.contains('.') {
+            true => request.header("authorization", bearer(token)),
+            false => request.header("x-api-key", token),
+        };
+        let request = request.body(Body::from(body.to_string())).expect("request");
         let response = router.clone().oneshot(request).await.expect("response");
         json_body(response).await
+    }
+
+    /// The saves an agent makes: the route each creates a record at, the tool
+    /// and its arguments, which name no workspace.
+    const SAVES: &[(&str, &str, &str)] = &[
+        (
+            "/todos",
+            "memory",
+            r#"{"action":"create_todo","title":"x"}"#,
+        ),
+        (
+            "/docs",
+            "memory",
+            r#"{"action":"create_doc","title":"x","content":"x"}"#,
+        ),
+        (
+            "/diagrams",
+            "memory",
+            r#"{"action":"create_diagram","title":"x","diagram_type":"flowchart","content":"graph TD; a-->b"}"#,
+        ),
+        (
+            "/memory/events",
+            "memory",
+            r#"{"action":"create_event","event_type":"note","title":"x","content":"x"}"#,
+        ),
+        (
+            "/memory/nodes",
+            "memory",
+            r#"{"action":"create_node","node_type":"fact","title":"x","content":"x"}"#,
+        ),
+        (
+            "/lessons",
+            "session",
+            r#"{"action":"capture_lesson","title":"x","trigger":"x","impact":"x","prevention":"x","severity":"low"}"#,
+        ),
+        (
+            "/plans",
+            "session",
+            r#"{"action":"capture_plan","title":"x","steps":[{"id":"1","title":"x","order":1,"description":"x"}]}"#,
+        ),
+        (
+            "/memory/events",
+            "session_capture",
+            r#"{"event_type":"note","title":"x","content":"x"}"#,
+        ),
+        (
+            "/session/remember",
+            "session",
+            r#"{"action":"remember","content":"x"}"#,
+        ),
+        (
+            "/reminders",
+            "reminder",
+            r#"{"action":"create","title":"x","content":"x","remind_at":"2099-01-01T00:00:00Z"}"#,
+        ),
+        (
+            "/tickets",
+            "entity",
+            r#"{"kind":"ticket","action":"create","body":{"title":"x"}}"#,
+        ),
+        (
+            "/handoffs",
+            "entity",
+            r#"{"kind":"handoff","action":"create","body":{"title":"x","summary":"x","scope":"x"}}"#,
+        ),
+        (
+            "/incidents",
+            "entity",
+            r#"{"kind":"incident","action":"create","body":{"title":"x"}}"#,
+        ),
+        (
+            "/releases",
+            "entity",
+            r#"{"kind":"release","action":"create","body":{"name":"x","version":"1"}}"#,
+        ),
+        (
+            "/risks",
+            "entity",
+            r#"{"kind":"risk","action":"create","body":{"title":"x"}}"#,
+        ),
+        (
+            "/goals",
+            "entity",
+            r#"{"kind":"goal","action":"create","body":{"title":"x"}}"#,
+        ),
+    ];
+
+    async fn save(
+        router: &Router,
+        credential: &str,
+        session_id: &str,
+        (_, tool, arguments): &(&str, &str, &str),
+    ) -> Value {
+        let arguments = serde_json::from_str(arguments).expect("arguments");
+        call_tool(router, credential, session_id, tool, arguments).await
+    }
+
+    /// The session id the gateway answers `initialize` with.
+    async fn opened_session(router: &Router, credential: &str) -> String {
+        let (header, sent) = match credential.contains('.') {
+            true => ("authorization", bearer(credential)),
+            false => ("x-api-key", credential.to_string()),
+        };
+        let answer = initialize_with(router.clone(), header, &sent).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        value(answer.headers(), "mcp-session-id")
+            .expect("a session id")
+            .to_string()
+    }
+
+    /// The same client, session id and credential, at another process.
+    #[tokio::test]
+    async fn a_save_after_a_restart_is_refused_until_init_and_never_goes_to_the_default() {
+        let person = Uuid::new_v4();
+        let key = format!("cbiq_{}", Uuid::new_v4().simple());
+        for credential in [token_of(person, "oauth"), key] {
+            let api = Accounts::default();
+            api.say(&credential, Says::Account(person));
+            let workspace = Uuid::new_v4();
+            let (before, _) = api.start().await;
+            let session = opened_session(&before, &credential).await;
+            api.open(&before, &credential, &session, workspace).await;
+            let mut unmade = Vec::new();
+            for one in SAVES {
+                let answer = save(&before, &credential, &session, one).await;
+                if answer["result"]["isError"] == json!(true) {
+                    unmade.push((one, answer["result"]["content"][0]["text"].clone()));
+                }
+            }
+            assert_eq!(unmade, [], "saves in a known session");
+            let saved = std::mem::take(&mut *api.saved.lock().unwrap());
+            for (route, _, _) in SAVES {
+                assert!(
+                    saved.iter().any(|(to, _)| to == route),
+                    "{route}: {saved:?}"
+                );
+            }
+            let named = Some(workspace.to_string());
+            for (route, to) in &saved {
+                // A reminder says where it goes only when the call does.
+                let expected = named.as_ref().filter(|_| route != "/reminders");
+                assert_eq!(to.as_ref(), expected, "{route}");
+            }
+
+            let (after, _) = api.start().await;
+            let mut not_refused = Vec::new();
+            for one in SAVES {
+                let answer = save(&after, &credential, &session, one).await;
+                let said = answer["result"]["content"][0]["text"].to_string();
+                if answer["result"]["isError"] != json!(true)
+                    || !said.contains("workspace_id is required")
+                    || !said.contains("Run init")
+                {
+                    not_refused.push((one, said));
+                }
+            }
+            assert_eq!(not_refused, [], "saves in an unknown session");
+            assert_eq!(*api.saved.lock().unwrap(), vec![]);
+
+            // A read is answered, and a save that says where it goes is made.
+            let listed = json!({"action": "list"});
+            let listed = call_tool(&after, &credential, &session, "project", listed).await;
+            assert_ne!(listed["result"]["isError"], json!(true), "{listed}");
+            let elsewhere = Uuid::new_v4();
+            let todo = json!({"action": "create_todo", "title": "x", "workspace_id": elsewhere});
+            let answer = call_tool(&after, &credential, &session, "memory", todo).await;
+            assert_ne!(answer["result"]["isError"], json!(true), "{answer}");
+            let saved = std::mem::take(&mut *api.saved.lock().unwrap());
+            assert_eq!(saved, [("/todos".to_string(), Some(elsewhere.to_string()))]);
+
+            api.open(&after, &credential, &session, workspace).await;
+            save(&after, &credential, &session, &SAVES[0]).await;
+            let saved = std::mem::take(&mut *api.saved.lock().unwrap());
+            assert_eq!(saved, [("/todos".to_string(), named)]);
+        }
+    }
+
+    /// Who opened the session here and never ran `init` saves in the default
+    /// workspace, as does a request that names no session.
+    #[tokio::test]
+    async fn a_session_opened_here_without_init_still_saves_in_the_default() {
+        let person = Uuid::new_v4();
+        let key = format!("cbiq_{}", Uuid::new_v4().simple());
+        for credential in [token_of(person, "no-init"), key] {
+            let api = Accounts::default();
+            api.say(&credential, Says::Account(person));
+            let (router, _) = api.start().await;
+            let session = opened_session(&router, &credential).await;
+            for session in [session.as_str(), session.as_str(), ""] {
+                let answer = save(&router, &credential, session, &SAVES[0]).await;
+                assert_ne!(answer["result"]["isError"], json!(true), "{answer}");
+            }
+            let arguments = json!({"name": "memory",
+                "arguments": {"action": "create_todo", "title": "x"}});
+            let header = match credential.contains('.') {
+                true => ("authorization", bearer(&credential)),
+                false => ("x-api-key", credential.clone()),
+            };
+            let stateless = [header, ("mcp-session-id", "not-read".to_string())];
+            claude_code_request(router, "tools/call", arguments, &stateless).await;
+            let saved = api.saved.lock().unwrap().clone();
+            assert_eq!(saved, vec![("/todos".to_string(), None); 4]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_with_a_renewed_token_goes_to_the_sessions_workspace_or_nowhere() {
+        let api = Accounts::default();
+        let (router, _) = api.start().await;
+        let (person, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+        let (first, renewed, unsure) = (
+            token_of(person, "first"),
+            token_of(person, "renewed"),
+            token_of(person, "unsure"),
+        );
+        api.say(&first, Says::Account(person));
+        api.say(&renewed, Says::Account(person));
+        let session = opened_session(&router, &first).await;
+        api.open(&router, &first, &session, workspace).await;
+        save(&router, &renewed, &session, &SAVES[0]).await;
+        let saved = std::mem::take(&mut *api.saved.lock().unwrap());
+        assert_eq!(saved, [("/todos".to_string(), Some(workspace.to_string()))]);
+
+        // Whose this one is the API does not say: the session was opened here,
+        // and still the save does not go to the default workspace.
+        api.say(&unsure, Says::Fails);
+        let answer = save(&router, &unsure, &session, &SAVES[0]).await;
+        let said = answer["result"]["content"][0]["text"].to_string();
+        assert!(said.contains("Run init"), "{said}");
+        assert_eq!(*api.saved.lock().unwrap(), vec![]);
     }
 
     /// A token that claims the account `sub`; `name` tells it from the others.

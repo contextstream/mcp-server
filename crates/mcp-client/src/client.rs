@@ -1828,6 +1828,9 @@ pub struct TaskContextSnapshot {
     /// (`crate::folder_active`): work spawned for the request states the
     /// same about creating a project.
     caller_active: Option<crate::folder_active::CallerActive>,
+    /// Whether the request's session is unknown to this process
+    /// (`crate::session_scope`).
+    unknown_session: bool,
     /// When the edge router gives up on the request (`crate::edge_deadline`).
     /// Work spawned for a request may be cut with it, so its API calls state
     /// this deadline too. For work that outlives the request it only ever
@@ -1851,6 +1854,7 @@ pub fn capture_task_context() -> TaskContextSnapshot {
         installation_id: get_task_installation_id(),
         tool_surface_profile: get_task_tool_surface_profile(),
         caller_active: crate::folder_active::get_task_caller_active(),
+        unknown_session: crate::session_scope::unknown(),
         caller_deadline: crate::edge_deadline::task_caller_deadline(),
     }
 }
@@ -1888,6 +1892,11 @@ where
             scoped = Box::pin(async move {
                 crate::folder_active::run_with_caller_active(active, || inner).await
             });
+        }
+        if context.unknown_session {
+            let inner = scoped;
+            scoped =
+                Box::pin(async move { crate::session_scope::run_in_session(true, || inner).await });
         }
         if let Some(installation_id) = context.installation_id {
             let inner = scoped;
@@ -5851,13 +5860,14 @@ impl ContextStreamClient {
         options: Option<RequestOptions>,
         allow_auth_refresh_replay: bool,
     ) -> Result<T> {
+        let options = options.unwrap_or_default();
+        if options.workspace_id.is_none() {
+            if let Some(refusal) = crate::session_scope::refusal(method, path, &body) {
+                return Err(refusal);
+            }
+        }
         let request = self
-            .prepare_request(
-                method,
-                path,
-                infer_workspace_id_from_body(&body),
-                options.unwrap_or_default(),
-            )
+            .prepare_request(method, path, infer_workspace_id_from_body(&body), options)
             .await?;
         // Keep the request/replay state out of enclosing tool-dispatch futures.
         Box::pin(self.send_prepared_request(request, body, allow_auth_refresh_replay)).await

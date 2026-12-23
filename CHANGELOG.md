@@ -3,6 +3,7 @@
 ## 1.0.204
 
 - **Renewed sign-ins on an HTTP gateway.** When a client that signs in with OAuth renews its access token, it keeps its session's workspace and project. In 1.0.203 it lost them and had to run `init` again. The session belongs to the account the API names for the token, so another account still can't open it. Local installs and API keys are not affected.
+- **Saves after an HTTP gateway restarts.** When a client's session was opened before a restart, or on another server process, a save that names no workspace is refused and says to run `init` or pass `workspace_id`. It used to go to the account's default workspace without a word. Reads and local installs work as before.
 
 ## 1.0.203
 

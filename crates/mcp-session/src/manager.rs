@@ -313,6 +313,15 @@ const WORKSPACE_CACHE_TTL_SECS: i64 = 300;
 /// none says when it ends.
 const MAX_SESSION_BUCKETS: usize = 20_000;
 
+/// A session id this process gave out at `initialize`.
+struct OpenedSession {
+    /// Whether the API was seen to accept who opened it.
+    accepted: bool,
+    /// Whether the session had a scope since.
+    scoped: bool,
+    opened_at: u64,
+}
+
 /// What one caller's session keeps in this process.
 struct SessionBucket {
     state: Arc<RwLock<SessionState>>,
@@ -366,6 +375,8 @@ pub struct SessionManager {
     max_buckets: usize,
     /// Counts bucket reads and writes, to tell which was used longest ago.
     clock: Arc<AtomicU64>,
+    /// The session ids given out here, as many as there are buckets.
+    opened: Arc<std::sync::Mutex<HashMap<String, OpenedSession>>>,
     client: ContextStreamClient,
     #[allow(dead_code)]
     config: Arc<RwLock<Config>>,
@@ -378,6 +389,7 @@ impl SessionManager {
             buckets: Arc::new(DashMap::new()),
             max_buckets: MAX_SESSION_BUCKETS,
             clock: Arc::default(),
+            opened: Arc::default(),
             client,
             config: Arc::new(RwLock::new(config)),
         }
@@ -417,6 +429,52 @@ impl SessionManager {
     /// Whether the session under `key` has resolved a scope.
     pub async fn has_scoped_session(&self, key: &SessionKey) -> bool {
         self.scoped_bucket(key).await.is_some()
+    }
+
+    fn opened(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenedSession>> {
+        self.opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// This process answered `initialize` with `session_id`, for a caller the
+    /// API was seen to accept, or not (`accepted`). When there is no room, the
+    /// ones of callers it did not accept are forgotten first, then the oldest.
+    pub fn note_opened(&self, session_id: &str, accepted: bool) {
+        let opened_at = self.clock.fetch_add(1, Ordering::Relaxed);
+        let mut opened = self.opened();
+        if opened.len() >= self.max_buckets {
+            let mut ids: Vec<(bool, u64, String)> = opened
+                .iter()
+                .map(|(id, session)| (session.accepted, session.opened_at, id.clone()))
+                .collect();
+            ids.sort_unstable();
+            for (_, _, id) in ids.into_iter().take((self.max_buckets / 10).max(1)) {
+                opened.remove(&id);
+            }
+        }
+        opened.insert(
+            session_id.to_string(),
+            OpenedSession {
+                accepted,
+                scoped: false,
+                opened_at,
+            },
+        );
+    }
+
+    /// Whether this process knows where the session `session_id`, kept under
+    /// `key`, saves: it has a scope here, or it was opened here and never had
+    /// one, which leaves it the account's default workspace. One that had a
+    /// scope and now shows none has lost it.
+    pub async fn knows_scope_of(&self, session_id: &str, key: &SessionKey) -> bool {
+        let scoped = self.has_scoped_session(key).await;
+        let mut opened = self.opened();
+        let Some(session) = opened.get_mut(session_id) else {
+            return scoped;
+        };
+        session.scoped |= scoped;
+        scoped || !session.scoped
     }
 
     /// From now on `to` opens the session under `from` as well. Where `to` has
@@ -1449,6 +1507,43 @@ mod tests {
             assert!(session.buckets.len() <= 50);
         }
         assert_eq!(folder("resolved").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_session_is_known_by_its_scope_or_by_having_been_opened_here() {
+        let mut session = test_session_manager();
+        session.max_buckets = 20;
+        let key = |name: &str| SessionKey::for_http_api_key("a-key", Some(name));
+        let init = |name: &str| {
+            run_with_session_key(key(name), || {
+                session.initialize(Some(Uuid::new_v4()), None, None, None)
+            })
+        };
+
+        assert!(!session.knows_scope_of("elsewhere", &key("elsewhere")).await);
+        init("elsewhere").await;
+        assert!(session.knows_scope_of("elsewhere", &key("elsewhere")).await);
+
+        session.note_opened("here", true);
+        assert!(session.knows_scope_of("here", &key("here")).await);
+        init("here").await;
+        assert!(session.knows_scope_of("here", &key("here")).await);
+        // Its scope is gone, or this caller is shown none: not the default.
+        session.discard_transient_state(&key("here"));
+        assert!(!session.knows_scope_of("here", &key("here")).await);
+
+        // Callers the API did not accept do not push the others out.
+        session.note_opened("kept", true);
+        for n in 0..1_000 {
+            session.note_opened(&format!("refused-{n}"), false);
+            assert!(session.opened().len() <= 20);
+        }
+        assert!(session.knows_scope_of("kept", &key("kept")).await);
+        for n in 0..1_000 {
+            session.note_opened(&format!("accepted-{n}"), true);
+            assert!(session.opened().len() <= 20);
+        }
+        assert!(!session.knows_scope_of("kept", &key("kept")).await);
     }
 
     #[tokio::test]

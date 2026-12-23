@@ -8,8 +8,13 @@ the target's suffix whatever the machine has, and each is refused when it needs 
 
 The script is pinned as text, as gate.Dockerfile is: a native `cargo build` back in the Linux branch, or a raised floor,
 passes every check on the release machine and fails only on a user's."""
+import hashlib
+import http.server
 import re
 import subprocess
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -128,6 +133,97 @@ class WindowsBuild(unittest.TestCase):
         self.assertLess(flags[0], build[0])
         self.assertTrue(lines[flags[0]].strip().startswith("export "))
         self.assertIn("-C link-arg=/DEBUG:NONE -C link-arg=/Brepro", lines[flags[0]])
+
+
+PAYLOAD = bytes(range(256)) * 4096
+
+
+class Source(http.server.BaseHTTPRequestHandler):
+    """One download source by path: /good, /wrong (another file of the same size), /missing, /cut (ends in the middle),
+    /stalls (sends a piece and then nothing). Continues where the client says, as the real ones do."""
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        kind = self.path.strip("/").split("?")[0]
+        begin = int(re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range") or "bytes=0-").group(1))
+        self.server.asked.append((kind, begin))
+        if kind == "missing":
+            return self.send_error(404)
+        body = (PAYLOAD if kind != "wrong" else PAYLOAD[::-1])[begin:]
+        self.send_response(206 if begin else 200)
+        self.send_header("Content-Length", str(len(body)))
+        if begin:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (begin, len(PAYLOAD) - 1, len(PAYLOAD)))
+        self.end_headers()
+        self.wfile.write(body if kind in ("good", "wrong") else body[:len(PAYLOAD) // 4])
+        if kind == "stalls":
+            self.wfile.flush()
+            self.server.over.wait(20)
+
+
+class Downloads(unittest.TestCase):
+    """ziglang.org was slow on 2026-12-23: every try was cut off after five minutes and began at zero, and no release
+    could be built. A tool comes from the first source that delivers the pinned file."""
+
+    def setUp(self):
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Source)
+        self.server.asked, self.server.over = [], threading.Event()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.over.set)
+
+    def fetch(self, *kinds):
+        """fetch() of build.sh over these sources: (exit code, what the file holds or None)."""
+        text = BUILD.read_text()
+        function = re.search(r"^fetch\(\) \{\n.*?^\}$", text, re.S | re.M).group(0)
+        urls = ["http://127.0.0.1:%d/%s" % (self.server.server_port, kind) for kind in kinds]
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "tool"
+            script = ("set -euo pipefail\nFETCH_MIN_SPEED=500000 FETCH_SLOW_AFTER=1\nlog() { :; }\nsleep() { :; }\n%s\n"
+                      'fetch "$1" "$2" "$3" "${@:4}"' % function)
+            done = subprocess.run(["bash", "-c", script, "bash", urls[0], hashlib.sha256(PAYLOAD).hexdigest(), str(file), *urls[1:]],
+                                  capture_output=True, timeout=60)
+            return done.returncode, file.read_bytes() if file.exists() else None
+
+    def test_the_first_good_source_is_enough(self):
+        self.assertEqual(self.fetch("good", "missing"), (0, PAYLOAD))
+        self.assertEqual(self.server.asked, [("good", 0)])
+
+    def test_a_slow_source_is_left_and_its_piece_is_continued_by_the_next(self):
+        started = time.monotonic()
+        self.assertEqual(self.fetch("stalls", "good"), (0, PAYLOAD))
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(self.server.asked, [("stalls", 0), ("good", len(PAYLOAD) // 4)])
+
+    def test_a_cut_off_download_goes_on_where_it_stopped(self):
+        self.assertEqual(self.fetch("cut"), (1, PAYLOAD[:len(PAYLOAD) * 3 // 4]))
+        self.assertEqual([begin for _, begin in self.server.asked], [0, len(PAYLOAD) // 4, len(PAYLOAD) // 2])
+        self.server.asked.clear()
+        self.assertEqual(self.fetch("cut", "good"), (0, PAYLOAD))
+
+    def test_a_wrong_file_is_never_taken_and_nothing_of_it_is_kept(self):
+        self.assertEqual(self.fetch("wrong"), (1, None))
+        self.server.asked.clear()
+        self.assertEqual(self.fetch("wrong", "good"), (0, PAYLOAD))
+        self.assertEqual(self.server.asked, [("wrong", 0), ("good", 0)])
+
+    def test_a_missing_file_is_passed_over(self):
+        self.assertEqual(self.fetch("missing", "good"), (0, PAYLOAD))
+        self.assertEqual(self.fetch("missing"), (1, None))
+
+    def test_zig_comes_from_a_mirror_first_and_from_its_own_site_last(self):
+        text = BUILD.read_text()
+        zig = re.search(r"^fetch_zig\(\) \{\n.*?^\}$", text, re.S | re.M).group(0)
+        sources = re.findall(r'"(https://[^"]+)"', zig)
+        self.assertGreater(len(sources), 3)
+        self.assertTrue(sources[-1].startswith("https://ziglang.org/"))
+        self.assertFalse(any(source.startswith("https://ziglang.org/") for source in sources[:-1]))
+        self.assertEqual(text.count("https://ziglang.org/download/$ZIG_VERSION/"), 1)
+        self.assertEqual(text.count('fetch_zig "$ZIG_SHA256" "$tools/zig.tar.xz"'), 2)
 
 
 if __name__ == "__main__":

@@ -50,10 +50,42 @@ tools=$HOME/.cache/mcp-release-build-tools
 rm -rf "$tools" && mkdir -p "$tools"
 trap 'rm -rf "$tools"' EXIT
 
-# fetch URL SHA256 FILE: download and check the pinned digest.
+# fetch URL SHA256 FILE [URL...]: download from the first source that delivers the file with the pinned digest, in the order
+# given. The digest of the complete file decides, never the source. Two rounds give up on a source that is slow (under
+# FETCH_MIN_SPEED bytes a second for FETCH_SLOW_AFTER seconds) and go on with the next one; the last round takes a slow one too.
+# What arrived is kept and continued, so a cut-off download is not lost; a complete file with another digest is thrown away and
+# that source starts from zero.
+FETCH_MIN_SPEED=${FETCH_MIN_SPEED:-500000}
+FETCH_SLOW_AFTER=${FETCH_SLOW_AFTER:-15}
 fetch() {
-  curl -fsSL --retry 4 --retry-delay 3 --max-time 300 -o "$3" "$1"
-  echo "$2  $3" | sha256sum -c --quiet -
+  local sha=$2 file=$3 round url code
+  local -a pace
+  local -a sources=("$1" "${@:4}")
+  rm -f "$file"
+  for round in 1 2 3; do
+    for url in "${sources[@]}"; do
+      pace=(--speed-limit "$FETCH_MIN_SPEED" --speed-time "$FETCH_SLOW_AFTER")
+      [ "$round" -lt 3 ] || pace=()
+      code=0
+      curl -fsSL --connect-timeout 10 --max-time 600 "${pace[@]}" -C - -o "$file" "$url" || code=$?
+      if [ -s "$file" ] && echo "$sha  $file" | sha256sum -c --status -; then return 0; fi
+      # 18 and 28: cut off or too slow, the piece is good for the next attempt. Anything else, a complete file with the
+      # wrong digest included: nothing of it is kept.
+      case "$code" in
+        18|28) log "round $round: ${url%%\?*} was cut off or too slow (curl $code), $(stat -c %s "$file" 2>/dev/null || echo 0) bytes so far" ;;
+        *) log "round $round: ${url%%\?*} did not deliver the pinned file (curl $code)"; rm -f "$file" ;;
+      esac
+    done
+    sleep "$round"
+  done
+  log "no source delivered $(basename "$file") with sha256 $sha" >&2
+  return 1
+}
+# fetch_zig SHA256 FILE. Zig's own site is slow at times and asks automatic downloads to use its mirrors (https://ziglang.org/download/community-mirrors.txt).
+fetch_zig() {
+  local name=$ZIG_DIR.tar.xz
+  fetch "https://zig.squirl.dev/$name" "$1" "$2" "https://zig.chainsafe.dev/$name" "https://pkg.hexops.org/zig/$name" \
+    "https://zigmirror.com/$name" "https://ziglang.org/download/$ZIG_VERSION/$name"
 }
 
 rustup target add --toolchain "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" "$target" >/dev/null
@@ -65,7 +97,7 @@ case "$kind" in
     # glibc, and the binary would need that one or a newer.
     [ "$(uname -m)" = x86_64 ] || { echo "build.sh: $target builds on x86_64 (the pinned Zig is the x86_64 one)" >&2; exit 2; }
     [ "$target" = x86_64-unknown-linux-gnu ] || cross=1
-    fetch "https://ziglang.org/download/$ZIG_VERSION/$ZIG_DIR.tar.xz" "$ZIG_SHA256" "$tools/zig.tar.xz"
+    fetch_zig "$ZIG_SHA256" "$tools/zig.tar.xz"
     tar -xJf "$tools/zig.tar.xz" -C "$tools"
     fetch "https://github.com/rust-cross/cargo-zigbuild/releases/download/$ZIGBUILD_VERSION/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
       "$ZIGBUILD_SHA256" "$tools/zigbuild.tar.xz"
@@ -106,7 +138,7 @@ case "$kind" in
     # Ubuntu installs ld64.lld only under its LLVM directory; clang from the same directory finds it.
     llvm_bin=$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -1)")
     export PATH="$llvm_bin:$PATH"
-    fetch "https://ziglang.org/download/$ZIG_VERSION/$ZIG_DIR.tar.xz" "$ZIG_SHA256" "$tools/zig.tar.xz"
+    fetch_zig "$ZIG_SHA256" "$tools/zig.tar.xz"
     tar -xJf "$tools/zig.tar.xz" -C "$tools"
     zig_libc=$tools/$ZIG_DIR/lib/libc
     stubs=$root/scripts/release/macos-link-stubs

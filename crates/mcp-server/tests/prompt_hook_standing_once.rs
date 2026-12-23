@@ -297,19 +297,39 @@ impl Sandbox {
     /// Lets `secs` pass for the session: its window start and the full
     /// copies of its notices move that far into the past.
     fn age(&self, secs: u64) {
-        let (path, mut state) = self.only_state();
-        let started = state["standing_window_started_unix_ms"].as_u64().unwrap();
-        state["standing_window_started_unix_ms"] = json!(started - secs * 1_000);
-        if let Some(copies) = state
-            .get_mut("standing_notice_copies")
-            .and_then(Value::as_array_mut)
-        {
-            for copy in copies {
-                let at = copy["at_unix_ms"].as_u64().unwrap();
-                copy["at_unix_ms"] = json!(at - secs * 1_000);
+        self.change_state(|state| {
+            let mut state: Value = serde_json::from_slice(&state).unwrap();
+            let started = state["standing_window_started_unix_ms"].as_u64().unwrap();
+            state["standing_window_started_unix_ms"] = json!(started - secs * 1_000);
+            if let Some(copies) = state
+                .get_mut("standing_notice_copies")
+                .and_then(Value::as_array_mut)
+            {
+                for copy in copies {
+                    let at = copy["at_unix_ms"].as_u64().unwrap();
+                    copy["at_unix_ms"] = json!(at - secs * 1_000);
+                }
             }
-        }
-        std::fs::write(path, state.to_string()).unwrap();
+            state.to_string().into_bytes()
+        });
+    }
+
+    /// Changes the session's state file under its lock, as every hook does. A
+    /// prompt that printed a coordination notice leaves a process behind
+    /// (`hook mid-run-confirm`) that reads the state, changes it and writes it
+    /// back: a change made between the two without the lock is undone.
+    fn change_state(&self, change: impl FnOnce(Vec<u8>) -> Vec<u8>) {
+        use fs2::FileExt;
+        let (path, _) = self.only_state();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .unwrap();
+        lock.lock_exclusive().unwrap();
+        let state = std::fs::read(&path).unwrap();
+        std::fs::write(&path, change(state)).unwrap();
     }
 }
 
@@ -764,17 +784,12 @@ fn a_state_file_that_cannot_be_used_costs_no_guidance() {
     let first = sandbox.prompt(&api, "s1");
     let throttled = sandbox.prompt(&api, "s1");
     assert_ne!(throttled, first);
-    let (path, _) = sandbox.only_state();
-    std::fs::write(
-        &path,
-        b"{\"standing_window_started_unix_ms\": \"not a number",
-    )
-    .unwrap();
+    sandbox.change_state(|_| b"{\"standing_window_started_unix_ms\": \"not a number".to_vec());
     assert_eq!(sandbox.prompt(&api, "s1"), first);
     assert_eq!(sandbox.prompt(&api, "s1"), throttled);
 
     // Valid JSON of the wrong shape is no state either.
-    std::fs::write(&path, b"[1, 2, 3]").unwrap();
+    sandbox.change_state(|_| b"[1, 2, 3]".to_vec());
     assert_eq!(sandbox.prompt(&api, "s1"), first);
 
     // No place to keep state at all: every prompt is full.

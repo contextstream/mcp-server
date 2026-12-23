@@ -20,8 +20,8 @@ you do not own.
 
 ## Supply chain
 
-Release artifacts are tied to a public tag, checksummed, attested by GitHub, and
-published first to an immutable versioned path. The npm package contains a small
-dependency-free launcher and verifies the exact-version binary before execution.
-Release CI runs secret scanning, dependency advisory checks, license policy,
-CodeQL, and SBOM generation.
+Release artifacts are tied to a public tag, checksummed, and published first to an
+immutable versioned path. The npm package contains a small dependency-free launcher
+and checks the exact-version binary against its published checksum before execution.
+Every release runs dependency advisory checks, license policy, the test suite, and
+SBOM generation.

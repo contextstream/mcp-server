@@ -231,7 +231,10 @@ that runs the check.
 
 The hooks also read the usual connection settings. `CONTEXTSTREAM_API_KEY`,
 `CONTEXTSTREAM_WORKSPACE_ID` and `CONTEXTSTREAM_PROJECT_ID` have no built-in
-value. The hooks can read them from local configuration.
+value. The hooks can read them from local configuration. A key and address in a
+project's `.mcp.json` are used only when Git lists that file as untracked in the
+checkout, or when they are the ones saved on this machine: a file that came with
+a repository or an archive does not choose where your session goes.
 `CONTEXTSTREAM_API_URL` defaults to `https://api.contextstream.io` when local
 configuration supplies no address.
 

@@ -119,6 +119,13 @@ impl Home {
         let folder = self.root.path().join(name);
         let api = Api::new(Some(json!(["runs"]))).await;
         std::fs::create_dir_all(folder.join(".contextstream")).unwrap();
+        // The folder's own key is used from a checkout that does not track it.
+        let made = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&folder)
+            .status()
+            .unwrap();
+        assert!(made.success());
         for (file, content) in [
             (
                 ".contextstream/config.json",

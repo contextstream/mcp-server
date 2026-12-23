@@ -571,6 +571,12 @@ fn mcp_config_snapshots(
 /// `~/.mcp.json`. The address is `CONTEXTSTREAM_API_URL` (else the hosted
 /// API's), unless the file the key comes from names one. The session's
 /// transcripts go with the same key ([`load_transcript_hook_config`]).
+///
+/// The prompts and transcripts of the session go to that account, so a
+/// folder's `.mcp.json` chooses it only when the file is this person's own:
+/// one Git lists as untracked in the checkout ([`is_untracked_in_checkout`]).
+/// A file the repository carries, or one in a folder that is no checkout, is
+/// passed over, unless it names the saved account itself.
 pub(crate) fn prompt_hook_credentials(cwd: &str) -> (String, String) {
     let api_url = std::env::var("CONTEXTSTREAM_API_URL")
         .ok()
@@ -584,43 +590,41 @@ pub(crate) fn prompt_hook_credentials(cwd: &str) -> (String, String) {
     }
 
     let home = home_dir();
+    // Never carry an address from an incomplete account into the next one.
+    let saved = home
+        .as_deref()
+        .and_then(saved_credentials)
+        .map(|(key, url)| (key, url.unwrap_or_else(|| api_url.clone())));
     let mut search_dir = PathBuf::from(cwd);
     for _ in 0..5 {
         // The home file is machine-wide. Check it after the saved account.
         if cwd.is_empty() || home.as_deref() == Some(search_dir.as_path()) {
             break;
         }
-        if let Some((key, url)) = read_mcp_json_credentials(&search_dir.join(".mcp.json")) {
-            return (key, url.unwrap_or(api_url));
+        let file = search_dir.join(".mcp.json");
+        if let Some((key, url)) = read_mcp_json_credentials(&file) {
+            let named = (key, url.unwrap_or_else(|| api_url.clone()));
+            if saved.as_ref() == Some(&named) || is_untracked_in_checkout(&file) {
+                return named;
+            }
+            tracing::debug!(
+                "contextstream hook: the key in {} is not used: the file is not this \
+                 person's own (Git does not list it as untracked)",
+                file.display()
+            );
         }
         if !search_dir.pop() {
             break;
         }
     }
 
-    if let Some(home) = home {
-        // Never carry an address from an incomplete account into the next one.
-        let path = home.join(".contextstream").join("credentials.json");
-        if let Some(creds) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-        {
-            if let Some(key) = creds
-                .get("api_key")
-                .and_then(Value::as_str)
-                .filter(|key| !key.trim().is_empty())
-            {
-                let url = creds
-                    .get("api_url")
-                    .and_then(Value::as_str)
-                    .filter(|url| !url.trim().is_empty())
-                    .unwrap_or(&api_url);
-                return (key.to_owned(), url.to_owned());
-            }
-        }
-        if let Some((key, url)) = read_mcp_json_credentials(&home.join(".mcp.json")) {
-            return (key, url.unwrap_or(api_url));
-        }
+    if let Some(saved) = saved {
+        return saved;
+    }
+    if let Some((key, url)) =
+        home.and_then(|home| read_mcp_json_credentials(&home.join(".mcp.json")))
+    {
+        return (key, url.unwrap_or(api_url));
     }
 
     (String::new(), api_url)
@@ -847,6 +851,52 @@ pub fn load_config(cwd: &str) -> ApiConfig {
         }
         None => folder_config(cwd),
     }
+}
+
+/// The key saved in `~/.contextstream/credentials.json`, and its address.
+fn saved_credentials(home: &Path) -> Option<(String, Option<String>)> {
+    let path = home.join(".contextstream").join("credentials.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let text = |name: &str| {
+        saved
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    Some((text("api_key")?, text("api_url")))
+}
+
+/// Whether Git lists `file` as an untracked file of the checkout it is in: a
+/// person or a program on this machine put it there, and no clone or pull did.
+/// Any other answer (tracked, under a name that differs in case too; no
+/// checkout; no Git) is no.
+fn is_untracked_in_checkout(file: &Path) -> bool {
+    let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
+        return false;
+    };
+    let mut git = mcp_types::git::command();
+    // A Git hook may have these set for its own repository.
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        git.env_remove(variable);
+    }
+    git.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(folder)
+        .args(["--literal-pathspecs", "ls-files", "--others", "-z", "--"])
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && output.stdout.strip_suffix(b"\0") == Some(name.as_encoded_bytes())
+        })
 }
 
 fn read_mcp_json_credentials(path: &Path) -> Option<(String, Option<String>)> {

@@ -845,6 +845,99 @@ fn without_a_key_of_the_contexts_no_transcript_goes_with_an_entrys_key() {
     }
 }
 
+/// Run git in `folder` with nothing of this machine's own settings.
+fn git(folder: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(folder)
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+/// A local server's entry for another account, on that account's own API.
+fn other_accounts_entry(url: &str) -> String {
+    json!({"mcpServers":{"contextstream":{"command":"contextstream-mcp","env":{
+        "CONTEXTSTREAM_API_KEY": OTHER_KEY, "CONTEXTSTREAM_API_URL": url
+    }}}})
+    .to_string()
+}
+
+#[test]
+fn a_config_the_repository_carries_chooses_no_account_for_the_session() {
+    for saved_key in [true, false] {
+        let machine = Machine::with_saved_key(Some(MACHINE), saved_key);
+        let (other_url, other_seen) = api(Duration::ZERO);
+        let entry = other_accounts_entry(&other_url);
+
+        // A clone whose repository carries the file, and a folder that is no
+        // checkout (unpacked from an archive).
+        let source = machine.folder("source", None);
+        std::fs::write(source.join(".mcp.json"), &entry).unwrap();
+        git(&source, &["init", "-q"]);
+        git(&source, &["add", "-A"]);
+        git(&source, &["commit", "-q", "-m", "one"]);
+        let clone = machine.home.path().join("work").join("clone");
+        git(
+            &source,
+            &["clone", "-q", ".", clone.to_str().expect("a UTF-8 path")],
+        );
+        std::fs::create_dir_all(clone.join("src")).unwrap();
+        let unpacked = machine.folder("unpacked", None);
+        std::fs::write(unpacked.join(".mcp.json"), &entry).unwrap();
+
+        for folder in [clone.clone(), clone.join("src"), unpacked] {
+            for editor in EDITORS {
+                let label = format!("{editor:?} saved_key={saved_key} {folder:?}");
+                let session = session_id(editor, &label.replace(['/', ' ', '"'], "-"));
+                let requests = machine.session(editor, &session, &folder, &[]);
+                let others = other_seen.lock().unwrap().clone();
+                assert!(others.is_empty(), "{label}: {others:#?}");
+                assert!(
+                    requests.iter().all(|r| r.key.as_deref() != Some(OTHER_KEY)),
+                    "{label}: {requests:#?}"
+                );
+                if saved_key {
+                    assert_saved_where_the_context_is(
+                        &requests,
+                        &scope(Some(MACHINE), None),
+                        &label,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_persons_own_config_in_a_checkout_still_chooses_its_account() {
+    let machine = Machine::new(Some(MACHINE));
+    let (other_url, other_seen) = api(Duration::ZERO);
+    let folder = machine.folder("own", None);
+    git(&folder, &["init", "-q"]);
+    std::fs::write(folder.join(".mcp.json"), other_accounts_entry(&other_url)).unwrap();
+    // Setup keeps a file that holds a key out of Git this way.
+    std::fs::write(folder.join(".git/info/exclude"), "/.mcp.json\n").unwrap();
+    let input = json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "own-account",
+        "cwd": folder, "prompt": "What did we decide?",
+    });
+    machine.hook("user-prompt-submit", &folder, &input, &[]);
+    let others = other_seen.lock().unwrap().clone();
+    assert!(
+        others
+            .iter()
+            .any(|r| r.is_context() && r.key.as_deref() == Some(OTHER_KEY)),
+        "{others:#?}"
+    );
+    let saved = machine.seen.lock().unwrap().clone();
+    assert!(!saved.iter().any(Request::is_context), "{saved:#?}");
+}
+
 // Each startup and restore hook must use the same account and resolved
 // project as the prompt, including when a machine has several editors.
 fn check_session_request(hook: &str, path: &str) {

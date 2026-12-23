@@ -2059,7 +2059,15 @@ mod tests {
     }
 
     fn write_repo_config(repo_root: &Path, project_id: Uuid) -> Uuid {
-        std::fs::create_dir_all(repo_root.join(".git")).unwrap();
+        // A checkout for Git too: the key below is used from a file Git
+        // lists as untracked.
+        std::fs::create_dir_all(repo_root).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo_root)
+            .status()
+            .unwrap()
+            .success());
         let fingerprint =
             mcp_session::checkout_identity::ensure_repository_fingerprint(repo_root).unwrap();
         let config_dir = repo_root.join(".contextstream");

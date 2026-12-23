@@ -1366,8 +1366,14 @@ fn the_hooks_pass_over_a_local_servers_key_known_to_be_old() {
     assert_eq!(transcript_key(), SAVED);
     assert_eq!(std::fs::read(&config).unwrap(), before);
 
-    // A key nothing is known of yet is used as it is: the hooks ask nothing.
+    // A key nothing is known of yet, in the file the repository carries, is
+    // not used either: it says nothing of this person's account.
     write_json(&config, &local_server(OTHER));
+    assert_eq!(hooks_key(), SAVED);
+    assert_eq!(transcript_key(), SAVED);
+
+    // In a file Git does not track it is used as it is: the hooks ask nothing.
+    git(&project, &["rm", "-q", "--cached", ".mcp.json"]);
     assert!(!known_old(OTHER, Some(&api.url)));
     assert_eq!(hooks_key(), OTHER);
     assert_eq!(transcript_key(), OTHER);

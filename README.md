@@ -131,9 +131,9 @@ If the worker declines the check, `run` runs the command on your machine for fre
   finds broad impact or cannot map the changes to tests. Ask for `scope="full"`
   to run the full detected suite before completing a task. Checks run remotely
   when available, with a local fallback, and stop at the first failure. To
-  choose checks by directory, open **Verification Map** in the workspace's
-  **Capsules** panel. The next targeted plan uses the most specific matching
-  rules alongside the graph's checks. The panel flags stale rules.
+  choose checks by directory, open **Settings → Agent controls** in the web app
+  and find **Verification Map**. The next targeted plan uses the most specific
+  matching rules alongside the graph's checks. The map flags stale rules.
 - **Check more commands in one run.** Supported `&&` chains use one checkout
   upload and stop on the first failure. The MCP reports stages as they run
   when the client supplies a progress token. Try

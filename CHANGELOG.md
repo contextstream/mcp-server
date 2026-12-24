@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.210
 
 - **The `check` tool works again in newer clients on a local install.** In a client that speaks the MCP version of July 28, 2026, such as current Claude Code, the tool was listed, but each call ended with "Unknown or missing tool name". It now runs. Older clients were not affected.
 - **The note saved before a compaction says where the work stands.** It holds the end of the agent's latest reply. In a long run it held the beginning, which could be hours old.
@@ -13,6 +13,7 @@
 - **A tight budget leaves out whole blocks, the least important first.** `max_tokens` could keep a heading and drop what stood under it, for example the prior work found for your message. Lessons, preferences, rules and prior work are now only shortened, and one line names what was left out or cut. Long coordination notices are shortened before anything is left out for them; `coordination(action="get")` returns a whole one.
 - **What only the structured part said is now in the text:** parts of the context that did not finish in time, entries queued for the session with `instruct`, warnings, and, once per level, that the session's context is getting full.
 - **The budget's exact token report** is no longer missing from about one answer in eight. It holds the two counts, without their difference and ratio.
+- **File changes are no longer missed when the system's queue of file events runs over.** The watcher now scans the affected checkouts in full, so the changes that were lost are found again.
 
 ## 1.0.209
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Remote checks keep your session's limit on open files.** A remote check could hold 1,024 files open, whatever your session allows. A test suite that needs more, such as one that starts many small servers, then ran out of files there and ran a second time on your machine. The client now sends your session's limit when it is above 1,024, and the check gets the same.
+
 ## 1.0.211
 
 - **Calls are much faster in current Claude Code on a local install.** In a client that speaks the MCP version of July 28, 2026, every tool call first started a new session: twelve requests before the one it was about. A session is now started once and used for the calls after it, for up to ten minutes. It is started again after `init`, `account`, `workspace`, `project` or `delete`, after a call that failed, and when the folder's link, the default workspace or project, or the key changes. The hosted server was not affected.

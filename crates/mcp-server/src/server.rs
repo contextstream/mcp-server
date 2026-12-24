@@ -2503,6 +2503,7 @@ async fn handle_request_message(
             "stdio-stateless-request:{}",
             Uuid::new_v4().simple()
         ));
+        let unsuccessful = client.unsuccessful_requests();
         let response = run_with_session_key(transient_key.clone(), || async {
             handle_request_dispatch(
                 registry,
@@ -2516,8 +2517,13 @@ async fn handle_request_message(
         })
         .await;
         session.discard_transient_state(&transient_key);
-        if may_change_a_session_start(&method, &params, &response) {
-            session.forget_start();
+        if method == "tools/call" {
+            let refused_by_api = client.unsuccessful_requests() != unsuccessful;
+            if may_change_a_session_start(&params) || (refused_by_api && call_failed(&response)) {
+                session.forget_start();
+            } else if call_failed(&response) {
+                session.forget_start_without_scope();
+            }
         }
         response
     } else if let Some(answer) = off_folder_answer(session, id.as_ref(), &method, &params).await {
@@ -3296,19 +3302,14 @@ fn json_rpc_result(id: Option<serde_json::Value>, result: serde_json::Value) -> 
     .to_string()
 }
 
-/// Whether a session started after this call may find something else than the
-/// one before it: the call chose or changed the scope, the account or its
-/// mode, or it failed, for example because access was withdrawn.
-fn may_change_a_session_start(method: &str, params: &serde_json::Value, response: &str) -> bool {
-    if method != "tools/call" {
-        return false;
-    }
-    let tool = params
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+/// Whether this tool may choose or change the scope, the account or its mode,
+/// so that a session started after it finds something else than one before it.
+fn may_change_a_session_start(params: &serde_json::Value) -> bool {
     matches!(
-        tool,
+        params
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
         "init"
             | "account"
             | "workspace"
@@ -3316,7 +3317,13 @@ fn may_change_a_session_start(method: &str, params: &serde_json::Value, response
             | "delete"
             | "execute_operation"
             | "batch_operations"
-    ) || serde_json::from_str::<serde_json::Value>(response).map_or(true, |response| {
+    )
+}
+
+/// Whether a tools/call was answered with an error, of the protocol or of the
+/// tool.
+fn call_failed(response: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(response).map_or(true, |response| {
         response.get("error").is_some()
             || response.pointer("/result/isError") == Some(&serde_json::Value::Bool(true))
     })
@@ -8459,6 +8466,77 @@ mod off_folder_tests {
             requests.lock().unwrap().push(revoked);
             let refused = runtime.value(call(12, "memory_read", docs())).await;
             assert_eq!(refused["result"]["isError"], true, "{refused}");
+        })
+        .await;
+    }
+
+    /// A wrong argument used to cost the next call a session start of its own
+    /// as well, although the API had refused nothing.
+    #[tokio::test]
+    async fn a_call_refused_for_its_arguments_leaves_the_session_start_to_the_next() {
+        let (api_url, requests) = recording_api().await;
+        let machine = Machine::new();
+        let on = machine.folder("project");
+        let runtime = runtime(&api_url);
+        let call = |id: i64, name: &str, arguments: Value| {
+            stateless(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )
+        };
+        let docs = || json!({"action": "list_docs"});
+        // Refused here, and refused after the API answered with an empty list.
+        let wrong = || {
+            [
+                json!({"action": "get_doc"}),
+                json!({"action": "get_doc", "doc_id": "7"}),
+            ]
+        };
+        let settled = || async {
+            let mut before = usize::MAX;
+            while before != requests.lock().unwrap().len() {
+                before = requests.lock().unwrap().len();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        };
+
+        run_with_gate(machine.started_in(&on), || async {
+            // The session has a workspace but no project: the person may make
+            // one because of the refusal, so the next call looks again.
+            runtime.value(call(1, "memory_read", docs())).await;
+            settled().await;
+            let [refused, _] = wrong();
+            let answer = runtime.value(call(2, "memory_read", refused)).await;
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            assert_eq!(init_bodies(&requests).len(), 1);
+            runtime.value(call(3, "memory_read", docs())).await;
+            assert_eq!(init_bodies(&requests).len(), 2, "no project yet");
+
+            let project = uuid::Uuid::new_v4();
+            runtime
+                .client
+                .set_defaults(Some(WORKSPACE.parse().unwrap()), Some(project))
+                .await;
+            runtime.value(call(4, "memory_read", docs())).await;
+            settled().await;
+            let started = init_bodies(&requests).len();
+            assert_eq!(started, 3, "another project");
+            for (id, arguments) in (5..).step_by(2).zip(wrong()) {
+                let refused = runtime.value(call(id, "memory_read", arguments)).await;
+                assert_eq!(refused["result"]["isError"], true, "{refused}");
+                let next = runtime.value(call(id + 1, "memory_read", docs())).await;
+                assert_ne!(next["result"]["isError"], true, "{next}");
+                assert_eq!(init_bodies(&requests).len(), started, "{refused}");
+            }
+
+            // Refused by the API: the next call starts anew.
+            let refused = runtime
+                .value(call(20, "memory_read", json!({"action": "list_diagrams"})))
+                .await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            runtime.value(call(21, "memory_read", docs())).await;
+            assert_eq!(init_bodies(&requests).len(), started + 1);
         })
         .await;
     }

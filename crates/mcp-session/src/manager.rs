@@ -610,6 +610,23 @@ impl SessionManager {
         *unpoisoned(&self.start) = None;
     }
 
+    /// After a call that failed although the API refused nothing, such as one
+    /// with a wrong argument: what was kept stays when it holds a workspace
+    /// and a project. Without them the next call looks again, because the
+    /// person may just have made the one that was missing.
+    pub fn forget_start_without_scope(&self) {
+        let mut start = unpoisoned(&self.start);
+        let complete = start
+            .as_ref()
+            .is_some_and(|KeptStart { state, basis, .. }| {
+                (state.workspace_id.or(basis.default_workspace_id)).is_some()
+                    && (state.project_id.or(basis.default_project_id)).is_some()
+            });
+        if !complete {
+            *start = None;
+        }
+    }
+
     /// How many callers' sessions this process keeps.
     pub fn session_count(&self) -> usize {
         self.buckets.len()

@@ -2704,6 +2704,8 @@ pub struct ContextStreamClient {
     cache: GlobalCache,
     retry_config: RetryConfig,
     session_refresh_hook: Arc<RwLock<Option<SessionRefreshHook>>>,
+    /// See [`Self::unsuccessful_requests`].
+    unsuccessful: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Harness id of the client a hosted connection was configured for.
@@ -5204,7 +5206,15 @@ impl ContextStreamClient {
             cache: create_global_cache(),
             retry_config: RetryConfig::default(),
             session_refresh_hook: Arc::new(RwLock::new(None)),
+            unsuccessful: Arc::default(),
         }
+    }
+
+    /// How many requests to the API were answered with something other than a
+    /// success, or not at all. Unchanged over a tool call that failed, it says
+    /// the API refused nothing: the call was refused here.
+    pub fn unsuccessful_requests(&self) -> u64 {
+        self.unsuccessful.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Update default workspace/project IDs.
@@ -6101,7 +6111,7 @@ impl ContextStreamClient {
             };
             let attempt_started = std::time::Instant::now();
             let attempt_stage = crate::stage_timings::api_stage(&api_path);
-            let sent = send_attempt(attempt_request, attempt > 0).await;
+            let sent = send_attempt(attempt_request, attempt > 0, &self.unsuccessful).await;
             match &sent {
                 // What the API says about its own work goes with the attempt.
                 Ok(response) => attempt_stage.answered_with_server_timing(
@@ -6416,7 +6426,7 @@ impl ContextStreamClient {
         }
 
         let timeout = options.timeout.unwrap_or(Duration::from_secs(30));
-        let response = send_attempt(req.timeout(timeout), false)
+        let response = send_attempt(req.timeout(timeout), false, &self.unsuccessful)
             .await
             .map_err(|e| {
                 if e.is_timeout() {
@@ -6611,7 +6621,7 @@ impl ContextStreamClient {
             None => {}
         }
 
-        let response = send_attempt(req.timeout(timeout), false)
+        let response = send_attempt(req.timeout(timeout), false, &self.unsuccessful)
             .await
             .map_err(|e| {
                 if e.is_timeout() {
@@ -28069,15 +28079,21 @@ fn with_api_forwarder_header(req: reqwest::RequestBuilder) -> reqwest::RequestBu
 /// Sends one attempt of an API request. A gateway that presents the forwarder
 /// secret also states when it gives up on the attempt
 /// (`crate::edge_deadline`), so that the API can tell this gateway's cut from
-/// a caller's cancel. `replay` says the same request was sent before.
+/// a caller's cancel. `replay` says the same request was sent before. One not
+/// answered with a success is counted in `unsuccessful`.
 async fn send_attempt(
     req: reqwest::RequestBuilder,
     replay: bool,
+    unsuccessful: &std::sync::atomic::AtomicU64,
 ) -> reqwest::Result<reqwest::Response> {
     let (client, request) = req.build_split();
     let mut request = request?;
     state_attempt_deadline(&mut request, replay);
-    client.execute(request).await
+    let sent = client.execute(request).await;
+    if !matches!(&sent, Ok(answer) if answer.status().is_success()) {
+        unsuccessful.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    sent
 }
 
 /// States the attempt's deadline on a request that presents the forwarder
@@ -29348,7 +29364,7 @@ mod attempt_deadline_tests {
             .header(API_FORWARDER_SECRET_HEADER, SECRET)
             .json(&serde_json::json!({"title": "t"}))
             .timeout(timeout);
-        let error = send_attempt(req, false)
+        let error = send_attempt(req, false, &Default::default())
             .await
             .expect_err("the API never answers");
         assert!(error.is_timeout());

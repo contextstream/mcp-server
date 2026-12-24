@@ -1499,8 +1499,13 @@ async fn the_hello_names_how_the_output_is_taken_and_describes_the_environment()
     assert!(environment["root"].is_boolean());
     assert!(environment["tz"].is_string());
     assert_eq!(environment["versions"], json!({"no-such-tool-4f2c1": null}));
-    // Machine facts and tool versions only.
+    // Machine facts and tool versions only. The limit on open files is one of them, named where it is above a
+    // desktop's, which depends on where this test runs (mcp-client's environment tests hold both cases).
     let mut keys: Vec<_> = environment.as_object().unwrap().keys().cloned().collect();
+    if let Some(files) = environment.get("nofile") {
+        assert!(files.as_u64().unwrap() > 1_024, "{environment}");
+        keys.retain(|key| key != "nofile");
+    }
     keys.sort();
     assert_eq!(keys, ["cpus", "platform", "root", "tz", "versions"]);
 }

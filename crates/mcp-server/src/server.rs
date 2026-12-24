@@ -2459,8 +2459,11 @@ async fn handle_request_message(
 
         if method == "tools/call" {
             let tool_name = params.get("name").and_then(serde_json::Value::as_str);
+            // A tool the API defines for this caller is not in the registry: the
+            // dispatch finds it, and refuses a name nobody has with a reason.
             let available = tool_name.is_some_and(|name| {
                 registry.get(name).is_some()
+                    || lists_hosted_tools(registry)
                     || (registry.is_router_mode()
                         && matches!(
                             name,
@@ -6131,6 +6134,46 @@ mod tests {
         .unwrap();
         assert_eq!(called["result"]["isError"], false, "{called}");
         assert_eq!(called["result"]["content"][0]["text"], "hello", "{called}");
+
+        // The same over MCP 2026-07-28, which Claude Code speaks: the tool was
+        // listed there, and calling it answered "Unknown or missing tool name".
+        let modern = |method: &str, more: serde_json::Value| {
+            let mut params = stateless_params(MCP_PROTOCOL_2026_07_28);
+            for (key, value) in more.as_object().expect("params") {
+                params[key] = value.clone();
+            }
+            request(3, method, params)
+        };
+        let answer = |message: serde_json::Value| async {
+            let text = handle_request(
+                &registry,
+                &client,
+                &session,
+                &telemetry,
+                message,
+                mcp_tools::wire_tokens::WireTokenObservation::default(),
+            )
+            .await;
+            serde_json::from_str::<serde_json::Value>(&text).expect("json")
+        };
+        let listed = answer(modern("tools/list", serde_json::json!({}))).await;
+        tool_by_name(listed["result"]["tools"].as_array().expect("tools"), "echo");
+        let called = answer(modern(
+            "tools/call",
+            serde_json::json!({"name": "echo", "arguments": {"text": "hello again"}}),
+        ))
+        .await;
+        assert_eq!(
+            called["result"]["content"][0]["text"], "hello again",
+            "{called}"
+        );
+        for unknown in [
+            serde_json::json!({"name": "no_such_tool", "arguments": {}}),
+            serde_json::json!({"arguments": {}}),
+        ] {
+            let refused = answer(modern("tools/call", unknown)).await;
+            assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A newer recorded number in setup.** The Remote checks step of `contextstream-mcp setup` shows MachineStream's recording of December 24, 2026: four agents each ran `cargo check` on Ruff at the same time, and the last finished in 13.30 s.
+
 ## 1.0.209
 
 - **Lists show the team's items in personal mode too.** `list_docs`, `list_todos` and `list_diagrams` left out the team's items when the session was in personal mode, and in team mode `list_todos` left out your own personal ones. Without `is_personal`, a list now shows both. State `is_personal` to see only one kind.

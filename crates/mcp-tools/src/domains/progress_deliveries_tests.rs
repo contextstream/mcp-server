@@ -2513,7 +2513,7 @@ async fn the_tool_names_reply_and_decline() {
     for field in ["delivery_id", "note", "reason"] {
         assert_eq!(properties[field]["type"], "string", "{field}");
     }
-    let reference = properties["action"]["description"].as_str().unwrap();
+    let reference = TOOL_REFERENCE;
     for said in [
         "action=reply",
         "action=decline",

@@ -1837,10 +1837,9 @@ fn the_tool_tells_agents_when_to_make_and_read_a_live_capsule() {
     ] {
         assert!(properties.get(field).is_some(), "{field}");
     }
-    let action = properties["action"].to_string();
     assert!(
-        action.contains("Live Capsule") && action.contains("live_read"),
-        "{action}"
+        CAPSULE_TOOL_REFERENCE.contains("Live Capsule (the default way")
+            && CAPSULE_TOOL_REFERENCE.contains("action=live_read, url=<link>")
     );
 }
 
@@ -2716,7 +2715,10 @@ fn schedule_is_not_offered_and_nothing_promises_scheduled_refreshes() {
     let props = schema["properties"].as_object().unwrap();
     assert!(!props.contains_key("cron"));
     assert!(!props.contains_key("refresh_shares"));
-    let everything = format!("{schema} {}", tool.metadata().description);
+    let everything = format!(
+        "{schema} {} {CAPSULE_TOOL_REFERENCE}",
+        tool.metadata().description
+    );
     for promise in ["regenerates the capsule", "worker", "on each tick"] {
         assert!(!everything.contains(promise), "still promises: {promise}");
     }

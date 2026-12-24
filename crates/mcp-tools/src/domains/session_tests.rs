@@ -8021,9 +8021,7 @@ fn the_session_tool_tells_agents_how_to_resume_and_to_pass_their_own_session_id(
     }
 
     // The full action reference says what each one does.
-    let reference = schema["properties"]["action"]["description"]
-        .as_str()
-        .unwrap();
+    let reference = SESSION_TOOL_REFERENCE;
     assert!(reference.contains("resume_list (recent sessions, newest first"));
     assert!(reference.contains("resume (one session's saved state and newest messages"));
     assert!(reference.contains("always with session_id set to the id init returned"));

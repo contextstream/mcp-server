@@ -2319,7 +2319,9 @@ impl ToolHandler for EntityTool {
             )
             .object(
                 "body",
-                &format!("{} {}", "JSON body for create / update. Free-form; see API schema per kind. \
+                &format!("{} {}", "JSON body for create / update. Required on create: title for ticket, handoff, incident, review, risk; \
+                 objective for goal (no title); goal_id and title for key_result (start_value, target_value, unit); \
+                 version for release; name for experiment; name, starts_at and ends_at for sprint. \
                  For kind=handoff create: title, summary, scope, and next_steps preserve the \
                  handoff; to_user_id is optional and must be omitted rather than invented. \
                  A handoff also takes open_questions, artifacts and the lists verified_facts, \
@@ -3386,9 +3388,7 @@ mod tests {
         assert!(desc.contains("body.description_append"), "{desc}");
 
         let schema = tool.input_schema();
-        let reference = schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap_or_default();
+        let reference = ENTITY_TOOL_REFERENCE;
         for said in [
             "body.description_append",
             "after a blank line",
@@ -3535,9 +3535,7 @@ mod tests {
         assert!(desc.contains("file in the project that owns the code"));
         let schema = tool.input_schema();
         assert!(schema["properties"]["target_project"].is_object());
-        let reference = schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap_or_default();
+        let reference = ENTITY_TOOL_REFERENCE;
         assert!(reference.contains("not the session's current project"));
     }
 
@@ -3587,9 +3585,7 @@ mod tests {
         );
 
         let schema = tool.input_schema();
-        let reference = schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap_or_default();
+        let reference = ENTITY_TOOL_REFERENCE;
         for said in [
             // The shape, and an example with a team handle and a person by email.
             "body.reviewers=[{entity_type=human|agent|team, user_id?, email?, handle?, name?, role?}]",
@@ -3926,9 +3922,7 @@ mod tests {
         ));
         let tool = EntityTool::new(ContextStreamClient::new(Config::default()), session);
         let schema = tool.input_schema();
-        let reference = schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap_or_default();
+        let reference = ENTITY_TOOL_REFERENCE;
         let body = schema["properties"]["body"]["description"]
             .as_str()
             .unwrap_or_default();

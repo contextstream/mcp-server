@@ -2509,6 +2509,9 @@ async fn handle_request_message(
         })
         .await;
         session.discard_transient_state(&transient_key);
+        if may_change_a_session_start(&method, &params, &response) {
+            session.forget_start();
+        }
         response
     } else if let Some(answer) = off_folder_answer(session, id.as_ref(), &method, &params).await {
         answer
@@ -2801,7 +2804,7 @@ async fn handle_request_dispatch(
                 && !domains::coach::is_coach_tool(tool_name)
                 && !registry.is_studio_surface()
                 && !session.is_initialized().await
-                && !auto_init_recently_unreachable()
+                && !session.start_recently_unreachable()
             {
                 debug!(
                     "Auto-init: session not initialized, triggering init before '{}'",
@@ -2831,15 +2834,35 @@ async fn handle_request_dispatch(
                     let auto_index =
                         should_auto_init_index(folder_path.as_deref(), explicitly_supplied);
 
-                    let init_args = serde_json::json!({
-                        "folder_path": folder_path,
-                        "auto_index": auto_index
-                    });
+                    // A call over MCP 2026-07-28 has a session state of its
+                    // own. What the last start in this process found holds for
+                    // it too, unless the call names a folder.
+                    let own_state = mcp_client::get_task_session_key()
+                        .is_some_and(|key| key != SessionKey::Local);
+                    let reuse = own_state && !explicitly_supplied;
+                    let taken_up = reuse && session.take_up_start(folder_path.as_deref()).await;
 
-                    match init_tool.handler.execute(init_args).await {
-                        Ok(_) => {
+                    let started = if taken_up {
+                        Ok(())
+                    } else {
+                        let init_args = serde_json::json!({
+                            "folder_path": folder_path,
+                            "auto_index": auto_index
+                        });
+                        // Nobody reads this answer: only the scope is wanted.
+                        domains::session::run_unseen_start(init_tool.handler.execute(init_args))
+                            .await
+                            .map(|_| ())
+                    };
+
+                    match started {
+                        Ok(()) if taken_up => {}
+                        Ok(()) => {
                             debug!("Auto-init completed successfully");
-                            note_auto_init_reachability(true);
+                            session.note_start_reached(true);
+                            if reuse {
+                                session.keep_start(folder_path.as_deref()).await;
+                            }
                         }
                         Err(e) => {
                             debug!("Auto-init failed (non-fatal): {}", e);
@@ -2847,7 +2870,7 @@ async fn handle_request_dispatch(
                                 e,
                                 mcp_types::Error::Network(_) | mcp_types::Error::Timeout(_)
                             ) {
-                                note_auto_init_reachability(false);
+                                session.note_start_reached(false);
                             }
                         }
                     }
@@ -3266,25 +3289,30 @@ fn json_rpc_result(id: Option<serde_json::Value>, result: serde_json::Value) -> 
     .to_string()
 }
 
-/// How long after an auto-init that could not reach the API the next tool
-/// calls skip auto-init, instead of each paying its retries again (#320).
-const AUTO_INIT_UNREACHABLE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
-
-static AUTO_INIT_UNREACHABLE_AT: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
-
-fn note_auto_init_reachability(reached: bool) {
-    let mut last = AUTO_INIT_UNREACHABLE_AT
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    *last = (!reached).then(std::time::Instant::now);
-}
-
-fn auto_init_recently_unreachable() -> bool {
-    AUTO_INIT_UNREACHABLE_AT
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .is_some_and(|at| at.elapsed() < AUTO_INIT_UNREACHABLE_BACKOFF)
+/// Whether a session started after this call may find something else than the
+/// one before it: the call chose or changed the scope, the account or its
+/// mode, or it failed, for example because access was withdrawn.
+fn may_change_a_session_start(method: &str, params: &serde_json::Value, response: &str) -> bool {
+    if method != "tools/call" {
+        return false;
+    }
+    let tool = params
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    matches!(
+        tool,
+        "init"
+            | "account"
+            | "workspace"
+            | "project"
+            | "delete"
+            | "execute_operation"
+            | "batch_operations"
+    ) || serde_json::from_str::<serde_json::Value>(response).map_or(true, |response| {
+        response.get("error").is_some()
+            || response.pointer("/result/isError") == Some(&serde_json::Value::Bool(true))
+    })
 }
 
 /// What a tools/call naming a tool this session does not have is told: MCP
@@ -7946,7 +7974,13 @@ mod off_folder_tests {
                     );
                     let body: Value =
                         serde_json::from_slice(&buffer[header_end..]).unwrap_or_default();
-                    let (status, answer) = if line.starts_with("POST /api/v1/session/init") {
+                    let revoked = |(line, _): &(String, Value)| line == KEY_REVOKED;
+                    let (status, answer) = if recorded.lock().unwrap().iter().any(revoked) {
+                        (
+                            401,
+                            json!({"error": "Unauthorized: this API key was revoked"}),
+                        )
+                    } else if line.starts_with("POST /api/v1/session/init") {
                         (
                             200,
                             json!({"success": true, "error": null, "metadata": {}, "data": {
@@ -7954,6 +7988,23 @@ mod off_folder_tests {
                                 "session_id": "api-session",
                                 "workspace": {"id": WORKSPACE, "name": "Engineering"},
                             }}),
+                        )
+                    } else if line.starts_with("POST /api/v1/activation/events") {
+                        // The account's first call, reported until it is taken.
+                        (200, json!({"success": true, "data": {}}))
+                    } else if line.starts_with("GET /api/v1/docs") {
+                        (
+                            200,
+                            json!({"success": true, "data": {"items": [], "total": 0}}),
+                        )
+                    } else if line.starts_with("GET /api/v1/coordination/inbox") {
+                        (
+                            200,
+                            json!({"success": true, "data": {"notices": [{
+                                "id": "55555555-5555-4555-8555-555555555555",
+                                "status": "pending", "urgency": "blocking",
+                                "reason": "Stop the deploy",
+                            }]}}),
                         )
                     } else {
                         (404, json!({"error": "not found"}))
@@ -7973,6 +8024,8 @@ mod off_folder_tests {
     }
 
     const WORKSPACE: &str = "44444444-4444-4444-8444-444444444444";
+    /// Put among the recorded requests, it makes the API refuse the key.
+    const KEY_REVOKED: &str = "the key was revoked";
 
     struct Runtime {
         registry: Arc<ToolRegistry>,
@@ -8006,14 +8059,16 @@ mod off_folder_tests {
 
     impl Runtime {
         async fn answer(&self, request: Value) -> String {
-            handle_request(
+            // On the heap, as the stdio loop has it: the future is large, and a
+            // test with many calls would hold it on its thread's stack.
+            Box::pin(handle_request(
                 &self.registry,
                 &self.client,
                 &self.session,
                 &self.telemetry,
                 request,
                 mcp_tools::wire_tokens::WireTokenObservation::default(),
-            )
+            ))
             .await
         }
 
@@ -8187,6 +8242,157 @@ mod off_folder_tests {
             requests.lock().unwrap()
         );
         assert!(!runtime.session.is_initialized().await);
+    }
+
+    /// What a call costs once the session is started, over both protocols:
+    /// the request it is about. It was 13 requests over MCP 2026-07-28.
+    #[tokio::test]
+    async fn a_call_after_the_first_makes_one_request_over_both_protocols() {
+        let (api_url, requests) = recording_api().await;
+        let machine = Machine::new();
+        let on = machine.folder("project");
+        let runtime = runtime(&api_url);
+        let settled = || async {
+            // What the start sends in the background arrives first.
+            let mut before = usize::MAX;
+            while before != requests.lock().unwrap().len() {
+                before = requests.lock().unwrap().len();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            std::mem::take(&mut *requests.lock().unwrap())
+        };
+        run_with_gate(machine.started_in(&on), || async {
+            for (label, request) in [
+                ("initialize-era", legacy as fn(i64, &str, Value) -> Value),
+                ("2026-07-28", stateless),
+            ] {
+                let list = |id| {
+                    request(
+                        id,
+                        "tools/call",
+                        json!({"name": "memory_read", "arguments": {"action": "list_docs"}}),
+                    )
+                };
+                let first = runtime.value(list(1)).await;
+                assert_ne!(first["result"]["isError"], true, "{label}: {first}");
+                let started: Vec<_> = settled().await.into_iter().map(|(line, _)| line).collect();
+                assert!(
+                    started.iter().any(|line| line.contains("/session/init")),
+                    "{label}: {started:?}"
+                );
+                // Nobody reads the start's answer, so it takes no notice from
+                // the agent.
+                assert!(
+                    !started.iter().any(
+                        |line| line.contains("/coordination/inbox") || line.contains("deliver")
+                    ),
+                    "{label}: {started:?}"
+                );
+                for id in 2..5 {
+                    let answer = runtime.value(list(id)).await;
+                    assert_ne!(answer["result"]["isError"], true, "{label}: {answer}");
+                    let made: Vec<_> = settled().await.into_iter().map(|(line, _)| line).collect();
+                    assert_eq!(made.len(), 1, "{label}, call {id}: {made:?}");
+                    assert!(made[0].starts_with("GET /api/v1/docs"), "{made:?}");
+                }
+            }
+
+            // An init the agent asked for shows it its notices.
+            let init = runtime
+                .value(stateless(
+                    9,
+                    "tools/call",
+                    json!({"name": "init", "arguments": init_arguments(&on)}),
+                ))
+                .await;
+            assert!(init.to_string().contains("Stop the deploy"), "{init}");
+        })
+        .await;
+    }
+
+    /// Each call over MCP 2026-07-28 has a session state of its own. It used
+    /// to start a session of its own as well: a dozen requests before every
+    /// call Claude Code made (2026-12-24).
+    #[tokio::test]
+    async fn stateless_calls_share_one_session_start_until_something_decides_otherwise() {
+        let (api_url, requests) = recording_api().await;
+        let machine = Machine::new();
+        let on = machine.folder("project");
+        let runtime = runtime(&api_url);
+        let call = |id: i64, name: &str, arguments: Value| {
+            stateless(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )
+        };
+        let manual = || json!({"action": "reference", "topic": "search"});
+
+        run_with_gate(machine.started_in(&on), || async {
+            let first = runtime.value(call(1, "help", manual())).await;
+            assert_ne!(first["result"]["isError"], true, "{first}");
+            assert_eq!(init_bodies(&requests).len(), 1, "the first call starts it");
+            let sessions = runtime.session.session_count();
+            let second = runtime.value(call(2, "help", manual())).await;
+            runtime.value(call(3, "help", manual())).await;
+            assert_eq!(init_bodies(&requests).len(), 1, "the next calls do not");
+            assert_eq!(first["result"]["content"], second["result"]["content"]);
+            assert_eq!(
+                runtime.session.session_count(),
+                sessions,
+                "no call leaves a state behind"
+            );
+
+            // A call that names a folder is about that folder.
+            let mut elsewhere = manual();
+            elsewhere["folder_path"] = json!(text(&machine.folder("other")));
+            runtime.value(call(4, "help", elsewhere)).await;
+            assert_eq!(init_bodies(&requests).len(), 2, "another folder");
+
+            // `init` may have chosen another scope.
+            runtime.value(call(5, "init", init_arguments(&on))).await;
+            let after_init = init_bodies(&requests).len();
+            runtime.value(call(6, "help", manual())).await;
+            assert_eq!(init_bodies(&requests).len(), after_init + 1, "after init");
+            runtime.value(call(7, "help", manual())).await;
+            assert_eq!(init_bodies(&requests).len(), after_init + 1);
+
+            // A failure can mean that access was withdrawn.
+            let failed = runtime
+                .value(call(8, "memory_read", json!({"action": "list_diagrams"})))
+                .await;
+            assert_eq!(failed["result"]["isError"], true, "{failed}");
+            assert_eq!(init_bodies(&requests).len(), after_init + 1);
+            runtime.value(call(9, "help", manual())).await;
+            assert_eq!(
+                init_bodies(&requests).len(),
+                after_init + 2,
+                "after a failure"
+            );
+
+            // Another default workspace, as setup or a tool can choose one.
+            runtime
+                .client
+                .set_defaults(Some(uuid::Uuid::new_v4()), None)
+                .await;
+            runtime.value(call(10, "help", manual())).await;
+            assert_eq!(
+                init_bodies(&requests).len(),
+                after_init + 3,
+                "another scope"
+            );
+
+            // A revoked key is refused by the very next call: what was kept
+            // answers nothing itself.
+            let docs = || json!({"action": "list_docs"});
+            let allowed = runtime.value(call(11, "memory_read", docs())).await;
+            assert_ne!(allowed["result"]["isError"], true, "{allowed}");
+            let revoked = (KEY_REVOKED.to_string(), Value::Null);
+            requests.lock().unwrap().push(revoked);
+            let refused = runtime.value(call(12, "memory_read", docs())).await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+        })
+        .await;
     }
 
     #[tokio::test]

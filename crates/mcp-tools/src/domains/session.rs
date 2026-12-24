@@ -4379,6 +4379,8 @@ impl ToolHandler for InitTool {
                         .map(|arr| serde_json::json!({ "notices": arr }))
                 });
                 let init_inbox = match inline_inbox {
+                    // Left for a call whose answer the agent reads.
+                    _ if is_unseen_start() => None,
                     Some(inbox) => Some(inbox),
                     None => {
                         let identity = mcp_client::agent_handle::resolve_caller_identity(
@@ -8259,6 +8261,23 @@ fn spawn_coordination_check_in(
             tracing::debug!("coordination check-in skipped: {}", error);
         }
     });
+}
+
+tokio::task_local! {
+    static UNSEEN_START: ();
+}
+
+/// Runs the `init` a transport calls on its own before another tool, whose
+/// answer nobody reads. Such an init rendered the agent's coordination
+/// notices, marked them `delivered` and dropped the text: a message counted as
+/// delivered that no agent had seen (2026-12-24).
+pub async fn run_unseen_start<F: std::future::Future>(start: F) -> F::Output {
+    // On the heap: an init's future is large, and this wraps it once more.
+    UNSEEN_START.scope((), Box::pin(start)).await
+}
+
+fn is_unseen_start() -> bool {
+    UNSEEN_START.try_with(|_| ()).is_ok()
 }
 
 /// Two-phase delivery confirmation: mark rendered notice IDs as `delivered`

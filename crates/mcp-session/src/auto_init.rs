@@ -2413,6 +2413,45 @@ mod tests {
         assert!(current_repository_fingerprint(temp.path()).is_err());
     }
 
+    /// The folder's link is read again for every call: another process (setup,
+    /// another session) can change it between two calls.
+    #[tokio::test]
+    async fn a_kept_start_ends_when_another_process_links_the_folder_elsewhere() {
+        let folder = tempdir().expect("folder");
+        let path = folder.path().to_string_lossy().to_string();
+        let fingerprint = ensure_folder_fingerprint(folder.path()).expect("folder identity");
+        let checkout_id = CheckoutId::generate();
+        let link = |workspace_id: Uuid| {
+            let (fingerprint, checkout_id) = (&fingerprint, &checkout_id);
+            write_established_local_config(
+                folder.path(),
+                workspace_id,
+                "Engineering",
+                None,
+                None,
+                RepositoryBindingIdentity {
+                    fingerprint,
+                    remote: None,
+                    checkout_id,
+                    kind: CheckoutIdentityKind::Folder,
+                },
+            )
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let session = crate::SessionManager::new(
+            mcp_client::ContextStreamClient::new(mcp_types::Config::default()),
+            mcp_types::Config::default(),
+        );
+        link(first).await.expect("folder config");
+        session
+            .initialize(Some(first), None, Some(path.clone()), None)
+            .await;
+        session.keep_start(Some(&path)).await;
+        assert!(session.take_up_start(Some(&path)).await);
+        link(second).await.expect("folder config");
+        assert!(!session.take_up_start(Some(&path)).await);
+    }
+
     #[tokio::test]
     async fn explicit_non_git_folder_config_resolves_as_a_project_scope() {
         let folder = tempdir().expect("folder");

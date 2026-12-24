@@ -301,6 +301,7 @@ impl SessionState {
 }
 
 /// Cached workspace mapping with TTL.
+#[derive(Clone)]
 struct CachedMapping {
     mapping: WorkspaceMapping,
     folder_path: String,
@@ -440,6 +441,35 @@ impl SessionBucket {
     }
 }
 
+/// How long what an automatic session start found is given to later calls.
+const KEEP_START_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// How long after an automatic start that could not reach the API the next
+/// tool calls skip theirs, instead of each paying its retries again (#320).
+const START_UNREACHABLE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// What decides what an automatic session start finds: with the same basis a
+/// new one would find the same.
+#[derive(PartialEq)]
+struct StartBasis {
+    folder_path: Option<String>,
+    /// The workspace and project the folder's files link it to.
+    linked: Option<(Uuid, Option<Uuid>)>,
+    default_workspace_id: Option<Uuid>,
+    default_project_id: Option<Uuid>,
+    api_url: String,
+    api_key: Option<String>,
+    jwt: Option<String>,
+}
+
+/// What the last automatic session start of this process found.
+struct KeptStart {
+    basis: StartBasis,
+    state: SessionState,
+    cached_workspace: Option<CachedMapping>,
+    at: Instant,
+}
+
 /// Session manager for tracking session state.
 ///
 /// **Multi-tenant isolation contract.** Every mutable piece of session
@@ -467,6 +497,11 @@ pub struct SessionManager {
     /// The session ids given out here, as many as there are buckets.
     opened: Arc<std::sync::Mutex<HashMap<String, OpenedSession>>>,
     restores: Arc<Restores>,
+    /// See [`Self::keep_start`]. Only the stdio transport uses it: one
+    /// process, one person.
+    start: Arc<std::sync::Mutex<Option<KeptStart>>>,
+    /// When an automatic session start last could not reach the API.
+    start_unreachable_at: Arc<std::sync::Mutex<Option<Instant>>>,
     client: ContextStreamClient,
     #[allow(dead_code)]
     config: Arc<RwLock<Config>>,
@@ -481,6 +516,8 @@ impl SessionManager {
             clock: Arc::default(),
             opened: Arc::default(),
             restores: Arc::default(),
+            start: Arc::default(),
+            start_unreachable_at: Arc::default(),
             client,
             config: Arc::new(RwLock::new(config)),
         }
@@ -494,6 +531,83 @@ impl SessionManager {
     /// from accumulating hidden session state.
     pub fn discard_transient_state(&self, key: &SessionKey) -> bool {
         self.buckets.remove(key).is_some()
+    }
+
+    async fn start_basis(&self, folder_path: Option<&str>) -> StartBasis {
+        let linked = match folder_path {
+            Some(folder) => crate::auto_init::resolve_workspace(folder)
+                .await
+                .map(|mapping| (mapping.workspace_id, mapping.project_id)),
+            None => None,
+        };
+        let config = self.client.config().await;
+        StartBasis {
+            folder_path: folder_path.map(str::to_string),
+            linked,
+            default_workspace_id: config.default_workspace_id,
+            default_project_id: config.default_project_id,
+            api_url: config.api_url.clone(),
+            api_key: config.api_key.clone(),
+            jwt: config.jwt.clone(),
+        }
+    }
+
+    /// Keeps what the automatic session start of the current call found, for
+    /// the calls after it. Over MCP 2026-07-28 every call has a session state
+    /// of its own that is discarded with it, so each one started a session
+    /// before it did its work: a dozen requests and seconds of waiting, on
+    /// every call of an agent. What a call itself changes is not kept: this is
+    /// taken right after the start, before the tool runs.
+    ///
+    /// Only for a transport that serves one person per process (stdio).
+    pub async fn keep_start(&self, folder_path: Option<&str>) {
+        let basis = self.start_basis(folder_path).await;
+        let state = self.state().await;
+        let cached_workspace = self.cached_workspace_for_current().read().await.clone();
+        let kept = state.initialized.then(|| KeptStart {
+            basis,
+            state,
+            cached_workspace,
+            at: Instant::now(),
+        });
+        *unpoisoned(&self.start) = kept;
+    }
+
+    /// Gives the current call what the last automatic start found, when a new
+    /// one would find the same: the folder and its link, the default scope and
+    /// the credential have not changed, and it is not older than
+    /// [`KEEP_START_FOR`]. Answers whether it did.
+    pub async fn take_up_start(&self, folder_path: Option<&str>) -> bool {
+        if unpoisoned(&self.start).is_none() {
+            return false;
+        }
+        let basis = self.start_basis(folder_path).await;
+        let Some((state, cached_workspace)) = unpoisoned(&self.start)
+            .as_ref()
+            .filter(|kept| kept.basis == basis && kept.at.elapsed() < KEEP_START_FOR)
+            .map(|kept| (kept.state.clone(), kept.cached_workspace.clone()))
+        else {
+            return false;
+        };
+        *self.state_for_current().write().await = state;
+        *self.cached_workspace_for_current().write().await = cached_workspace;
+        true
+    }
+
+    /// Whether an automatic session start reached the API.
+    pub fn note_start_reached(&self, reached: bool) {
+        *unpoisoned(&self.start_unreachable_at) = (!reached).then(Instant::now);
+    }
+
+    /// Whether one could not in the last [`START_UNREACHABLE_BACKOFF`].
+    pub fn start_recently_unreachable(&self) -> bool {
+        unpoisoned(&self.start_unreachable_at)
+            .is_some_and(|at| at.elapsed() < START_UNREACHABLE_BACKOFF)
+    }
+
+    /// The next call starts a session of its own again.
+    pub fn forget_start(&self) {
+        *unpoisoned(&self.start) = None;
     }
 
     /// How many callers' sessions this process keeps.
@@ -791,6 +905,7 @@ impl SessionManager {
                 let Some(session) = session_weak.upgrade() else {
                     return false;
                 };
+                session.forget_start();
                 // The refresh hook fires on the same task as the original
                 // tool call, so the TASK_SESSION_KEY task-local (and
                 // TASK_AUTH_OVERRIDE) are already set — we'll end up in
@@ -1436,6 +1551,61 @@ mod tests {
             ContextStreamClient::new(Config::default()),
             Config::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_kept_start_is_given_only_while_a_new_one_would_find_the_same() {
+        let session = test_session_manager();
+        let workspace = Uuid::new_v4();
+        let start = || async {
+            session
+                .initialize(Some(workspace), None, Some("/repo".to_string()), None)
+                .await;
+            session.keep_start(Some("/repo")).await;
+        };
+        let taken = |request: &'static str, folder: Option<&'static str>| {
+            let session = session.clone();
+            async move {
+                run_with_session_key(SessionKey::for_anonymous_http(request), || async {
+                    let taken = session.take_up_start(folder).await;
+                    let state = session.state().await;
+                    assert_eq!(state.initialized, taken);
+                    assert_eq!(state.workspace_id.is_some(), taken);
+                    taken
+                })
+                .await
+            }
+        };
+
+        assert!(!taken("before-any", Some("/repo")).await);
+        run_with_session_key(SessionKey::for_anonymous_http("first"), start).await;
+        assert!(taken("second", Some("/repo")).await);
+        assert!(!taken("another-folder", Some("/other")).await);
+        assert!(!taken("no-folder", None).await);
+
+        // Another default scope.
+        session
+            .client
+            .set_defaults(Some(Uuid::new_v4()), None)
+            .await;
+        assert!(!taken("another-scope", Some("/repo")).await);
+
+        // Another process, or another key, has another manager.
+        run_with_session_key(SessionKey::for_anonymous_http("ours"), start).await;
+        assert!(taken("ours-again", Some("/repo")).await);
+        let other = test_session_manager();
+        assert!(!other.take_up_start(Some("/repo")).await);
+
+        // Forgotten, and too old.
+        run_with_session_key(SessionKey::for_anonymous_http("third"), start).await;
+        assert!(taken("fourth", Some("/repo")).await);
+        session.forget_start();
+        assert!(!taken("forgotten", Some("/repo")).await);
+        run_with_session_key(SessionKey::for_anonymous_http("fifth"), start).await;
+        if let Some(long_ago) = Instant::now().checked_sub(KEEP_START_FOR) {
+            unpoisoned(&session.start).as_mut().unwrap().at = long_ago;
+            assert!(!taken("too-old", Some("/repo")).await);
+        }
     }
 
     #[tokio::test]

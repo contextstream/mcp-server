@@ -2182,6 +2182,32 @@ where
     Ok(())
 }
 
+/// The roots to scan in full because `event` says the system lost changes: its
+/// queue ran over, for example. None for every other event. Such an event
+/// often names no path, and is then about every root; one that names paths is
+/// about the roots at, above or below them.
+fn roots_to_rescan(event: &notify::Event, roots: &[String]) -> Option<Vec<String>> {
+    if !event.need_rescan() {
+        return None;
+    }
+    let touched: Vec<String> = roots
+        .iter()
+        .filter(|root| {
+            let root = Path::new(root.as_str());
+            event
+                .paths
+                .iter()
+                .any(|path| path.starts_with(root) || root.starts_with(path))
+        })
+        .cloned()
+        .collect();
+    Some(if touched.is_empty() {
+        roots.to_vec()
+    } else {
+        touched
+    })
+}
+
 /// Whether a filesystem event can mean a file's content, or its existence,
 /// changed. Reads (open, close after reading) and metadata-only changes
 /// (`touch`, chmod, xattrs) cannot, and used to queue an upload of unchanged
@@ -2294,6 +2320,15 @@ pub async fn run_watch() -> Result<()> {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        // Before any look at the event's kind or paths: a rescan can come without paths, or with a kind that
+        // means nothing by itself.
+        if let Some(lost) = res
+            .as_ref()
+            .ok()
+            .and_then(|event| roots_to_rescan(event, &roots))
+        {
+            mark_full_rescan_obligations(&lost, "the system lost file events");
+        }
         match res {
             Ok(event) if !event_may_change_content(&event.kind) => {}
             Ok(event) => {
@@ -3320,6 +3355,31 @@ mod tests {
 
         assert_eq!(persisted, roots.len());
         assert_eq!(marked_roots, roots);
+    }
+
+    /// The kernel's queue ran over: notify reports a rescan, on Linux without a
+    /// path. The event went through as one without paths, so nothing was scanned.
+    #[test]
+    fn lost_file_events_ask_for_a_full_scan_of_the_roots_they_are_about() {
+        use notify::event::{Event, EventKind, Flag, MetadataKind, ModifyKind};
+        let roots = vec!["/repo/a".to_string(), "/repo/ab".to_string()];
+        let lost = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert_eq!(roots_to_rescan(&lost, &roots), Some(roots.clone()));
+
+        let one = vec!["/repo/a".to_string()];
+        let below = lost.clone().add_path(PathBuf::from("/repo/a/src"));
+        assert_eq!(roots_to_rescan(&below, &roots), Some(one.clone()));
+        let above = lost.clone().add_path(PathBuf::from("/repo"));
+        assert_eq!(roots_to_rescan(&above, &roots), Some(roots.clone()));
+        let elsewhere = lost.clone().add_path(PathBuf::from("/other"));
+        assert_eq!(roots_to_rescan(&elsewhere, &roots), Some(roots.clone()));
+
+        // Its kind does not matter, and an event that lost nothing asks for none.
+        let quiet = EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any));
+        let quiet = Event::new(quiet).add_path(PathBuf::from("/repo/a/x.rs"));
+        assert_eq!(roots_to_rescan(&quiet, &roots), None);
+        let lost_quiet = quiet.set_flag(Flag::Rescan);
+        assert_eq!(roots_to_rescan(&lost_quiet, &roots), Some(one));
     }
 
     #[test]

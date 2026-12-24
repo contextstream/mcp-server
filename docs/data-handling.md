@@ -92,9 +92,10 @@ credential-like names and values with URL logins and forwards up to 32 values
 of up to 4 KiB each. If a variable the API marks as local-only is set, the client
 declines to open the stream after the initial request. The variable's value
 stays local. By default the stream also includes the OS and CPU architecture,
-CPU count, whether the process runs as root, the time zone and up to 32 tool
-versions. `CONTEXTSTREAM_HOSTED_ENV=off` removes that description and skips
-the probes. Forwarding requested environment variables uses its own filter.
+CPU count, whether the process runs as root, how many files a command may hold
+open when that is more than 1,024, the time zone and up to 32 tool versions.
+`CONTEXTSTREAM_HOSTED_ENV=off` removes that description and skips the probes.
+Forwarding requested environment variables uses its own filter.
 
 When a remote run that passed printed that a variable is not set, `run` looks
 for that name in its own environment and in the `.env` files of the command's

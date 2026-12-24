@@ -4,12 +4,13 @@
 //! It goes in the `hello` of a call that runs a command on a checkout
 //! snapshot, and holds facts about the machine and nothing of the checkout: the
 //! operating system and CPU architecture names, the CPU count, whether the
-//! process runs as root, the time zone's name, and a version line for each
-//! tool the API's request names in `versions`. Nothing else about the machine,
-//! its variables or its files is read or sent. A tool's line is cleaned before
-//! it is sent (see [`redact`]): words in it that look like paths are left out,
-//! the user name, the home folder's name and the host name are replaced, and
-//! what is left is cut to 200 characters.
+//! process runs as root, how many files a command may hold open when that is
+//! more than a desktop session allows, the time zone's name, and a version line
+//! for each tool the API's request names in `versions`. Nothing else about the
+//! machine, its variables or its files is read or sent. A tool's line is
+//! cleaned before it is sent (see [`redact`]): words in it that look like paths
+//! are left out, the user name, the home folder's name and the host name are
+//! replaced, and what is left is cut to 200 characters.
 //!
 //! A tool is asked its version by running it directly (no shell) in the
 //! command's folder, so a version manager that picks the version by folder
@@ -55,6 +56,11 @@ const MIN_NAME_CHARS: usize = 3;
 const MAX_OUTPUT_BYTES: u64 = 4096;
 /// The longest time zone name sent.
 const MAX_ZONE_CHARS: usize = 64;
+/// How many files a desktop session on Linux lets a command hold open. The
+/// service gives a command this many unless the call says more.
+const DESKTOP_OPEN_FILES: u64 = 1024;
+/// The most open files a call says: a container session's usual limit.
+const MAX_OPEN_FILES: u64 = 1_048_576;
 
 /// The environment to send for a call, or `None` when [`ENV_SWITCH`] turns it
 /// off. `root` is the repository's top folder; the request's `cwd` is a folder
@@ -105,13 +111,17 @@ async fn describe_using(
         .zip(answers)
         .map(|(name, answer)| (name, answer.map_or(Value::Null, Value::String)))
         .collect();
-    json!({
+    let mut environment = json!({
         "platform": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH},
         "cpus": cpus(),
         "root": is_root(),
         "tz": time_zone(std::env::var("TZ").ok().as_deref(), localtime_target().as_deref()),
         "versions": versions,
-    })
+    });
+    if let Some(files) = open_files().and_then(above_a_desktops) {
+        environment["nofile"] = json!(files);
+    }
+    environment
 }
 
 /// The tools the API's request asks about (`versions`): bare names of up to
@@ -507,6 +517,31 @@ fn is_root() -> bool {
 #[cfg(not(unix))]
 fn is_root() -> bool {
     false
+}
+
+/// How many files a command started here may hold open (`ulimit -n`): this
+/// process's own soft limit, which its children get.
+#[cfg(unix)]
+fn open_files() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit, and `limit` is one.
+    let asked = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    (asked == 0).then_some(limit.rlim_cur)
+}
+
+#[cfg(not(unix))]
+fn open_files() -> Option<u64> {
+    None
+}
+
+/// `files` when it is more than a desktop session's limit, at most
+/// [`MAX_OPEN_FILES`]. A smaller one is not sent: macOS starts a session with
+/// 256, which its own tools are built for and Linux's are not.
+fn above_a_desktops(files: u64) -> Option<u64> {
+    (files > DESKTOP_OPEN_FILES).then(|| files.min(MAX_OPEN_FILES))
 }
 
 /// Where `/etc/localtime` points, on a system that keeps it as a link.

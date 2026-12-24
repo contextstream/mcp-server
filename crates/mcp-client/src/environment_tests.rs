@@ -646,7 +646,16 @@ async fn the_environment_holds_the_machine_and_the_tools_asked_about() {
     let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
     // Nothing else is in it: no variable, no path, nothing of the checkout.
-    assert_eq!(keys, ["cpus", "platform", "root", "tz", "versions"]);
+    let files = open_files().and_then(above_a_desktops);
+    if files.is_some() {
+        assert_eq!(
+            keys,
+            ["cpus", "nofile", "platform", "root", "tz", "versions"]
+        );
+    } else {
+        assert_eq!(keys, ["cpus", "platform", "root", "tz", "versions"]);
+    }
+    assert_eq!(environment["nofile"].as_u64(), files);
     assert_eq!(
         environment["platform"],
         json!({"os": std::env::consts::OS, "arch": std::env::consts::ARCH})
@@ -662,6 +671,31 @@ async fn the_environment_holds_the_machine_and_the_tools_asked_about() {
     // No tools named: the key is there and empty.
     let none = describe_using(&json!({"cwd": "pkg"}), &repo, |_| None, &Names::default()).await;
     assert_eq!(none["versions"], json!({}));
+}
+
+#[test]
+fn only_a_limit_above_a_desktop_sessions_is_sent() {
+    // macOS's 256 and a Linux desktop's 1,024: the service's own rule holds.
+    assert_eq!(above_a_desktops(256), None);
+    assert_eq!(above_a_desktops(1024), None);
+    assert_eq!(above_a_desktops(1025), Some(1025));
+    assert_eq!(above_a_desktops(1_048_576), Some(1_048_576));
+    // "unlimited", which JSON's numbers could not hold in every reader.
+    assert_eq!(above_a_desktops(u64::MAX), Some(1_048_576));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_open_file_limit_is_the_one_a_command_here_gets() {
+    let shell = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -n"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8(shell.stdout).unwrap();
+    match said.trim() {
+        "unlimited" => assert!(open_files().unwrap() > 1_048_576),
+        number => assert_eq!(open_files(), Some(number.parse().unwrap())),
+    }
 }
 
 #[cfg(unix)]

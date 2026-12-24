@@ -5,6 +5,7 @@
 - **A refused argument no longer slows the next call.** On a local install with a client that speaks the MCP version of July 28, 2026, a call refused only for its arguments made the next call start a new session, twelve requests before its own. The session is now kept when the API refused nothing and it already has a workspace and a project.
 - **Lists say what they leave out.** A list of tickets or incidents says that finished ones are not in it and how to list them; "No tickets found." read as if a resolved ticket did not exist. A team list names the workspaces it could not read, and is an error when none could be read, instead of "No team tasks found."
 - **`init` with another account's workspace says how to go on.** When a rules file names a workspace the account has no access to, the answer names the account in use and the ways to continue, not only "No access to workspace".
+- **Remote checks keep your session's limit on open files.** A remote check could hold 1,024 files open, whatever your session allows. A test suite that needs more, such as one that starts many small servers, then ran out of files there and ran a second time on your machine. The client now sends your session's limit when it is above 1,024, and the check gets the same.
 
 ## 1.0.211
 

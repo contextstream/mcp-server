@@ -25590,6 +25590,9 @@ pub struct SessionRememberParams {
     pub project_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub await_indexing: Option<bool>,
+    /// Who may read it: `false` is the workspace's team. Nothing is sent when nothing was said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_personal: Option<bool>,
 }
 
 impl SessionRememberParams {
@@ -25609,6 +25612,9 @@ impl SessionRememberParams {
         }
         if let Some(await_indexing) = self.await_indexing {
             json["await_indexing"] = serde_json::Value::Bool(await_indexing);
+        }
+        if let Some(is_personal) = self.is_personal {
+            json["is_personal"] = serde_json::Value::Bool(is_personal);
         }
         strip_nulls(json)
     }

@@ -10622,6 +10622,24 @@ mod is_personal_passthrough_tests {
         assert!(omitted.get("is_personal").is_none(), "{omitted}");
     }
 
+    #[tokio::test]
+    async fn remember_sends_is_personal_only_when_given() {
+        let call = |is_personal: Option<bool>| {
+            let mut call = json!({"action": "remember", "content": "We ship on Tuesdays.",
+                "workspace_id": WORKSPACE, "project_id": PROJECT});
+            if let Some(is_personal) = is_personal {
+                call["is_personal"] = json!(is_personal);
+            }
+            call
+        };
+        for said in [true, false] {
+            let body = posted_body(call(Some(said)), "/api/v1/session/remember").await;
+            assert_eq!(body["is_personal"], json!(said), "{body}");
+        }
+        let omitted = posted_body(call(None), "/api/v1/session/remember").await;
+        assert!(omitted.get("is_personal").is_none(), "{omitted}");
+    }
+
     #[test]
     fn the_capture_actions_advertise_is_personal() {
         let client = ContextStreamClient::new(TestFixtures::test_config());
@@ -10637,6 +10655,7 @@ mod is_personal_passthrough_tests {
             )
             .input_schema(),
             super::SessionCaptureTool::new(client.clone(), session.clone()).input_schema(),
+            super::SessionRememberTool::new(client.clone(), session.clone()).input_schema(),
             super::SessionCaptureLessonTool::new(client, session).input_schema(),
         ];
         for schema in schemas {

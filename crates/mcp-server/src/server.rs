@@ -4299,7 +4299,7 @@ mod tests {
         ),
         (
             "session_remember",
-            "c0c5eda46edfcdb58a7782525dcd97026ba20783da91ec4c123691ea1673bcaf",
+            "ce9f7f241962d6a22bb010c063ae74a13ddcc7e02106f0cd6e8bfba0aca7f0e4",
         ),
         (
             "skill",
@@ -4620,6 +4620,22 @@ mod tests {
             assert_eq!(path["type"], "string");
             assert_eq!(schema_contract_hash(&schema), previous, "{name}");
         }
+    }
+
+    #[test]
+    fn remember_only_added_who_may_read_it() {
+        let tools = contextstream_tools_list(&test_registry(Config::default()), None);
+        let mut schema = tool_by_name(&tools, "session_remember")["inputSchema"].clone();
+        let audience = schema["properties"]
+            .as_object_mut()
+            .expect("schema properties")
+            .remove("is_personal")
+            .expect("remember lists is_personal");
+        assert_eq!(audience["type"], "boolean");
+        assert_eq!(
+            schema_contract_hash(&schema),
+            "c0c5eda46edfcdb58a7782525dcd97026ba20783da91ec4c123691ea1673bcaf"
+        );
     }
 
     /// The contract of `search` before the compact answer (MCP 1.0.136).

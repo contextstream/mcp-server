@@ -15106,6 +15106,7 @@ pub struct SessionRememberInput {
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
     pub await_indexing: Option<bool>,
+    pub is_personal: Option<bool>,
 }
 
 /// Session remember tool handler.
@@ -15157,6 +15158,7 @@ impl ToolHandler for SessionRememberTool {
             workspace_id: scope.workspace_id,
             project_id: scope.project_id,
             await_indexing: input.await_indexing,
+            is_personal: input.is_personal,
         };
         let mut params = params;
         let mut result = match self.client.session_remember(params.clone()).await {
@@ -15203,10 +15205,19 @@ impl ToolHandler for SessionRememberTool {
             );
         }
         let preview: String = input.content.chars().take(50).collect();
-        let text = format!(
+        let mut text = format!(
             "Remembered: {}... (ID: {}).\nProgress: completed.",
             preview, remember_id
         );
+        // As the API stored it, for a call that said who may read it.
+        if let Some(line) = input
+            .is_personal
+            .and_then(|_| stored_is_personal(&result))
+            .map(crate::domains::account_mode::visibility_line)
+        {
+            text.push('\n');
+            text.push_str(line);
+        }
         let mut output = ToolResult::with_structured(text, result);
         if let Some(note) = scope.note {
             output = output.with_prefix(format!("{}\n", note));
@@ -15240,6 +15251,11 @@ impl ToolHandler for SessionRememberTool {
             .boolean(
                 "await_indexing",
                 "Wait for content to be indexed before returning",
+                false,
+            )
+            .boolean(
+                "is_personal",
+                "false: the workspace's team sees it too. Omitted or true: only you.",
                 false,
             )
             .uuid("workspace_id", "Workspace ID", false)
@@ -19670,6 +19686,7 @@ impl ToolHandler for SessionTool {
                     workspace_id: input.workspace_id,
                     project_id: input.project_id,
                     await_indexing: input.await_indexing,
+                    is_personal: input.is_personal,
                 };
                 let tool = SessionRememberTool::new(self.client.clone(), self.session.clone());
                 tool.execute(serde_json::to_value(&remember_input).unwrap())
@@ -20260,7 +20277,7 @@ impl ToolHandler for SessionTool {
             )
             .boolean(
                 "is_personal",
-                "For capture, capture_lesson and capture_plan: true keeps it to you, false shares it with the workspace's team. Omitted: a plan follows the session's mode; a capture is yours in a personal mode you chose, otherwise a decision or a lesson is the team's and anything else stays yours.",
+                "For capture, capture_lesson, capture_plan and remember: true keeps it to you, false shares it with the workspace's team. Omitted: a remember is yours, a plan follows the session's mode; a capture is yours in a personal mode you chose, otherwise a decision or a lesson is the team's and anything else stays yours.",
                 false,
             )
             .string_enum(

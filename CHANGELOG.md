@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **The note saved before a compaction says where the work stands.** It holds the end of the agent's latest reply. In a long run it held the beginning, which could be hours old.
+- **`remember` can save for the team.** `session(action="remember", is_personal=false)` and `session_remember` with `is_personal=false` save an entry that everyone in the workspace sees. Without it, an entry stays yours, as before.
 
 ## 1.0.209
 

@@ -3918,27 +3918,26 @@ async fn call_tool_method(
                     "suppressed non-blocking ParserError in JSON-RPC tool response"
                 );
             }
-            tool_call_error_response(
+            Ok(tool_call_error_response(
                 err,
-                strict_protocol_errors,
                 call_title.as_deref(),
                 call_icon,
-            )
+            ))
         }
     }
 }
 
-/// A failed tool call, answered as the stdio server answers it (#280): only the
-/// stateless contract's argument errors are JSON-RPC protocol errors (-32602);
-/// every other failure is a tool result with `isError: true`, so the model can
-/// read it and correct course, keeping the call's title and, for exhausted
+/// A failed tool call, answered as the stdio server answers it (#280): a tool
+/// result with `isError: true`, so the model can read it and correct course.
+/// That holds for a wrong argument too, as MCP asks (2026-07-28, "Error
+/// Handling"); only an unknown tool or a malformed request is a protocol error.
+/// The result keeps the call's title and, for exhausted
 /// credits, the guidance `ToolResult::credits_exhausted` carries.
 fn tool_call_error_response(
     err: mcp_types::Error,
-    strict_protocol_errors: bool,
     call_title: Option<&str>,
     call_icon: &str,
-) -> Result<Value, JsonRpcError> {
+) -> Value {
     // The class telemetry reports, from the error itself rather than from
     // its text afterwards, and for an `isError` answer as well (#490).
     let _ = TOOL_CALL_ERROR_CLASS.try_with(|slot| {
@@ -3947,21 +3946,6 @@ fn tool_call_error_response(
             argument: None,
         });
     });
-    if strict_protocol_errors
-        && matches!(
-            &err,
-            mcp_types::Error::Validation(_)
-                | mcp_types::Error::Refused { .. }
-                | mcp_types::Error::InvalidUuid(_)
-                | mcp_types::Error::Serialization(_)
-        )
-    {
-        return Err(JsonRpcError {
-            code: -32602,
-            message: err.user_facing_message(),
-            data: None,
-        });
-    }
     if let mcp_types::Error::InsufficientCredits {
         required,
         available,
@@ -3970,17 +3954,13 @@ fn tool_call_error_response(
     {
         let mut result = mcp_types::tool::ToolResult::credits_exhausted(*required, *available);
         result.is_error = true;
-        return Ok(tool_result_response_with_title(
-            result,
-            call_title,
-            Some(call_icon),
-        ));
+        return tool_result_response_with_title(result, call_title, Some(call_icon));
     }
-    Ok(tool_error_response_with_title(
+    tool_error_response_with_title(
         format!("[ERROR] {}", err.user_facing_message()),
         call_title,
         Some(call_icon),
-    ))
+    )
 }
 
 // ============================================================================
@@ -9878,7 +9858,6 @@ mod tests {
             .scope(std::cell::RefCell::new(None), async {
                 let answer = tool_call_error_response(
                     mcp_types::Error::http(400, "Invalid status 'done'."),
-                    false,
                     None,
                     "icon",
                 );
@@ -9888,6 +9867,7 @@ mod tests {
                 (answer, typed)
             })
             .await;
+        let answer = Ok(answer);
         assert_eq!(typed.as_deref(), Some("http:400"));
         let failure =
             tool_call_failure(&answer, typed.as_deref()).expect("an isError answer fails");
@@ -9899,15 +9879,14 @@ mod tests {
             }
         );
 
-        // A refusal with a reason is classed by the reason, strict or not.
-        let (strict, typed) = TOOL_CALL_ERROR_CLASS
+        // A refusal with a reason is classed by the reason.
+        let (refused, typed) = TOOL_CALL_ERROR_CLASS
             .scope(std::cell::RefCell::new(None), async {
                 let answer = tool_call_error_response(
                     mcp_types::Error::refused(
                         mcp_types::ValidationReason::ReferenceNotFound,
                         "No tickets found matching \"x\".",
                     ),
-                    true,
                     None,
                     "icon",
                 );
@@ -9917,15 +9896,12 @@ mod tests {
                 (answer, typed)
             })
             .await;
-        let error = strict
-            .as_ref()
-            .expect_err("strict answers a JSON-RPC error");
-        assert_eq!(error.code, -32602);
+        assert_eq!(refused["isError"], true);
         assert_eq!(
-            tool_call_failure(&strict, typed.as_deref()),
+            tool_call_failure(&Ok(refused), typed.as_deref()),
             Some(ToolCallFailure {
                 class: "validation:reference_not_found".to_string(),
-                code: Some(-32602)
+                code: None
             })
         );
 
@@ -12860,11 +12836,9 @@ mod tool_call_error_tests {
         );
         let response = tool_call_error_response(
             validation,
-            false,
             Some("Reading code graph from ContextStream"),
             "◎",
-        )
-        .expect("a tool result");
+        );
         assert_eq!(response["isError"], true);
         assert_eq!(response["title"], "Reading code graph from ContextStream");
         assert!(response["content"][0]["text"]
@@ -12872,7 +12846,7 @@ mod tool_call_error_tests {
             .is_some_and(|text| text.contains("target_id is required")));
 
         let api = mcp_types::Error::http(404, "Not Found");
-        let response = tool_call_error_response(api, false, None, "◎").expect("a tool result");
+        let response = tool_call_error_response(api, None, "◎");
         assert_eq!(response["isError"], true);
     }
 
@@ -12908,7 +12882,7 @@ mod tool_call_error_tests {
                       https://contextstream.io/account/billing"
                 .to_string(),
         };
-        let response = tool_call_error_response(past_due, false, None, "◎").expect("a tool result");
+        let response = tool_call_error_response(past_due, None, "◎");
         assert_eq!(response["isError"], true);
         let text = response["content"][0]["text"].as_str().expect("text");
         assert!(
@@ -12924,20 +12898,16 @@ mod tool_call_error_tests {
     }
 
     #[test]
-    fn stateless_argument_errors_stay_protocol_errors() {
-        let error = tool_call_error_response(
-            mcp_types::Error::Validation("bad".to_string()),
-            true,
-            None,
-            "◎",
-        )
-        .expect_err("a protocol error");
-        assert_eq!(error.code, -32602);
-        // Other failures are tool results under the stateless contract too.
-        let response =
-            tool_call_error_response(mcp_types::Error::http(409, "Conflict"), true, None, "◎")
-                .expect("a tool result");
-        assert_eq!(response["isError"], true);
+    fn a_wrong_argument_is_a_tool_result_the_model_can_correct() {
+        for err in [
+            mcp_types::Error::Validation("title is required".to_string()),
+            mcp_types::Error::http(409, "title is required"),
+        ] {
+            let response = tool_call_error_response(err, None, "◎");
+            assert_eq!(response["isError"], true);
+            let text = response["content"][0]["text"].as_str().expect("text");
+            assert!(text.contains("title is required"), "{text}");
+        }
     }
 }
 

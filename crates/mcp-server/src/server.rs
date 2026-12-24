@@ -2504,7 +2504,6 @@ async fn handle_request_message(
                 telemetry,
                 request,
                 wire_observation,
-                true,
             )
             .await
         })
@@ -2521,7 +2520,6 @@ async fn handle_request_message(
             telemetry,
             request,
             wire_observation,
-            false,
         )
         .await
     };
@@ -2609,7 +2607,6 @@ async fn handle_request_dispatch(
     telemetry: &AgenticTelemetry,
     request: serde_json::Value,
     wire_observation: mcp_tools::wire_tokens::WireTokenObservation,
-    strict_protocol_errors: bool,
 ) -> String {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -3096,17 +3093,6 @@ async fn handle_request_dispatch(
                     json_rpc_result(id, payload)
                 }
                 Err(e) => {
-                    if strict_protocol_errors
-                        && matches!(
-                            &e,
-                            mcp_types::Error::Validation(_)
-                                | mcp_types::Error::Refused { .. }
-                                | mcp_types::Error::InvalidUuid(_)
-                                | mcp_types::Error::Serialization(_)
-                        )
-                    {
-                        return json_rpc_error(id, -32602, &e.user_facing_message());
-                    }
                     // A guest trial's credit or project limit becomes the upgrade
                     // result (local stdio only; never echoes the server's text).
                     let guest_limit = if review_cred_only {
@@ -6646,6 +6632,39 @@ mod tests {
         let invalid_arguments: serde_json::Value =
             serde_json::from_str(&invalid_arguments).expect("valid invalid-arguments rejection");
         assert_eq!(invalid_arguments["error"]["code"], -32602);
+
+        // Arguments the tool itself refuses are a tool result, which every
+        // client shows its model (MCP 2026-07-28, "Error Handling").
+        let wrong_argument = handle_request(
+            &registry,
+            &client,
+            &session,
+            &telemetry,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "wrong-argument-2026",
+                "method": "tools/call",
+                "params": {
+                    "name": "search",
+                    "arguments": {},
+                    "_meta": stateless_params(MCP_PROTOCOL_2026_07_28)["_meta"].clone()
+                }
+            }),
+            mcp_tools::wire_tokens::WireTokenObservation::default(),
+        )
+        .await;
+        let wrong_argument: serde_json::Value =
+            serde_json::from_str(&wrong_argument).expect("valid wrong-argument answer");
+        assert_eq!(
+            wrong_argument["result"]["isError"], true,
+            "{wrong_argument}"
+        );
+        assert!(
+            wrong_argument["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("query")),
+            "{wrong_argument}"
+        );
 
         let missing_id = handle_request(
             &registry,

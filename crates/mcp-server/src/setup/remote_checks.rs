@@ -16,13 +16,13 @@ const BENEFIT: &str =
     "Your agent's builds, tests and type checks run on a machine kept for your account, not on this one.";
 
 /// The one number the step shows, with its date and its source: MachineStream's published recording of
-/// December 5, 2026 (`RECORDING_URL`), workload "ruff", `parallel.elapsedNs`. Four checkouts of Ruff 0.17.6, each
+/// December 24, 2026 (`RECORDING_URL`), workload "ruff", `parallel.elapsedNs`. Four checkouts of Ruff 0.17.6, each
 /// with a one-line edit of its own, ran `cargo check --workspace --all-targets --locked` at the same time through
 /// the live service (`scale.single`: 49 crates each). The clock starts when all four are let go and stops when
 /// the last client exits. A newer recording replaces the date, the address and the number together.
-const RECORDED_ON: &str = "December 5, 2026";
-const RECORDING_URL: &str = "https://machinestream.io/benchmarks/2026-12-05.json";
-const RUFF_FOUR_AT_ONCE_NS: u64 = 13_779_110_769;
+const RECORDED_ON: &str = "December 24, 2026";
+const RECORDING_URL: &str = "https://machinestream.io/benchmarks/2026-12-24.json";
+const RUFF_FOUR_AT_ONCE_NS: u64 = 13_302_687_946;
 
 /// The page for a person: the film, how it works, and every number of the recording with what it measured.
 const PAGE_URL: &str = "https://contextstream.io/machinestream";
@@ -394,16 +394,16 @@ mod tests {
     }
 
     #[test]
-    fn the_one_number_is_the_december_5_recordings_and_says_what_it_measures() {
-        // https://machinestream.io/benchmarks/2026-12-05.json, workload "ruff": parallel.elapsedNs, scale.single.
-        assert_eq!(RUFF_FOUR_AT_ONCE_NS, 13_779_110_769);
+    fn the_one_number_is_the_december_24_recordings_and_says_what_it_measures() {
+        // https://machinestream.io/benchmarks/2026-12-24.json, workload "ruff": parallel.elapsedNs, scale.single.
+        assert_eq!(RUFF_FOUR_AT_ONCE_NS, 13_302_687_946);
         assert_eq!(
             RECORDING_URL,
-            "https://machinestream.io/benchmarks/2026-12-05.json"
+            "https://machinestream.io/benchmarks/2026-12-24.json"
         );
         assert_eq!(
             recorded_line(),
-            "Recorded December 5, 2026: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in 13.78 s."
+            "Recorded December 24, 2026: four agents each ran cargo check on Ruff (49 crates) at the same time, with an edit of their own. The last finished in 13.30 s."
         );
     }
 

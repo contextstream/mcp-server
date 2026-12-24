@@ -4,6 +4,7 @@
 
 - **The note saved before a compaction says where the work stands.** It holds the end of the agent's latest reply. In a long run it held the beginning, which could be hours old.
 - **`remember` can save for the team.** `session(action="remember", is_personal=false)` and `session_remember` with `is_personal=false` save an entry that everyone in the workspace sees. Without it, an entry stays yours, as before.
+- **A newer recorded number in setup.** The Remote checks step of `contextstream-mcp setup` shows MachineStream's recording of December 24, 2026: four agents each ran `cargo check` on Ruff at the same time, and the last finished in 13.30 s.
 
 ## 1.0.209
 

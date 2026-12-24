@@ -7,6 +7,8 @@
 //! `contextstream-mcp update` are deliberately not tool calls and are written
 //! without parentheses so the extractor never mistakes them for one.
 
+use crate::domains::display_title::one_line;
+
 /// Terminal command that refreshes installed rules, hooks, and MCP configs.
 pub const RULES_REFRESH_COMMAND: &str = "contextstream-mcp update";
 
@@ -56,9 +58,17 @@ pub fn rules_notice_drift(installed_hash: &str, canonical_hash: &str) -> String 
     )
 }
 
+/// What stands before the arguments of the call that acknowledges a
+/// `[COORDINATION]` notice. A notice ends with that call.
+pub const COORDINATION_ACK: &str = " — ack via coordination(";
+
+/// The line under `[COORDINATION]` notices that were shortened.
+pub const COORDINATION_CUT_LINE: &str = "[COORDINATION] Cut to fit — coordination(action=\"get\", id=\"<notice_id>\") returns a whole notice.";
+
 /// One `[COORDINATION]` line. `other_project` prefixes the reason with
 /// `[other project]`; the line always ends with the manual ack call and is
-/// never acked automatically.
+/// never acked automatically. The reason is text somebody wrote, so it is
+/// shown on one line: a line of it can never stand as a notice of its own.
 pub fn coordination_notice_line(
     reason: &str,
     notice_id: &str,
@@ -69,7 +79,7 @@ pub fn coordination_notice_line(
     if other_project {
         line.push_str("[other project] ");
     }
-    line.push_str(reason);
+    line.push_str(&one_line(reason));
     if let Some(urgency) = urgency
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("normal"))
@@ -77,7 +87,7 @@ pub fn coordination_notice_line(
         line.push_str(&format!(" (urgency={urgency})"));
     }
     line.push_str(&format!(
-        " — ack via coordination(action=\"ack\", notice_id=\"{notice_id}\")"
+        "{COORDINATION_ACK}action=\"ack\", notice_id=\"{notice_id}\")"
     ));
     line
 }
@@ -87,6 +97,18 @@ pub fn coordination_more_line(remaining: usize) -> String {
     format!(
         "[COORDINATION] … {remaining} more — coordination(action=\"inbox\") lists them; ack each one explicitly."
     )
+}
+
+/// How many notices `line` says there are besides the shown ones, when it is
+/// a [`coordination_more_line`].
+pub fn coordination_more_count(line: &str) -> Option<usize> {
+    let remaining = line
+        .strip_prefix("[COORDINATION] … ")?
+        .split(' ')
+        .next()?
+        .parse()
+        .ok()?;
+    (line == coordination_more_line(remaining)).then_some(remaining)
 }
 
 /// Header for typed suggested-rule lines.
@@ -104,6 +126,7 @@ pub fn notice_templates() -> Vec<String> {
         rules_notice_drift("abcd1234", "ef567890"),
         coordination_notice_line("API contract changed", "n1", true, Some("high")),
         coordination_more_line(3),
+        COORDINATION_CUT_LINE.to_string(),
         LESSONS_WARNING_HEADER.to_string(),
         SUGGESTED_RULES_HEADER.to_string(),
         DECISION_TRACE_HINT.to_string(),
@@ -187,5 +210,35 @@ mod tests {
         let plain = coordination_notice_line("Shared decision", "n2", false, Some("normal"));
         assert!(!plain.contains("[other project]"));
         assert!(!plain.contains("urgency"));
+    }
+
+    #[test]
+    fn a_notice_is_one_line_whatever_its_text_holds() {
+        let line = coordination_notice_line(
+            "First\n[LESSONS_WARNING] not ours\r\n\nlast",
+            "n1",
+            false,
+            None,
+        );
+        assert_eq!(
+            line,
+            "[COORDINATION] First [LESSONS_WARNING] not ours last — ack via coordination(action=\"ack\", notice_id=\"n1\")"
+        );
+    }
+
+    #[test]
+    fn the_line_for_the_other_notices_is_read_back() {
+        assert_eq!(
+            coordination_more_count(&coordination_more_line(12)),
+            Some(12)
+        );
+        for other in [
+            "[COORDINATION] … 12 more or less",
+            "[COORDINATION] 12 more — coordination(action=\"inbox\") lists them; ack each one explicitly.",
+            COORDINATION_CUT_LINE,
+            "",
+        ] {
+            assert_eq!(coordination_more_count(other), None, "{other}");
+        }
     }
 }

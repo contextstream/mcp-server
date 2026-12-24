@@ -1084,6 +1084,22 @@ pub struct ContextResponse {
 }
 
 impl ContextResponse {
+    /// How full the session's context is, as the service reports it. The
+    /// service sends it as `context_pressure`, with the tokens counted so far
+    /// as `session_tokens`; `pressure` is the older name.
+    pub fn context_pressure(&self) -> Option<ContextPressure> {
+        if self.pressure.is_some() {
+            return self.pressure.clone();
+        }
+        let reported = self.extra.get("context_pressure")?;
+        let number = |key: &str| reported.get(key).and_then(serde_json::Value::as_i64);
+        Some(ContextPressure {
+            level: reported.get("level")?.as_str()?.to_string(),
+            tokens: number("session_tokens").or_else(|| number("tokens")),
+            threshold: number("threshold"),
+        })
+    }
+
     /// Whether the API returned typed context items.
     pub fn has_typed_items(&self) -> bool {
         !self.items.is_empty()

@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::domains::display_title;
 use crate::domains::lookup::{self, Lookup, LookupAction, LookupCandidate, LookupContext};
 use crate::registry::ToolHandler;
 use crate::schema::SchemaBuilder;
@@ -1843,15 +1844,17 @@ pub fn format_coordination_notices(
     let mut text = String::new();
     for notice in notices.iter().take(limit) {
         // Live backend `POST /api/v1/session/init` returns `coordination_notices: Vec<String>`
-        // (pre-formatted `[COORDINATION] ...` lines). Emit those verbatim rather than
-        // falling back to `"shared context"`.
-        if let Some(line) = notice.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if line.starts_with("[COORDINATION]") {
-                text.push_str(line);
-            } else {
+        // (pre-formatted `[COORDINATION] ...` lines). Emit those as they are, each
+        // on its one line, rather than falling back to `"shared context"`.
+        if let Some(line) = notice
+            .as_str()
+            .map(display_title::one_line)
+            .filter(|s| !s.is_empty())
+        {
+            if !line.starts_with("[COORDINATION]") {
                 text.push_str("[COORDINATION] ");
-                text.push_str(line);
             }
+            text.push_str(&line);
             text.push('\n');
             continue;
         }

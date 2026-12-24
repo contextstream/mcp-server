@@ -249,23 +249,23 @@ fn response_json(tool_response: &Value) -> Option<Value> {
 }
 
 /// The scope a ContextStream result names, as an object: the JSON it
-/// carries ([`response_json`]); for `init` alone, else the scope line its own
-/// text ends with. A stdio server answers `init` with text only, and that
-/// line is then all a hook has of the session's ids and related projects.
+/// carries ([`response_json`]); for `init` and `context`, else the scope line
+/// their own text ends with. `context` answers in text only, and so does a
+/// stdio server's `init`; that line is then all a hook has of the session's
+/// ids and related projects.
 ///
-/// The line is read from no other tool's result: the text of a `context` or
-/// working-set result carries stored text (coordination notices, transcripts,
-/// memory), which can quote a scope line. Of `init`'s text only the final line
-/// is read, by [`ScopeLine::parse`](mcp_tools::domains::scope_line::ScopeLine::parse),
-/// which takes nothing that is not a whole, well-formed scope line.
+/// The line is read from no other tool's result: the text of a working-set
+/// result, like most of a `context` text, is stored text (coordination
+/// notices, transcripts, memory), which can quote a scope line. Of a text only
+/// the final line is read, by
+/// [`ScopeLine::of_answer`](mcp_tools::domains::scope_line::ScopeLine::of_answer),
+/// which takes nothing that is not that tool's own, whole, well-formed line.
 fn response_scope_json(normalized_tool_name: &str, tool_response: &Value) -> Option<Value> {
     response_json(tool_response).or_else(|| {
-        if normalized_tool_name != "init" {
-            return None;
-        }
         let text = response_text(tool_response_payload(tool_response))
             .or_else(|| response_text(tool_response))?;
-        mcp_tools::domains::scope_line::ScopeLine::parse(&text).map(|line| line.to_value())
+        mcp_tools::domains::scope_line::ScopeLine::of_answer(normalized_tool_name, &text)
+            .map(|line| line.to_value())
     })
 }
 

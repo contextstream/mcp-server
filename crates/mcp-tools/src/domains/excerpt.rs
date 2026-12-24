@@ -116,7 +116,7 @@ impl Excerpt {
 /// Only the first `max_chars` + 64 displayed characters are kept in memory;
 /// the rest of a long text is counted and not stored.
 pub fn excerpt(text: &str, line: OneLine, max_chars: usize) -> Excerpt {
-    let keep = max_chars + LOOKAHEAD_CHARS;
+    let keep = max_chars.saturating_add(LOOKAHEAD_CHARS);
     let mut window = String::new();
     let mut total_chars = 0;
     for c in displayed(text, line) {
@@ -369,7 +369,7 @@ pub struct Shown {
 }
 
 /// 600007 -> "600,007".
-fn group_digits(value: usize) -> String {
+pub(super) fn group_digits(value: usize) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (at, digit) in digits.chars().enumerate() {

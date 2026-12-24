@@ -5319,41 +5319,86 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// Tools whose descriptions were abridged to fit the 1024-char limit
-    /// must keep their complete original guidance on their main parameter.
-    #[test]
-    fn abridged_tools_keep_their_full_reference_on_the_main_parameter() {
-        let tools = contextstream_tools_list(
-            &test_registry(Config {
-                toolset: mcp_types::config::Toolset::Complete,
-                ..Config::default()
-            }),
-            None,
-        );
-        for (name, parameter) in [
-            ("capsule", "action"),
-            ("entity", "action"),
-            ("integration", "action"),
-            ("memory", "action"),
-            ("project", "action"),
-            ("qa", "action"),
-            // search keeps a short mode guide; its manual moved to
-            // help(action="reference", topic="search") (ticket 17b764ff).
-            ("session", "action"),
-        ] {
-            let tool = tool_by_name(&tools, name);
-            let description = tool["inputSchema"]["properties"][parameter]["description"]
-                .as_str()
-                .unwrap_or_default();
-            assert!(
-                description.contains("Full tool reference:"),
-                "`{name}.{parameter}` lost its full tool reference"
-            );
-            assert!(
-                description.len() > tool["description"].as_str().unwrap_or_default().len(),
-                "`{name}` reference must be the complete text, not the summary"
-            );
+    /// The tools whose complete reference left the tool list (#319: about
+    /// 32 KB that every session of a client without deferred loading paid for)
+    /// name the help topic that serves it, on every surface that lists them,
+    /// and `help` is listed there too.
+    #[tokio::test]
+    async fn abridged_tools_name_the_help_topic_that_serves_their_reference() {
+        for (label, config) in every_tool_surface_config() {
+            let registry = test_registry(config);
+            let tools = contextstream_tools_list(&registry, None);
+            let listed = |name: &str| tools.iter().find(|tool| tool["name"] == name);
+            for (name, topic, says) in [
+                ("capsule", "capsule", "Review Capsule"),
+                ("entity", "entity", "description_append"),
+                ("integration", "integration", "query_database"),
+                ("memory", "memory", "list_transcripts"),
+                ("progress", "progress_tool", "run_key"),
+                ("project", "project", "index_status"),
+                ("qa", "qa", "save_kb"),
+                ("session", "session", "start_loop"),
+            ] {
+                let Some(tool) = listed(name) else { continue };
+                let action = tool["inputSchema"]["properties"]["action"]["description"]
+                    .as_str()
+                    .unwrap_or_default();
+                let call = format!("help(action=\"reference\", topic=\"{topic}\")");
+                assert!(action.contains(&call), "{label}: `{name}` names no topic");
+                assert!(listed("help").is_some(), "{label}: `{name}` without `help`");
+                let answer = registry
+                    .get("help")
+                    .expect("help")
+                    .handler
+                    .execute(serde_json::json!({ "action": "reference", "topic": topic }))
+                    .await
+                    .expect("reference");
+                let answer = serde_json::to_string(&answer).expect("json");
+                assert!(answer.contains(says), "{label}: topic {topic} lacks {says}");
+            }
         }
+    }
+
+    /// #319: a client that loads every schema (most do) sends this with each of
+    /// its model's calls. It grew from 157 KB to 220 KB in two months without a
+    /// check; a new tool or a longer text now has to make room, or raise the
+    /// budget on purpose.
+    #[test]
+    fn each_toolset_stays_within_its_tool_list_budget() {
+        use mcp_types::config::Toolset;
+        let mut over = Vec::new();
+        for (toolset, budget) in [
+            (Toolset::Light, 88_000),
+            (Toolset::Lean, 114_000),
+            (Toolset::Standard, 165_000),
+            (Toolset::Complete, 165_000),
+        ] {
+            let tools = contextstream_tools_list(
+                &test_registry(Config {
+                    toolset,
+                    ..Config::default()
+                }),
+                None,
+            );
+            // What a model reads; `_meta` and annotations are for the client.
+            let read: usize = tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "name": tool["name"],
+                        "description": tool["description"],
+                        "inputSchema": tool["inputSchema"],
+                    })
+                    .to_string()
+                    .len()
+                })
+                .sum();
+            println!("{toolset:?}: {} tools, {read} bytes", tools.len());
+            if read > budget {
+                over.push(format!("{toolset:?}: {read} bytes, budget {budget}"));
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
     }
 
     /// Writes the advertised tool surfaces to `$CONTEXTSTREAM_DUMP_TOOLS_TO`

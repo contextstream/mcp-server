@@ -75,6 +75,18 @@ pub fn with_full_reference(summary: &str, reference: &str) -> String {
     format!("{summary}\n\nFull tool reference:\n{reference}")
 }
 
+/// Description of a tool's main parameter that says where the complete
+/// reference is: `help(action="reference", topic="<topic>")` serves it.
+///
+/// A client that loads every schema sends the tool list with each of its
+/// model's calls, so a manual on a parameter is paid for by every session,
+/// also by the ones that never call the tool.
+pub fn with_reference_topic(summary: &str, topic: &str) -> String {
+    format!(
+        "{summary}. What each action does and takes: help(action=\"reference\", topic=\"{topic}\")."
+    )
+}
+
 /// Schema builder for creating tool input schemas.
 pub struct SchemaBuilder {
     properties: serde_json::Map<String, Value>,
@@ -253,6 +265,15 @@ mod tests {
         assert_eq!(
             text,
             "Operation to perform\n\nFull tool reference:\nEvery detail."
+        );
+    }
+
+    #[test]
+    fn a_reference_topic_names_the_call_that_serves_it() {
+        assert_eq!(
+            with_reference_topic("Operation to perform", "session"),
+            "Operation to perform. What each action does and takes: \
+             help(action=\"reference\", topic=\"session\")."
         );
     }
 

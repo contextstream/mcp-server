@@ -1520,10 +1520,11 @@ fn the_tool_asks_for_no_action_and_its_schema_fits_every_provider() {
     assert!(!metadata.annotations.destructive);
     assert!(metadata.annotations.idempotent);
     assert!(!metadata.annotations.requires_confirmation);
-    // The full reference rides on the action parameter.
+    // The full reference is one help call away, not in every session's tool list.
     assert!(properties["action"]["description"]
         .as_str()
-        .is_some_and(|text| text.contains("Full tool reference:") && text.contains("run_key")));
+        .is_some_and(|text| text.contains("topic=\"progress_tool\"")));
+    assert!(TOOL_REFERENCE.contains("run_key"));
 }
 
 #[test]

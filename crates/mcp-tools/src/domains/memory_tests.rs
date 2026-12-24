@@ -4690,7 +4690,9 @@ mod doc_listing_slim_tests {
 }
 
 mod update_visibility_and_team_listing_tests {
-    use super::{register_memory_tools, MemoryTool, TestFixtures, ToolHandler};
+    use super::{
+        register_memory_tools, MemoryTool, TestFixtures, ToolHandler, MEMORY_TOOL_REFERENCE,
+    };
     use crate::registry::ToolRegistry;
     use mcp_client::ContextStreamClient;
     use mcp_session::SessionManager;
@@ -5200,16 +5202,11 @@ mod update_visibility_and_team_listing_tests {
             is_personal_desc.contains("update"),
             "memory is_personal description should mention update actions: {is_personal_desc}"
         );
-        let action_desc = schema["properties"]["action"]["description"]
-            .as_str()
-            .expect("action description");
-        assert!(
-            action_desc.contains("update_diagram")
-                && action_desc.contains("update_doc")
-                && action_desc.contains("update_todo")
-                && action_desc.contains("is_personal"),
-            "memory action reference should mention is_personal on update actions"
-        );
+        for action in ["update_diagram", "update_doc", "update_todo"] {
+            assert!(is_personal_desc.contains(action), "{is_personal_desc}");
+            assert!(MEMORY_TOOL_REFERENCE.contains(action), "{action}");
+        }
+        assert!(MEMORY_TOOL_REFERENCE.contains("is_personal"));
 
         let update_doc = registry
             .get("memory_update_doc")

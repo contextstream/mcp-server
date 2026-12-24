@@ -1718,9 +1718,9 @@ fn entity_fixed_values_text() -> String {
     format!("Fixed values (others are refused): {kinds}.")
 }
 
-/// Complete tool reference, advertised on the main parameter; see
-/// [`crate::schema::with_full_reference`].
-const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, handoffs, incidents, \
+/// The complete reference, served by `help(action="reference")`; see
+/// [`crate::schema::with_reference_topic`].
+pub(crate) const ENTITY_TOOL_REFERENCE: &str = "Structured taxonomy entities — tickets, handoffs, incidents, \
                 releases, experiments, goals, key_results, sprints, reviews, risks, \
                 backlog_views. USE THIS TOOL when the user says any of: \
                 'create a handoff' / 'prepare a handoff' / 'hand this over' / \
@@ -2291,7 +2291,7 @@ impl ToolHandler for EntityTool {
             )
             .string_enum(
                 "action",
-                &crate::schema::with_full_reference("Action to perform", ENTITY_TOOL_REFERENCE),
+                &crate::schema::with_reference_topic("Action to perform", "entity"),
                 VALID_ACTIONS,
                 true,
             )
@@ -2330,7 +2330,9 @@ impl ToolHandler for EntityTool {
                  no URLs). Linked kinds: doc, diagram, plan, task, todo, handoff, runbook, capsule. \
                  To add a note to a ticket, update with description_append (added to the description \
                  after a blank line; not with description). \
-                 For kind=review: reviewers (objects in the assignee shape; a team is {entity_type: team, handle}). \
+                 For kind=review: reviewers (objects in the assignee shape; a team is {entity_type: team, handle}), \
+                 summary, kind (pr|code|design|security|architecture|product|other), subject_ref (what is reviewed). \
+                 is_personal: true or false only when the user said so. \
                  For kind=incident: title, summary, severity (sev1-4), status, services_affected, \
                  and the times started_at, detected_at, mitigated_at, resolved_at, closed_at \
                  (RFC3339) on create and update; a lifecycle time left out follows the status \

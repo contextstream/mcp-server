@@ -148,6 +148,26 @@ const TOOL_REFERENCE_TOPICS: &[(&str, &str)] = &[
         "the context tool: every parameter and what it returns",
     ),
     ("search", "the search tool: what each mode guarantees"),
+    ("session", "the session tool: every action and its fields"),
+    ("memory", "the memory tool: every action and its fields"),
+    ("project", "the project tool: every action and its fields"),
+    (
+        "entity",
+        "the entity tool: tickets, handoffs, incidents, releases, reviews and their fields",
+    ),
+    (
+        "capsule",
+        "the capsule tool: live, review and session capsules, links",
+    ),
+    (
+        "progress_tool",
+        "the progress tool: every field of a report",
+    ),
+    ("qa", "the qa tool: every action and its fields"),
+    (
+        "integration",
+        "the integration tool: every action with its fields and filters",
+    ),
 ];
 
 fn tool_reference_text(topic: &str) -> Option<&'static str> {
@@ -155,6 +175,14 @@ fn tool_reference_text(topic: &str) -> Option<&'static str> {
         "init" => Some(crate::domains::session::INIT_TOOL_REFERENCE),
         "context" => Some(crate::domains::session::CONTEXT_TOOL_REFERENCE),
         "search" => Some(crate::domains::search::SEARCH_TOOL_REFERENCE),
+        "session" => Some(crate::domains::session::SESSION_TOOL_REFERENCE),
+        "memory" => Some(crate::domains::memory::MEMORY_TOOL_REFERENCE),
+        "project" => Some(crate::domains::project::PROJECT_TOOL_REFERENCE),
+        "entity" => Some(crate::domains::entity::ENTITY_TOOL_REFERENCE),
+        "capsule" => Some(crate::domains::capsule::CAPSULE_TOOL_REFERENCE),
+        "progress_tool" => Some(crate::domains::progress::TOOL_REFERENCE),
+        "qa" => Some(crate::domains::qa::TOOL_REFERENCE),
+        "integration" => Some(crate::domains::integrations::INTEGRATION_TOOL_REFERENCE),
         _ => None,
     }
 }

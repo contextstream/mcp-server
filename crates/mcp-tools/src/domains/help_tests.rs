@@ -255,6 +255,14 @@ mod validation_tests {
             "init",
             "context",
             "search",
+            "session",
+            "memory",
+            "project",
+            "entity",
+            "capsule",
+            "progress_tool",
+            "qa",
+            "integration",
         ] {
             assert!(index_text.contains(&format!("- {topic}:")), "{topic}");
         }
@@ -271,6 +279,11 @@ mod validation_tests {
             ("init", "git remote get-url origin"),
             ("context", "save_exchange"),
             ("rules", "## Canonical Agent Handoffs"),
+            // `progress` stays the rules topic (when to report); the tool's
+            // fields are `progress_tool`.
+            ("progress_tool", "run_key"),
+            ("entity", "description_append"),
+            ("capsule", "Review Capsule"),
             ("past_sessions", "Continuation-retrieval ladder"),
         ] {
             let result = tool

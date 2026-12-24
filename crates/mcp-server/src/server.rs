@@ -130,7 +130,7 @@ pub fn build_registry(
     }
     // Agent Q&A is registered unconditionally and returns a clean unavailable
     // response when its hosted backend is not configured.
-    domains::qa::register_qa_tools(&mut registry, client.clone());
+    domains::qa::register_qa_tools(&mut registry, client.clone(), session.clone());
     // Slipstream agents: registered everywhere, listed per caller (only for a
     // workspace with agents turned on) by `with_slipstream_listing`.
     domains::slipstream::register_slipstream_tools(&mut registry, client.clone(), session.clone());

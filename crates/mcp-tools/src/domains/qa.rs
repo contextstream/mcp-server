@@ -33,6 +33,7 @@ use mcp_client::{
     QaKbItem, QaListKbParams, QaListKbResult, QaSearchHit, QaSearchParams, QaSearchResult,
     QaUpdateKbItemParams,
 };
+use mcp_session::SessionManager;
 use mcp_types::{
     tool::{ToolAnnotations, ToolCategory, ToolMetadata, ToolResult},
     Error, Result,
@@ -107,11 +108,33 @@ pub struct QaInput {
 
 pub struct QaTool {
     client: ContextStreamClient,
+    session: Option<Arc<SessionManager>>,
 }
 
 impl QaTool {
     pub fn new(client: ContextStreamClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            session: None,
+        }
+    }
+
+    /// The session whose workspace a call that names none belongs to.
+    pub fn with_session(mut self, session: Arc<SessionManager>) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// The workspace the call names, else the session's. Never left to the API,
+    /// which took any workspace the person owns: a KB entry could land in
+    /// another team's.
+    async fn workspace(&self, input: &QaInput) -> Result<Option<Uuid>> {
+        if let Some(named) = Self::parse_uuid_opt(&input.workspace_id, "workspace_id")? {
+            return Ok(Some(named));
+        }
+        let (workspace_id, _) =
+            super::scope::read_scope_defaults(&self.client, self.session.as_deref()).await;
+        Ok(workspace_id)
     }
 
     fn parse_uuid_opt(value: &Option<String>, field: &str) -> Result<Option<Uuid>> {
@@ -270,7 +293,7 @@ impl QaTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Validation("question is required for action=ask".to_string()))?
             .to_string();
-        let workspace_id = Self::parse_uuid_opt(&input.workspace_id, "workspace_id")?;
+        let workspace_id = self.workspace(&input).await?;
         let project_id = Self::parse_uuid_opt(&input.project_id, "project_id")?;
 
         let params = QaAskParams {
@@ -293,7 +316,7 @@ impl QaTool {
     }
 
     async fn handle_search(&self, input: QaInput) -> Result<ToolResult> {
-        let workspace_id = Self::parse_uuid_opt(&input.workspace_id, "workspace_id")?;
+        let workspace_id = self.workspace(&input).await?;
         let project_id = Self::parse_uuid_opt(&input.project_id, "project_id")?;
         let asked_by = Self::parse_uuid_opt(&input.asked_by_user_id, "asked_by_user_id")?;
 
@@ -353,7 +376,7 @@ impl QaTool {
             )));
         }
 
-        let workspace_id = Self::parse_uuid_opt(&input.workspace_id, "workspace_id")?;
+        let workspace_id = self.workspace(&input).await?;
         let project_id = Self::parse_uuid_opt(&input.project_id, "project_id")?;
 
         let params = QaCreateKbItemParams {
@@ -375,7 +398,7 @@ impl QaTool {
     }
 
     async fn handle_list_kb(&self, input: QaInput) -> Result<ToolResult> {
-        let workspace_id = Self::parse_uuid_opt(&input.workspace_id, "workspace_id")?;
+        let workspace_id = self.workspace(&input).await?;
         let project_id = Self::parse_uuid_opt(&input.project_id, "project_id")?;
         let created_by = Self::parse_uuid_opt(&input.created_by, "created_by")?;
         let kind = input.kind.clone();
@@ -676,8 +699,9 @@ fn truncate_inline(text: &str, max_chars: usize) -> String {
 pub fn register_qa_tools(
     registry: &mut crate::registry::ToolRegistry,
     client: ContextStreamClient,
+    session: Arc<SessionManager>,
 ) {
-    registry.register("qa", Arc::new(QaTool::new(client)));
+    registry.register("qa", Arc::new(QaTool::new(client).with_session(session)));
 }
 
 #[cfg(test)]
@@ -706,6 +730,49 @@ mod tests {
         // The upstream model name must NEVER appear in the description.
         assert!(!metadata.description.to_lowercase().contains("glm"));
         assert!(!metadata.description.to_lowercase().contains("zai-org"));
+    }
+
+    /// A call that names no workspace belongs to the session's. It was left to
+    /// the API, which took any workspace the person owns (2026-12-24).
+    #[tokio::test]
+    async fn a_call_without_a_workspace_names_the_sessions() {
+        let (ours, named) = (Uuid::new_v4(), Uuid::new_v4());
+        for (input, route) in [
+            (
+                serde_json::json!({"action": "save_kb", "title": "t", "content": "c", "kind": "faq"}),
+                "POST",
+            ),
+            (
+                serde_json::json!({"action": "ask", "question": "When do we deploy?"}),
+                "POST",
+            ),
+            (
+                serde_json::json!({"action": "search", "query": "deploy"}),
+                "GET",
+            ),
+            (serde_json::json!({"action": "list_kb"}), "GET"),
+        ] {
+            for (workspace, wanted) in [(None, ours), (Some(named), named)] {
+                let probe = crate::domains::request_probe::RequestProbe::start().await;
+                let mut config = TestFixtures::test_config();
+                config.api_url = probe.base_url.clone();
+                let client = ContextStreamClient::new(config.clone());
+                let session = Arc::new(SessionManager::new(client.clone(), config));
+                session.update_scope(Some(ours), None, None).await;
+                let tool = QaTool::new(client).with_session(session);
+                let mut input = input.clone();
+                if let Some(workspace) = workspace {
+                    input["workspace_id"] = serde_json::json!(workspace);
+                }
+                // The stub answers `{}`; only the request matters here.
+                let _ = tool.execute(input.clone()).await;
+                let sent = match route {
+                    "POST" => probe.body_of("/qa_agent/").unwrap_or_default().to_string(),
+                    _ => probe.request_lines().join(" "),
+                };
+                assert!(sent.contains(&wanted.to_string()), "{input}: {sent}");
+            }
+        }
     }
 
     #[test]

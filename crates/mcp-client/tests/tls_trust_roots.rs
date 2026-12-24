@@ -21,7 +21,11 @@ use base64::Engine;
 use mcp_client::ContextStreamClient;
 use mcp_types::config::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_rustls::rustls::crypto::ring::{default_provider, sign::any_eddsa_type};
+// rustls 0.23.49 deprecates the ring provider for having no post-quantum key
+// exchange, which this throwaway loopback server does not need.
+#[allow(deprecated)]
+use tokio_rustls::rustls::crypto::ring::default_provider;
+use tokio_rustls::rustls::crypto::ring::sign::any_eddsa_type;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::sign::SigningKey;
 use tokio_rustls::rustls::{ServerConfig, SignatureScheme};
@@ -125,7 +129,9 @@ async fn serve_behind_a_throwaway_authority() -> (String, String) {
         &[extension(17, false, &subject_alt_name)],
     );
 
-    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    #[allow(deprecated)]
+    let provider = default_provider();
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
         .with_no_client_auth()

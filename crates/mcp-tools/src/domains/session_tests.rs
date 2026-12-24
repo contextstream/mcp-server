@@ -933,13 +933,15 @@ mod context_fast_routing_tests {
 mod context_guidance_tests {
     use super::{
         attach_scope_guidance, budget_context_wire_payload, context_wire_result,
-        context_wire_text_priority, estimated_context_tool_wire_tokens, extract_grounding_handle,
-        extract_uuid_field, folder_scope_mismatches_project, init_version_notice_line,
-        is_context_timeout_error, normalize_search_guidance, project_metadata_matches_folder,
-        project_name_matches_folder, prune_low_relevance_context_lines, shrink_context_wire_value,
+        estimated_context_tool_wire_tokens, extract_grounding_handle, extract_uuid_field,
+        folder_scope_mismatches_project, init_version_notice_line, is_context_timeout_error,
+        normalize_search_guidance, project_metadata_matches_folder, project_name_matches_folder,
+        prune_low_relevance_context_lines, shrink_context_wire_value,
         suppress_typed_context_duplicates, ContextWireTokenizerPolicy,
         CONTEXT_DEFAULT_USEFUL_TOKENS, CONTEXT_WIRE_ENVELOPE_TOKENS,
     };
+    use super::{delivered_notice_ids, ToolResult};
+    use crate::domains::context_answer::context_wire_text_priority;
     use mcp_types::api::Project;
     use mcp_types::{Error, ErrorCode};
     use serde_json::json;
@@ -1061,6 +1063,33 @@ M:request metrics 403 handling details
         assert!(filtered.contains("request metrics 403 handling details"));
         assert!(!filtered.contains("cost-chart.tsx"));
         assert!(filtered.contains("[CTX_FILTER]"));
+    }
+
+    #[test]
+    fn a_pruned_entry_goes_with_the_lines_under_it() {
+        let raw = "[CTX]\nM:Request metrics runbook\n# Request metrics\nRestart the collector\n\
+                   M:Billing guide\n# Billing\nStripe sends the invoice\n\
+                   D:Keep request metrics for a week\nbecause disks are small\n\
+                   C:src/cost_chart.tsx\nfn draw()\nM:metrics 403 handling\n[/CTX]";
+        let filtered = prune_low_relevance_context_lines(raw, "why do request metrics fail");
+        assert_eq!(
+            filtered,
+            "[CTX]\nM:Request metrics runbook\n# Request metrics\nRestart the collector\n\
+             D:Keep request metrics for a week\nbecause disks are small\n\
+             M:metrics 403 handling\n[/CTX]\n\
+             [CTX_FILTER] Suppressed 2 low-relevance context entries."
+        );
+    }
+
+    #[test]
+    fn only_a_notice_the_text_still_names_counts_as_delivered() {
+        let rendered = || vec!["one".to_string(), "two".to_string()];
+        let text = "[COORDINATION] Hello — coordination(action=\"ack\", notice_id=\"two\")";
+        // With its fields sent too, they name every notice.
+        let with_fields = ToolResult::with_structured(text, json!({}));
+        assert_eq!(delivered_notice_ids(&with_fields, rendered()), rendered());
+        let text_alone = with_fields.mark_text_is_the_answer();
+        assert_eq!(delivered_notice_ids(&text_alone, rendered()), ["two"]);
     }
 
     #[test]
@@ -1559,6 +1588,8 @@ M:request metrics 403 handling details
                 canary_basis_points: 10_000,
             },
             context: context.clone(),
+            structured_asked: true,
+            session_key: None,
         };
         let result = crate::wire_tokens::run_with_wire_response_context(
             context.clone(),
@@ -1619,6 +1650,12 @@ M:request metrics 403 handling details
 
     #[tokio::test]
     async fn exact_context_minimum_budget_is_bounded_or_fail_honest() {
+        for structured_asked in [true, false] {
+            assert_exact_minimum_budget(structured_asked).await;
+        }
+    }
+
+    async fn assert_exact_minimum_budget(structured_asked: bool) {
         crate::wire_tokens::warm_o200k();
         let context = crate::wire_tokens::WireResponseContext::http_jsonrpc(
             Some(json!("context-minimum-hard-floor")),
@@ -1635,6 +1672,8 @@ M:request metrics 403 handling details
                 canary_basis_points: 10_000,
             },
             context: context.clone(),
+            structured_asked,
+            session_key: None,
         };
         let decision = policy.decision;
         let result = crate::wire_tokens::run_with_wire_response_context(
@@ -1708,6 +1747,8 @@ M:request metrics 403 handling details
                 canary_basis_points: 0,
             },
             context: context.clone(),
+            structured_asked: true,
+            session_key: None,
         };
         let shadow_policy = ContextWireTokenizerPolicy {
             decision: crate::wire_tokens::RolloutDecision {
@@ -1719,6 +1760,8 @@ M:request metrics 403 handling details
                 canary_basis_points: 10_000,
             },
             context: context.clone(),
+            structured_asked: true,
+            session_key: None,
         };
         let text = format!(
             "[GROUNDING] {}\n[LESSONS_WARNING] preserve this",
@@ -2075,7 +2118,7 @@ mod project_routing_tests {
         distributed_context_cache_scope, encode_distributed_context_cache_envelope,
         format_delta_summary, format_project_routing_notice,
         format_project_routing_notice_from_value, warm_cache_forget_caller, warm_cache_get,
-        warm_cache_note_delta_emit, warm_cache_put, WarmCacheKey, WarmContextCache,
+        warm_cache_note_delta_emit, warm_cache_put, ShownKinds, WarmCacheKey, WarmContextCache,
         WARM_CONTEXT_CACHE_ENTRY_CAP, WARM_CONTEXT_CACHE_MESSAGE_BYTE_CAP,
         WARM_CONTEXT_CACHE_PER_CALLER_ENTRY_CAP, WARM_CONTEXT_CACHE_TOTAL_BYTE_CAP,
     };
@@ -2831,6 +2874,7 @@ mod project_routing_tests {
     fn concise_condense_preserves_project_routing_lines() {
         let condensed = condense_context_for_concise(
             "intro\n[PROJECT_ROUTING] status=uncertain action=choose project\nnoise",
+            ShownKinds::default(),
         );
 
         assert_eq!(
@@ -6862,6 +6906,7 @@ mod typed_item_formatting_tests {
     use super::{
         condense_context_for_concise, format_typed_lessons, format_typed_preferences,
         format_typed_skills, format_typed_snapshots, format_typed_vcs, has_server_vcs_items,
+        ShownKinds,
     };
     use mcp_types::api::{ContextResponse, SmartContextItem};
     use serde_json::json;
@@ -7146,7 +7191,7 @@ mod typed_item_formatting_tests {
     #[test]
     fn condense_context_preserves_new_typed_prefixes() {
         let input = "[LESSONS_WARNING] Always run tests\n[PREFERENCE] Use tabs\n[VCS] PR #42\n[SKILL] deploy-check\n[SNAPSHOT] prior session\nsome noise";
-        let result = condense_context_for_concise(input);
+        let result = condense_context_for_concise(input, ShownKinds::default());
         assert!(result.contains("[LESSONS_WARNING]"));
         assert!(result.contains("[PREFERENCE]"));
         assert!(result.contains("[VCS]"));
@@ -7160,13 +7205,13 @@ mod typed_item_formatting_tests {
         // #416: the runbook surfaced as "M:doc Database failover [runbook] -
         // # Failover" and its body, the answer, was dropped as noise.
         let input = "[CTX]\nM:doc Database failover [runbook] - # Failover\n\nIf the primary is down, promote replica-b1 with `pg_ctl promote`.\nW:Testing\nC:src/lib.rs fn main()\n    let x = 1;\n[/CTX]";
-        let result = condense_context_for_concise(input);
+        let result = condense_context_for_concise(input, ShownKinds::default());
         assert_eq!(
             result,
-            "[CTX]\nM:doc Database failover [runbook] - # Failover If the primary is down, promote replica-b1 with `pg_ctl promote`.\nW:Testing\n[/CTX]"
+            "[CTX]\nM:doc Database failover [runbook] - # Failover If the primary is down, promote replica-b1 with `pg_ctl promote`.\nW:Testing\nC:src/lib.rs fn main()\n[/CTX]"
         );
         let long = format!("[CTX]\nM:doc Big - start\n{}\n[/CTX]", "word ".repeat(200));
-        let result = condense_context_for_concise(&long);
+        let result = condense_context_for_concise(&long, ShownKinds::default());
         let kept = result.lines().nth(1).unwrap();
         assert!(kept.chars().count() <= 400, "{}", kept.len());
     }
@@ -7176,24 +7221,30 @@ mod typed_item_formatting_tests {
     #[test]
     fn a_coaching_block_survives_the_concise_view_whole_and_in_place() {
         let input = "<system-reminder>\n[COACHING] You have corrected the agent on these before — do NOT repeat them:\n- When the user will copy text, give it as plain lines. (you corrected this 2×)\n</system-reminder>\n\n[TIME] now_utc=2026-11-05T17:35:32Z\n[PROJECT_ROUTING] status=needs_project_selection\nR:CS-default-context-first\n[CTX]\nW:Personal\n[/CTX]\n";
-        let result = condense_context_for_concise(input);
+        let result = condense_context_for_concise(input, ShownKinds::default());
         assert_eq!(
             result,
-            "<system-reminder>\n[COACHING] You have corrected the agent on these before — do NOT repeat them:\n- When the user will copy text, give it as plain lines. (you corrected this 2×)\n</system-reminder>\n[PROJECT_ROUTING] status=needs_project_selection\n[CTX]\nW:Personal\n[/CTX]"
+            "<system-reminder>\n[COACHING] You have corrected the agent on these before — do NOT repeat them:\n- When the user will copy text, give it as plain lines. (you corrected this 2×)\n</system-reminder>\n[TIME] now_utc=2026-11-05T17:35:32Z\n[PROJECT_ROUTING] status=needs_project_selection\n[CTX]\nW:Personal\n[/CTX]"
         );
     }
 
     #[test]
     fn another_system_reminder_is_still_dropped_from_the_concise_view() {
         let input = "<system-reminder>\n[SOMETHING_ELSE] other notice\nits body\n</system-reminder>\n[PREFERENCE] Use tabs\n";
-        assert_eq!(condense_context_for_concise(input), "[PREFERENCE] Use tabs");
+        assert_eq!(
+            condense_context_for_concise(input, ShownKinds::default()),
+            "[PREFERENCE] Use tabs"
+        );
         // An unclosed block is not carried half-way: it is dropped as before.
         let open = "[PREFERENCE] Use tabs\n<system-reminder>\n[COACHING] You have corrected the agent\n- a rule";
-        assert_eq!(condense_context_for_concise(open), "[PREFERENCE] Use tabs");
+        assert_eq!(
+            condense_context_for_concise(open, ShownKinds::default()),
+            "[PREFERENCE] Use tabs"
+        );
         // No block, no change.
         let plain = "[LESSONS_WARNING] Always run tests\nsome noise\n";
         assert_eq!(
-            condense_context_for_concise(plain),
+            condense_context_for_concise(plain, ShownKinds::default()),
             "[LESSONS_WARNING] Always run tests"
         );
     }
@@ -7201,7 +7252,7 @@ mod typed_item_formatting_tests {
     #[test]
     fn condense_context_also_preserves_preference_tag() {
         let input = "[PREFERENCE] Use dark mode\nrandom line";
-        let result = condense_context_for_concise(input);
+        let result = condense_context_for_concise(input, ShownKinds::default());
         assert!(result.contains("[PREFERENCE]"));
         assert!(!result.contains("random line"));
     }
@@ -9825,6 +9876,8 @@ fn context_scope_alerts_reach_structured_content_on_every_emission() {
             canary_basis_points: 0,
         },
         context,
+        structured_asked: false,
+        session_key: None,
     };
     let current = uuid::Uuid::from_u128(0x11);
     let other = uuid::Uuid::from_u128(0x22);
@@ -9846,8 +9899,7 @@ fn context_scope_alerts_reach_structured_content_on_every_emission() {
             "suggested": [{"project_id": uuid::Uuid::from_u128(0x33), "project_name": "acme-desktop"}]
         }
     });
-    // Twice: the alert is never deduplicated. The small budget forces the
-    // wire compaction; the alerts are the last structured field it drops.
+    // Twice: the alert is never deduplicated.
     for requested_tokens in [2_000, 300, 300] {
         let result = context_wire_result(
             "body".to_string(),
@@ -9872,9 +9924,11 @@ fn context_scope_alerts_reach_structured_content_on_every_emission() {
             Some(mcp_types::tool::ContentItem::Text { text }) => text.as_str(),
             _ => "",
         };
-        if requested_tokens == 2_000 {
-            assert!(text.starts_with("[SCOPE_MISMATCH]"), "{text}");
-        }
+        assert!(text.starts_with("[SCOPE_MISMATCH]"), "{text}");
+        assert!(
+            text.contains("\n[WORKING_SET] primary=acme-web ("),
+            "{text}"
+        );
     }
 }
 

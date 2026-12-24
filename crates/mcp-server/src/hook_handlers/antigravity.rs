@@ -588,11 +588,8 @@ fn record_antigravity_session_scope(input: &Value, cwd: &str, cs_tool: &str, res
         });
         text.and_then(|t| {
             serde_json::from_str::<Value>(&t).ok().or_else(|| {
-                if cs_tool == "init" {
-                    mcp_tools::domains::scope_line::ScopeLine::parse(&t).map(|l| l.to_value())
-                } else {
-                    None
-                }
+                mcp_tools::domains::scope_line::ScopeLine::of_answer(cs_tool, &t)
+                    .map(|line| line.to_value())
             })
         })
     };

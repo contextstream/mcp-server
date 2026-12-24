@@ -1200,8 +1200,13 @@ pub fn format_grounding_block(hits: &[GroundingHit], compact: bool) -> String {
             }
         }
         out.push_str("\n  RULE: if a hit answers a question you were about to ask the user (which env? which region? which DB? what's the deadline?), READ IT INSTEAD. Asking the user something a runbook/decision/doc/transcript already records is wasted turns.");
-        out.push_str("\n  FRESHNESS: time-sensitive hits marked stale-check are evidence, not current truth; refresh with the suggested tool call before planning or implementing from them.");
-        out.push_str("\n  HISTORICAL-STATUS: no-output/unexecuted/unanswered snapshots describe prior failure state only; verify newer commits, events, or probes before treating them as current.");
+        // A mark is explained only where one stands: this block shares its room with the hits.
+        if hits.iter().any(|hit| hit.stale) {
+            out.push_str("\n  FRESHNESS: time-sensitive hits marked stale-check are evidence, not current truth; refresh with the suggested tool call before planning or implementing from them.");
+        }
+        if hits.iter().any(|hit| hit.historical_status_claim) {
+            out.push_str("\n  HISTORICAL-STATUS: no-output/unexecuted/unanswered snapshots describe prior failure state only; verify newer commits, events, or probes before treating them as current.");
+        }
         out.push_str("\n  Skip if irrelevant. session(action=\"ground\", user_message=\"...\") for a one-shot bundle.\n");
     } else {
         out.push_str(
@@ -1465,6 +1470,27 @@ mod tests {
         assert!(compact.contains("stale-check"));
         assert!(compact.contains("verify freshness before relying"));
         assert!(compact.contains("FRESHNESS"));
+    }
+
+    #[test]
+    fn a_mark_is_explained_only_where_one_stands() {
+        let recall = json!({
+            "results": [{
+                "score": 0.9,
+                "metadata": {
+                    "title": "Deployment target",
+                    "event_type": "decision",
+                    "occurred_at": Utc::now().to_rfc3339()
+                }
+            }]
+        });
+        let hits = parse_recall_results_normalized(recall);
+        assert_eq!(hits.len(), 1);
+        let compact = format_grounding_block(&hits, true);
+        assert!(compact.contains("Deployment target"), "{compact}");
+        assert!(compact.contains("RULE: if a hit answers"), "{compact}");
+        assert!(!compact.contains("FRESHNESS"), "{compact}");
+        assert!(!compact.contains("HISTORICAL-STATUS"), "{compact}");
     }
 
     #[test]

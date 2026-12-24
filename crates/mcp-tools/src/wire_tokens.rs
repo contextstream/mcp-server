@@ -757,6 +757,11 @@ fn report_value(
         .before
         .map(|measurement| measurement.count_latency_us)
         .unwrap_or_default();
+    // Of the final measurement only its two counts are told. A larger count is
+    // never shorter in print, so each pass counts at least as much as the one
+    // before and they settle. Their difference and their ratio follow from
+    // them and get shorter and longer from pass to pass: with those in the
+    // report, one answer in eight never agreed with what it said of itself.
     json!({
         "basis_version": TOKENIZER_CACHE_BASIS_VERSION,
         "encoding": O200K_ENCODING,
@@ -773,8 +778,6 @@ fn report_value(
         "exact_tokens_before": report.before.map(|m| m.exact_tokens),
         "proxy_tokens_final": final_measurement.proxy_tokens,
         "exact_tokens_final": final_measurement.exact_tokens,
-        "exact_minus_proxy_final": final_measurement.delta_tokens,
-        "exact_to_proxy_ratio_final": final_measurement.exact_to_proxy_ratio,
         "count_latency_us": stable_count_latency_us,
         "enforcement_iterations": report.iterations,
         "hard_floor_exceeded": report.hard_floor_exceeded,
@@ -1424,6 +1427,47 @@ mod tests {
             4_096,
             final_measurement
         ));
+    }
+
+    /// The report is a part of what it counts. It settles for answers of every
+    /// length.
+    #[test]
+    fn fixed_point_report_settles_for_answers_of_every_length() {
+        warm_o200k();
+        let context = WireResponseContext::http_jsonrpc(Some(json!("id")), None, None);
+        let decision = RolloutDecision {
+            mode: RolloutMode::Enforce,
+            compatibility: TokenizerCompatibility::VerifiedO200k,
+            measure_exact: true,
+            enforce_exact: true,
+            canary_selected: true,
+            canary_basis_points: 10_000,
+        };
+        let unsettled: Vec<usize> = (1..=120)
+            .filter(|words| {
+                let mut result = ToolResult::with_structured(
+                    "grounded evidence ".repeat(*words),
+                    json!({"workspace_id": "one"}),
+                );
+                let before = measure_tool_result(&result, &context, "settles");
+                let after = attach_fixed_point_report(
+                    &mut result,
+                    decision,
+                    &context,
+                    "settles",
+                    EnforcementReport {
+                        target_tokens: 4_000,
+                        before,
+                        iterations: 0,
+                        hard_floor_exceeded: false,
+                    },
+                );
+                !after.is_some_and(|measurement| {
+                    fixed_point_report_is_truthful(&result, decision, 4_000, measurement)
+                })
+            })
+            .collect();
+        assert!(unsettled.is_empty(), "no report for {unsettled:?}");
     }
 
     #[test]

@@ -6,6 +6,13 @@
 - **The note saved before a compaction says where the work stands.** It holds the end of the agent's latest reply. In a long run it held the beginning, which could be hours old.
 - **`remember` can save for the team.** `session(action="remember", is_personal=false)` and `session_remember` with `is_personal=false` save an entry that everyone in the workspace sees. Without it, an entry stays yours, as before.
 - **A newer recorded number in setup.** The Remote checks step of `contextstream-mcp setup` shows MachineStream's recording of December 24, 2026: four agents each ran `cargo check` on Ruff at the same time, and the last finished in 13.30 s.
+- **A `context` answer is its text.** Over HTTP, `context` sent its text and a structured part with the same content. Claude Code, VS Code and Codex show the model the structured part whenever there is one, and the two copies had to share one token budget, so on the hosted server the context itself was often what got left out. `context` now sends its text alone, as the local server always has, and the text holds everything the model should know. It ends with a line that names the workspace and project it was made for.
+  - Migration: `format: "structured"` brings back the structured part with every field. A program that reads `structuredContent` of a `context` answer passes it.
+  - The hooks of 1.0.209 and older took a session's change of project from the structured part. With a newer hosted server they keep the project that `init` named, until you update.
+- **Decisions and notes stay in the context.** The default, short form of the text kept the workspace, project and memory lines of the context pack and dropped its decisions, notes, tasks, issues and places in the code. It now shortens long entries, and leaves out only what the answer already shows in a block of its own.
+- **A tight budget leaves out whole blocks, the least important first.** `max_tokens` could keep a heading and drop what stood under it, for example the prior work found for your message. Lessons, preferences, rules and prior work are now only shortened, and one line names what was left out or cut. Long coordination notices are shortened before anything is left out for them; `coordination(action="get")` returns a whole one.
+- **What only the structured part said is now in the text:** parts of the context that did not finish in time, entries queued for the session with `instruct`, warnings, and, once per level, that the session's context is getting full.
+- **The budget's exact token report** is no longer missing from about one answer in eight. It holds the two counts, without their difference and ratio.
 
 ## 1.0.209
 

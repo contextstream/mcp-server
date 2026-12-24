@@ -3,6 +3,7 @@
 #[path = "recall_supplements.rs"]
 mod recall_supplements;
 
+use crate::domains::context_answer::{self, condense_context_for_concise, ShownKinds};
 use crate::domains::display_title::one_line;
 use crate::domains::scope_resolution::{
     self, classify_scope_id_arg, refuse_malformed_scope_id, with_scope_repair, ScopeRepair,
@@ -4666,7 +4667,7 @@ Parameters:
 - project_id: Project ID (UUID). Reuse the current project_id returned by init/context for project-scoped memory/session/skill writes and lookups.
 - tokenizer: Optional tokenizer encoding for exact wire-token accounting (for example o200k_base; max 64 bytes). The alias encoding is also accepted.
 - mode: Context mode: omit for guarded adaptive routing; standard/pack force full grounding; fast explicitly requests the Redis-cached hook
-- max_tokens: Useful-context token target (default: 2000); the final MCP text + structured payload is enforced with a fixed 128-token schema/report envelope
+- max_tokens: Useful-context token target (default: 2000, at most 4000). The answer is kept within it: the lowest-priority parts are left out first, long ones are shortened, and a [WIRE_BUDGET] line names them
 - session_tokens: Cumulative session token count for context pressure
 - context_threshold: Custom context window threshold (defaults to 70k)
 - save_exchange: Transcript toggle for this session: true saves exchanges, false disables saving
@@ -4675,7 +4676,7 @@ Parameters:
 - account_mode: Execution mode override: team, personal, or auto
 - folder_path: Project folder path
 - session_id: Session identifier
-- format: Context format: minified, readable or structured
+- format: Form of the context text: readable (default) or minified (one line). The answer is its text alone; structured also returns every field of it, for programs
 - distill: Use distillation for context pack"#;
 
 // ============================================================================
@@ -5481,10 +5482,8 @@ const CONTEXT_DEFAULT_USEFUL_TOKENS: usize = 2_000;
 const CONTEXT_WIRE_ENVELOPE_TOKENS: usize = 128;
 const CONTEXT_WIRE_ESTIMATOR: &str = "minified_json_utf8_bytes_div_4_ceil";
 
-fn estimated_context_tool_wire_tokens_with_optional(
-    text: &str,
-    structured: Option<&Value>,
-) -> usize {
+/// The bytes of a `context` result on the caller's wire.
+fn context_wire_bytes(text: &str, structured: Option<&Value>) -> usize {
     let result = ToolResult {
         content: vec![ContentItem::text(text)],
         structured_content: structured.cloned(),
@@ -5493,363 +5492,33 @@ fn estimated_context_tool_wire_tokens_with_optional(
     };
     let context = crate::wire_tokens::current_wire_response_context();
     crate::wire_tokens::canonical_tool_result_bytes(&result, &context)
-        .map(|bytes| bytes.len().div_ceil(4))
+        .map(|bytes| bytes.len())
         .unwrap_or(usize::MAX)
 }
 
 fn estimated_context_tool_wire_tokens(text: &str, structured: &Value) -> usize {
-    estimated_context_tool_wire_tokens_with_optional(text, Some(structured))
+    context_wire_bytes(text, Some(structured)).div_ceil(4)
 }
 
-fn context_wire_text_priority(line: &str) -> Option<u8> {
-    let upper = line.to_ascii_uppercase();
-    if upper.contains("[LESSONS_WARNING]")
-        || upper.contains("[COORDINATION]")
-        || upper.contains("[CONTEXTAGENTS]")
-        || upper.contains("[PARTIAL]")
-        || upper.contains("[PREFERENCE]")
-        || upper.contains("[PREFS]")
-        || upper.contains("[ACTION_REQUIRED]")
-        || upper.contains("ACTION REQUIRED]")
-        || upper.contains("[PROJECT_ROUTING]")
-        || upper.contains("[RULES_NOTICE]")
-        || upper.contains("[VERSION_NOTICE]")
-        || upper.contains("[CTX_TIMEOUT]")
-        || upper.contains("[SETUP_REQUIRED]")
-        || upper.contains("[CONTEXT_PRESSURE]")
-        || upper.contains("[CHECKOUT_SCOPE]")
-        || upper.contains("[GROUNDING]")
-        // The rules the person taught: as binding as a lesson or a preference.
-        || upper.contains("[COACHING]")
-        || upper.contains("[CRIT]")
-        || upper.contains("[HIGH]")
-    {
-        Some(3)
-    } else if upper.contains("[MATCHED_SKILLS")
-        || upper.contains("[SKILLS")
-        || upper.contains("[INSTRUCTIONS]")
-        || upper.contains("[DECISIONS]")
-        || upper.contains("[RECENT_DECISIONS]")
-        || upper.contains("[FLASH]")
-    {
-        Some(2)
-    } else if upper.contains("[CTX]")
-        || upper.contains("[CONTEXT]")
-        || upper.contains("[MEMORY")
-        || upper.contains("[ACCOUNT")
-        || upper.contains("[TEAM")
-        || upper.contains("[VCS")
-    {
-        Some(1)
-    } else if upper.contains("[SEARCH]")
-        || upper.contains("[WIRE_BUDGET]")
-        || upper.contains("[INSTRUCT]")
-        || upper.contains("[AGENTIC]")
-        || upper.contains("[SUGGESTED_RULES]")
-        || upper.contains("[DIAGRAM")
-        || upper.contains("[WARM_CACHE]")
-    {
-        Some(0)
-    } else if upper.contains('[') && upper.contains(']') {
-        Some(1)
-    } else {
-        None
-    }
+/// The bytes a text may take in a result of `target_tokens`, beside
+/// `structured` when that is sent too.
+fn context_wire_text_room(structured: Option<&Value>, target_tokens: usize) -> usize {
+    (target_tokens * 4).saturating_sub(context_wire_bytes("", structured))
 }
 
-#[derive(Debug, Clone)]
-struct ContextWireTextBlock {
-    priority: u8,
-    original_index: usize,
-    text: String,
-}
-
-fn context_wire_text_blocks(text: &str) -> Vec<ContextWireTextBlock> {
-    let mut blocks = Vec::new();
-    let mut current = String::new();
-    let mut priority = 1u8;
-    let mut original_index = 0usize;
-    let mut in_system_reminder = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed == "<system-reminder>" && !in_system_reminder {
-            if !current.is_empty() {
-                blocks.push(ContextWireTextBlock {
-                    priority,
-                    original_index,
-                    text: std::mem::take(&mut current),
-                });
-                original_index += 1;
-            }
-            priority = 1;
-            in_system_reminder = true;
-            current.push_str(line);
-            continue;
-        }
-        if in_system_reminder {
-            if let Some(next_priority) = context_wire_text_priority(line) {
-                priority = priority.max(next_priority);
-            }
-            current.push_str(line);
-            if trimmed == "</system-reminder>" {
-                blocks.push(ContextWireTextBlock {
-                    priority,
-                    original_index,
-                    text: std::mem::take(&mut current),
-                });
-                original_index += 1;
-                priority = 1;
-                in_system_reminder = false;
-            }
-            continue;
-        }
-        // Never propagate an orphan close tag. This can only originate from a
-        // malformed upstream payload; retaining it gives an agent misleading
-        // instruction boundaries.
-        if trimmed == "</system-reminder>" {
-            continue;
-        }
-        if let Some(next_priority) = context_wire_text_priority(line) {
-            if !current.is_empty() {
-                blocks.push(ContextWireTextBlock {
-                    priority,
-                    original_index,
-                    text: std::mem::take(&mut current),
-                });
-                original_index += 1;
-            }
-            priority = next_priority;
-        }
-        current.push_str(line);
-    }
-    if !current.is_empty() {
-        blocks.push(ContextWireTextBlock {
-            priority,
-            original_index,
-            text: current,
-        });
-    }
-    blocks
-}
-
-fn render_context_wire_text_blocks(blocks: &[ContextWireTextBlock]) -> String {
-    let mut ordered = blocks.to_vec();
-    ordered.sort_by_key(|block| block.original_index);
-    ordered.into_iter().map(|block| block.text).collect()
-}
-
-fn truncate_context_wire_text(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-    if max_chars == 0 {
-        return String::new();
-    }
-    const SUFFIX: &str = "…[truncated]";
-    let suffix_chars = SUFFIX.chars().count();
-    if max_chars <= suffix_chars {
-        return value.chars().take(max_chars).collect();
-    }
-    let mut output: String = value.chars().take(max_chars - suffix_chars).collect();
-    output.push_str(SUFFIX);
-    let open_count = output.matches("<system-reminder>").count();
-    let close_count = output.matches("</system-reminder>").count();
-    if open_count > close_count {
-        const CLOSE: &str = "\n</system-reminder>";
-        let close_chars = CLOSE.chars().count();
-        if max_chars > suffix_chars + close_chars {
-            let prefix_chars = max_chars - suffix_chars - close_chars;
-            let prefix: String = value.chars().take(prefix_chars).collect();
-            if prefix.matches("<system-reminder>").count()
-                > prefix.matches("</system-reminder>").count()
-            {
-                return format!("{prefix}{SUFFIX}{CLOSE}");
-            }
-        }
-        return output.replace("<system-reminder>", "");
-    }
-    if close_count > open_count {
-        return output.replace("</system-reminder>", "");
-    }
-    output
-}
-
-/// Smallest truncated head worth keeping instead of dropping a block outright:
-/// below this the block is a sliver that reads as noise.
-const CONTEXT_WIRE_MIN_PARTIAL_BLOCK_TOKENS: usize = 200;
-
-/// The longest truncated head of `blocks[index]` that, with the other blocks,
-/// still fits `target_tokens`. `None` when dropping the block would not fit
-/// anyway, when what would fit is only a sliver, or when the block carries
-/// `<system-reminder>` boundaries (those are only ever kept or dropped whole).
-fn truncate_context_wire_block_to_fit(
-    blocks: &[ContextWireTextBlock],
-    index: usize,
-    structured: Option<&Value>,
-    target_tokens: usize,
-) -> Option<String> {
-    let block = &blocks[index];
-    if block.text.contains("<system-reminder>") || block.text.contains("</system-reminder>") {
-        return None;
-    }
-
-    let mut candidate_blocks = blocks.to_vec();
-    candidate_blocks[index].text = String::new();
-    let base_tokens = estimated_context_tool_wire_tokens_with_optional(
-        &render_context_wire_text_blocks(&candidate_blocks),
-        structured,
-    );
-    if base_tokens.saturating_add(CONTEXT_WIRE_MIN_PARTIAL_BLOCK_TOKENS) > target_tokens {
-        return None;
-    }
-
-    let ends_with_newline = block.text.ends_with('\n');
-    let render_head = |chars: usize| {
-        let mut head = truncate_context_wire_text(&block.text, chars);
-        // Keep the next block's tag on its own line.
-        if ends_with_newline && !head.ends_with('\n') {
-            head.push('\n');
-        }
-        head
-    };
-    let fits = |head: String, candidate_blocks: &mut Vec<ContextWireTextBlock>| {
-        candidate_blocks[index].text = head;
-        estimated_context_tool_wire_tokens_with_optional(
-            &render_context_wire_text_blocks(candidate_blocks),
-            structured,
-        ) <= target_tokens
-    };
-
-    let mut low = 0usize;
-    let mut high = block.text.chars().count();
-    let mut best: Option<(usize, String)> = None;
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        if fits(render_head(mid), &mut candidate_blocks) {
-            best = Some((mid, render_head(mid)));
-            low = mid.saturating_add(1);
-        } else if mid == 0 {
-            break;
-        } else {
-            high = mid - 1;
-        }
-    }
-
-    // `estimated_context_tool_wire_tokens` is bytes / 4, so a head is worth
-    // keeping once it is roughly the minimum token count in characters.
-    best.filter(|(chars, _)| *chars >= CONTEXT_WIRE_MIN_PARTIAL_BLOCK_TOKENS * 2)
-        .map(|(_, head)| head)
-}
-
+/// `text` made to fit beside `structured`, how many of its blocks were left
+/// out, and whether any was cut short.
 fn reduce_context_wire_text(
     text: &str,
-    structured: Option<&Value>,
+    structured: &Value,
     target_tokens: usize,
 ) -> (String, usize, bool) {
-    let mut blocks = context_wire_text_blocks(text);
-    let mut dropped_blocks = 0usize;
-    let mut truncated_block = false;
-
-    // Drop complete low/normal/high blocks in priority order. Within a tier,
-    // remove the largest block first; ties remove the later block so retained
-    // output stays stable and front-loaded. When the largest block is the only
-    // thing standing between the response and its budget, keep a truncated head
-    // of it instead: removing a 9k-token context pack whole used to leave a 4k
-    // budget less than a third used.
-    for priority in 0u8..=2 {
-        while estimated_context_tool_wire_tokens_with_optional(
-            &render_context_wire_text_blocks(&blocks),
-            structured,
-        ) > target_tokens
-        {
-            let remove_at = blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, block)| block.priority == priority)
-                .max_by(|(_, left), (_, right)| {
-                    left.text
-                        .len()
-                        .cmp(&right.text.len())
-                        .then_with(|| left.original_index.cmp(&right.original_index))
-                })
-                .map(|(index, _)| index);
-            let Some(remove_at) = remove_at else {
-                break;
-            };
-            if let Some(head) =
-                truncate_context_wire_block_to_fit(&blocks, remove_at, structured, target_tokens)
-            {
-                blocks[remove_at].text = head;
-                truncated_block = true;
-                break;
-            }
-            blocks.remove(remove_at);
-            dropped_blocks += 1;
-        }
-    }
-
-    let rendered = render_context_wire_text_blocks(&blocks);
-    if estimated_context_tool_wire_tokens_with_optional(&rendered, structured) <= target_tokens {
-        return (rendered, dropped_blocks, truncated_block);
-    }
-
-    // A response can carry more than one critical semantic unit, most often a
-    // `[GROUNDING]` block plus a later lesson, preference, or checkout-scope
-    // warning. A single prefix truncation would let the first oversized unit
-    // erase every later critical unit. Find the largest uniform per-block
-    // prefix that keeps all critical markers represented before falling back
-    // to a one-block prefix floor.
-    let critical_blocks: Vec<&ContextWireTextBlock> =
-        blocks.iter().filter(|block| block.priority >= 3).collect();
-    if critical_blocks.len() > 1 {
-        let mut low = 1usize;
-        let mut high = critical_blocks
-            .iter()
-            .map(|block| block.text.chars().count())
-            .max()
-            .unwrap_or(0);
-        let mut best = String::new();
-        while low <= high {
-            let mid = low + (high - low) / 2;
-            let candidate: String = critical_blocks
-                .iter()
-                .map(|block| truncate_context_wire_text(&block.text, mid))
-                .collect();
-            if estimated_context_tool_wire_tokens_with_optional(&candidate, structured)
-                <= target_tokens
-            {
-                best = candidate;
-                low = mid.saturating_add(1);
-            } else if mid == 0 {
-                break;
-            } else {
-                high = mid - 1;
-            }
-        }
-        if !best.is_empty() {
-            return (best, dropped_blocks, true);
-        }
-    }
-
-    // Only critical blocks remain (or the wrapper/report itself is large).
-    // Binary-search the longest safe prefix as the final deterministic floor.
-    let mut low = 0usize;
-    let mut high = rendered.chars().count();
-    let mut best = String::new();
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let candidate = truncate_context_wire_text(&rendered, mid);
-        if estimated_context_tool_wire_tokens_with_optional(&candidate, structured) <= target_tokens
-        {
-            best = candidate;
-            low = mid.saturating_add(1);
-        } else if mid == 0 {
-            break;
-        } else {
-            high = mid - 1;
-        }
-    }
-    (best, dropped_blocks, true)
+    let fitted = context_answer::fit_text(
+        text,
+        context_wire_text_room(Some(structured), target_tokens),
+    );
+    let cut = fitted.notices_cut || !fitted.cut_short.is_empty();
+    (fitted.text, fitted.left_out.len(), cut)
 }
 
 const CONTEXT_STRUCTURED_DROP_ORDER: &[&str] = &[
@@ -5948,11 +5617,7 @@ fn context_wire_fits_by_shrinking_text(
     structured: &Value,
     target_tokens: usize,
 ) -> bool {
-    let kept_text: String = context_wire_text_blocks(text)
-        .iter()
-        .filter(|block| block.priority >= 2)
-        .map(|block| block.text.as_str())
-        .collect();
+    let kept_text = context_answer::text_from_tier(text, 2);
     estimated_context_tool_wire_tokens(&kept_text, structured) <= target_tokens
 }
 
@@ -6077,7 +5742,7 @@ fn compact_context_wire_text(
             "\n[WIRE_BUDGET] Whole-wire context compacted to the requested token envelope.",
         );
     }
-    let reduced = reduce_context_wire_text(text, Some(structured), target_tokens);
+    let reduced = reduce_context_wire_text(text, structured, target_tokens);
     *text = reduced.0;
     (reduced.1, reduced.2)
 }
@@ -6260,7 +5925,7 @@ fn budget_context_wire_payload(
             report.remove("dropped_structured_fields");
             report.remove("shrunk_structured_fields");
         }
-        let reduced = reduce_context_wire_text(&text, Some(&structured), target_tokens);
+        let reduced = reduce_context_wire_text(&text, &structured, target_tokens);
         text = reduced.0;
         dropped_text_blocks += reduced.1;
         truncated_text |= reduced.2;
@@ -6286,7 +5951,7 @@ fn budget_context_wire_payload(
         );
     }
     if estimated_context_tool_wire_tokens(&text, &structured) > target_tokens {
-        let reduced = reduce_context_wire_text(&text, Some(&structured), target_tokens);
+        let reduced = reduce_context_wire_text(&text, &structured, target_tokens);
         text = reduced.0;
         dropped_text_blocks += reduced.1;
         truncated_text |= reduced.2;
@@ -6339,10 +6004,84 @@ fn budget_context_wire_payload(
     (text, structured)
 }
 
+/// How one `context` answer is sent.
 #[derive(Clone)]
 struct ContextWireTokenizerPolicy {
     decision: crate::wire_tokens::RolloutDecision,
     context: crate::wire_tokens::WireResponseContext,
+    /// The caller asked for the fields beside the text (`format="structured"`).
+    structured_asked: bool,
+    /// Whose session the answer goes to, when that is known.
+    session_key: Option<String>,
+}
+
+impl ContextWireTokenizerPolicy {
+    /// Whether the answer is its text alone: always, unless the caller asked
+    /// for the fields and the transport sends them. A client that is sent both
+    /// may show its model the fields alone, and in one budget with their own
+    /// report the context was the first of them to go.
+    fn is_text_alone(&self) -> bool {
+        !(self.structured_asked && structured_content_enabled() && self.context.include_structured)
+    }
+
+    /// Whether `value` is new to this session: it differs from what this
+    /// process told it last about `what`. Without a known session, always.
+    fn is_news(&self, what: &str, value: &str) -> bool {
+        self.session_key.as_deref().is_none_or(|session| {
+            routing_notice_first_emission(&format!("{what}:{session}"), value, false)
+        })
+    }
+}
+
+/// The session a `context` answer is for, as a key of what it was told: the
+/// caller and their session id. `None` when either is not known, so that a
+/// shared process never mistakes one session for another.
+fn context_session_key(caller: Option<&str>, session_id: Option<&str>) -> Option<String> {
+    let caller = caller.filter(|value| !value.is_empty())?;
+    let session_id = session_id.filter(|value| !value.is_empty())?;
+    Some(serde_json::json!([caller, session_id]).to_string())
+}
+
+/// The line a `context` answer ends with: the workspace and project it was
+/// answered for, and the related projects when they changed.
+fn context_scope_line(structured: &Value, policy: &ContextWireTokenizerPolicy) -> String {
+    let resolved = |key: &str| {
+        structured
+            .get("resolved_scope")
+            .and_then(|scope| scope.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let related_project_ids = crate::domains::working_set::parse_working_set(structured)
+        .map(|working_set| {
+            let ids = working_set.related_project_ids();
+            ids.iter().map(Uuid::to_string).collect::<Vec<_>>()
+        })
+        .filter(|ids| policy.is_news("related", &ids.join(",")));
+    crate::domains::scope_line::ScopeLine {
+        workspace_id: resolved("workspace_id"),
+        project_id: resolved("project_id"),
+        related_project_ids,
+        ..Default::default()
+    }
+    .render_for_context()
+}
+
+/// The coordination notices `answer` brings the agent, of those that were
+/// `rendered` for it: the ones its text still names, when the text is all that
+/// is sent. A notice that did not fit stays undelivered and comes again.
+fn delivered_notice_ids(answer: &ToolResult, rendered: Vec<String>) -> Vec<String> {
+    if !answer.text_is_the_answer() {
+        return rendered;
+    }
+    let Some(ContentItem::Text { text }) = answer.content.first() else {
+        return Vec::new();
+    };
+    let shown = crate::domains::coordination::extract_notice_ids_from_text(text);
+    rendered
+        .into_iter()
+        .filter(|id| shown.contains(id))
+        .collect()
 }
 
 fn context_tokenizer_canary_key(
@@ -6361,47 +6100,48 @@ fn context_tokenizer_canary_key(
     )
 }
 
+/// The answer in `requested_tokens`. `scope_line` is there when the text is all
+/// that is sent, and ends it; `asked_tokens` is the budget the caller named.
 fn context_proxy_wire_result(
-    text: String,
-    structured: Value,
+    text: &str,
+    structured: &Value,
     requested_tokens: usize,
+    scope_line: Option<&str>,
+    asked_tokens: usize,
 ) -> ToolResult {
-    if !structured_content_enabled() {
-        let requested_tokens = requested_tokens.clamp(50, 4000);
-        let target_tokens = requested_tokens.saturating_add(CONTEXT_WIRE_ENVELOPE_TOKENS);
-        let estimated_tokens_before = estimated_context_tool_wire_tokens_with_optional(&text, None);
-        let text = if estimated_tokens_before > target_tokens {
-            format!(
-                "[WIRE_BUDGET] compacted; requested={requested_tokens}, envelope={}t, estimator={CONTEXT_WIRE_ESTIMATOR}\n{text}",
-                CONTEXT_WIRE_ENVELOPE_TOKENS
-            )
-        } else {
-            text
-        };
-        let (text, dropped_text_blocks, truncated_text) =
-            reduce_context_wire_text(&text, None, target_tokens);
-        let estimated_tokens_after = estimated_context_tool_wire_tokens_with_optional(&text, None);
-        metrics::histogram!("mcp_context_wire_tokens_before")
-            .record(estimated_tokens_before as f64);
-        metrics::histogram!("mcp_context_wire_tokens_after").record(estimated_tokens_after as f64);
-        metrics::counter!(
-            "mcp_context_wire_budget_outcomes_total",
-            "outcome" => if estimated_tokens_after > target_tokens { "hard_floor" } else if estimated_tokens_before > target_tokens { "degraded" } else { "within_budget" }
-        )
-        .increment(1);
-        tracing::debug!(
-            requested_tokens,
-            target_tokens,
-            estimated_tokens_before,
-            estimated_tokens_after,
-            dropped_text_blocks,
-            truncated_text,
-            "context MCP text-only whole-wire budget"
-        );
+    let Some(scope_line) = scope_line else {
+        let (text, structured) =
+            budget_context_wire_payload(text.to_string(), structured.clone(), requested_tokens);
         return ToolResult::with_structured(text, structured);
-    }
-    let (text, structured) = budget_context_wire_payload(text, structured, requested_tokens);
-    ToolResult::with_structured(text, structured)
+    };
+    let requested_tokens = requested_tokens.clamp(50, context_answer::MOST_TOKENS);
+    let target_tokens = requested_tokens.saturating_add(CONTEXT_WIRE_ENVELOPE_TOKENS);
+    let estimated_tokens_before = context_wire_bytes(text, None).div_ceil(4);
+    let fitted = context_answer::fit_answer(
+        text,
+        scope_line,
+        context_wire_text_room(None, target_tokens),
+        asked_tokens,
+    );
+    let estimated_tokens_after = context_wire_bytes(&fitted.text, None).div_ceil(4);
+    metrics::histogram!("mcp_context_wire_tokens_before").record(estimated_tokens_before as f64);
+    metrics::histogram!("mcp_context_wire_tokens_after").record(estimated_tokens_after as f64);
+    metrics::counter!(
+        "mcp_context_wire_budget_outcomes_total",
+        "outcome" => if estimated_tokens_after > target_tokens { "hard_floor" } else if fitted.is_whole() { "within_budget" } else { "degraded" }
+    )
+    .increment(1);
+    tracing::debug!(
+        requested_tokens,
+        target_tokens,
+        estimated_tokens_before,
+        estimated_tokens_after,
+        left_out = ?fitted.left_out,
+        cut_short = ?fitted.cut_short,
+        notices_cut = fitted.notices_cut,
+        "context MCP text-only whole-wire budget"
+    );
+    ToolResult::with_structured(fitted.text, structured).mark_text_is_the_answer()
 }
 
 fn context_exact_fail_honest_result(
@@ -6446,11 +6186,21 @@ fn context_wire_result(
     policy: &ContextWireTokenizerPolicy,
 ) -> ToolResult {
     apply_context_scope_alerts(&mut text, &mut structured);
-    let requested_tokens = requested_tokens.clamp(50, 4000);
+    let requested_tokens = requested_tokens.clamp(50, context_answer::MOST_TOKENS);
     let target_tokens = requested_tokens.saturating_add(CONTEXT_WIRE_ENVELOPE_TOKENS);
     let exact_available = crate::wire_tokens::o200k_is_warm();
-    let proxy_result =
-        context_proxy_wire_result(text.clone(), structured.clone(), requested_tokens);
+    let text_alone = policy.is_text_alone();
+    let scope_line = text_alone.then(|| context_scope_line(&structured, policy));
+    let within = |tokens: usize| {
+        context_proxy_wire_result(
+            &text,
+            &structured,
+            tokens,
+            scope_line.as_deref(),
+            requested_tokens,
+        )
+    };
+    let proxy_result = within(requested_tokens);
 
     if !policy.decision.measure_exact || !exact_available {
         return proxy_result;
@@ -6462,30 +6212,36 @@ fn context_wire_result(
         return proxy_result;
     }
 
+    // The report goes into the fields, so an answer without them has none.
+    let wire_context = if text_alone {
+        policy.context.clone().with_structured_content(false)
+    } else {
+        policy.context.clone()
+    };
     let mut exact_proxy_result = proxy_result.clone();
     crate::wire_tokens::remove_fixed_point_report(&mut exact_proxy_result);
     let Some(before) = crate::wire_tokens::measure_tool_result(
         &exact_proxy_result,
-        &policy.context,
+        &wire_context,
         "context_tool_result",
     ) else {
         return context_exact_fail_honest_result(
             exact_proxy_result.is_error,
-            &policy.context,
+            &wire_context,
             target_tokens,
         );
     };
 
-    let report_reserve = if policy.context.include_structured && structured_content_enabled() {
-        crate::wire_tokens::REPORT_TOKEN_RESERVE
-    } else {
+    let report_reserve = if text_alone {
         0
+    } else {
+        crate::wire_tokens::REPORT_TOKEN_RESERVE
     };
     let mut compact_requested = requested_tokens.saturating_sub(report_reserve).max(50);
     let mut result = if compact_requested == requested_tokens {
         exact_proxy_result.clone()
     } else {
-        context_proxy_wire_result(text.clone(), structured.clone(), compact_requested)
+        within(compact_requested)
     };
     crate::wire_tokens::remove_fixed_point_report(&mut result);
     let enforcement_target = target_tokens.saturating_sub(report_reserve).max(50);
@@ -6494,14 +6250,10 @@ fn context_wire_result(
     for _ in 0..8 {
         let Some(measurement) = crate::wire_tokens::measure_tool_result(
             &result,
-            &policy.context,
+            &wire_context,
             "context_tool_result_enforce",
         ) else {
-            return context_exact_fail_honest_result(
-                result.is_error,
-                &policy.context,
-                target_tokens,
-            );
+            return context_exact_fail_honest_result(result.is_error, &wire_context, target_tokens);
         };
         if measurement.exact_tokens <= enforcement_target {
             break;
@@ -6520,16 +6272,16 @@ fn context_wire_result(
         }
         compact_requested = next;
         iterations += 1;
-        result = context_proxy_wire_result(text.clone(), structured.clone(), compact_requested);
+        result = within(compact_requested);
         crate::wire_tokens::remove_fixed_point_report(&mut result);
     }
 
     let Some(final_measurement) = crate::wire_tokens::measure_tool_result(
         &result,
-        &policy.context,
+        &wire_context,
         "context_tool_result_final",
     ) else {
-        return context_exact_fail_honest_result(result.is_error, &policy.context, target_tokens);
+        return context_exact_fail_honest_result(result.is_error, &wire_context, target_tokens);
     };
     if final_measurement.exact_tokens > enforcement_target {
         if final_measurement.exact_tokens <= target_tokens {
@@ -6539,13 +6291,13 @@ fn context_wire_result(
             );
             return result;
         }
-        return context_exact_fail_honest_result(result.is_error, &policy.context, target_tokens);
+        return context_exact_fail_honest_result(result.is_error, &wire_context, target_tokens);
     }
 
     let _ = crate::wire_tokens::attach_fixed_point_report(
         &mut result,
         policy.decision,
-        &policy.context,
+        &wire_context,
         "context_tool_result_reported",
         crate::wire_tokens::EnforcementReport {
             target_tokens,
@@ -6557,11 +6309,11 @@ fn context_wire_result(
 
     let Some(reported_measurement) = crate::wire_tokens::measure_tool_result(
         &result,
-        &policy.context,
+        &wire_context,
         "context_tool_result_post_report",
     ) else {
         crate::wire_tokens::remove_fixed_point_report(&mut result);
-        return context_exact_fail_honest_result(result.is_error, &policy.context, target_tokens);
+        return context_exact_fail_honest_result(result.is_error, &wire_context, target_tokens);
     };
     if reported_measurement.exact_tokens <= target_tokens
         && crate::wire_tokens::fixed_point_report_is_truthful(
@@ -6577,10 +6329,10 @@ fn context_wire_result(
     let report_removed = crate::wire_tokens::remove_fixed_point_report(&mut result);
     let Some(without_report) = crate::wire_tokens::measure_tool_result(
         &result,
-        &policy.context,
+        &wire_context,
         "context_tool_result_without_report",
     ) else {
-        return context_exact_fail_honest_result(result.is_error, &policy.context, target_tokens);
+        return context_exact_fail_honest_result(result.is_error, &wire_context, target_tokens);
     };
     if without_report.exact_tokens <= target_tokens {
         crate::wire_tokens::record_hard_floor_resolution(
@@ -6594,7 +6346,7 @@ fn context_wire_result(
         return result;
     }
 
-    context_exact_fail_honest_result(result.is_error, &policy.context, target_tokens)
+    context_exact_fail_honest_result(result.is_error, &wire_context, target_tokens)
 }
 
 /// Check if a hook overlay context string carries new flash / action /
@@ -7423,12 +7175,19 @@ fn prune_low_relevance_context_lines(raw: &str, user_message: &str) -> String {
 
     let mut kept_lines: Vec<&str> = Vec::with_capacity(lines.len());
     let mut removed_count = 0usize;
+    // An entry goes with the lines under it: without their first line they
+    // would read as part of the entry before.
+    let mut removing = false;
     for (idx, line) in lines.iter().enumerate() {
-        if is_context_signal_line(line) && !keep_signal.contains(&idx) {
-            removed_count += 1;
-            continue;
+        if is_context_signal_line(line) {
+            removing = !keep_signal.contains(&idx);
+            removed_count += usize::from(removing);
+        } else if context_answer::ends_pack_item(line) {
+            removing = false;
         }
-        kept_lines.push(*line);
+        if !removing {
+            kept_lines.push(*line);
+        }
     }
 
     if removed_count == 0 {
@@ -7529,7 +7288,7 @@ fn format_typed_preferences(items: &[&SmartContextItem], compact: bool) -> Strin
     let mut text = String::new();
     if compact {
         for item in items.iter().take(5) {
-            let preview: String = item.value.chars().take(500).collect();
+            let preview: String = one_line(&item.value).chars().take(500).collect();
             text.push_str(&format!(
                 "\n[PREFERENCE] score={:.2} {}",
                 item.score, preview
@@ -7538,7 +7297,7 @@ fn format_typed_preferences(items: &[&SmartContextItem], compact: bool) -> Strin
     } else {
         text.push_str("📌 [PREFERENCES] User preferences (High precedence — MUST FOLLOW):\n");
         for (i, item) in items.iter().take(5).enumerate() {
-            let preview: String = item.value.chars().take(500).collect();
+            let preview: String = one_line(&item.value).chars().take(500).collect();
             text.push_str(&format!(
                 "{}. [PREFERENCE] {} (score: {:.2})\n",
                 i + 1,
@@ -8292,110 +8051,6 @@ fn response_text_contains_project_routing(response: &mcp_types::api::ContextResp
             .summary
             .as_deref()
             .is_some_and(|value| value.contains("[PROJECT_ROUTING]"))
-}
-
-/// How much of a memory or doc item's following lines the concise view folds
-/// into its `M:` line (#416).
-const CONCISE_MEMORY_LINE_MAX_CHARS: usize = 400;
-
-/// A `[CTX]` item line starts with its kind tag: `M:`, `W:`, `TN:`, `VC:`.
-fn is_ctx_item_line(line: &str) -> bool {
-    line.split_once(':').is_some_and(|(tag, _)| {
-        (1..=3).contains(&tag.len()) && tag.chars().all(|ch| ch.is_ascii_uppercase())
-    })
-}
-
-fn condense_context_for_concise(raw: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut in_ctx_block = false;
-    // The `M:` line a memory or doc item's body lines belong to: a runbook's
-    // first line is its title, and "promote replica-… with pg_ctl promote"
-    // was dropped as noise (#416).
-    let mut memory_line: Option<usize> = None;
-    // The lines of the `<system-reminder>` block being read, tags included.
-    let mut reminder: Option<Vec<String>> = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // The rules the person taught their agent arrive as a reminder block
-        // whose header is `[COACHING]`: kept whole and where it stands, as a
-        // lesson is. Any other reminder block is dropped, as it always was.
-        if reminder.is_some() {
-            if trimmed == "</system-reminder>" {
-                let mut block = reminder.take().unwrap_or_default();
-                if block.iter().any(|kept| kept.starts_with("[COACHING]")) {
-                    block.push(trimmed.to_string());
-                    out.extend(block);
-                }
-            } else if let Some(block) = reminder.as_mut() {
-                block.push(trimmed.to_string());
-            }
-            continue;
-        }
-        if trimmed == "<system-reminder>" && !in_ctx_block {
-            reminder = Some(vec![trimmed.to_string()]);
-            memory_line = None;
-            continue;
-        }
-
-        if trimmed == "[CTX]" {
-            in_ctx_block = true;
-            memory_line = None;
-            out.push("[CTX]".to_string());
-            continue;
-        }
-        if trimmed == "[/CTX]" {
-            in_ctx_block = false;
-            memory_line = None;
-            out.push("[/CTX]".to_string());
-            continue;
-        }
-
-        if in_ctx_block {
-            // Keep only high-signal scope lines; drop noisy code snippet lines.
-            if trimmed.starts_with("W:") || trimmed.starts_with("P:") || trimmed.starts_with("M:") {
-                memory_line = trimmed.starts_with("M:").then_some(out.len());
-                out.push(trimmed.to_string());
-            } else if is_ctx_item_line(trimmed) {
-                memory_line = None;
-            } else if let Some(index) = memory_line {
-                let kept = &mut out[index];
-                let room = CONCISE_MEMORY_LINE_MAX_CHARS.saturating_sub(kept.chars().count());
-                if room > 1 {
-                    kept.push(' ');
-                    kept.extend(trimmed.chars().take(room - 1));
-                }
-            }
-            continue;
-        }
-
-        if trimmed.starts_with("[LESSONS")
-            || trimmed.starts_with("[LESSON]")
-            || trimmed.starts_with("[PREF")
-            || trimmed.starts_with("[PREFERENCE]")
-            || trimmed.starts_with("[VCS]")
-            || trimmed.starts_with("[SKILL]")
-            || trimmed.starts_with("[SNAPSHOT]")
-            || trimmed.starts_with("[GROUNDING]")
-            || trimmed.starts_with("[PROJECT_ROUTING]")
-            || trimmed.starts_with("[RULES_NOTICE]")
-            || trimmed.starts_with("[VERSION]")
-            || trimmed.starts_with("[VERSION_NOTICE]")
-            || trimmed.starts_with("[CTX_TIMEOUT]")
-            || trimmed.starts_with("[SELF_HEAL]")
-        {
-            out.push(trimmed.to_string());
-        }
-    }
-
-    if out.is_empty() {
-        "Context loaded.".to_string()
-    } else {
-        out.join("\n")
-    }
 }
 
 /// On early session turns, run a lightweight `git log --oneline -5` to surface
@@ -9402,9 +9057,22 @@ impl ToolHandler for ContextTool {
         wire_response_context.register_rollout_decision(tokenizer_decision);
         let tokenizer_cache_namespace =
             crate::wire_tokens::cache_namespace_for_decision(tokenizer_decision);
+        let format_is = |name: &str| {
+            input
+                .format
+                .as_deref()
+                .is_some_and(|format| format.trim().eq_ignore_ascii_case(name))
+        };
+        // A minified pack is one line already.
+        let shorten_pack = concise_text && !format_is("minified");
         let wire_tokenizer_policy = ContextWireTokenizerPolicy {
             decision: tokenizer_decision,
             context: wire_response_context,
+            structured_asked: format_is("structured"),
+            session_key: context_session_key(
+                super::atlas_warm_cache::current_user_scope_token().as_deref(),
+                context_session_id.as_deref(),
+            ),
         };
 
         // Resolve folder path from request/session, and fall back to cwd when
@@ -9878,15 +9546,6 @@ impl ToolHandler for ContextTool {
                     }
                     let fast_notice_ids =
                         crate::domains::coordination::extract_notice_ids_from_text(&text);
-                    if !fast_notice_ids.is_empty() {
-                        spawn_mark_notices_delivered(
-                            &self.client,
-                            fast_is_http,
-                            workspace_id,
-                            context_session_id.clone(),
-                            fast_notice_ids,
-                        );
-                    }
                     let mut data = data;
                     attach_context_fast_route_metadata(&mut data, fast_route);
                     attach_scope_guidance(&mut data, workspace_id, project_id);
@@ -9898,12 +9557,19 @@ impl ToolHandler for ContextTool {
                             );
                         }
                     }
-                    return Ok(context_wire_result(
-                        text,
-                        data,
-                        wire_budget_tokens,
-                        &wire_tokenizer_policy,
-                    ));
+                    let answer =
+                        context_wire_result(text, data, wire_budget_tokens, &wire_tokenizer_policy);
+                    let delivered = delivered_notice_ids(&answer, fast_notice_ids);
+                    if !delivered.is_empty() {
+                        spawn_mark_notices_delivered(
+                            &self.client,
+                            fast_is_http,
+                            workspace_id,
+                            context_session_id.clone(),
+                            delivered,
+                        );
+                    }
+                    return Ok(answer);
                 }
                 Err(_) => {
                     metrics::counter!(
@@ -10141,28 +9807,33 @@ impl ToolHandler for ContextTool {
                     &cached_response,
                     &text,
                 );
-                if !warm_coordination_lines.is_empty() {
+                let joined = warm_coordination_lines.join("\n");
+                if !joined.is_empty() {
                     if !text.ends_with('\n') {
                         text.push('\n');
                     }
-                    let joined = warm_coordination_lines.join("\n");
                     text.push_str(&joined);
-                    let notice_ids =
-                        crate::domains::coordination::extract_notice_ids_from_text(&joined);
+                }
+                let answer = context_wire_result(
+                    text,
+                    structured,
+                    wire_budget_tokens,
+                    &wire_tokenizer_policy,
+                );
+                let delivered = delivered_notice_ids(
+                    &answer,
+                    crate::domains::coordination::extract_notice_ids_from_text(&joined),
+                );
+                if !delivered.is_empty() {
                     spawn_mark_notices_delivered(
                         &self.client,
                         warm_is_http,
                         workspace_id,
                         context_session_id.clone(),
-                        notice_ids,
+                        delivered,
                     );
                 }
-                return Ok(context_wire_result(
-                    text,
-                    structured,
-                    wire_budget_tokens,
-                    &wire_tokenizer_policy,
-                ));
+                return Ok(answer);
             }
         }
 
@@ -10771,7 +10442,8 @@ impl ToolHandler for ContextTool {
             None
         };
 
-        if let Some(pressure) = result.pressure.as_ref() {
+        let pressure = result.context_pressure();
+        if let Some(pressure) = pressure.as_ref() {
             if pressure_level_requires_checkpoint(&pressure.level) {
                 self.session
                     .mark_high_pressure_with_tokens(pressure.tokens.unwrap_or(session_tokens))
@@ -10813,8 +10485,17 @@ impl ToolHandler for ContextTool {
             }
         }
 
+        // The pack's kinds that get a block of their own below.
+        let shown_kinds = ShownKinds {
+            preferences: !result.preference_items().is_empty(),
+            lessons: !result.lesson_items().is_empty(),
+            vcs: !result.vcs_items().is_empty(),
+            skills: !result.skill_items().is_empty(),
+            snapshots: !result.transcript_snapshot_items().is_empty(),
+        };
+
         if is_compact {
-            let has_structured = structured_content_enabled();
+            let has_structured = !wire_tokenizer_policy.is_text_alone();
 
             // === CACHE-FRIENDLY LAYOUT ===
             // Static and slow-changing content comes first so subsequent
@@ -11131,8 +10812,8 @@ impl ToolHandler for ContextTool {
                     typed_lessons_rendered,
                 );
                 text.push('\n');
-                if concise_text {
-                    text.push_str(&condense_context_for_concise(&normalized));
+                if shorten_pack {
+                    text.push_str(&condense_context_for_concise(&normalized, shown_kinds));
                 } else {
                     text.push_str(&normalized);
                 }
@@ -11144,8 +10825,8 @@ impl ToolHandler for ContextTool {
                     typed_lessons_rendered,
                 );
                 text.push('\n');
-                if concise_text {
-                    text.push_str(&condense_context_for_concise(&normalized));
+                if shorten_pack {
+                    text.push_str(&condense_context_for_concise(&normalized, shown_kinds));
                 } else {
                     text.push_str(&normalized);
                 }
@@ -11510,9 +11191,14 @@ impl ToolHandler for ContextTool {
             }
         }
 
-        if let Some(notice) = context_pressure_notice(result.pressure.as_ref(), is_compact) {
-            text.push_str(&notice);
-        }
+        // What the service says beside its context text: what is not in the
+        // text of the answer is not seen.
+        let service_notes = context_answer::service_notes(
+            result.extra.get("errors"),
+            result.extra.get("warnings"),
+            &text,
+        );
+        text.push_str(&service_notes);
 
         // Proactive context enrichment: surface recent changes on early turns
         // (spawned in parallel with context_smart above). Bounded by the
@@ -11587,25 +11273,28 @@ impl ToolHandler for ContextTool {
             }
         }
 
+        // Said once for each level a session reaches, since every later answer
+        // would say the same. After the warm-cache write, like the notices.
+        if let Some(notice) = context_pressure_notice(pressure.as_ref(), is_compact) {
+            let level = pressure.as_ref().map_or("", |pressure| &pressure.level);
+            if wire_tokenizer_policy.is_news("pressure", level) {
+                text.push_str(&notice);
+            }
+        }
+
         // `[COORDINATION]` lines go after the warm-cache write so a later
         // warm emit never replays stale notices. Confirm `delivered` (never
-        // `acked`) once rendered into the response.
+        // `acked`) for those the response shows, below.
+        let mut rendered_notice_ids = Vec::new();
         if !coordination_block.is_empty() {
             if !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str(&coordination_block);
             if let Some(inbox) = coordination_inbox.as_ref() {
-                let notice_ids = crate::domains::coordination::inbox_notice_ids(
+                rendered_notice_ids = crate::domains::coordination::inbox_notice_ids(
                     inbox,
                     crate::domains::coordination::NOTICE_RENDER_LIMIT,
-                );
-                spawn_mark_notices_delivered(
-                    &self.client,
-                    context_is_http,
-                    workspace_id,
-                    context_session_id.clone(),
-                    notice_ids,
                 );
             }
         }
@@ -11661,12 +11350,19 @@ impl ToolHandler for ContextTool {
             }
         }
 
-        Ok(context_wire_result(
-            text,
-            structured,
-            wire_budget_tokens,
-            &wire_tokenizer_policy,
-        ))
+        let answer =
+            context_wire_result(text, structured, wire_budget_tokens, &wire_tokenizer_policy);
+        let delivered = delivered_notice_ids(&answer, rendered_notice_ids);
+        if !delivered.is_empty() {
+            spawn_mark_notices_delivered(
+                &self.client,
+                context_is_http,
+                workspace_id,
+                context_session_id.clone(),
+                delivered,
+            );
+        }
+        Ok(answer)
     }
 
     fn metadata(&self) -> &ToolMetadata {

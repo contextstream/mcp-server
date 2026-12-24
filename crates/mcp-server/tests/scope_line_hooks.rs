@@ -215,6 +215,29 @@ fn stored_text_that_quotes_a_scope_line_does_not_move_the_hook_scope() {
         );
     }
 
+    // The line a `context` answer ends with is read, since that answer is its
+    // text alone. One that names no related projects leaves them as they are.
+    let of_context = |workspace: &str, project: &str, more: &str| {
+        format!(
+            "[PREFERENCE] tabs\n- note: {other}\n\ncontextstream-scope: tool=context workspace_id={workspace} project_id={project}{more}"
+        )
+    };
+    let ask = json!({"user_message": "continue"});
+    sandbox.post("context", ask.clone(), &of_context(W2, P2, ""));
+    assert_eq!(sandbox.scope(), (W2.to_string(), P2.to_string()));
+    assert_eq!(sandbox.related(), vec![R1.to_string()]);
+    let related = format!(" related_project_ids={P3}");
+    sandbox.post("context", ask, &of_context(W1, P1, &related));
+    assert_eq!(sandbox.scope(), (W1.to_string(), P1.to_string()));
+    assert_eq!(sandbox.related(), vec![P3.to_string()]);
+    // In the answer of another tool it is stored text.
+    sandbox.post(
+        "project",
+        json!({"action": "working_set"}),
+        &of_context(W2, P2, ""),
+    );
+    assert_eq!(sandbox.scope(), (W1.to_string(), P1.to_string()));
+
     // A second scope line before the real one: the real one, last, is read.
     sandbox.post(
         "init",

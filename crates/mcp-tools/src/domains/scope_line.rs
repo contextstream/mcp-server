@@ -1,9 +1,9 @@
-//! The scope line: the last line of the text of an `init` answer.
+//! The scope line: the last line of the text of an `init` or `context` answer.
 //!
 //! Some clients give a hook only the text of a tool result: a stdio server
-//! returns no structured content for `init`. The text therefore ends with
-//! one line that names what the session resolved, in a form that is read
-//! without guessing:
+//! returns no structured content for `init`, and `context` answers in its text
+//! alone on every transport. The text therefore ends with one line that names
+//! what the session resolved, in a form that is read without guessing:
 //!
 //! ```text
 //! contextstream-scope: workspace_id=<id> project_id=<id> session_id=<id> related_project_ids=<id>,<id> progress=<json>
@@ -17,17 +17,30 @@
 //! there whenever the answer knows the working set, and empty when no project
 //! is related: that is how a reader learns a project left the set.
 //!
+//! The line of a `context` answer names its tool first:
+//!
+//! ```text
+//! contextstream-scope: tool=context workspace_id=<id> project_id=<id>
+//! ```
+//!
+//! It names the related projects only when they are not the ones this session
+//! was told last, since it is written on every turn. The two readers
+//! ([`ScopeLine::parse`] for `init`, [`ScopeLine::parse_context`]) do not take
+//! each other's line: most of a `context` text is stored text, where a line of
+//! an earlier `init` can stand.
+//!
 //! The text of a result can quote other text (a stored note, a transcript of
 //! an earlier answer, a row's excerpt), so a line that looks like this one is
 //! not taken for it. [`ScopeLine::parse`] reads the text's final line only,
 //! from its first character, and only when every word is a known key named
 //! once with a well-formed id (a `progress` value that is too long or no run
 //! identity is left out, and the ids are still read); anything else is no
-//! scope line. `init` writes
-//! the line itself, as the last line of its first text block, always: when it
-//! knows no usable id it writes [`NONE_LINE`], which names no scope, so stored
-//! text is never that line. A note added to the text after the tool ran goes
-//! before it ([`append_before_scope_line`]).
+//! scope line. Both tools write
+//! the line themselves, as the last line of their first text block, always:
+//! when `init` knows no usable id it writes [`NONE_LINE`], which names no
+//! scope, and `context` writes its line without one, so stored text is never
+//! that line. A note added to the text after the tool ran goes before it
+//! ([`append_before_scope_line`]).
 
 use serde_json::{json, Map, Value};
 
@@ -38,6 +51,9 @@ pub const PREFIX: &str = "contextstream-scope: ";
 /// scope: the server's session has just been left with no workspace and no
 /// project, and a reader forgets the scope it had recorded.
 pub const NONE_LINE: &str = "contextstream-scope: none";
+
+/// The first word of the line a `context` answer ends with.
+const CONTEXT_WORD: &str = "tool=context";
 
 /// Add `addition` to the end of a tool's text, but before the scope line the
 /// text ends with, if it ends with one: the scope line stays the last line.
@@ -106,10 +122,31 @@ fn well_formed_session_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
+/// What follows [`PREFIX`] on the final line of `text`, when that line begins
+/// with it.
+fn final_line(text: &str) -> Option<&str> {
+    text.trim_end().rsplit('\n').next()?.strip_prefix(PREFIX)
+}
+
 impl ScopeLine {
-    /// The line, or `None` when no id is known. An id the line would not be
-    /// read back with ([`ScopeLine::parse`]) is left out.
+    /// The line an `init` answer ends with, or `None` when no id is known. An
+    /// id the line would not be read back with ([`ScopeLine::parse`]) is left
+    /// out.
     pub fn render(&self) -> Option<String> {
+        self.words().map(|words| format!("{PREFIX}{words}"))
+    }
+
+    /// The line a `context` answer ends with. It is written without an id,
+    /// too: then it names no scope, and it is still the text's own last line.
+    pub fn render_for_context(&self) -> String {
+        match self.words() {
+            Some(words) => format!("{PREFIX}{CONTEXT_WORD} {words}"),
+            None => format!("{PREFIX}{CONTEXT_WORD}"),
+        }
+    }
+
+    /// The words of the line, `None` when no id is known.
+    fn words(&self) -> Option<String> {
         let mut words: Vec<String> = Vec::new();
         for (key, value, well_formed) in [
             (
@@ -144,7 +181,26 @@ impl ScopeLine {
                 words.push(format!("{}={word}", KEYS[4]));
             }
         }
-        Some(format!("{PREFIX}{}", words.join(" ")))
+        Some(words.join(" "))
+    }
+
+    /// The scope line the text of `tool`'s answer ends with. `init` and
+    /// `context` end their text with one; the text of every other tool is not
+    /// read for it, whatever it ends with.
+    pub fn of_answer(tool: &str, text: &str) -> Option<Self> {
+        match tool {
+            "init" => Self::parse(text),
+            "context" => Self::parse_context(text),
+            _ => None,
+        }
+    }
+
+    /// The scope line a `context` answer's `text` ends with: read as
+    /// [`ScopeLine::parse`] reads the one of `init`, after the word that names
+    /// the tool.
+    pub fn parse_context(text: &str) -> Option<Self> {
+        let words = final_line(text)?.strip_prefix(CONTEXT_WORD)?;
+        Self::from_words(words.strip_prefix(' ')?)
     }
 
     /// The scope line `text` ends with, if its final line is one. White
@@ -156,8 +212,10 @@ impl ScopeLine {
     /// left out. Any other final line is no scope line, and nothing before it
     /// is read.
     pub fn parse(text: &str) -> Option<Self> {
-        let last = text.trim_end().rsplit('\n').next()?;
-        let words = last.strip_prefix(PREFIX)?;
+        Self::from_words(final_line(text)?)
+    }
+
+    fn from_words(words: &str) -> Option<Self> {
         let mut scope = Self::default();
         let mut seen: Vec<&str> = Vec::new();
         for word in words.split(' ') {
@@ -260,6 +318,53 @@ mod tests {
             let text = format!("Session ready for workspace: Example\n\n{line}");
             assert_eq!(ScopeLine::parse(&text), Some(scope), "{line}");
         }
+    }
+
+    /// `init` and `context` read their own line and not each other's: stored
+    /// text in one can quote an earlier answer of the other.
+    #[test]
+    fn each_of_the_two_tools_reads_its_own_line() {
+        let scope = ScopeLine {
+            workspace_id: Some(WORKSPACE.to_string()),
+            project_id: Some(PROJECT.to_string()),
+            related_project_ids: Some(vec![WORKSPACE.to_string()]),
+            ..Default::default()
+        };
+        let of_init = format!("Session ready\n\n{}", scope.render().expect("a line"));
+        let of_context = format!("[PREFERENCE] tabs\n\n{}", scope.render_for_context());
+        assert!(
+            of_context.ends_with(&format!(
+                "\n{PREFIX}tool=context workspace_id={WORKSPACE} project_id={PROJECT} related_project_ids={WORKSPACE}"
+            )),
+            "{of_context}"
+        );
+        assert_eq!(ScopeLine::of_answer("init", &of_init), Some(scope.clone()));
+        assert_eq!(ScopeLine::of_answer("context", &of_context), Some(scope));
+        assert_eq!(ScopeLine::of_answer("context", &of_init), None);
+        assert_eq!(ScopeLine::of_answer("init", &of_context), None);
+        assert_eq!(ScopeLine::of_answer("project", &of_init), None);
+        assert_eq!(ScopeLine::of_answer("project", &of_context), None);
+        // Only the final line, whole.
+        for text in [
+            format!("{of_context}\nanother line"),
+            format!("{of_context} note=moved"),
+            of_context.replace("tool=context ", "tool=context  "),
+            of_context.replace("tool=context ", "tool=contexts "),
+        ] {
+            assert_eq!(ScopeLine::parse_context(&text), None, "{text}");
+        }
+    }
+
+    /// Without an id the line of `context` names no scope, and it still ends
+    /// the text, so that no stored line stands there.
+    #[test]
+    fn a_context_line_is_written_without_an_id_too() {
+        let line = ScopeLine::default().render_for_context();
+        assert_eq!(line, format!("{PREFIX}tool=context"));
+        assert_eq!(ScopeLine::parse_context(&line), None);
+        let mut text = format!("[TIME] now\n\n{line}");
+        append_before_scope_line(&mut text, "\n[VERSION] an update");
+        assert_eq!(text, format!("[TIME] now\n[VERSION] an update\n\n{line}"));
     }
 
     #[test]

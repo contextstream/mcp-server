@@ -5789,8 +5789,9 @@ impl MemoryTool {
         // update actions only send is_personal when the caller set it, and their title lookups
         // must not filter by the new visibility value being applied.
         let explicit_is_personal = input.is_personal;
-        // Lookups by reference filter on the caller's own is_personal; creates and lists take
-        // the account mode's default below.
+        // Lookups by reference and lists filter only on the is_personal the caller stated:
+        // unstated, the API returns the team's items and the caller's own. Creates take the
+        // account mode's default below.
         let lookup_is_personal = crate::domains::account_mode::lookup_is_personal(
             explicit_is_personal,
             state.team_context_degraded,
@@ -7443,7 +7444,7 @@ impl MemoryTool {
                     project_id,
                     status: input.todo_status,
                     priority: input.todo_priority,
-                    is_personal: input.is_personal,
+                    is_personal: lookup_is_personal,
                     scope: input.scope,
                     query: input.query,
                     created_after: input.created_after,
@@ -7713,7 +7714,7 @@ impl MemoryTool {
                     self.client.list_diagrams(
                         workspace_id,
                         project_id,
-                        input.is_personal,
+                        lookup_is_personal,
                         input.limit,
                         input.diagram_type,
                     ),
@@ -8054,7 +8055,7 @@ impl MemoryTool {
                             workspace_id,
                             project_id,
                             input.doc_type.as_deref(),
-                            input.is_personal,
+                            lookup_is_personal,
                             trimmed,
                             input.limit,
                         )
@@ -8089,7 +8090,7 @@ impl MemoryTool {
                         workspace_id,
                         project_id,
                         input.doc_type,
-                        input.is_personal,
+                        lookup_is_personal,
                         None,
                         input.limit,
                     ),

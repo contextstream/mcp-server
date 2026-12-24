@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Lists show the team's items in personal mode too.** `list_docs`, `list_todos` and `list_diagrams` left out the team's items when the session was in personal mode, and in team mode `list_todos` left out your own personal ones. Without `is_personal`, a list now shows both. State `is_personal` to see only one kind.
+
 ## 1.0.208
 
 - **The card ahead of an edit now arrives.** Before an agent's first edit of a file in a session, the hook shows what the change affects: the risk, the files that depend on it and the tests that cover it. The hook gave up its look-up after 150 ms, most answers take longer, and the file then counted as shown. It now waits up to 600 ms (`CONTEXTSTREAM_EDIT_SAFETY_CARD_WAIT_MS`, 100 to 3000), and a file without an answer gets its card with a later edit. When no answer comes, no edit asks again for a minute. The card now also works in a session that runs in a folder inside the project. It costs no credits on ContextStream's servers. `CONTEXTSTREAM_EDIT_SAFETY_CARD=0` turns it off.

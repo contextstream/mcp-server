@@ -4469,6 +4469,47 @@ mod personal_mode_reference_tests {
     }
 
     #[tokio::test]
+    async fn a_list_filters_on_is_personal_only_when_the_caller_states_it() {
+        // Personal mode used to add is_personal=true to every list, so a project's team docs,
+        // todos and diagrams were missing from it and the answer did not say so.
+        let item = json!({"id": TEAM_ITEM, "title": "Team item", "doc_type": "general",
+                          "diagram_type": "flowchart", "is_personal": false});
+        for (call, route) in [
+            (json!({"action": "list_docs"}), "docs"),
+            (json!({"action": "list_docs", "query": "Team item"}), "docs"),
+            (json!({"action": "list_todos"}), "todos"),
+            (json!({"action": "list_diagrams"}), "diagrams"),
+        ] {
+            for stated in [None, Some(true), Some(false)] {
+                let mut call = call.clone();
+                if let Some(stated) = stated {
+                    call["is_personal"] = json!(stated);
+                }
+                let (tool, listener) = personal_mode_tool().await;
+                let server = serve(
+                    listener,
+                    json!({"success": true, "data": {"items": [item.clone()], "total": 1}}),
+                    json!({"success": true, "data": {}}),
+                );
+                let result = tool.execute(call.clone()).await.expect("list");
+                let lines = server.await.expect("server");
+                let list = lines
+                    .iter()
+                    .find(|line| line.starts_with(&format!("GET /api/v1/{route}?")))
+                    .unwrap_or_else(|| panic!("no list request for {call}: {lines:?}"));
+                match stated {
+                    None => assert!(!list.contains("is_personal="), "{call}: {list}"),
+                    Some(stated) => assert!(
+                        list.contains(&format!("is_personal={stated}")),
+                        "{call}: {list}"
+                    ),
+                }
+                assert!(text_of(&result).contains("Team item"), "{call}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_team_doc_is_updated_and_deleted_by_its_exact_title_in_personal_mode() {
         let team_doc = json!({"id": TEAM_ITEM, "title": "Own team doc 492",
                               "doc_type": "general", "is_personal": false});

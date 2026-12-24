@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.211
 
 - **Calls are much faster in current Claude Code on a local install.** In a client that speaks the MCP version of July 28, 2026, every tool call first started a new session: twelve requests before the one it was about. A session is now started once and used for the calls after it, for up to ten minutes. It is started again after `init`, `account`, `workspace`, `project` or `delete`, after a call that failed, and when the folder's link, the default workspace or project, or the key changes. The hosted server was not affected.
 - **Messages from other agents could be lost.** When a session was started in the background before a tool call, the messages waiting for the agent were marked as delivered although it was never shown them. They now wait for `init`, `context` or the hooks. If an agent seems to have missed something, `coordination(action="inbox", include_delivered=true)` lists it.

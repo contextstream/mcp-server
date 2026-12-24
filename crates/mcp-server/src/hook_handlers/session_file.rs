@@ -19,6 +19,9 @@ pub(crate) struct SessionFile {
     /// The names of the last [`LAST_TOOLS`] tools called, oldest first.
     pub(crate) last_tools: Vec<String>,
     pub(crate) messages: Vec<Value>,
+    /// The last texts the agent wrote in its latest reply, oldest first, at most [`LATEST_TEXTS`]. A
+    /// long run is one reply: the message that holds it begins with what was said at its start.
+    pub(crate) latest_texts: Vec<String>,
     pub(crate) started_at: String,
 }
 
@@ -27,6 +30,8 @@ pub(crate) struct SessionFile {
 const FILE_EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 /// How many of the last tool names [`SessionFile::last_tools`] keeps.
 const LAST_TOOLS: usize = 10;
+/// How many texts of the latest reply [`SessionFile::latest_texts`] keeps.
+const LATEST_TEXTS: usize = 8;
 /// Most file edits named on one reply.
 const MAX_TURN_FILE_EDITS: usize = 64;
 /// Most tool names counted in `tool_counts`; later new names are only in `tool_call_count`.
@@ -55,6 +60,13 @@ struct Turn {
 }
 
 impl Turn {
+    /// The last texts of this reply in `latest`, if it has any.
+    fn keep_latest(&self, latest: &mut Vec<String>) {
+        if !self.reply.is_empty() {
+            *latest = self.reply[self.reply.len().saturating_sub(LATEST_TEXTS)..].to_vec();
+        }
+    }
+
     /// The reply as one message naming the turn's file edits, if the agent wrote or edited
     /// anything.
     fn flush(&mut self, messages: &mut Vec<Value>) {
@@ -103,6 +115,7 @@ pub(crate) fn parse_session_file(transcript_path: &str) -> SessionFile {
     let mut stats = SessionFile::default();
     let mut modified_files = HashSet::new();
     let mut turn = Turn::default();
+    let mut latest_texts: Vec<String> = Vec::new();
     let mut first_timestamp: Option<chrono::DateTime<chrono::FixedOffset>> = None;
     let mut last_timestamp: Option<chrono::DateTime<chrono::FixedOffset>> = None;
 
@@ -187,6 +200,7 @@ pub(crate) fn parse_session_file(transcript_path: &str) -> SessionFile {
                     continue;
                 }
                 if let Some(prompt) = typed_prompt(content) {
+                    turn.keep_latest(&mut latest_texts);
                     turn.flush(&mut stats.messages);
                     stats.messages.push(serde_json::json!({
                         "role": "user",
@@ -236,6 +250,7 @@ pub(crate) fn parse_session_file(transcript_path: &str) -> SessionFile {
             _ => {}
         }
     }
+    turn.keep_latest(&mut latest_texts);
     turn.flush(&mut stats.messages);
 
     stats.duration_seconds = match (first_timestamp, last_timestamp) {
@@ -250,10 +265,22 @@ pub(crate) fn parse_session_file(transcript_path: &str) -> SessionFile {
     // Account-setup secrets (codes, phone numbers, keys) never enter a
     // transcript. Scrub whole messages, then cap them as the live capture
     // does: a secret cut by the cap first could pass the scrub.
+    let account_setup = super::common::transcript_has_account_setup(&content);
     stats.messages = super::common::scrub_account_setup_messages_with_hint(
         std::mem::take(&mut stats.messages),
-        super::common::transcript_has_account_setup(&content),
+        account_setup,
     );
+    stats.latest_texts = super::common::scrub_account_setup_messages_with_hint(
+        latest_texts
+            .into_iter()
+            .map(|text| serde_json::json!({ "role": "assistant", "content": text }))
+            .collect(),
+        account_setup,
+    )
+    .iter()
+    .filter_map(|message| message.get("content").and_then(Value::as_str))
+    .map(capped)
+    .collect();
     for message in &mut stats.messages {
         if let Some(text) = message.get("content").and_then(Value::as_str) {
             message["content"] = Value::String(capped(text));
@@ -402,6 +429,37 @@ mod tests {
         let sent = stats.messages[0]["content"].as_str().unwrap();
         assert!(sent.len() <= 16 * 1024, "{}", sent.len());
         assert!(!sent.contains("+155555"), "{}", &sent[sent.len() - 40..]);
+    }
+
+    #[test]
+    fn the_latest_texts_are_the_end_of_the_latest_reply_and_scrubbed() {
+        let said = |text: &str| serde_json::json!({"type": "assistant", "content": text});
+        let mut lines = vec![
+            serde_json::json!({"type": "user", "content": "Land it"}),
+            said("An older reply"),
+            serde_json::json!({"type": "user", "content": "And now release it"}),
+        ];
+        lines.extend((0..20).map(|step| said(&format!("Step {step}"))));
+        // A run that has only called tools since the latest prompt keeps the reply before it.
+        let mut asked_again = lines.clone();
+        asked_again.push(serde_json::json!({"type": "user", "content": "Go on"}));
+        asked_again.push(serde_json::json!({"type": "tool_use", "name": "Edit", "input": {}}));
+        for lines in [lines, asked_again] {
+            let stats = parse(&lines);
+            assert_eq!(stats.latest_texts.len(), LATEST_TEXTS);
+            assert_eq!(stats.latest_texts.last().unwrap(), "Step 19");
+        }
+
+        let stats = parse(&[
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "mcp__contextstream__account", "input": {}},
+                {"type": "text", "text": "I call +15555550123"}]}}),
+        ]);
+        assert!(
+            !stats.latest_texts[0].contains("5555550123"),
+            "{:?}",
+            stats.latest_texts
+        );
     }
 
     #[test]

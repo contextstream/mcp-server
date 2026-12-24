@@ -379,6 +379,9 @@ async fn save_snapshot(
     }
 }
 
+/// Longest summary of a snapshot, in characters.
+const SUMMARY_CHARS: usize = 400;
+
 fn recent_user_requests(data: &TranscriptData) -> Vec<String> {
     data.messages
         .iter()
@@ -393,7 +396,20 @@ fn recent_user_requests(data: &TranscriptData) -> Vec<String> {
         .collect()
 }
 
+/// The last things the agent said, as many whole texts of its latest reply as fit, the latest always
+/// in it. In a long run the reply's own beginning is hours old.
 fn last_assistant_summary(data: &TranscriptData) -> String {
+    let mut latest = data.latest_texts.iter().rev();
+    if let Some(last) = latest.next() {
+        let mut summary = truncate_text(last, SUMMARY_CHARS);
+        for text in latest {
+            if summary.chars().count() + text.chars().count() + 2 > SUMMARY_CHARS {
+                break;
+            }
+            summary = format!("{text}\n\n{summary}");
+        }
+        return summary;
+    }
     data.messages
         .iter()
         .rev()
@@ -406,7 +422,7 @@ fn last_assistant_summary(data: &TranscriptData) -> String {
                     .starts_with("[Tool:")
         })
         .and_then(|msg| msg.get("content").and_then(|c| c.as_str()))
-        .map(|content| truncate_text(content, 400))
+        .map(|content| truncate_text(content, SUMMARY_CHARS))
         .unwrap_or_default()
 }
 
@@ -541,6 +557,35 @@ mod tests {
         assert_eq!(
             last_assistant_summary(&data),
             "Implemented the migration guard and updated tests.".to_string()
+        );
+    }
+
+    /// A run of a day is one reply. Its snapshot began with the first sentence of that day.
+    #[test]
+    fn a_long_runs_summary_is_what_was_said_last() {
+        let texts: Vec<String> = (0..60)
+            .map(|step| format!("Step {step}: {}", "a sentence about it ".repeat(4)))
+            .collect();
+        let data = TranscriptData {
+            messages: vec![serde_json::json!({"role": "assistant", "content": texts.join("\n\n")})],
+            latest_texts: texts[52..].to_vec(),
+            ..Default::default()
+        };
+        let summary = last_assistant_summary(&data);
+        assert!(!summary.contains("Step 0:"), "{summary}");
+        assert!(summary.starts_with("Step 56:"), "{summary}");
+        assert!(summary.trim_end().ends_with("about it"), "{summary}");
+        assert!(summary.contains("Step 59:"), "{summary}");
+        assert!(summary.chars().count() <= SUMMARY_CHARS);
+
+        // One text longer than the summary is cut at its end, as before.
+        let data = TranscriptData {
+            latest_texts: vec!["Earlier".to_string(), "b".repeat(500)],
+            ..Default::default()
+        };
+        assert_eq!(
+            last_assistant_summary(&data),
+            format!("{}...", "b".repeat(400))
         );
     }
 

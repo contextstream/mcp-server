@@ -32,6 +32,12 @@ pub struct ReadOnlyTwin {
     pub title: &'static str,
     pub description: &'static str,
     pub actions: &'static [&'static str],
+    /// The parameters listed beside `action`: the ones its reads use. A call
+    /// may still send any other parameter of the tool.
+    pub fields: &'static [&'static str],
+    /// What a parameter means to a read, where the tool's own text is about
+    /// its writes too.
+    pub field_texts: &'static [(&'static str, &'static str)],
 }
 
 /// Every twin. An action belongs here only when it changes nothing a person
@@ -41,10 +47,7 @@ pub const READ_ONLY_TWINS: &[ReadOnlyTwin] = &[
         name: "memory_read",
         tool: "memory",
         title: "Read Memory",
-        description: "Read ContextStream memory without changing anything: search, decisions, \
-                      docs, events, tasks, todos, knowledge nodes, diagrams and past-session \
-                      transcripts. Same arguments as memory(action=...) for these actions. Use \
-                      this for every read; use `memory` only to create, update or delete.",
+        description: "Read what ContextStream remembers; changes nothing: search (start here), decisions, docs, tasks, todos, events, knowledge nodes, diagrams, and transcripts of past sessions. Use `memory` only to create, change or delete.",
         actions: &[
             "search",
             "decisions",
@@ -73,26 +76,23 @@ pub const READ_ONLY_TWINS: &[ReadOnlyTwin] = &[
             "team_discussions",
             "team_transcript_topics",
         ],
+        fields: &["category", "client_name", "completed_after", "completed_before", "created_after", "created_before", "diagram_id", "diagram_type", "doc_id", "doc_type", "due_after", "due_before", "event_id", "event_type", "is_personal", "limit", "max_chars", "node_id", "node_type", "offset", "project_id", "query", "scope", "session_id", "since", "sort", "source", "started_after", "started_before", "status", "target_project", "task_id", "task_status", "todo_id", "todo_priority", "todo_status", "transcript_id", "updated_after", "updated_before", "workspace_id"],
+        field_texts: &[("event_type", ""), ("is_personal", "Only yours, or only the team's"), ("offset", "Where the page starts; get_doc: the character"), ("scope", "list_todos: all, personal or team"), ("session_id", "list_transcripts"), ("workspace_id", "UUID from init or context; reading tasks needs it")],
     },
     ReadOnlyTwin {
         name: "workspace_read",
         tool: "workspace",
         title: "Read Workspaces",
-        description: "List ContextStream workspaces, read one, list its members, or see its \
-                      shared knowledge (the workspaces it shares knowledge with and uses \
-                      knowledge from), without changing anything. Same arguments as \
-                      workspace(action=...) for these actions. Use `workspace` only to create, \
-                      delete or change a workspace or its links.",
+        description: "Read workspaces; changes nothing: list, get, team_members, sharing (which workspaces share knowledge). Use `workspace` to change one.",
         actions: &["list", "get", "team_members", "sharing"],
+        fields: &["limit", "offset", "page", "page_size", "workspace_id"],
+        field_texts: &[],
     },
     ReadOnlyTwin {
         name: "project_read",
         tool: "project",
         title: "Read Projects",
-        description: "List and inspect ContextStream projects without changing anything: \
-                      list, get, overview, statistics, files, index status and history, and \
-                      team projects. Same arguments as project(action=...) for these actions. \
-                      Use `project` to create, index, update or delete.",
+        description: "Read projects; changes nothing: list, get, overview, statistics, files, index_status, index_history, team_projects. Use `project` to create, index or change one.",
         actions: &[
             "list",
             "get",
@@ -106,16 +106,14 @@ pub const READ_ONLY_TWINS: &[ReadOnlyTwin] = &[
             // repository, so the hosted gateway always refuses it (#325).
             // `project(action="recent_changes")` still runs on stdio.
         ],
+        fields: &["branch", "limit", "machine_id", "offset", "page", "page_size", "path_pattern", "project_id", "since", "sort_by", "sort_order", "until", "workspace_id"],
+        field_texts: &[],
     },
     ReadOnlyTwin {
         name: "session_read",
         tool: "session",
         title: "Read Session History",
-        description: "Read lessons, plans, plan loops and their tickets, recaps, past sessions \
-                      and decision traces without changing anything. Same arguments as \
-                      session(action=...) for these actions. Use `session` to capture, update \
-                      or resume, to start, advance or resolve a loop, and to attach or detach \
-                      a ticket.",
+        description: "Read lessons, plans, plan loops and their tickets, recaps, past sessions (recall, resume_list) and why a decision was made (decision_trace); changes nothing. Use `session` to capture, update or resume.",
         actions: &[
             "get_lessons",
             "recall",
@@ -133,19 +131,14 @@ pub const READ_ONLY_TWINS: &[ReadOnlyTwin] = &[
             "suggested_rules_stats",
             "list_coached_rules",
         ],
+        fields: &["account_mode", "after", "category", "include_tasks", "limit", "loop_id", "loop_state", "min_confidence", "offset", "plan_id", "project_id", "query", "scope", "session_id", "severity", "status", "target_project", "title", "workspace_id"],
+        field_texts: &[("account_mode", ""), ("limit", ""), ("query", "Search words, or a plan's title"), ("scope", "resume_list: project (default) or workspace"), ("session_id", "resume_list: the session_id init returned, so that your own session is left out"), ("status", "Of a plan"), ("title", "Of a plan")],
     },
     ReadOnlyTwin {
         name: "graph_read",
         tool: "graph",
         title: "Read Code & Knowledge Graph",
-        description: "Read ContextStream code, knowledge, product/design and business ops graphs \
-                      without changing anything: dependencies, impact, usages, call_path, related, \
-                      path, decisions, contradictions, cached code_drift, quality metrics, \
-                      lineage, meeting_brief, universal_impact, entity_search, cross_project, \
-                      health_digest, pr_brief and hotspots. Impact takes target_id (symbol or file), \
-                      file_path or changed_files. Use this for every read; use `graph` \
-                      only for writes (ingest, quality_snapshot, resolve_contradiction, resolve_drift, entity_upsert, relation_upsert, \
-                      event_ingest, install_domain_pack, outbox ops or code_drift refresh=true).",
+        description: "Ask the code and knowledge graph; changes nothing. Before a change: impact (what breaks, covering tests, owners; by target_id, file_path or changed_files), dependencies, usages, call_path, pr_brief. Code health: hotspots, health_digest, circular_dependencies, unused_code, complexity_metrics, quality_*. Knowledge: decisions, contradictions, code_drift (retired values still in code), related, path, lineage, entity_search, universal_impact, cross_project, meeting_brief. To find code by its text use `search`.",
         actions: &[
             "dependencies",
             "impact",
@@ -171,6 +164,8 @@ pub const READ_ONLY_TWINS: &[ReadOnlyTwin] = &[
             "pr_brief",
             "hotspots",
         ],
+        fields: &["agenda", "attendees", "calendar_event_id", "change_type", "changed_files", "direction", "element_name", "element_type", "end_date", "entity_id", "file_path", "include_code", "include_linked_workspaces", "include_transitive", "kind", "limit", "max_depth", "meeting_id", "node_id", "offset", "project_id", "pull_number", "query", "relation_types", "source_id", "source_node_id", "source_type", "start_date", "status", "target_id", "target_kind", "target_node_id", "target_type", "title", "workspace_id"],
+        field_texts: &[("entity_id", "lineage, universal_impact"), ("status", "entity_search: active, at_risk, blocked or archived")],
     },
 ];
 
@@ -218,11 +213,10 @@ impl ReadOnlyTwinTool {
 }
 
 /// The tool's own schema with `action` narrowed to its read actions and
-/// required. Conditional rules at the root name write actions, so they go.
-/// The parameters keep their types and values but not their prose: the twin
-/// is listed beside its tool, whose schema documents every parameter, and
-/// copying that prose made each twin nearly as large as its tool (#330 retest:
-/// the four twins added 25 KB to every listing).
+/// required, and with the twin's own words for the parameters that mean
+/// something narrower to a read. Conditional rules at the root name write
+/// actions, so they go. Calls are checked against this schema, which keeps
+/// every parameter of the tool; [`listed_schema`] is what a client is shown.
 fn twin_schema(twin: &ReadOnlyTwin, tool_schema: &Value) -> Value {
     let mut schema = tool_schema.clone();
     let Some(root) = schema.as_object_mut() else {
@@ -231,25 +225,24 @@ fn twin_schema(twin: &ReadOnlyTwin, tool_schema: &Value) -> Value {
     for key in ["allOf", "anyOf", "oneOf", "if", "then", "else"] {
         root.remove(key);
     }
-    root.insert("description".to_string(), json!(twin.description));
+    root.remove("description");
     let properties = root
         .entry("properties")
         .or_insert_with(|| json!({}))
         .as_object_mut();
     if let Some(properties) = properties {
-        for property in properties.values_mut() {
-            strip_descriptions(property);
+        for (name, text) in twin.field_texts {
+            if let Some(property) = properties.get_mut(*name).and_then(Value::as_object_mut) {
+                if text.is_empty() {
+                    property.remove("description");
+                } else {
+                    property.insert("description".to_string(), json!(text));
+                }
+            }
         }
         properties.insert(
             "action".to_string(),
-            json!({
-                "type": "string",
-                "enum": twin.actions,
-                "description": format!(
-                    "What to read. Every action only reads; to change anything use `{}`.",
-                    twin.tool
-                ),
-            }),
+            json!({"type": "string", "enum": twin.actions}),
         );
     }
     match root.get_mut("required") {
@@ -260,6 +253,19 @@ fn twin_schema(twin: &ReadOnlyTwin, tool_schema: &Value) -> Value {
         }
         _ => {
             root.insert("required".to_string(), json!(["action"]));
+        }
+    }
+    schema
+}
+
+/// The schema a client is shown for the tool `name`: a twin lists only the
+/// parameters its reads use, since what a write takes only distracts there
+/// and is paid for in every session. Any other tool's schema is as given.
+pub fn listed_schema(name: &str, mut schema: Value) -> Value {
+    if let Some(twin) = READ_ONLY_TWINS.iter().find(|twin| twin.name == name) {
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            properties
+                .retain(|field, _| field == "action" || twin.fields.contains(&field.as_str()));
         }
     }
     schema
@@ -492,43 +498,37 @@ mod tests {
     }
 
     #[test]
-    fn a_twin_schema_keeps_types_and_values_but_not_the_tools_prose() {
+    fn a_twin_lists_only_what_its_reads_use_and_still_takes_the_rest() {
         let tool_schema = json!({
             "type": "object",
             "description": "the tool",
             "properties": {
                 "action": {"type": "string", "enum": ["search", "delete_doc"], "description": "long"},
-                "query": {"type": "string", "description": "What to look for, at length."},
-                "filters": {
-                    "type": "object",
-                    "description": "Filters.",
-                    "properties": {
-                        "tags": {"type": "array", "items": {"type": "string", "description": "A tag."}},
-                        "description": {"type": "string", "description": "A parameter with that name."}
-                    }
-                },
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10, "description": "How many."}
+                "query": {"type": "string", "description": "Search words"},
+                "offset": {"type": "integer", "description": "Of the list"},
+                "ops": {"type": "array", "description": "update_doc: the edits"}
             }
         });
         let schema = twin_schema(memory_twin(), &tool_schema);
-        let properties = &schema["properties"];
-        assert_eq!(properties["query"], json!({"type": "string"}));
+        // What a call is checked against: every parameter of the tool.
+        assert_eq!(schema["properties"]["ops"]["type"], "array");
         assert_eq!(
-            properties["limit"],
-            json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 10})
+            schema["properties"]["action"]["enum"],
+            json!(memory_twin().actions)
         );
+        // The tool's own words, or the twin's where a read means less.
+        assert_eq!(schema["properties"]["query"]["description"], "Search words");
         assert_eq!(
-            properties["filters"],
-            json!({"type": "object", "properties": {
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "description": {"type": "string"}
-            }})
+            schema["properties"]["offset"]["description"],
+            "Where the page starts; get_doc: the character"
         );
-        // The twin's own words stay: what it is, and what `action` reads.
-        assert_eq!(schema["description"], json!(memory_twin().description));
-        assert!(properties["action"]["description"]
-            .as_str()
-            .is_some_and(|text| text.contains("only reads")));
+        let listed = listed_schema("memory_read", schema.clone());
+        let mut fields: Vec<_> = listed["properties"].as_object().unwrap().keys().collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["action", "offset", "query"]);
+        assert_eq!(listed["required"], json!(["action"]));
+        // Any other tool is listed as it is.
+        assert_eq!(listed_schema("memory", schema.clone()), schema);
     }
 
     fn memory_twin() -> &'static ReadOnlyTwin {
@@ -641,7 +641,6 @@ mod tests {
         );
         assert_eq!(schema["required"], json!(["action"]));
         assert!(schema.get("allOf").is_none());
-        assert_eq!(schema["properties"]["query"], json!({"type": "string"}));
     }
 
     #[test]

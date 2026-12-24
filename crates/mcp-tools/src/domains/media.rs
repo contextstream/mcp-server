@@ -1137,7 +1137,7 @@ impl ToolHandler for MediaTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "media".to_string(),
             title: "Media Operations".to_string(),
-            description: "Media operations for indexed assets: photos/images, videos, audio, and documents/PDFs. Actions: index (upload URL/local assets and trigger ML processing; on the hosted MCP gateway, local file_path returns a presigned upload_url, headers, curl command, and follow-up complete_upload call so the client uploads directly; accepts is_personal), upload_url (start a client-side upload and return the presigned PUT URL, headers, and curl command without reading disk; accepts is_personal), complete_upload (finalize a client-side upload by content_id so indexing starts; accepts is_personal), update (update an existing asset's visibility via is_personal, or its title, description, or tags using the API content update route), status (check processing), search (semantic search with Knowledge Stream fallback), get_clip (extract video/audio clip details with output_format: remotion/ffmpeg/raw), list (to delete an asset: the `delete` tool, action=\"media.delete\").".to_string(),
+            description: "Images, video, audio and documents (PDF, slides): index (upload a local file or a URL and process it), status, search (what is seen, said or written in them), get_clip (a video or audio clip for remotion, ffmpeg or raw), update (title, description, tags, visibility), list. When the server cannot read your disk, index and upload_url answer with an upload link and a curl command: run it, then call complete_upload with the content_id. Delete: `delete` (media.delete).".to_string(),
             category: ToolCategory::Ai,
             annotations: ToolAnnotations::destructive(),
             is_pro: true,
@@ -1150,84 +1150,84 @@ impl ToolHandler for MediaTool {
             .description("Media asset operations for photos/images, videos, audio, and documents/PDFs")
             .string_enum(
                 "action",
-                "Action to perform (index, upload_url, complete_upload, update, status, search, get_clip, list, delete)",
+                "",
                 VALID_ACTIONS,
                 true,
             )
             // Common fields
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
             .string(
                 "target_project",
-                "Target child project by folder name or project name (e.g. 'contextstream', 'mcp-server')",
+                "A project by name, instead of project_id",
                 false,
             )
             // Index / upload_url fields
             .string(
                 "file_path",
-                "Local path to a media asset (photo/image, video, audio, document/PDF). In local MCP mode the file is uploaded directly; on the hosted MCP gateway, index/upload_url returns a presigned upload_url, headers, curl upload command, and complete_upload follow-up without reading gateway disk.",
+                "A local file",
                 false,
             )
             .string(
                 "filename",
-                "File name for upload_url when file_path is not given (defaults to the basename of file_path)",
+                "upload_url without file_path",
                 false,
             )
-            .string("external_url", "External URL to a media asset (http/https only; IP-literal private/loopback/link-local/metadata hosts are rejected as a best-effort pre-filter — authoritative SSRF checks run server-side at fetch time)", false)
+            .string("external_url", "http or https, public addresses only", false)
             .integer(
                 "size_bytes",
-                "File size in bytes for hosted index or upload_url (pass when known; if required by the API and omitted, the error returns the exact stat command to measure it)",
+                "upload_url, hosted index: the file's size, when known",
                 false,
             )
             .string(
                 "mime_type",
-                "MIME type for hosted index or upload_url (guessed from file extension when omitted, e.g. application/pdf, image/png)",
+                "Guessed from the name when omitted",
                 false,
             )
-            .string("title", "Optional display title for the media asset (used with index, upload_url, update)", false)
-            .string("description", "Optional description for the media asset (used with update)", false)
+            .string("title", "", false)
+            .string("description", "", false)
             .boolean(
                 "is_personal",
-                "Asset visibility on index, upload_url, complete_upload, and update: false shares the asset with the team (stores visibility:team), true keeps it personal to the uploader (stores visibility:personal); omitting it leaves the default or existing visibility unchanged.",
+                "true: only you see it; false: the team does; omit to leave it",
                 false,
             )
             .boolean(
                 "allow_broad",
-                "Opt in to index a file_path outside the active project root (P0 ingestion containment). Does not bypass the filename/dirname secret filter or the size cap (those always apply). Also settable via CONTEXTSTREAM_ALLOW_BROAD_INGEST=1.",
+                "index a file outside the project folder. Secret-looking files and the size limit are refused all the same",
                 false,
             )
             .string_enum(
                 "content_type",
-                "Type of media content. Canonical values: video, audio, image, document. Friendly aliases are normalized: photos/images -> image; docs/PDFs/slides -> document.",
+                "photos and pictures are image; PDFs and slides are document",
                 VALID_CONTENT_TYPES,
                 false,
             )
-            .array("tags", "Tags to associate with media", "string", false)
+            .array("tags", "", "string", false)
             // Complete / Update / Status / get_clip / delete fields
             .uuid(
                 "content_id",
-                "Content ID from index/upload_url/list/search results (required for complete_upload, update, status, get_clip, delete)",
+                "From index, upload_url, list or search",
                 false,
             )
             // Search fields
-            .string("query", "Semantic search query for indexed media content, transcripts, OCR/document text, titles, and tags", false)
+            .string("query", "What to find in pictures, speech, text, titles and tags", false)
             .array(
                 "content_types",
-                "Filter to specific media content types (video, audio, image, document). Friendly aliases are normalized: photos/images -> image; docs/PDFs/slides -> document.",
+                "Filter: video, audio, image, document",
                 "string",
                 false,
             )
-            .integer("limit", "Maximum results", false)
+            .integer("limit", "", false)
             // Clip fields
-            .string("start", "Start time (e.g., '1:34', '94s')", false)
-            .string("end", "End time (e.g., '2:15', '135s')", false)
+            .string("start", "e.g. 1:34 or 94s", false)
+            .string("end", "e.g. 2:15 or 135s", false)
             .string_enum(
                 "output_format",
-                "Output format for clip",
+                "get_clip",
                 VALID_OUTPUT_FORMATS,
                 false,
             )
-            .integer("fps", "Frames per second for remotion format", false)
+            .integer("fps", "get_clip for remotion", false)
             .build()
     }
 }

@@ -117,7 +117,7 @@ const MAX_PLAN_ITEMS: usize = 100;
 const MAX_LINKS: usize = 20;
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-pub(crate) const TOOL_DESCRIPTION: &str = "Show your work live. People watch agents' runs in ContextStream as they happen: who is working on what, the current step, the checklist, what is blocked. Report yours; it is one quick call.\n\nCall it:\n- when you start work on a ticket, a plan step or any multi-step task (title, ticket_id when there is one, step, plan);\n- whenever your step or checklist changes;\n- when you open a PR, a preview or a deploy (links);\n- when you are blocked or need a person (waiting);\n- when you finish (status, with an honest summary of what was done and what was not).\n\nstep = what you are doing now, in plain words. plan = your whole checklist each time: [{title, state: done|in_progress|next}]. Give percent only when it is real. action defaults to report; get reads one run, list the runs in the workspace; reply and decline answer what a person sent your run. If a call says progress was not recorded, carry on with your work and do not retry it. Full field reference: help(action=\"reference\", topic=\"progress_tool\").";
+pub(crate) const TOOL_DESCRIPTION: &str = "Show your work live: people watch agents' runs in ContextStream as they happen. Report (the default action) in one quick call:\n- when you start a ticket, a plan step or any multi-step task (title, ticket_id if there is one, step, plan);\n- whenever your step or checklist changes;\n- when you open a PR, preview or deploy (links), or are blocked or need a person (waiting);\n- when you finish (status, and a summary that is honest about what was not done).\nget reads one run, list the workspace's; reply and decline answer what a person sent your run. If progress was not recorded, carry on and do not retry.";
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
@@ -1172,25 +1172,25 @@ impl ToolHandler for ProgressTool {
             .description("Report what you are doing now, so people can watch your work live.")
             .string_enum(
                 "action",
-                &crate::schema::with_reference_topic("report (the default when left out), get, list, reply or decline", "progress_tool"),
+                &crate::schema::with_reference_topic("Default report", "progress_tool"),
                 VALID_ACTIONS,
                 false,
             )
             .string(
                 "step",
-                "What you are doing now, in plain words, e.g. \"Running the migration tests\" (for report)",
+                "What you do now, in plain words, e.g. \"Running the migration tests\"",
                 false,
             )
             .property(
                 "plan",
                 json!({
                     "type": "array",
-                    "description": "Your checklist, whole each time (for report)",
+                    "description": "Your whole checklist, each time",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "title": { "type": "string", "description": "The item, in a few words" },
-                            "state": { "type": "string", "enum": PLAN_ITEM_STATES, "description": "done, in_progress, next (not started) or skipped" }
+                            "title": { "type": "string", "description": "" },
+                            "state": { "type": "string", "enum": PLAN_ITEM_STATES, "description": "next is not started" }
                         },
                         "required": ["title", "state"]
                     }
@@ -1199,41 +1199,41 @@ impl ToolHandler for ProgressTool {
             )
             .string(
                 "title",
-                "What this piece of work is, in a few words (for report; give it on the first report)",
+                "What the work is, in a few words; on the first report",
                 false,
             )
             .string(
                 "ticket_id",
-                "The ticket this work is for (for report: an open ticket moves to in_progress); for get and list, the ticket whose runs to read",
+                "The ticket it is for (an open one moves to in_progress); get, list: filter",
                 false,
             )
             .string(
                 "loop_id",
-                "The plan loop this work belongs to (for report); for list, the loop whose runs to read",
+                "The plan loop it belongs to; list: filter",
                 false,
             )
-            .string("step_id", "The plan step this work is for (for report)", false)
-            .string("plan_id", "The saved plan this work follows (for report)", false)
+            .string("step_id", "The plan step it is for", false)
+            .string("plan_id", "The saved plan it follows", false)
             .number(
                 "percent",
-                "How far along, 0-100, only when it is real, e.g. 3 of 12 files done (for report)",
+                "0-100, only when it is real, e.g. 3 of 12 files",
                 false,
             )
             .string(
                 "remaining",
-                "What is left, in words, e.g. \"2 test files\" (for report)",
+                "What is left, e.g. \"2 test files\"",
                 false,
             )
             .string(
                 "milestone",
-                "Something worth noting, e.g. \"Tests green\" (for report)",
+                "Something worth noting, e.g. \"Tests green\"",
                 false,
             )
             .property(
                 "links",
                 json!({
                     "type": "array",
-                    "description": "A PR, preview or deploy you opened (for report)",
+                    "description": "PRs, previews and deploys you opened",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1250,10 +1250,10 @@ impl ToolHandler for ProgressTool {
                 "waiting",
                 json!({
                     "type": "object",
-                    "description": "What you are blocked on (for report); the next report with a step says you are working again",
+                    "description": "What blocks you; the next step you report ends it",
                     "properties": {
-                        "on": { "type": "string", "enum": WAITING_ON, "description": "person when you need someone to answer or decide" },
-                        "question": { "type": "string", "description": "What you need, as you would ask the person" }
+                        "on": { "type": "string", "enum": WAITING_ON, "description": "person: someone must answer or decide" },
+                        "question": { "type": "string", "description": "As you would ask the person" }
                     },
                     "required": ["on"]
                 }),
@@ -1261,54 +1261,54 @@ impl ToolHandler for ProgressTool {
             )
             .string_enum(
                 "status",
-                "Where the run stands (for report): working, waiting_input, waiting_approval, or, to finish it, completed, partial, stopped, failed or cancelled",
+                "The last five finish the run",
                 RUN_STATUSES,
                 false,
             )
             .string(
                 "summary",
-                "When you finish: what was done and what was not, honestly (for report)",
+                "At the end: what was done and what was not",
                 false,
             )
             .string(
                 "run_key",
-                "A stable name for this piece of work. Left out, one session working one ticket is one run; pass your own when several agents share a session, or to start a separate run",
+                "A stable name, when several agents share a session or for a separate run",
                 false,
             )
             .string(
                 "run_id",
-                "The run to read (for get); a report returns it and list shows it",
+                "get: from report or list",
                 false,
             )
             .string(
                 "delivery_id",
-                "For reply and decline: the delivery, as the line under the answer or message named it",
+                "reply, decline: the id named under the person's message",
                 false,
             )
             .string(
                 "note",
-                "For reply: what you did, or your answer to the person, in a sentence or two (they see it with the run)",
+                "reply: what you did, in a sentence or two; the person sees it",
                 false,
             )
             .string(
                 "reason",
-                "For decline: moot (it no longer applies), cannot_apply, or why in your own words",
+                "decline: moot, cannot_apply, or why in your own words",
                 false,
             )
             .boolean(
                 "active",
-                "For list: true for runs still going, false for ended runs",
+                "list: true for runs still going, false for ended ones",
                 false,
             )
-            .integer("limit", "Most runs list returns", false)
+            .integer("limit", "", false)
             .uuid(
                 "workspace_id",
-                "Workspace ID. Defaults to the session's.",
+                "UUID, default the session's",
                 false,
             )
             .uuid(
                 "project_id",
-                "Project ID. Defaults to the session's project.",
+                "UUID, default the session's",
                 false,
             )
             .build()

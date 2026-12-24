@@ -941,7 +941,7 @@ impl CapsuleTool {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const CAPSULE_TOOL_DESCRIPTION: &str = "ContextCapsule: portable, shareable snapshots of project or session context and self-contained code-review packets. LIVE CAPSULE: call action=live for ChatGPT, Claude, Gemini or any AI app (action=live_read reads /live or /mcp links). REVIEW CAPSULE: pass review={base,head,task,...} to action=create (scrubs secrets locally from git diff), open with action=open, answer with action=review_answer (list with review_answers; mint reviewer key with review_credential). Also: open a /c/<token> link or capsule_<uuid> (action=open); create/share/bootstrap_prompt/graph/list/audit.\n\nHandoffs MUST create `entity(kind=\"handoff\", action=\"create\", ...)`; if a bundle or link is also wanted, create the entity AND this capsule and return both (a capsule is not a replacement). Never HANDOFF.md, a scratch prompt, or prose.\n\nNot for turn-by-turn retrieval (use `context`). Full reference: help(action=\"reference\", topic=\"capsule\").";
+const CAPSULE_TOOL_DESCRIPTION: &str = "A link or bundle that carries project context to another AI app or person.\n- live: ONE call gives a link that ChatGPT, Claude, Gemini or any AI app reads live; no create or share before it. live_read asks such a /live or /mcp link a question.\n- create, then share: a frozen or curated bundle of a project or session. open reads a /c/<token> link or a capsule id.\n- Review packet: create with review={base, head, task, ...} packs a local git diff, scrubbed of secrets, for a reviewer who has no access to the repository; they use open and review_answer, and review_answers lists the replies. To ask a person or team for a review, use entity(kind=\"review\").\nA handoff ALWAYS creates entity(kind=\"handoff\"), and a capsule as well only when a bundle or link is wanted. Not for turn-by-turn context (use `context`).";
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
@@ -1985,158 +1985,158 @@ impl ToolHandler for CapsuleTool {
                 VALID_ACTIONS,
                 true,
             )
-            .string("capsule_id", "ContextCapsule ID", false)
-            .string("share_token", "Existing brain_/capsule_ share token", false)
-            .string("share_id", "ContextCapsule share UUID", false)
-            .string("url", "ContextCapsule or AI Brain share URL", false)
-            .string_enum("format", "Output format", VALID_FORMATS, false)
-            .boolean("hydrate", "Whether to fully hydrate the capsule", false)
-            .string("chunk_id", "Chunk ID for chunk action", false)
-            .string("cursor_chunk_id", "NDJSON stream cursor chunk ID", false)
+            .string("capsule_id", "", false)
+            .string("share_token", "A brain_ or capsule_ token", false)
+            .string("share_id", "UUID", false)
+            .string("url", "A capsule or share link", false)
+            .string_enum("format", "", VALID_FORMATS, false)
+            .boolean("hydrate", "Load the whole capsule", false)
+            .string("chunk_id", "", false)
+            .string("cursor_chunk_id", "stream: where to go on", false)
             .string_enum(
                 "audience",
-                "Share audience. team creates an authenticated member link; external_agent/public_link/support create token-gated links. self is valid for capsule policy but does not mint share tokens.",
+                "share: team makes a link for signed-in members; external_agent, public_link and support make a link with a token",
                 VALID_AUDIENCES,
                 false,
             )
             .integer(
                 "expires_in_days",
-                "Share expiry in days (defaults: team=7, external_agent/public_link/support=3, clamped to 7 unless allow_risky_policy=true). For action=live: 1-30, default 7; over 7 needs allow_risky_policy=true.",
+                "share: default 7 for team, else 3. live: 1-30, default 7. Over 7 for outsiders needs allow_risky_policy",
                 false,
             )
             .boolean(
                 "multi_use",
-                "Allow the share to be opened multiple times until expires_at. Defaults to true for team links and false for external_agent/public_link/support links. Each open of a capped link starts a one-hour viewing window: reads within it count as that open, so the reader can follow the capsule's links. A read after the last open's window returns 410 Gone.",
+                "share: may be opened again until it expires; default true for team, else false",
                 false,
             )
-            .boolean("include_personal", "Include personal artifacts. For action=live: the creator's own docs, plans and tasks (default false; true needs allow_risky_policy=true).", false)
+            .boolean("include_personal", "Include your own docs, plans and tasks. live: needs allow_risky_policy", false)
             .string_enum(
                 "include_code",
-                "Code inclusion mode. For action=live: none (default: the reader sees the file tree and symbol names, not file contents) or lazy (file contents and search snippets; needs allow_risky_policy=true).",
+                "live: none (default: file tree and symbol names) or lazy (also file contents; needs allow_risky_policy)",
                 VALID_INCLUDE_CODE,
                 false,
             )
             .string_enum(
                 "redaction_level",
-                "Redaction level",
+                "",
                 VALID_REDACTION_LEVELS,
                 false,
             )
-            .string("permissions", "Permissions for the capsule/share", false)
-            .string_enum("scope", "Capsule scope", VALID_SCOPES, false)
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
+            .string("permissions", "", false)
+            .string_enum("scope", "", VALID_SCOPES, false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
             .string(
                 "session_id",
-                "External AI-tool session id for action=create with scope=session. Selects the owner-visible transcript for this session.",
+                "create with scope=session: whose transcript",
                 false,
             )
             .uuid(
                 "transcript_id",
-                "Exact transcript UUID for action=create with scope=session. Takes precedence over session_id.",
+                "create with scope=session: exactly this transcript",
                 false,
             )
-            .string_enum("purpose", "Capsule purpose", VALID_PURPOSES, false)
-            .string("name", "Capsule/share name", false)
+            .string_enum("purpose", "", VALID_PURPOSES, false)
+            .string("name", "", false)
             .string_enum(
                 "mode",
-                "Capsule mode. `live` (default, recommended): manifest is regenerated on every share open against current data, surfacing fresh decisions/lessons/etc. `snapshot`: frozen point-in-time copy. Snapshots are built synchronously when they complete in ≤8s; very large captures fall back to an async queue and return 202 ACCEPTED with generation_status=\"pending\" — poll the capsule until completed before sharing.",
+                "live (default): rebuilt from current data on every open. snapshot: frozen; a large one is built in the background (generation_status=pending): poll it before sharing",
                 VALID_MODES,
                 false,
             )
-            .array("sections", "Explicit sections to include", "string", false)
-            .string("event_kind", "Filter audit events by kind", false)
+            .array("sections", "Sections to include", "string", false)
+            .string("event_kind", "audit: filter", false)
             .string_enum(
                 "access_scope",
-                "Filter audit events by access scope",
+                "audit: filter",
                 VALID_ACCESS_SCOPES,
                 false,
             )
-            .integer("limit", "Maximum audit events or list caps (list action)", false)
-            .integer("offset", "Audit result offset", false)
+            .integer("limit", "", false)
+            .integer("offset", "For audit", false)
             .string_enum(
                 "graph",
-                "Graph kind for action=graph: explorer | knowledge | code",
+                "For graph",
                 VALID_GRAPHS,
                 false,
             )
             .integer(
                 "max_uses",
-                "How many times the link can be opened, for action=share; each open starts a one-hour viewing window whose reads count as that open. Team links default to no cap; token-gated links default to max_uses=1.",
+                "share: how often the link can be opened, default 1 (no limit for team). One open covers an hour of reading",
                 false,
             )
             .integer(
                 "max_inline_tokens",
-                "Cap inline section tokens during action=create",
+                "For create",
                 false,
             )
             .boolean(
                 "refresh_if_stale",
-                "Force regenerate manifest if stale (action=create only)",
+                "For create",
                 false,
             )
             .string(
                 "folder_path",
-                "Absolute folder path for scope auto-resolution. When set with no project_id, the MCP client looks up indexed-projects.json (same lookup as init) to find the matching project. Prevents empty-capsule failures from guessing the wrong workspace/project id.",
+                "Finds the project by its folder when project_id is not given",
                 false,
             )
             .string(
                 "project_name",
-                "Project name for scope auto-resolution. When set with no project_id, the backend resolves it via fuzzy match within the workspace.",
+                "A project by name, instead of project_id",
                 false,
             )
             .boolean(
                 "allow_risky_policy",
-                "On action=share with external_agent/public_link/support audience: explicitly accept the risk of leaving personal artifacts, code, weak redaction, or a >7-day expiry in the share. Default false. Without this flag, the backend enumerates each risky setting and suggests three fixes (tighten policy, switch to bootstrap_link audience, or set this flag).",
+                "Accept a risky share: personal items, code, weak redaction or more than 7 days for outsiders. Default false; the refusal lists what is risky. Only when the person agreed",
                 false,
             )
             .boolean(
                 "auto_install_skill",
-                "On action=share: when true, the recipient's `ack` registers this share as a project-scoped Skill in their workspace so their agent surfaces it via [MATCHED_SKILLS] next time. Default false.",
+                "share: the recipient's ack saves this share as a skill in their workspace",
                 false,
             )
             .boolean(
                 "require_unlock_key",
-                "On action=share: gate the rich Tier-2 destinations (explorer, knowledge_graph, code_graph, chunks, stream) behind a generated revocable key. The Tier-1 overview + navigation map stay open with the link; the key is returned ONCE in the result and sent by recipients as the X-Capsule-Key header. Keyed shares default to multi-use. Default false.",
+                "share: graphs, chunks and stream open only with a key, which is returned ONCE. The overview stays open to the link",
                 false,
             )
             .array(
                 "unlock_destinations",
-                "On action=share with require_unlock_key=true: which Tier-2 destinations the key unlocks (explorer, knowledge_graph, code_graph, chunks, stream). Omit for all.",
+                "share with require_unlock_key: what the key opens (explorer, knowledge_graph, code_graph, chunks, stream), default all",
                 "string",
                 false,
             )
             .array(
                 "sections_read",
-                "For action=ack: section ids the recipient actually read (e.g. [\"decisions\", \"lessons\"]). Surfaces in list_shares so the sender knows what the recipient focused on.",
+                "ack: the sections you read, e.g. [\"decisions\", \"lessons\"]",
                 "string",
                 false,
             )
             .string(
                 "notes",
-                "For action=create: free-form handoff notes included in the capsule (especially useful when no transcript exists). For action=ack: free-text note attached to the receipt.",
+                "create: handoff notes. ack: a note for the receipt",
                 false,
             )
             .array(
                 "pin_items",
-                "Force-include specific items or preserve external handoff references. Each entry is `{\"kind\": \"doc\"|\"event\"|\"task\"|\"decision\"|\"lesson\"|\"todo\"|\"plan\"|\"diagram\"|\"skill\"|\"reminder\"|\"preference\"|\"constraint\"|\"github_run\"|\"commit\"|\"url\", \"id\": \"<uuid-or-external-ref>\", \"title\"?: \"...\", \"url\"?: \"...\"}`. UUID ids appear in their manifest section with `pinned: true`; non-UUID ids are included in the Handoff Notes section instead of failing.",
+                "Items to include whatever else is chosen: [{kind: doc|event|task|decision|lesson|todo|plan|diagram|skill|reminder|preference|constraint|github_run|commit|url, id, title?, url?}]",
                 "object",
                 false,
             )
             .array(
                 "external_refs",
-                "External artifacts to include in Handoff Notes without requiring ContextStream UUIDs, e.g. `[{\"kind\":\"github_run\",\"id\":\"123456\",\"url\":\"https://github.com/acme/example/actions/runs/123456\",\"title\":\"Deploy run\"}]`.",
+                "Outside artifacts for the handoff notes: [{kind, id, url, title}]",
                 "object",
                 false,
             )
             .string(
                 "from_capsule_id",
-                "For action=diff: the older capsule id to compare against (the \"from\" side of the diff).",
+                "diff: the older capsule",
                 false,
             )
             .string(
                 "to_capsule_id",
-                "For action=diff: the newer capsule id (the \"to\" side of the diff).",
+                "diff: the newer capsule",
                 false,
             )
             .string(
@@ -2146,42 +2146,42 @@ impl ToolHandler for CapsuleTool {
             )
             .string_enum(
                 "page",
-                "For action=live_read: the live page to read. home (default: index freshness, top of the tree, recently changed files, newest knowledge), tree (one directory level; path), file (up to 200 lines with symbols; path, start_line, end_line), search (ranked code search; query), symbols (functions and types by name; query), knowledge (decisions, constraints, lessons, plans, tasks, docs; kind, query), item (one knowledge item in full; item_id).",
+                "live_read: home (default), tree (path), file (path, start_line, end_line), search (query), symbols (query), knowledge (kind, query), item (item_id)",
                 mcp_client::CAPSULE_LIVE_PAGES,
                 false,
             )
             .string(
                 "path",
-                "For action=live_read with page=tree (a directory; omit for the top level) or page=file (a file): repository-relative, e.g. src/main.rs.",
+                "live_read: a directory (page=tree) or file (page=file), relative to the repository",
                 false,
             )
-            .integer("start_line", "For action=live_read with page=file: first line (default 1).", false)
-            .integer("end_line", "For action=live_read with page=file: last line (default start_line+199).", false)
+            .integer("start_line", "live_read, page=file: default 1", false)
+            .integer("end_line", "live_read, page=file: default start_line+199", false)
             .string(
                 "query",
-                "For action=live_read: search words (page=search), a symbol name or part of one (page=symbols), or words to filter knowledge (page=knowledge).",
+                "live_read: search words, or a symbol's name",
                 false,
             )
             .string(
                 "kind",
-                "For action=live_read with page=knowledge: decisions, constraints, lessons, plans, tasks or docs. Omit for all.",
+                "live_read, page=knowledge: decisions, constraints, lessons, plans, tasks or docs",
                 false,
             )
             .string(
                 "item_id",
-                "For action=live_read with page=item: the item as kind:uuid (e.g. decision:6f1c…), as knowledge pages list it.",
+                "live_read, page=item: kind:uuid, as knowledge pages list it",
                 false,
             )
             .string(
                 "unlock_key",
-                "For action=live_read on a keyed share: the unlock key, sent as the X-Capsule-Key header.",
+                "live_read on a share with a key",
                 false,
             )
             .property(
                 "review",
                 serde_json::json!({
                     "type": "object",
-                    "description": "For action=create: package a local git diff (`base..head`) and review instructions into a scrubbed Review Capsule (local stdio only; unavailable on hosted gateway).",
+                    "description": "create: a review packet from a local git diff (not on the hosted gateway)",
                     "properties": {
                         "base": {
                             "type": "string",
@@ -2264,32 +2264,32 @@ impl ToolHandler for CapsuleTool {
             )
             .string(
                 "part",
-                "For action=open on a review capsule: 1-based part number ('1', '2', ...) or 'all' (default fetches and verifies all parts in order).",
+                "open, on a review capsule: 1, 2, ... or all (default)",
                 false,
             )
             .string(
                 "answer",
-                "For action=review_answer: structured review response (CAPSULE:, VERDICT:, CLAIM C#:, FINDING/NONE, NOT IN THE CAPSULE:).",
+                "review_answer: CAPSULE:, VERDICT:, CLAIM C#:, FINDING or NONE, NOT IN THE CAPSULE:",
                 false,
             )
             .string(
                 "reviewer",
-                "For action=review_answer: optional reviewer label.",
+                "review_answer: a name for the reviewer",
                 false,
             )
             .boolean(
                 "allow_answer",
-                "For action=review_credential: allow the minted X-Capsule-Credential to post review answers (default true).",
+                "review_credential: may post answers, default true",
                 false,
             )
             .integer(
                 "expires_in_hours",
-                "For action=review_credential: lifetime of the minted credential in hours.",
+                "For review_credential",
                 false,
             )
             .integer(
                 "max_answers",
-                "For action=review_credential: maximum number of answers allowed (when allow_answer=true).",
+                "For review_credential",
                 false,
             )
             .build()

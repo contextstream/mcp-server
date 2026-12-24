@@ -1759,7 +1759,7 @@ fn a_schema_mismatch_says_what_the_argument_takes() {
     .expect_err("still refused");
     let message = error.to_string();
     assert!(
-        message.contains("`content` must be a string (got array); it takes a string (Content (for create/update operations"),
+        message.contains("`content` must be a string (got array); it takes a string (Of a doc (up to about 2 MB), todo, event or node"),
         "{message}"
     );
     assert!(message.contains("prefer ops"), "{message}");

@@ -762,7 +762,7 @@ impl ToolHandler for HelpTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "help".to_string(),
             title: "Help & Utility".to_string(),
-            description: "Read-only utility and help. Actions: tools (list available tools), auth (current user and plan), billing (plan upgrade options), version (server version), workflow (versioned ContextStream harness workflow; optional exact client_name), reference (the full rules reference and tool manuals by topic: rules, direct_reads, handoffs, progress, plans, knowledge, past_sessions, scope, code_health, notices, init, context, search), editor_rules (preview an editor-rules request; never writes files or installs hooks), enable_bundle (preview bundle metadata), team_status (team subscription info). For remote builds and tests, use session(action=remote_checks).".to_string(),
+            description: "About ContextStream itself; changes nothing. reference (tool manuals and rules by topic; omit topic for the list), tools, auth (user and plan), billing, version, workflow, team_status, editor_rules and enable_bundle (previews only).".to_string(),
             category: ToolCategory::Utility,
             annotations: ToolAnnotations::read_only(),
             is_pro: false,
@@ -773,66 +773,28 @@ impl ToolHandler for HelpTool {
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Help and utility operations")
-            .string_enum("action", "Action to perform", VALID_ACTIONS, true)
+            .string_enum("action", "", VALID_ACTIONS, true)
             // Tools action fields
-            .string_enum(
-                "category",
-                "Filter tools by category",
-                VALID_CATEGORIES,
-                false,
-            )
-            .string_enum("format", "Output format", VALID_FORMATS, false)
+            .string_enum("category", "tools: filter", VALID_CATEGORIES, false)
+            .string_enum("format", "tools", VALID_FORMATS, false)
             // Workflow action fields
-            .string(
-                "client_name",
-                "Exact MCP client or harness name for workflow syntax/capabilities; unknown values receive conservative generic guidance",
-                false,
-            )
-            .string(
-                "topic",
-                "reference: topic to read (omit to list topics), e.g. rules, handoffs, search",
-                false,
-            )
+            .string("client_name", "workflow: your client's exact name", false)
+            .string("topic", "reference: e.g. rules, handoffs, search", false)
             // Editor rules fields
-            .array(
-                "editors",
-                "Which editors to generate rules for",
-                "string",
-                false,
-            )
-            .string_enum("mode", "Rule verbosity mode", VALID_MODES, false)
-            .string("folder_path", "Absolute path to project folder", false)
-            .string("project_name", "Project name to include in rules", false)
-            .string(
-                "workspace_name",
-                "Workspace name to include in rules",
-                false,
-            )
-            .uuid("workspace_id", "Workspace ID", false)
-            .string(
-                "additional_rules",
-                "Additional project-specific rules",
-                false,
-            )
-            .boolean(
-                "dry_run",
-                "Compatibility flag; editor_rules is always a no-write preview",
-                false,
-            )
-            .boolean(
-                "install_hooks",
-                "Preview requested hook settings only; no hooks are installed",
-                false,
-            )
-            .boolean("include_pre_compact", "Include PreCompact hook", false)
-            .boolean(
-                "include_post_write",
-                "Include PostToolUse hook for file indexing",
-                false,
-            )
+            .array("editors", "editor_rules", "string", false)
+            .string_enum("mode", "editor_rules", VALID_MODES, false)
+            .string("folder_path", "editor_rules", false)
+            .string("project_name", "editor_rules", false)
+            .string("workspace_name", "editor_rules", false)
+            .uuid("workspace_id", "UUID", false)
+            .string("additional_rules", "editor_rules", false)
+            .boolean("dry_run", "Always a preview", false)
+            .boolean("install_hooks", "editor_rules: preview only", false)
+            .boolean("include_pre_compact", "editor_rules", false)
+            .boolean("include_post_write", "editor_rules", false)
             // Enable bundle fields
-            .string_enum("bundle", "Bundle to enable", VALID_BUNDLES, false)
-            .boolean("list_bundles", "List available bundles", false)
+            .string_enum("bundle", "enable_bundle", VALID_BUNDLES, false)
+            .boolean("list_bundles", "", false)
             .build()
     }
 }

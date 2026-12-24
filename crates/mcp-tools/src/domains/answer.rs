@@ -37,7 +37,7 @@ const VALID_FEEDBACK_SIGNALS: &[&str] = &[
     "promote_to_universal_rule",
 ];
 
-const TOOL_DESCRIPTION: &str = "Ask ContextStream a natural-language question across the user's authorized context and receive one current, evidence-backed answer. Use receipt to recover an already-executed request without replay, and feedback to record an explicit receipt-bound signal; feedback acknowledgement means recorded_only. Use search instead for exact code/file discovery. It answers only the question types and scopes its execution lane supports so far: when it refuses, or asks which scope to use without offering any, use session(action=\"recall\") or memory(action=\"search\") for saved decisions and history, and search for code. Requested logical scope never grants authority: ContextStream resolves fresh effective authority server-side. Every Answer API request is sent exactly once with no transparent retry or replay.";
+const TOOL_DESCRIPTION: &str = "Ask a natural-language question across everything the person may read in ContextStream and get one current answer with its evidence. If it refuses, or asks for a scope without offering one, use memory_read(search) or session_read(recall); for code use `search`. receipt fetches the answer to an earlier request again; feedback records what the person thought of one. Each request is sent once and never repeated.";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,54 +169,54 @@ impl ToolHandler for AnswerTool {
             .description(TOOL_DESCRIPTION)
             .string_enum(
                 "action",
-                "query requires question; recent_changes uses the canonical question; receipt requires request_id; feedback requires request_id, feedback_id, and signal. Defaults to query.",
+                "query (default) needs question; receipt needs request_id; feedback needs request_id, feedback_id and signal",
                 VALID_ACTIONS,
                 false,
             )
-            .string("question", "Natural-language context question", false)
+            .string("question", "", false)
             .string_enum(
                 "scope_mode",
-                "Requested scope mode. Defaults to auto; this never grants authority.",
+                "Default auto",
                 VALID_SCOPE_MODES,
                 false,
             )
-            .uuid("account_id", "Optional requested account ID", false)
+            .uuid("account_id", "UUID", false)
             .property(
                 "workspace_ids",
-                uuid_array("Requested workspace IDs; empty means all currently authorized workspaces in account scope"),
+                uuid_array("Empty: all you may read"),
                 false,
             )
             .property(
                 "project_ids",
-                uuid_array("Requested project IDs; empty means all currently authorized projects in the requested workspaces"),
+                uuid_array("Empty: all you may read in the workspaces"),
                 false,
             )
-            .uuid("workspace_id", "One requested workspace; the same as workspace_ids: [id]", false)
-            .uuid("project_id", "One requested project; the same as project_ids: [id]", false)
+            .uuid("workspace_id", "UUID, one workspace", false)
+            .uuid("project_id", "UUID, one project", false)
             .string_enum(
                 "visibility",
-                "Requested visibility; inferred from supplied IDs and otherwise defaults to account",
+                "Default from the ids given, else account",
                 VALID_VISIBILITIES,
                 false,
             )
             .string(
                 "timezone",
-                "IANA timezone used to interpret relative time. Defaults to UTC.",
+                "IANA name for relative dates, default UTC",
                 false,
             )
             .uuid(
                 "current_workspace_id",
-                "Optional current-workspace relevance hint; not authority",
+                "UUID, a hint only",
                 false,
             )
             .uuid(
                 "current_project_id",
-                "Optional current-project relevance hint; not authority",
+                "UUID, a hint only",
                 false,
             )
             .string_enum(
                 "response_mode",
-                "Requested response mode",
+                "",
                 VALID_RESPONSE_MODES,
                 false,
             )
@@ -251,18 +251,18 @@ impl ToolHandler for AnswerTool {
             )
             .uuid(
                 "request_id",
-                "Receipt request ID for action=receipt or action=feedback",
+                "receipt, feedback: UUID",
                 false,
             )
             .uuid(
                 "feedback_id",
-                "Caller-generated idempotency ID required for action=feedback",
+                "feedback: a new UUID of yours",
                 false,
             )
             .property(
                 "target",
                 json!({
-                    "description": "Feedback target. Defaults to the whole answer.",
+                    "description": "feedback: default the whole answer",
                     "oneOf": [
                         {
                             "type": "object",
@@ -294,7 +294,7 @@ impl ToolHandler for AnswerTool {
             )
             .string_enum(
                 "signal",
-                "Receipt-bound feedback signal for action=feedback",
+                "For feedback",
                 VALID_FEEDBACK_SIGNALS,
                 false,
             )
@@ -764,8 +764,9 @@ mod tests {
         assert!(!metadata.annotations.requires_confirmation);
         assert!(!metadata.annotations.idempotent);
         assert!(metadata.annotations.long_running);
-        assert!(metadata.description.contains("exactly once"));
-        assert!(metadata.description.contains("recorded_only"));
+        assert!(metadata
+            .description
+            .contains("sent once and never repeated"));
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub enum DocPatchOp {
 pub fn doc_ops_schema() -> Value {
     serde_json::json!({
         "type": "array",
-        "description": "Edits to apply to the current doc content, in order, instead of resending the whole document. Prefer these for any change to an existing doc. Mutually exclusive with content. Each item is one of: {\"op\":\"append\",\"content\":\"...\"}, {\"op\":\"prepend\",\"content\":\"...\"}, {\"op\":\"replace_section\",\"heading\":\"Rollout\",\"content\":\"new section body\"} (replaces the body under that markdown heading up to the next heading of the same or higher level; the heading line is kept), {\"op\":\"str_replace\",\"old\":\"exact text\",\"new\":\"replacement\"} (old must occur exactly once).",
+        "description": "update_doc: edits applied in order instead of resending the doc (not with content). Each is one of {\"op\":\"append\",\"content\"}, {\"op\":\"prepend\",\"content\"}, {\"op\":\"replace_section\",\"heading\",\"content\"} (the body under that heading, up to the next heading of the same or a higher level; the heading stays), {\"op\":\"str_replace\",\"old\",\"new\"} (old must occur exactly once)",
         "items": {
             "type": "object",
             "properties": {
@@ -38,10 +38,10 @@ pub fn doc_ops_schema() -> Value {
                     "type": "string",
                     "enum": ["append", "prepend", "replace_section", "str_replace"]
                 },
-                "content": { "type": "string", "description": "Text for append, prepend or replace_section" },
-                "heading": { "type": "string", "description": "Heading text of the section to replace (replace_section)" },
-                "old": { "type": "string", "description": "Exact text to replace; must occur once (str_replace)" },
-                "new": { "type": "string", "description": "Replacement text (str_replace)" }
+                "content": { "type": "string" },
+                "heading": { "type": "string" },
+                "old": { "type": "string" },
+                "new": { "type": "string" }
             },
             "required": ["op"]
         }

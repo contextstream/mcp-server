@@ -1505,17 +1505,18 @@ fn the_tool_asks_for_no_action_and_its_schema_fits_every_provider() {
     // The description is what makes an agent call it: it says that people
     // watch, and each moment to report.
     for said in [
-        "People watch agents' runs",
-        "when you start work on a ticket, a plan step or any multi-step task",
+        "people watch agents' runs",
+        "when you start a ticket, a plan step or any multi-step task",
         "whenever your step or checklist changes",
-        "when you open a PR, a preview or a deploy (links)",
-        "when you are blocked or need a person (waiting)",
-        "when you finish (status, with an honest summary",
-        "Give percent only when it is real",
-        "do not retry it",
+        "when you open a PR, preview or deploy (links), or are blocked or need a person (waiting)",
+        "when you finish (status, and a summary that is honest about what was not done)",
+        "do not retry",
     ] {
         assert!(metadata.description.contains(said), "{said}");
     }
+    assert!(properties["percent"]["description"]
+        .as_str()
+        .is_some_and(|text| text.contains("only when it is real")));
     assert!(!metadata.annotations.read_only);
     assert!(!metadata.annotations.destructive);
     assert!(metadata.annotations.idempotent);

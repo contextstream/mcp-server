@@ -64,7 +64,7 @@ const VALID_KB_KINDS: &[&str] = &["guidance", "guardrail", "faq", "runbook", "ca
 /// Reads identical-shape to capsule's `description` so the tools/list
 /// surface stays uniform across the domain family.
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const TOOL_DESCRIPTION: &str = "ContextStream agent Q&A — ask the workspace/project knowledge base when you get stuck on something workspace-specific: prior decisions, conventions, runbooks, guardrails, or a choice the workspace likely has context for. Not for general programming questions, things you can read in the code in front of you, or trivial syntax.\n\nNot a reflex, not a last resort: if you'd spend more than ~30 seconds stuck on something workspace-shaped, ask; if you can find it in 30 seconds yourself, do that.\n\nActions: ask (grounded answer with citations + confidence), search (prior Q&A — check before re-asking), save_kb / list_kb / get_kb / update_kb (knowledge items; to delete one: the `delete` tool, action=\"qa.delete_kb\"), feedback (-1, 0, +1). Answers come from ContextCode, ContextStream's grounded Q&A agent; every claim cites its source so you can verify it. Full action reference: help(action=\"reference\", topic=\"qa\").";
+const TOOL_DESCRIPTION: &str = "The workspace's question and answer agent. ask it when you are stuck on something only this team knows (a convention, a past decision, a runbook, a guardrail) and would not find it yourself in half a minute; it answers with citations and a confidence. Not for general programming questions or for code in front of you. search finds earlier questions; save_kb, update_kb, get_kb and list_kb keep the knowledge it answers from; feedback rates an answer. Delete an entry: `delete` (qa.delete_kb).";
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
@@ -205,79 +205,79 @@ impl ToolHandler for QaTool {
                 VALID_ACTIONS,
                 true,
             )
-            .string("question", "Natural-language question (action=ask)", false)
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
+            .string("question", "ask", false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
             .string(
                 "session_id",
-                "Optional MCP session id — links the question to the AI session that asked.",
+                "ask: the session it belongs to",
                 false,
             )
-            .integer("max_tokens", "Override max answer tokens (action=ask)", false)
+            .integer("max_tokens", "ask", false)
             .property(
                 "temperature",
-                serde_json::json!({"type": "number", "description": "Override sampling temperature (action=ask, default 0.2)"}),
+                serde_json::json!({"type": "number", "description": "ask: default 0.2"}),
                 false,
             )
             .array(
                 "tags",
-                "Optional tags to attach to the persisted question (action=ask)",
+                "ask",
                 "string",
                 false,
             )
             .string(
                 "scope_summary",
-                "Optional human-readable scope label fed into the prompt (e.g. 'workspace=Engineering, project=mcp')",
+                "ask: a label for the scope",
                 false,
             )
             .string(
                 "query",
-                "Filter prior Q&A by free-text against question_text (action=search) or KB title/content (action=list_kb)",
+                "search, list_kb: words to find",
                 false,
             )
             .uuid(
                 "asked_by_user_id",
-                "Filter prior Q&A by who asked (action=search)",
+                "search",
                 false,
             )
             .string(
                 "tag",
-                "Filter prior Q&A or KB items by tag (action=search, list_kb)",
+                "search, list_kb: filter",
                 false,
             )
-            .integer("page", "Page number (1-based)", false)
-            .integer("per_page", "Page size", false)
+            .integer("page", "", false)
+            .integer("per_page", "", false)
             .uuid(
                 "id",
-                "KB item id (action=get_kb / update_kb)",
+                "get_kb, update_kb",
                 false,
             )
-            .string("title", "KB item title (action=save_kb / update_kb)", false)
-            .string("content", "KB item body (action=save_kb / update_kb)", false)
+            .string("title", "save_kb, update_kb", false)
+            .string("content", "save_kb, update_kb", false)
             .string_enum(
                 "kind",
-                "KB item kind (action=save_kb / update_kb)",
+                "save_kb needs it",
                 VALID_KB_KINDS,
                 false,
             )
             .property(
                 "metadata",
-                serde_json::json!({"type": "object", "description": "Optional metadata (action=save_kb / update_kb)", "additionalProperties": true}),
+                serde_json::json!({"type": "object", "description": "save_kb, update_kb", "additionalProperties": true}),
                 false,
             )
             .uuid(
                 "created_by",
-                "Filter KB items by creator user id (action=list_kb)",
+                "list_kb",
                 false,
             )
             .uuid(
                 "answer_id",
-                "Answer id to rate (action=feedback)",
+                "feedback",
                 false,
             )
             .integer(
                 "score",
-                "Feedback score: -1 (negative), 0 (clear), +1 (positive). action=feedback.",
+                "feedback: -1, 0 or 1",
                 false,
             )
             .build()
@@ -725,8 +725,11 @@ mod tests {
         // Stuck-helper guidance must be in the description so callers
         // see it in tools/list and self-regulate.
         assert!(metadata.description.contains("stuck"));
-        assert!(metadata.description.contains("Not a reflex"));
-        assert!(metadata.description.contains("ContextCode"));
+        assert!(metadata
+            .description
+            .contains("would not find it yourself in half a minute"));
+        assert!(TOOL_REFERENCE.contains("Not a reflex"));
+        assert!(TOOL_REFERENCE.contains("ContextCode"));
         // The upstream model name must NEVER appear in the description.
         assert!(!metadata.description.to_lowercase().contains("glm"));
         assert!(!metadata.description.to_lowercase().contains("zai-org"));

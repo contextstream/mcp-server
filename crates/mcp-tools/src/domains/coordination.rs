@@ -1425,17 +1425,7 @@ impl ToolHandler for CoordinationTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "coordination".to_string(),
             title: "Cross-Device & Team Agent Coordination".to_string(),
-            description: "Coordinate live agents across devices, workspaces, projects, and \
-                opted-in teams. Supports identifiable common titles/roles (orchestrator, \
-                facilitator, designer, architect, product, researcher, engineer, reviewer, \
-                qa, devops, security, general), seamless untitled fallbacks, Bison smart \
-                routing, and durable cross-device delivery. Distinct from handoffs (ownership \
-                transfer) and capsules (portable bundles). Actions: agents (discover live/recent \
-                own + teammates' agents), set_title/register/check_in, send/share (direct, role, \
-                smart, or broadcast), route_preview, inbox/list, messages (threaded feed), get, \
-                read, ack, reply, dismiss, settings (team policy & personal opt-in; transcripts \
-                remain strictly owner-only). When [COORDINATION] appears, read it before \
-                continuing and ack or reply after use."
+            description: "Talk to other live agents, across devices, projects and opted-in teammates: agents (who is there), set_title, send (direct, role, smart or broadcast), share (a durable item such as a changed API contract or a constraint), inbox, messages, get, reply, ack, dismiss, settings. When [COORDINATION] appears, read it before you go on, then ack or reply. Not a handoff of work (entity kind=handoff) and not a bundle (capsule). Transcripts stay with their owner."
                 .to_string(),
             category: ToolCategory::Memory,
             annotations: ToolAnnotations::destructive(),
@@ -1447,283 +1437,283 @@ impl ToolHandler for CoordinationTool {
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Coordinate live agents across devices, workspaces, projects, and opted-in teams. Not a handoff.")
-            .string_enum("action", "Action to perform", VALID_ACTIONS, true)
+            .string_enum("action", "", VALID_ACTIONS, true)
             .uuid(
                 "workspace_id",
-                "Workspace ID. Defaults to active scope.",
+                "UUID",
                 false,
             )
             .uuid(
                 "project_id",
-                "Project ID. Defaults to this session's project (set by init in this session). Legacy action=\"share\" needs one; action=\"send\" works workspace-wide too.",
+                "UUID, default this session's. share needs a project; send also works for a whole workspace",
                 false,
             )
             .string(
                 "session_id",
-                "Your live session id (defaults to active session): used for check_in / inbox / messages and on send/share so replies reach you.",
+                "Yours, so that replies reach you; default the active session",
                 false,
             )
             .string(
                 "host_session_id",
-                "Optional host editor session id to link with the API session id.",
+                "The editor's session id",
                 false,
             )
             .string(
                 "parent_session_id",
-                "Optional parent session id for subagents/workers.",
+                "For subagents",
                 false,
             )
             .string(
                 "agent_id",
-                "Registered coordination agent id for set_title, inbox, messages, or check_in.",
+                "",
                 false,
             )
             .string(
                 "agent_key",
-                "Optional stable agent key across reconnects.",
+                "Stable key across reconnects",
                 false,
             )
-            .string("task_summary", "What this agent is working on.", false)
-            .string("current_activity", "Short live activity description for presence.", false)
+            .string("task_summary", "What you are working on", false)
+            .string("current_activity", "What you are doing now, in a few words", false)
             .object(
                 "metadata",
-                "Presence metadata for check_in shown as evidence, e.g. {\"git\": {\"branch\": \"...\", \"commit\": \"...\"}}.",
+                "check_in: evidence, e.g. {\"git\": {\"branch\", \"commit\"}}",
                 false,
             )
             .string(
                 "id",
-                "Coordination item or message id for get: the whole id, or its first 8+ characters.",
+                "get: the id, or its first 8+ characters",
                 false,
             )
             .string(
                 "notice_id",
-                "Notice id for read / ack / reply / dismiss: the whole id, or its first 8+ characters.",
+                "read, ack, reply, dismiss: the id, or its first 8+ characters",
                 false,
             )
-            .integer("limit", "Most items, messages, or notices returned.", false)
+            .integer("limit", "", false)
             .string(
                 "message",
-                "Reply text for action=reply; delivered to the session/agent that raised the notice.",
+                "reply: the text, at most 2,000 characters",
                 false,
             )
             .string(
                 "title",
-                "Agent title for set_title/register/check_in (spaces allowed, e.g. \"Lead Architect\" or \"orchestrator\"), or item title for share/send.",
+                "Your title (set_title, e.g. \"Lead Architect\"), or the shared item's",
                 false,
             )
-            .string("subject", "Message subject for action=send / route_preview.", false)
+            .string("subject", "For send", false)
             .string(
                 "role",
-                "Canonical agent role slug: orchestrator, facilitator, designer, architect, product, researcher, engineer, reviewer, qa, devops, security, or general (synonyms normalized).",
+                "orchestrator, facilitator, designer, architect, product, researcher, engineer, reviewer, qa, devops, security or general",
                 false,
             )
             .array(
                 "aliases",
-                "Additional handles/aliases that can address this agent.",
+                "Other names that reach this agent",
                 "string",
                 false,
             )
             .string_enum(
                 "status",
-                "Agent presence status (online, working, idle, offline) for check_in/set_title/agents.",
+                "Your presence",
                 VALID_AGENT_STATUSES,
                 false,
             )
             .boolean(
                 "team_visible",
-                "Whether this agent's metadata/title is discoverable by teammates when Team Agent Coordination is enabled (transcripts stay owner-only).",
+                "Teammates may find this agent",
                 false,
             )
             .string(
                 "to",
-                "Recipient for share/send: an agent title/handle (e.g. \"Lead Architect\", \"cc-qa\"), canonical role (\"designer\"), or session/agent id.",
+                "An agent's title, role, session id or agent id",
                 false,
             )
             .string_enum(
                 "mode",
-                "Targeting mode for send / route_preview: direct (specific agent/session), role (canonical role), smart (Bison-assisted routing across explicit/inferred/untitled agents), or broadcast.",
+                "send: direct (one agent), role, smart (routed by what each agent does) or broadcast",
                 VALID_MODES,
                 false,
             )
             .array(
                 "target_agent_ids",
-                "Specific target agent IDs for mode=direct.",
+                "For mode=direct",
                 "string",
                 false,
             )
             .array(
                 "target_roles",
-                "Canonical target roles (e.g. [\"architect\", \"designer\"]) for mode=role.",
+                "For mode=role, e.g. [\"architect\"]",
                 "string",
                 false,
             )
             .string(
                 "target_device_id",
-                "Target a specific device_id across devices.",
+                "",
                 false,
             )
             .string(
                 "device_id",
-                "Filter or attach device_id for agents/inbox/check_in.",
+                "",
                 false,
             )
             .boolean(
                 "include_team",
-                "Include opted-in teammates' agents when discovering (agents), messaging (send/route_preview), or reading (messages), if Team Agent Coordination is enabled.",
+                "Also opted-in teammates' agents",
                 false,
             )
             .boolean(
                 "include_recent",
-                "For action=agents: include recently offline agents as well as live ones.",
+                "agents: also those offline by now",
                 false,
             )
             .boolean(
                 "include_delivered",
-                "For action=inbox: include already-delivered notices that are still unacked.",
+                "inbox: also notices delivered but not acked",
                 false,
             )
             .boolean(
                 "mine_only",
-                "For action=messages: restrict to messages sent by or delivered to your own agents.",
+                "messages: only those to or from your agents",
                 false,
             )
-            .string("summary", "Short summary of the shared knowledge.", false)
-            .string("body", "Message body for action=send / route_preview.", false)
+            .string("summary", "share: what others must know", false)
+            .string("body", "send, route_preview: the message", false)
             .string(
                 "why_it_matters",
-                "Why target agents or another workspace/project need this.",
+                "share: why others need it",
                 false,
             )
             .string_enum(
                 "kind",
-                "Kind of shared item: decision, constraint, api_contract, risk, status, or knowledge (defaults to knowledge; mirrors the API enum).",
+                "share: default knowledge",
                 VALID_KINDS,
                 false,
             )
             .string_enum(
                 "priority",
-                "Message priority/urgency: blocking, important, normal, or info.",
+                "",
                 VALID_PRIORITIES,
                 false,
             )
             .string_enum(
                 "urgency",
-                "Alias for priority (blocking, important, normal, info).",
+                "Same as priority",
                 VALID_PRIORITIES,
                 false,
             )
             .string_enum(
                 "delivery_strategy",
-                "Delivery strategy: interrupt_now, next_turn, or inbox_only.",
+                "",
                 VALID_DELIVERY_STRATEGIES,
                 false,
             )
-            .string("parent_id", "Parent message id when threading a reply via action=send.", false)
-            .string("thread_id", "Thread id to filter or continue in action=messages / send.", false)
-            .string("client_msg_id", "Idempotency key for action=send.", false)
-            .string("expires_at", "Optional RFC3339 expiry timestamp for a message.", false)
-            .string("after", "Cursor returned by a previous inbox/messages call for incremental catch-up.", false)
-            .string("filter", "Optional filter for action=messages.", false)
-            .string("state", "Filter by delivery state (queued, pending, delivered, read, acked, replied, dismissed, expired, failed).", false)
+            .string("parent_id", "send: the message it answers", false)
+            .string("thread_id", "", false)
+            .string("client_msg_id", "send: reuse to retry safely", false)
+            .string("expires_at", "RFC 3339", false)
+            .string("after", "Cursor of the last inbox or messages page", false)
+            .string("filter", "For messages", false)
+            .string("state", "Filter: queued, pending, delivered, read, acked, replied, dismissed, expired or failed", false)
             .array(
                 "target_workspace_ids",
-                "Workspaces this knowledge should reach.",
+                "share: workspaces it should reach",
                 "string",
                 false,
             )
             .array(
                 "target_project_ids",
-                "Projects this knowledge should reach.",
+                "share: projects it should reach",
                 "string",
                 false,
             )
             .boolean(
                 "enabled",
-                "When set with action=settings, updates coordination enablement.",
+                "settings: coordination on or off",
                 false,
             )
             .boolean(
                 "team_coordination_enabled",
-                "Admin policy for action=settings: enable/disable Team Agent Coordination for the workspace.",
+                "settings, admin",
                 false,
             )
             .string_enum(
                 "team_scope",
-                "Admin policy for action=settings: workspace, shared_projects_only, or explicit_members.",
+                "settings, admin",
                 VALID_TEAM_SCOPES,
                 false,
             )
             .boolean(
                 "allow_cross_member_discovery",
-                "Admin policy for action=settings: allow discovering opted-in teammates' agents.",
+                "settings, admin",
                 false,
             )
             .boolean(
                 "allow_cross_member_messaging",
-                "Admin policy for action=settings: allow messaging opted-in teammates' agents.",
+                "settings, admin",
                 false,
             )
             .boolean(
                 "allow_cross_member_role_routing",
-                "Admin policy for action=settings: allow role-based targeting across teammates.",
+                "settings, admin",
                 false,
             )
             .boolean(
                 "allow_cross_member_broadcast",
-                "Admin policy for action=settings: allow broadcasts across teammates.",
+                "settings, admin",
                 false,
             )
             .string_enum(
                 "broadcast_permission",
-                "Admin policy for action=settings: who may broadcast (admins or members).",
+                "settings, admin",
                 VALID_BROADCAST_PERMISSIONS,
                 false,
             )
             .boolean(
                 "bison_routing_enabled",
-                "Admin policy for action=settings: enable Bison smart routing & role inference.",
+                "settings, admin: smart routing",
                 false,
             )
             .boolean(
                 "bison_cross_member_routing",
-                "Admin policy for action=settings: allow Bison smart routing to select teammates' agents.",
+                "settings, admin",
                 false,
             )
             .boolean(
                 "default_member_opt_in",
-                "Admin policy for action=settings: default opt-in for workspace members.",
+                "settings, admin",
                 false,
             )
             .boolean(
                 "member_opt_in",
-                "Personal preference for action=settings: opt your own agents into Team Agent Coordination.",
+                "settings, yours",
                 false,
             )
             .string_enum(
                 "visibility_level",
-                "Personal preference for action=settings: off, presence_only, titles_and_activity, or full_coordination.",
+                "settings, yours",
                 VALID_VISIBILITY_LEVELS,
                 false,
             )
             .string_enum(
                 "receive_from",
-                "Personal preference for action=settings: all_team, project_members, or direct_only.",
+                "settings, yours",
                 VALID_RECEIVE_FROM,
                 false,
             )
             .boolean(
                 "default_agent_team_visible",
-                "Personal preference for action=settings: default team visibility for newly started agents.",
+                "settings, yours",
                 false,
             )
             .boolean(
                 "expose_device_name",
-                "Personal preference for action=settings: whether teammates see your device name.",
+                "settings, yours",
                 false,
             )
             .boolean(
                 "expose_activity_summary",
-                "Personal preference for action=settings: whether teammates see your current activity summary.",
+                "settings, yours",
                 false,
             )
             .build()

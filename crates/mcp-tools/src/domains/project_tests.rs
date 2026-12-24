@@ -1560,7 +1560,7 @@ mod metadata_tests {
         assert_eq!(metadata.name, "project");
         assert_eq!(metadata.title, "Project Operations");
         assert!(metadata.description.contains("index"));
-        assert!(metadata.description.contains("overview"));
+        assert!(crate::domains::PROJECT_TOOL_REFERENCE.contains("overview"));
         assert!(metadata.description.contains("ingest_local"));
         assert_eq!(metadata.category, ToolCategory::Project);
     }

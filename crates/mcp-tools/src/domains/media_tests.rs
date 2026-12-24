@@ -44,11 +44,11 @@ mod metadata_tests {
         assert!(metadata.description.contains("search"));
         assert!(metadata.description.contains("get_clip"));
         assert!(metadata.description.contains("list"));
-        assert!(metadata.description.contains("delete"));
+        assert!(metadata.description.contains("media.delete"));
         assert!(metadata.description.contains("remotion"));
         assert!(metadata.description.contains("ffmpeg"));
-        assert!(metadata.description.contains("photos/images"));
-        assert!(metadata.description.contains("documents/PDFs"));
+        assert!(metadata.description.contains("Images, video, audio"));
+        assert!(metadata.description.contains("documents (PDF, slides)"));
         assert_eq!(metadata.category, ToolCategory::Ai);
         assert!(metadata.is_pro);
     }
@@ -107,11 +107,11 @@ mod schema_tests {
             assert!(content_type["description"]
                 .as_str()
                 .unwrap()
-                .contains("photos/images"));
+                .contains("photos and pictures are image"));
             assert!(content_type["description"]
                 .as_str()
                 .unwrap()
-                .contains("docs/PDFs"));
+                .contains("PDFs and slides are document"));
             if let Some(enum_vals) = content_type.get("enum").and_then(|e| e.as_array()) {
                 let values: Vec<&str> = enum_vals.iter().filter_map(|v| v.as_str()).collect();
                 assert!(values.contains(&"video"));
@@ -2589,7 +2589,7 @@ mod hosted_upload_plan_tests {
 
         let desc = &tool.metadata().description;
         assert!(desc.contains("update"), "desc: {desc}");
-        assert!(desc.contains("is_personal"), "desc: {desc}");
+        assert!(desc.contains("visibility"), "desc: {desc}");
 
         let schema = tool.input_schema();
         let props = schema["properties"].as_object().unwrap();
@@ -2606,18 +2606,9 @@ mod hosted_upload_plan_tests {
             .expect("schema must expose is_personal");
         assert_eq!(is_personal["type"], "boolean");
         let is_personal_desc = is_personal["description"].as_str().unwrap_or_default();
-        assert!(
-            is_personal_desc.contains("visibility:team")
-                || is_personal_desc.contains("team")
-                || is_personal_desc.contains("personal"),
-            "is_personal description should explain visibility semantics: {is_personal_desc}"
-        );
-        assert!(
-            is_personal_desc.contains("index")
-                && is_personal_desc.contains("upload_url")
-                && is_personal_desc.contains("complete_upload")
-                && is_personal_desc.contains("update"),
-            "is_personal description should name supported actions: {is_personal_desc}"
+        assert_eq!(
+            is_personal_desc,
+            "true: only you see it; false: the team does; omit to leave it"
         );
     }
 }

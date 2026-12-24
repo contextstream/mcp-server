@@ -73,19 +73,14 @@ mod metadata_tests {
 
         assert_eq!(metadata.name, "graph");
         assert_eq!(metadata.title, "Code Graph Analysis");
-        assert!(metadata.description.contains("dependencies"));
-        assert!(metadata.description.contains("impact"));
-        assert!(metadata.description.contains("call_path"));
-        assert!(metadata.description.contains("circular_dependencies"));
-        assert!(metadata.description.contains("unused_code"));
-        assert!(metadata.description.contains("complexity_metrics"));
-        assert!(metadata.description.contains("quality_trends"));
-        assert!(metadata.description.contains("quality_history"));
+        // Questions go to the read-only twin, which names every read.
+        assert!(metadata.description.contains("For every question"));
+        assert!(metadata.description.contains("`graph_read`"));
         // Disambiguation: must clarify this is NOT for content/keyword search
         assert!(
             metadata
                 .description
-                .contains("NOT for searching code by content"),
+                .contains("NOT for finding code by its text"),
             "graph description must explicitly disclaim content search"
         );
         assert_eq!(metadata.category, ToolCategory::Graph);
@@ -350,12 +345,22 @@ mod validation_tests {
     }
 
     #[test]
-    fn test_graph_tool_metadata_advertises_wave3_to_10_actions() {
+    fn every_graph_action_is_named_by_the_tool_or_its_read_only_twin() {
         let client = create_mock_client();
         let tool = GraphTool::new(client);
-        let desc = &tool.metadata().description;
+        let schema = tool.input_schema();
+        let twin = crate::domains::read_only::READ_ONLY_TWINS
+            .iter()
+            .find(|twin| twin.name == "graph_read")
+            .unwrap();
+        let listed = schema["properties"]["action"]["enum"].as_array().unwrap();
+        for action in listed.iter().filter_map(serde_json::Value::as_str) {
+            assert!(
+                twin.actions.contains(&action) || tool.metadata().description.contains(action),
+                "`{action}` is neither a read of graph_read nor in graph's description"
+            );
+        }
         for action in [
-            "graph_read",
             "hotspots",
             "pr_brief",
             "health_digest",
@@ -366,13 +371,8 @@ mod validation_tests {
             "meeting_brief",
             "universal_impact",
             "entity_search",
-            "resolve_contradiction",
-            "resolve_drift",
         ] {
-            assert!(
-                desc.contains(action),
-                "GraphTool description should advertise `{action}`: {desc}"
-            );
+            assert!(twin.description.contains(action), "{action}");
         }
     }
 

@@ -1971,28 +1971,25 @@ mod metadata_tests {
 
         assert_eq!(metadata.name, "memory");
         assert_eq!(metadata.title, "Memory Operations");
-        assert!(metadata.description.contains("create_event"));
-        assert!(metadata.description.contains("create_task"));
-        assert!(metadata.description.contains("create_todo"));
-        assert!(metadata.description.contains("create_diagram"));
-        assert!(metadata.description.contains("create_doc"));
-        assert!(metadata.description.contains("list_transcripts"));
+        for action in [
+            "create_event",
+            "create_task",
+            "create_todo",
+            "create_diagram",
+            "create_doc",
+            "list_transcripts",
+            "relevant docs together",
+            "natural-language title query",
+        ] {
+            assert!(
+                crate::domains::MEMORY_TOOL_REFERENCE.contains(action),
+                "{action}"
+            );
+        }
         // Disambiguation: must clarify this is NOT for codebase/file search
         assert!(
-            metadata
-                .description
-                .contains("NOT for codebase/file search"),
-            "memory description must explicitly disclaim codebase search"
-        );
-        assert!(
-            metadata.description.contains("relevant docs together"),
-            "memory description must describe hybrid doc + memory retrieval"
-        );
-        assert!(
-            metadata
-                .description
-                .contains("natural-language title query"),
-            "memory description must document natural-language doc resolution"
+            metadata.description.contains("code is found with `search`"),
+            "memory description must send code questions to search"
         );
         assert_eq!(metadata.category, ToolCategory::Memory);
     }
@@ -3392,7 +3389,7 @@ mod registration_tests {
         );
 
         // Explicit "don't use filesystem search" wording.
-        for phrase in ["find", "ls", "grep"] {
+        for phrase in ["find", "grep"] {
             assert!(
                 lower.contains(phrase),
                 "memory description must explicitly call out '{}' as the wrong tool",
@@ -3409,20 +3406,11 @@ mod registration_tests {
 
         // The recommended action paths must be visible.
         assert!(
-            desc.contains("memory(action=\"search\""),
-            "memory description must point at memory(action=\"search\"): {}",
-            desc
+            desc.contains("`memory_read` does it without confirmation: search first"),
+            "{desc}"
         );
-        assert!(
-            desc.contains("memory(action=\"list_docs\""),
-            "memory description must point at memory(action=\"list_docs\"): {}",
-            desc
-        );
-        assert!(
-            desc.contains("session(action=\"recall\""),
-            "memory description must mention session(recall) as the past-session fallback: {}",
-            desc
-        );
+        assert!(desc.contains("list_docs + get_doc"), "{desc}");
+        assert!(crate::domains::MEMORY_TOOL_REFERENCE.contains("session(action=\"recall\""));
     }
 
     #[test]
@@ -5199,11 +5187,10 @@ mod update_visibility_and_team_listing_tests {
             .as_str()
             .expect("is_personal description");
         assert!(
-            is_personal_desc.contains("update"),
+            is_personal_desc.contains("On an update, omit to leave it"),
             "memory is_personal description should mention update actions: {is_personal_desc}"
         );
         for action in ["update_diagram", "update_doc", "update_todo"] {
-            assert!(is_personal_desc.contains(action), "{is_personal_desc}");
             assert!(MEMORY_TOOL_REFERENCE.contains(action), "{action}");
         }
         assert!(MEMORY_TOOL_REFERENCE.contains("is_personal"));

@@ -701,37 +701,37 @@ impl ToolHandler for FlashTool {
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Session-scoped instruction cache operations")
-            .string_enum("action", "Action to perform", VALID_ACTIONS, true)
+            .string_enum("action", "", VALID_ACTIONS, true)
             .uuid(
                 "workspace_id",
-                "Workspace ID. Pass the current workspace_id returned by init/context. Hosted instruct(get) fails closed when omitted so client defaults cannot resurrect stale scope.",
+                "UUID from init or context; the hosted get needs it",
                 false,
             )
             .uuid(
                 "project_id",
-                "Project ID (for get). Pass the current project_id returned by init/context. Omission is workspace-only on hosted HTTP; local stdio may inherit an exact matching active session.",
+                "get: UUID from init or context",
                 false,
             )
             .string(
                 "session_id",
-                "The session_id init or context returned. Always pass it explicitly after init/context (required on stateless hosted HTTP and before init; stateful local stdio connections default to their active session).",
+                "The session_id init or context returned; always pass it",
                 false,
             )
-            .integer("limit", "Maximum entries (for get)", false)
+            .integer("limit", "get", false)
             .property(
                 "entries",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Entries to push (for push)",
+                    "description": "For push",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": { "type": "string", "description": "Optional entry id" },
-                            "text": { "type": "string", "description": "Instruction text" },
-                            "source": { "type": "string", "description": "Optional source label" },
-                            "critical": { "type": "boolean", "description": "Mark as critical" },
-                            "surface": { "type": "boolean", "description": "Whether to surface in consume/get" },
-                            "metadata": { "type": "object", "description": "Optional metadata", "additionalProperties": true }
+                            "id": { "type": "string", "description": "" },
+                            "text": { "type": "string", "description": "" },
+                            "source": { "type": "string", "description": "" },
+                            "critical": { "type": "boolean", "description": "" },
+                            "surface": { "type": "boolean", "description": "Show it in get" },
+                            "metadata": { "type": "object", "description": "", "additionalProperties": true }
                         },
                         "required": ["text"],
                         "additionalProperties": false
@@ -739,14 +739,14 @@ impl ToolHandler for FlashTool {
                 }),
                 false,
             )
-            .boolean("increment_turn", "Increment turn counter (for push)", false)
+            .boolean("increment_turn", "push", false)
             .boolean(
                 "force_version_bump",
-                "Force version bump even with no new entries (for push)",
+                "push",
                 false,
             )
-            .array("ids", "Entry IDs to acknowledge (for ack)", "string", false)
-            .integer("expected_version", "Expected version for checkpoint verify", false)
+            .array("ids", "ack", "string", false)
+            .integer("expected_version", "verify", false)
             .build()
     }
 }
@@ -791,7 +791,7 @@ impl ToolHandler for InstructTool {
             name: "instruct".to_string(),
             title: "Session Instructions".to_string(),
             description:
-                "Session-scoped instruction cache operations. Actions: bootstrap, get, push, ack, stats, checkpoint, verify (to clear the cache: the `delete` tool, action=\"instruct.clear\")."
+                "The session's own instruction cache: push entries, get them back after a compaction, ack, checkpoint and verify. Clear it: `delete` (instruct.clear)."
                     .to_string(),
             category: ToolCategory::Session,
             annotations: ToolAnnotations::destructive(),

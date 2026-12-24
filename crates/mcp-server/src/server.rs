@@ -655,12 +655,19 @@ pub(crate) const ALWAYS_LOAD_META_KEY: &str = "anthropic/alwaysLoad";
 
 pub(crate) fn contextstream_tool_list_entry(tool: &mcp_tools::RegisteredTool) -> serde_json::Value {
     let meta = &tool.metadata;
+    let mut input_schema = domains::read_only::listed_schema(&meta.name, tool.input_schema.clone());
+    // The schema's own description repeats the tool's: said once.
+    if !meta.description.is_empty() {
+        if let Some(schema) = input_schema.as_object_mut() {
+            schema.remove("description");
+        }
+    }
     let mut entry = serde_json::json!({
         "name": meta.name,
         "title": meta.title,
         "description": meta.description,
         "category": meta.category.as_str(),
-        "inputSchema": tool.input_schema,
+        "inputSchema": input_schema,
         "annotations": contextstream_tool_annotations(&meta.title, &meta.annotations),
         "_meta": {
             "contextstream": contextstream_tool_extension(
@@ -4590,7 +4597,8 @@ mod tests {
     fn broad_input_schemas_match_the_expected_structural_contract() {
         // `questions` is listed per caller; its contract is that of the entry a
         // caller whose workspace has saved questions switched on gets.
-        let tools = tools_with_questions(&test_registry(Config::default()));
+        let registry = test_registry(Config::default());
+        let tools = schemas_of_calls(&registry, tools_with_questions(&registry));
         let actual: Vec<_> = tools
             .iter()
             .map(|tool| {
@@ -4615,9 +4623,30 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// The tool list with the schemas calls are checked against. A read-only
+    /// twin is listed with the parameters its reads use, and still takes every
+    /// parameter it took before that (2026-12-24): the contracts below hold
+    /// what a client may send, so they are read here, not off the listing.
+    fn tools_with_the_schemas_of_calls() -> Vec<serde_json::Value> {
+        let registry = test_registry(Config::default());
+        schemas_of_calls(&registry, contextstream_tools_list(&registry, None))
+    }
+
+    fn schemas_of_calls(
+        registry: &ToolRegistry,
+        mut tools: Vec<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        for twin in domains::read_only::READ_ONLY_TWINS {
+            let tool = tools.iter_mut().find(|tool| tool["name"] == twin.name);
+            tool.expect(twin.name)["inputSchema"] =
+                registry.get(twin.name).unwrap().input_schema.clone();
+        }
+        tools
+    }
+
     #[test]
     fn impact_only_added_an_optional_file_path_to_both_graph_tools() {
-        let tools = contextstream_tools_list(&test_registry(Config::default()), None);
+        let tools = tools_with_the_schemas_of_calls();
         for (name, previous) in [
             (
                 "graph",
@@ -4747,7 +4776,7 @@ mod tests {
     /// The shared input schema adds two optional booleans, and only the writable
     /// tool can dispatch the action.
     fn tools_before_remote_checks() -> Vec<serde_json::Value> {
-        let mut tools = contextstream_tools_list(&test_registry(Config::default()), None);
+        let mut tools = tools_with_the_schemas_of_calls();
         for tool in &mut tools {
             let writable = tool["name"] == "session";
             if !writable && tool["name"] != "session_read" {
@@ -4824,10 +4853,7 @@ mod tests {
         // loop's new ticket can name one: one more value in
         // `create.assignees[].entity_type`. Without it both schemas are
         // exactly the contracts they had before.
-        let tools = before_team_assignees(contextstream_tools_list(
-            &test_registry(Config::default()),
-            None,
-        ));
+        let tools = before_team_assignees(tools_with_the_schemas_of_calls());
         for (name, before) in [
             (
                 "session",
@@ -5040,7 +5066,7 @@ mod tests {
         );
         let description = progress["description"].as_str().expect("description");
         assert!(description.chars().count() <= PORTABLE_DESCRIPTION_LIMIT);
-        assert!(description.contains("People watch agents' runs"));
+        assert!(description.contains("people watch agents' runs"));
         // The compact OpenAI surface keeps its size: the tool is reached
         // there through tool_search and execute_operation.
         let compact = contextstream_tools_list(
@@ -5376,16 +5402,18 @@ mod tests {
     /// #319: a client that loads every schema (most do) sends this with each of
     /// its model's calls. It grew from 157 KB to 220 KB in two months without a
     /// check; a new tool or a longer text now has to make room, or raise the
-    /// budget on purpose.
+    /// budget on purpose. The texts of 2026-12-24 (118 KB) were kept because
+    /// agents did 38 tasks at least as well with them as with the longer ones:
+    /// a text that grows should show the task it helps with.
     #[test]
     fn each_toolset_stays_within_its_tool_list_budget() {
         use mcp_types::config::Toolset;
         let mut over = Vec::new();
         for (toolset, budget) in [
-            (Toolset::Light, 88_000),
-            (Toolset::Lean, 114_000),
-            (Toolset::Standard, 165_000),
-            (Toolset::Complete, 165_000),
+            (Toolset::Light, 65_000),
+            (Toolset::Lean, 85_000),
+            (Toolset::Standard, 122_000),
+            (Toolset::Complete, 122_000),
         ] {
             let tools = contextstream_tools_list(
                 &test_registry(Config {
@@ -5413,6 +5441,43 @@ mod tests {
             }
         }
         assert!(over.is_empty(), "{}", over.join("\n"));
+    }
+
+    /// A read-only twin lists the parameters its reads use, by name: each must
+    /// be one its tool takes, or the listing silently loses it.
+    #[test]
+    fn a_read_only_twin_lists_parameters_its_tool_takes() {
+        let registry = test_registry(Config::default());
+        let listed = contextstream_tools_list(&registry, None);
+        let properties = |name: &str| {
+            let tool = listed.iter().find(|tool| tool["name"] == name);
+            tool.expect(name)["inputSchema"]["properties"]
+                .as_object()
+                .expect("properties")
+                .clone()
+        };
+        for twin in domains::read_only::READ_ONLY_TWINS {
+            let of_tool = registry.get(twin.tool).expect(twin.tool);
+            for field in twin.fields {
+                assert!(
+                    of_tool.input_schema["properties"].get(*field).is_some(),
+                    "{}: {field}",
+                    twin.name
+                );
+            }
+            for (field, _) in twin.field_texts {
+                assert!(twin.fields.contains(field), "{}: {field}", twin.name);
+            }
+            let listed = properties(twin.name);
+            assert_eq!(listed.len(), twin.fields.len() + 1, "{}", twin.name);
+            // A call may still send the others: they are checked as its tool's are.
+            let taken = &registry.get(twin.name).expect(twin.name).input_schema["properties"];
+            assert!(
+                taken.as_object().unwrap().len() > listed.len(),
+                "{}",
+                twin.name
+            );
+        }
     }
 
     /// Writes the advertised tool surfaces to `$CONTEXTSTREAM_DUMP_TOOLS_TO`
@@ -5534,7 +5599,10 @@ mod tests {
             // named without a description and its mode text names what
             // changes the choice of mode (ticket f2ef22bd).
             ("search", 600, 90),
-            ("session_capture", 450, 14),
+            // Its description names what belongs in `entity`: agents saved a
+            // release here because this tool was loaded and `entity` was not.
+            // The definition is smaller than it was without them (450 allowed).
+            ("session_capture", 430, 44),
         ];
         let tokens = |text: &str| {
             mcp_tools::wire_tokens::warm_o200k();

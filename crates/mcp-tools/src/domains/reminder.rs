@@ -269,7 +269,7 @@ impl ToolHandler for ReminderTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "reminder".to_string(),
             title: "Reminder Operations".to_string(),
-            description: "Reminder management. Actions: list (all reminders), active (pending/overdue), create (new reminder), snooze, complete, dismiss. list and active narrow by priority and by keywords (any of them in the title, content or keywords). context() answers do not include reminders: call active to see the ones due.".to_string(),
+            description: "Reminders: create, active (due and overdue), list, snooze, complete, dismiss. context() does not show them: call active to see what is due.".to_string(),
             category: ToolCategory::Reminders,
             annotations: ToolAnnotations::destructive(),
             is_pro: false,
@@ -280,43 +280,38 @@ impl ToolHandler for ReminderTool {
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Reminder operations")
-            .string_enum("action", "Action to perform", VALID_ACTIONS, true)
+            .string_enum("action", "", VALID_ACTIONS, true)
             // Common fields
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
-            .integer("limit", "Maximum results", false)
-            .integer("offset", "list: where the page starts, with limit", false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
+            .integer("limit", "", false)
+            .integer("offset", "", false)
             // List/active fields
-            .string_enum("status", "Reminder status filter", VALID_STATUSES, false)
-            .string("context", "Context to match relevant reminders", false)
+            .string_enum("status", "list: filter", VALID_STATUSES, false)
+            .string("context", "", false)
             // Create fields
-            .string("title", "Reminder title", false)
+            .string("title", "", false)
+            .string("content", "Default the title", false)
             .string(
-                "content",
-                "Reminder content/description (defaults to the title)",
+                "remind_at",
+                "ISO 8601 with a time, e.g. 2027-01-05T17:00:00Z",
                 false,
             )
-            .string("remind_at", "When to remind (ISO 8601 datetime)", false)
-            .string_enum(
-                "priority",
-                "Reminder priority (create), or only reminders of this priority (list/active)",
-                VALID_PRIORITIES,
-                false,
-            )
-            .string_enum("recurrence", "Recurrence pattern", VALID_RECURRENCE, false)
+            .string_enum("priority", "", VALID_PRIORITIES, false)
+            .string_enum("recurrence", "", VALID_RECURRENCE, false)
             .array(
                 "keywords",
-                "Keywords for matching (create), or only reminders with any of them in the title, content or keywords (list/active)",
+                "create: words that match it. list, active: any of them",
                 "string",
                 false,
             )
             // Snooze/complete/dismiss fields
-            .uuid(
-                "reminder_id",
-                "Reminder ID (for snooze/complete/dismiss/delete)",
+            .uuid("reminder_id", "UUID", false)
+            .string(
+                "until",
+                "snooze: ISO 8601 with a time, e.g. 2027-01-05T17:00:00Z",
                 false,
             )
-            .string("until", "Snooze until (ISO 8601 datetime)", false)
             .build()
     }
 }

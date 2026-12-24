@@ -585,9 +585,9 @@ fn session_metadata_avoids_duplicate_recall_after_sufficient_grounding() {
     let tool = SessionTool::new(client, session, mcp_types::atlas_layer::noop_layer());
     let description = &tool.metadata().description;
 
-    assert!(description.contains("do not immediately call action='recall'"));
-    assert!(description.contains("the first explicit escalation"));
-    assert!(description.contains("absent, thin, stale, off-topic"));
+    assert!(description.contains(
+        "use recall only when that is missing, stale or off-topic, or history is asked for"
+    ));
     assert!(!description.contains("call action='recall' FIRST"));
 }
 
@@ -603,11 +603,7 @@ fn session_exposes_daily_recap_actions_and_correct_trigger_model() {
 
     assert!(actions.iter().any(|action| action == "list_recaps"));
     assert!(actions.iter().any(|action| action == "trigger_recap"));
-    assert!(tool.metadata().description.contains("around 23:00"));
-    assert!(tool
-        .metadata()
-        .description
-        .contains("not at MCP session boundaries"));
+    assert!(SESSION_TOOL_REFERENCE.contains("around 23:00"));
 }
 
 #[test]
@@ -3982,14 +3978,20 @@ mod metadata_tests {
         assert!(metadata.description.contains("capture"));
         assert!(metadata.description.contains("recall"));
         assert!(metadata.description.contains("capture_plan"));
-        assert!(metadata.description.contains("user_context"));
-        assert!(metadata.description.contains("list_suggested_rules"));
-        assert!(metadata.description.contains("suggested_rule_action"));
-        assert!(metadata.description.contains("suggested_rules_stats"));
-        assert!(metadata.description.contains("do not use action='capture'"));
+        for action in [
+            "user_context",
+            "list_suggested_rules",
+            "suggested_rule_action",
+            "suggested_rules_stats",
+        ] {
+            assert!(
+                crate::domains::SESSION_TOOL_REFERENCE.contains(action),
+                "{action}"
+            );
+        }
         assert!(metadata
             .description
-            .contains("creates linked tasks by default"));
+            .contains("creates linked tasks), not capture"));
         assert!(!metadata.annotations.read_only);
         assert!(metadata.annotations.destructive);
         assert!(metadata.annotations.requires_confirmation);
@@ -3997,11 +3999,13 @@ mod metadata_tests {
         assert!(
             metadata
                 .description
-                .contains("NOT for codebase/file search"),
+                .contains("NOT for code search (use `search`)"),
             "session description must explicitly disclaim codebase search"
         );
         assert!(
-            metadata.description.contains("MEMORY"),
+            metadata
+                .description
+                .contains("smart_search reads memory, not code"),
             "session description must clarify smart_search targets memory, not code"
         );
         assert_eq!(metadata.category, ToolCategory::Session);
@@ -8003,10 +8007,8 @@ fn the_session_tool_tells_agents_how_to_resume_and_to_pass_their_own_session_id(
 
     // The short description every client lists.
     let description = tool.metadata().description.clone();
-    assert!(description.contains("action='resume'"), "{description}");
-    assert!(description.contains("'resume_list'"), "{description}");
     assert!(
-        description.contains("session_id = id init returned"),
+        description.contains("resume or resume_list with the session_id init returned"),
         "{description}"
     );
     assert!(description.chars().count() <= 1024, "the portable limit");
@@ -8032,7 +8034,10 @@ fn the_session_tool_tells_agents_how_to_resume_and_to_pass_their_own_session_id(
         .unwrap();
     assert!(session_id.contains("resume"), "{session_id}");
     assert!(session_id.contains("init returned"), "{session_id}");
-    assert!(session_id.contains("resume_hint"), "{session_id}");
+    assert!(
+        session_id.contains("leave your own session out"),
+        "{session_id}"
+    );
 }
 
 #[tokio::test]

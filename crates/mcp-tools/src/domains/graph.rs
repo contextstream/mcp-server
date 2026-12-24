@@ -3982,7 +3982,7 @@ impl ToolHandler for GraphTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "graph".to_string(),
             title: "Code Graph Analysis".to_string(),
-            description: "Code, knowledge, and entity-spine graph analysis & mutations (prefer read-only `graph_read` for queries). NOT for searching code by content/keywords (use the 'search' tool). Read actions: dependencies, impact (blast radius, covering tests, co-change peers, owners, drift), call_path, usages, related, path, decisions, hotspots (risk-weighted refactoring priorities), pr_brief (PR blast radius, co-changes, reviewers), health_digest (drift, contradictions, quality), code_drift (retired values still in code), contradictions, cross_project (cross-repo contracts), lineage, meeting_brief, universal_impact, entity_search, circular_dependencies, unused_code, complexity_metrics, quality_trends, quality_history, quality_freshness. Write actions: ingest, quality_snapshot, resolve_contradiction (supersede_older|supersede_newer|dismiss), resolve_drift (resolve|dismiss), entity_upsert, relation_upsert, event_ingest, install_domain_pack, outbox_status, outbox_canary.".to_string(),
+            description: "Change the code and knowledge graph: ingest, quality_snapshot, resolve_contradiction, resolve_drift, entity_upsert, relation_upsert, event_ingest, install_domain_pack, outbox_status, outbox_canary, and code_drift with refresh=true. For every question (what depends on this, what breaks if I change it, who calls it, hotspots, a PR's reach) use `graph_read`, which needs no confirmation. NOT for finding code by its text (use `search`).".to_string(),
             category: ToolCategory::Graph,
             // The unified surface includes ingest, outbox canary, and
             // quality_snapshot actions. Dedicated query-only graph tools remain
@@ -4033,147 +4033,147 @@ impl ToolHandler for GraphTool {
 
         SchemaBuilder::new()
             .description("Code graph and Code Health analysis")
-            .string_enum("action", "Operation to perform", all_actions, true)
+            .string_enum("action", "", all_actions, true)
             // Common fields
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
-            .integer("max_depth", "Maximum traversal depth", false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
+            .integer("max_depth", "", false)
             .boolean(
                 "include_transitive",
-                "Include transitive dependencies",
+                "dependencies",
                 false,
             )
             .integer(
                 "limit",
-                "Maximum results/data points (for circular_dependencies/unused_code/complexity_metrics/quality_trends/quality_history/contradictions)",
+                "",
                 false,
             )
             .integer(
                 "offset",
-                "Offset for paginated quality metrics",
+                "",
                 false,
             )
             .string(
                 "element_type",
-                "Optional unused-code element type filter: Function, Type, Module, or Variable",
+                "unused_code: Function, Type, Module or Variable",
                 false,
             )
             .string(
                 "start_date",
-                "quality_trends start (YYYY-MM-DD)",
+                "quality_trends: YYYY-MM-DD",
                 false,
             )
             .string(
                 "end_date",
-                "quality_trends end (YYYY-MM-DD)",
+                "quality_trends: YYYY-MM-DD",
                 false,
             )
             // Dependencies/Impact fields
             .string(
                 "target_type",
-                "Module, function, type or variable for dependencies/impact/call_path",
+                "module, function, type or variable",
                 false,
             )
             .string(
                 "target_id",
-                "File path or symbol ID for dependencies, impact, call_path or decisions",
+                "A file path or symbol id (dependencies, impact, usages, call_path, decisions)",
                 false,
             )
             // Impact specific
             .string(
                 "file_path",
-                "Repo-relative path for impact without target_id (module)",
+                "impact: relative to the repository, instead of target_id",
                 false,
             )
             .string(
                 "element_name",
-                "Impact name (default: target)",
+                "impact: a name for the target",
                 false,
             )
             .string(
                 "change_type",
-                "Impact change (modify_signature, delete, rename)",
+                "impact: modify_signature, delete or rename",
                 false,
             )
             // Related fields
             .uuid(
                 "node_id",
-                "Knowledge node UUID (for related/contradictions/decisions/code_drift)",
+                "A knowledge node (related, contradictions, decisions, code_drift)",
                 false,
             )
             .boolean(
                 "refresh",
-                "For code_drift: recompute findings on demand before returning (default false)",
+                "code_drift: recompute first",
                 false,
             )
             .string(
                 "relation_types",
-                "Relation types to filter (comma-separated, for related)",
+                "related: comma-separated filter",
                 false,
             )
             // Ingest fields
-            .boolean("wait", "Wait for ingest to complete (for ingest)", false)
+            .boolean("wait", "ingest: until it is done", false)
             .string(
                 "requested_tier",
-                "Requested graph tier hint for outbox_canary",
+                "outbox_canary",
                 false,
             )
             .string(
                 "idempotency_scope",
-                "Optional idempotency scope for outbox_canary",
+                "outbox_canary",
                 false,
             )
             // Call path fields
             .string(
                 "source_type",
-                "Source type: 'function' (for call_path)",
+                "call_path: function",
                 false,
             )
             .string(
                 "source_id",
-                "Source function identifier (for call_path)",
+                "call_path: the calling function",
                 false,
             )
             // Path fields
-            .uuid("source_node_id", "Source node UUID (for path)", false)
-            .uuid("target_node_id", "Target node UUID (for path)", false)
+            .uuid("source_node_id", "path", false)
+            .uuid("target_node_id", "path", false)
             // Entity Spine, Lineage, Pre-Meeting Brief, Business Ops & Universal Ripple fields
-            .uuid("entity_id", "Canonical entity UUID (lineage, universal_impact, event_ingest)", false)
-            .string("query", "Search or seed query (lineage, universal_impact, entity_search)", false)
-            .string("kind", "Entity kind (okr, prd, design, feature, sku, warehouse, shipment, order, event, customer, etc.)", false)
-            .string("target_kind", "Optional seed kind for universal_impact", false)
-            .string("canonical_name", "Canonical entity name (entity_upsert)", false)
-            .array("aliases", "Entity aliases (entity_upsert)", "string", false)
-            .object("external_refs", "External refs e.g. file_path, figma_key, sku_code (entity_upsert)", false)
-            .object("attributes", "Live entity state attributes (entity_upsert)", false)
-            .boolean("is_personal", "entity_upsert: true only you see it, false the team does; omit for the default", false)
-            .string("status", "Entity status: active, at_risk, blocked, archived; resolve_drift: resolved, dismissed (default), open", false)
-            .uuid("from_entity_id", "Source entity UUID (relation_upsert)", false)
-            .uuid("to_entity_id", "Target entity UUID (relation_upsert)", false)
-            .string("relation_type", "Typed relation e.g. OWNS, IMPLEMENTED_BY, STOCKOUT_RISK, DELAYED_BY", false)
-            .string("evidence_quote", "Supporting quote grounding a relation (relation_upsert)", false)
-            .string("event_type", "Operational event type (event_ingest)", false)
-            .string("metric_name", "Numeric metric name for anomaly rules (event_ingest)", false)
-            .number("metric_value", "Numeric metric value (event_ingest)", false)
-            .object("payload", "Operational event payload (event_ingest)", false)
-            .string("severity", "Event severity: info, warning, high, critical (event_ingest)", false)
-            .string("idempotency_key", "Idempotency key to deduplicate events (event_ingest)", false)
-            .string("domain_pack", "Domain pack: product_design, ecommerce_inventory, logistics_supply_chain, events_field_ops, crm_revenue", false)
-            .uuid("meeting_id", "Meeting session UUID (meeting_brief)", false)
-            .uuid("calendar_event_id", "Calendar event UUID (meeting_brief)", false)
-            .string("title", "Meeting title (meeting_brief)", false)
-            .array("attendees", "Attendee names or emails (meeting_brief)", "string", false)
-            .string("agenda", "Meeting agenda (meeting_brief)", false)
-            .string("direction", "Traversal direction for universal_impact: downstream, upstream, or both", false)
-            .boolean("include_code", "Bridge into code graph callers & cross-service edges (universal_impact)", false)
-            .boolean("include_linked_workspaces", "Include ACL-checked linked workspaces (universal_impact)", false)
-            .array("changed_files", "Repo paths (impact/pr_brief, max 120)", "string", false)
-            .integer("pull_number", "Optional pull request number for header metadata (pr_brief)", false)
-            .uuid("relation_id", "Contradiction relation UUID (resolve_contradiction)", false)
-            .string("resolution", "Contradiction resolution: supersede_older, supersede_newer, or dismiss (resolve_contradiction); resolve or dismiss (resolve_drift)", false)
-            .string("reason", "Optional reason for contradiction resolution (resolve_contradiction)", false)
-            .boolean("trigger_drift_scan", "Whether to trigger an incremental code-drift scan after supersede (resolve_contradiction, default true)", false)
-            .uuid("finding_id", "Code drift finding UUID (resolve_drift)", false)
+            .uuid("entity_id", "lineage, universal_impact, event_ingest", false)
+            .string("query", "lineage, universal_impact, entity_search: what to look for", false)
+            .string("kind", "Entity kind, e.g. okr, prd, design, feature, sku, order, customer", false)
+            .string("target_kind", "universal_impact", false)
+            .string("canonical_name", "entity_upsert", false)
+            .array("aliases", "entity_upsert", "string", false)
+            .object("external_refs", "entity_upsert, e.g. file_path, figma_key, sku_code", false)
+            .object("attributes", "entity_upsert: current state", false)
+            .boolean("is_personal", "entity_upsert: true, only you see it", false)
+            .string("status", "An entity: active, at_risk, blocked or archived. resolve_drift: resolved, dismissed (default) or open", false)
+            .uuid("from_entity_id", "relation_upsert", false)
+            .uuid("to_entity_id", "relation_upsert", false)
+            .string("relation_type", "e.g. OWNS, IMPLEMENTED_BY, STOCKOUT_RISK, DELAYED_BY", false)
+            .string("evidence_quote", "relation_upsert: the text that supports it", false)
+            .string("event_type", "event_ingest", false)
+            .string("metric_name", "event_ingest", false)
+            .number("metric_value", "event_ingest", false)
+            .object("payload", "event_ingest", false)
+            .string("severity", "event_ingest: info, warning, high or critical", false)
+            .string("idempotency_key", "event_ingest", false)
+            .string("domain_pack", "product_design, ecommerce_inventory, logistics_supply_chain, events_field_ops or crm_revenue", false)
+            .uuid("meeting_id", "meeting_brief", false)
+            .uuid("calendar_event_id", "meeting_brief", false)
+            .string("title", "meeting_brief, pr_brief", false)
+            .array("attendees", "meeting_brief: names or emails", "string", false)
+            .string("agenda", "meeting_brief", false)
+            .string("direction", "universal_impact: downstream, upstream or both", false)
+            .boolean("include_code", "universal_impact: also callers in code", false)
+            .boolean("include_linked_workspaces", "universal_impact", false)
+            .array("changed_files", "impact, pr_brief: repository paths, at most 120", "string", false)
+            .integer("pull_number", "pr_brief", false)
+            .uuid("relation_id", "resolve_contradiction", false)
+            .string("resolution", "resolve_contradiction: supersede_older, supersede_newer or dismiss. resolve_drift: resolve or dismiss", false)
+            .string("reason", "resolve_contradiction", false)
+            .boolean("trigger_drift_scan", "resolve_contradiction: default true", false)
+            .uuid("finding_id", "resolve_drift", false)
             .build()
     }
 }

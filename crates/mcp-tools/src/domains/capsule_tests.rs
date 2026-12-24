@@ -25,15 +25,18 @@ fn test_capsule_tool_metadata() {
 
     assert_eq!(metadata.name, "capsule");
     assert_eq!(metadata.title, "ContextCapsule");
-    assert!(metadata.description.contains("ContextCapsule"));
-    assert!(metadata
-        .description
-        .contains("entity(kind=\"handoff\", action=\"create\""));
-    assert!(metadata
-        .description
-        .contains("create the entity AND this capsule"));
-    assert!(metadata.description.contains("not a replacement"));
-    assert!(metadata.description.contains("HANDOFF.md"));
+    // A handoff is the entity; the capsule is an extra. A review asked of a
+    // person is the entity too: with a shorter text that did not say so,
+    // agents packed a review capsule instead (3 of 3 runs, 2026-12-24).
+    for said in [
+        "A handoff ALWAYS creates entity(kind=\"handoff\")",
+        "To ask a person or team for a review, use entity(kind=\"review\")",
+    ] {
+        assert!(metadata.description.contains(said), "{said}");
+    }
+    for said in ["create the entity AND", "not a replacement", "HANDOFF.md"] {
+        assert!(CAPSULE_TOOL_REFERENCE.contains(said), "{said}");
+    }
     assert_eq!(metadata.category, ToolCategory::Utility);
 }
 
@@ -1819,8 +1822,9 @@ fn every_share_result_names_its_live_and_mcp_links() {
 fn the_tool_tells_agents_when_to_make_and_read_a_live_capsule() {
     let tool = CapsuleTool::new(create_mock_client());
     let description = &tool.metadata().description;
-    assert!(description.contains("call action=live"), "{description}");
-    assert!(description.contains("action=live_read"));
+    assert!(description.contains("- live: ONE call"), "{description}");
+    assert!(description.contains("no create or share before it"));
+    assert!(description.contains("live_read asks such a"));
     assert!(description.contains("ChatGPT, Claude, Gemini or any AI app"));
     assert!(VALID_ACTIONS.contains(&"live") && VALID_ACTIONS.contains(&"live_read"));
     let schema = tool.input_schema();

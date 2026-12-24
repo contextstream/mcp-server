@@ -5694,7 +5694,7 @@ async fn drop_unknown_read_project(
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const MEMORY_TOOL_DESCRIPTION: &str = "Persistent memory storage — docs, runbooks, specs, ADRs, RFCs, decisions, lessons, preferences, tasks, todos, knowledge nodes, transcripts. NOT for codebase/file search (use `search`).\n\nFinding a doc, runbook, spec, ADR, or decision? Use this tool, NOT `find`, `ls`, `grep`, or filesystem search: ContextStream docs are not on disk. Start with memory(action=\"search\", query=\"…\") (memory nodes and relevant docs together), then memory(action=\"list_docs\", query=\"…\") + get_doc (ID or natural-language title query), memory(action=\"decisions\", query=\"…\"), or session(action=\"recall\", query=\"…\") for past sessions.\n\nElsewhere: plans → session(action=\"capture_plan\"); tickets/handoffs → entity; lessons → session; bundles → capsule. create_task is a lightweight todo, not a ticket (pass plan_id + plan_step_id for plan tasks).\n\nActions include create_decision, create_node, create_event, create_task, create_todo, create_diagram, create_doc, list_transcripts. Full action reference: help(action=\"reference\", topic=\"memory\").";
+const MEMORY_TOOL_DESCRIPTION: &str = "Create and change what ContextStream remembers: docs (runbooks, specs, ADRs, RFCs), decisions, tasks, todos, events, knowledge nodes, diagrams, transcripts. ContextStream docs are not on disk, so never look for them with `find` or `grep`; code is found with `search`.\n\nReading: `memory_read` does it without confirmation: search first, then list_docs + get_doc (id or title), or decisions.\n\nElsewhere: plans → session(capture_plan); tickets and handoffs → entity; lessons → session(capture_lesson); bundles → capsule. A task is a light to-do, not a ticket (for a plan's task pass plan_id and plan_step_id).";
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
@@ -8886,35 +8886,35 @@ impl ToolHandler for MemoryTool {
             // Common fields
             .string(
                 "query",
-                "Search query (for search/decisions/list_docs/search_transcripts)",
+                "Search words",
                 false,
             )
             .string(
                 "scope",
-                "Todo scope for list_todos (all, personal, team) or the decision scope for create_decision (free text)",
+                "list_todos: all, personal or team. create_decision: what it covers",
                 false,
             )
             .uuid(
                 "workspace_id",
-                "Workspace ID. REQUIRED for every task action; reuse the exact workspace_id returned by init/context. For other actions, pass it whenever workspace scope is available.",
+                "UUID from init or context; every task action needs it",
                 false,
             )
             .uuid(
                 "project_id",
-                "Project ID. For project-scoped memory writes and lookups, pass the current project_id returned by init/context instead of guessing.",
+                "UUID from init or context",
                 false,
             )
             .string(
                 "target_project",
-                "Target child project by folder name or project name (e.g. 'contextstream', 'mcp-server'). Use this only after init from a multi-project parent folder.",
+                "A project by name, instead of project_id",
                 false,
             )
-            .integer("limit", "Maximum results", false)
+            .integer("limit", "", false)
             // Node fields
-            .string_enum("node_type", "Node type", VALID_NODE_TYPES, false)
+            .string_enum("node_type", "", VALID_NODE_TYPES, false)
             .string(
                 "node_id",
-                "Node ID or lookup text (title/summary) for node operations",
+                "Id or title",
                 false,
             )
             .boolean(
@@ -8922,211 +8922,211 @@ impl ToolHandler for MemoryTool {
                 "For delete_node/delete_event: delete ALL exact-title matches of node_id/event_id in one call (bulk-remove duplicates) instead of erroring on ambiguity.",
                 false,
             )
-            .string("title", "Title (for create/update operations; for supersede_node, the replacement's title)", false)
-            .string("content", "Content (for create/update operations; a doc holds at most about 2 MB). For update_doc prefer ops, which sends only the change.", false)
+            .string("title", "", false)
+            .string("content", "Of a doc (up to about 2 MB), todo, event or node. To change a doc prefer ops", false)
             .property("ops", super::doc_ops::doc_ops_schema(), false)
             .string(
                 "new_content",
-                "New content (for supersede_node; also accepted as the body for update_node)",
+                "For supersede_node",
                 false,
             )
-            .string("reason", "Reason (for supersede_node, decision_action)", false)
+            .string("reason", "supersede_node, decision_action", false)
             // Decision fields
             .string(
                 "category",
-                "Decision category filter (decisions) or category to store (create_decision)",
+                "Of a decision",
                 false,
             )
             .string_enum(
                 "sort",
-                "Decision ordering (decisions): recency or relevance",
+                "decisions",
                 DECISION_SORTS,
                 false,
             )
             .string_enum(
                 "status",
-                "Decision status filter (decisions): active (default), superseded, disputed, verified, or all",
+                "decisions: filter, default active",
                 DECISION_STATUSES,
                 false,
             )
             .string(
                 "since",
-                "ISO-8601 lower bound on decision time (decisions)",
+                "decisions: ISO 8601",
                 false,
             )
             .integer(
                 "offset",
-                "Pagination offset (decisions); for get_doc, the character of the doc's content to start from",
+                "For get_doc: the character to start from",
                 false,
             )
             .integer(
                 "max_chars",
-                "get_doc: how many characters of the doc's content to show (default 40,000, at most 200,000)",
+                "get_doc: characters to show, default 40,000, at most 200,000",
                 false,
             )
-            .string("source", "Decision source filter (decisions)", false)
+            .string("source", "decisions: filter", false)
             .string(
                 "rationale",
-                "Why this decision was made (create_decision)",
+                "create_decision: why",
                 false,
             )
             .property(
                 "alternatives",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Alternatives considered (create_decision): strings or {option, rejected_reason} objects",
+                    "description": "create_decision: options turned down: text or {option, rejected_reason}",
                     "items": {"anyOf": [{"type": "string"}, {"type": "object"}]}
                 }),
                 false,
             )
             .number(
                 "confidence",
-                "Confidence in the decision, 0.0-1.0 (create_decision)",
+                "create_decision: 0.0-1.0",
                 false,
             )
             .string(
                 "supersedes",
-                "Decision id or lookup text this decision replaces (create_decision)",
+                "create_decision: the decision it replaces, by id or title",
                 false,
             )
             .string(
                 "decision_id",
-                "Decision id or lookup text (decision_action)",
+                "decision_action: id or title",
                 false,
             )
             .string_enum(
                 "decision_action",
-                "Lifecycle action to apply (decision_action)",
+                "For decision_action",
                 mcp_client::DECISION_ACTIONS,
                 false,
             )
             .string(
                 "successor_id",
-                "Successor decision id or lookup text (decision_action=supersede|choose_successor)",
+                "decision_action=supersede or choose_successor: id or title",
                 false,
             )
             // Event fields
             .string_enum(
                 "event_type",
-                "Event type. Do not use this for plans; use session(action=\"capture_plan\") instead.",
+                "Not for plans: session(capture_plan)",
                 VALID_EVENT_TYPES,
                 false,
             )
             .string(
                 "event_id",
-                "Event ID or lookup text (title) for event operations",
+                "Id or title",
                 false,
             )
             .array(
                 "events",
-                "Array of events (for import_batch)",
+                "For import_batch",
                 "object",
                 false,
             )
             // Task fields
             .string(
                 "task_id",
-                "Task ID or lookup text (title) for task operations",
+                "Id or title",
                 false,
             )
             .string(
                 "description",
-                "Description (for create_task/update_task only). For plan tasks, say what to do and how it is verified in one to three sentences. For todos, use 'content' instead.",
+                "Of a task: what to do and how it is verified. A todo uses content",
                 false,
             )
-            .string("priority", "Priority (for task operations)", false)
-            .string_enum("task_status", "Task status", VALID_TASK_STATUSES, false)
+            .string("priority", "Of a task: low, medium, high or urgent", false)
+            .string_enum("task_status", "", VALID_TASK_STATUSES, false)
             .uuid(
                 "plan_id",
-                "Plan ID (required when creating a task that belongs to a plan)",
+                "The plan a task belongs to",
                 false,
             )
             .string(
                 "plan_step_id",
-                "Plan step ID (required when the task implements a specific plan step)",
+                "The plan step a task carries out",
                 false,
             )
-            .array("tags", "Tags (for create_task)", "string", false)
-            .string("blocked_reason", "Blocked reason (for update_task)", false)
+            .array("tags", "", "string", false)
+            .string("blocked_reason", "update_task", false)
             .array(
                 "code_refs",
-                "Code references (for update_task): [{file_path, symbol_name?, line_range?}]",
+                "update_task: [{file_path, symbol_name?, line_range?}]",
                 "object",
                 false,
             )
-            .integer("order", "Sort order (for create_task/update_task)", false)
+            .integer("order", "Of a task", false)
             .array(
                 "task_ids",
-                "Task IDs array (for reorder_tasks)",
+                "For reorder_tasks",
                 "string",
                 false,
             )
             // Todo fields
             .string(
                 "todo_id",
-                "Todo ID or lookup text (title) for todo operations",
+                "Id or title",
                 false,
             )
             .string_enum(
                 "todo_priority",
-                "Todo priority",
+                "",
                 VALID_TODO_PRIORITIES,
                 false,
             )
-            .string("todo_status", "Todo status: pending or completed", false)
-            .string("due_at", "Due date (ISO 8601)", false)
-            .boolean("clear_due_at", "Clear the todo due date on update_todo", false)
-            .string("created_after", "Created-at lower bound (ISO 8601)", false)
-            .string("created_before", "Created-at upper bound (ISO 8601)", false)
-            .string("updated_after", "Updated-at lower bound (ISO 8601)", false)
-            .string("updated_before", "Updated-at upper bound (ISO 8601)", false)
-            .string("due_after", "Due-at lower bound (ISO 8601)", false)
-            .string("due_before", "Due-at upper bound (ISO 8601)", false)
-            .string("completed_after", "Completed-at lower bound (ISO 8601)", false)
-            .string("completed_before", "Completed-at upper bound (ISO 8601)", false)
+            .string("todo_status", "pending or completed", false)
+            .string("due_at", "ISO 8601 with a time, e.g. 2027-01-05T17:00:00Z", false)
+            .boolean("clear_due_at", "update_todo: remove the due date", false)
+            .string("created_after", "ISO 8601", false)
+            .string("created_before", "ISO 8601", false)
+            .string("updated_after", "ISO 8601", false)
+            .string("updated_before", "ISO 8601", false)
+            .string("due_after", "ISO 8601", false)
+            .string("due_before", "ISO 8601", false)
+            .string("completed_after", "ISO 8601", false)
+            .string("completed_before", "ISO 8601", false)
             // Diagram fields
             .string(
                 "diagram_id",
-                "Diagram ID or lookup text (title) for diagram operations",
+                "Id or title",
                 false,
             )
             .string_enum(
                 "diagram_type",
-                "Diagram type (flowchart, sequence, class, er, gantt, mindmap, pie, other)",
+                "",
                 VALID_DIAGRAM_TYPES,
                 false,
             )
             // Doc fields
-            .string("doc_id", "Doc ID or title/query (for get_doc)", false)
-            .string_enum("doc_type", "Doc type", VALID_DOC_TYPES, false)
+            .string("doc_id", "Id or title", false)
+            .string_enum("doc_type", "", VALID_DOC_TYPES, false)
             .array(
                 "milestones",
-                "Milestones (for create_roadmap)",
+                "For create_roadmap",
                 "object",
                 false,
             )
             // Transcript fields
             .uuid(
                 "transcript_id",
-                "Transcript ID (for transcript operations)",
+                "UUID",
                 false,
             )
-            .string("session_id", "Session ID (for list_transcripts)", false)
-            .string("client_name", "Client name (for list_transcripts)", false)
+            .string("session_id", "list_transcripts", false)
+            .string("client_name", "list_transcripts", false)
             .string(
                 "started_after",
-                "ISO timestamp (for list_transcripts)",
+                "list_transcripts: ISO 8601",
                 false,
             )
             .string(
                 "started_before",
-                "ISO timestamp (for list_transcripts)",
+                "list_transcripts: ISO 8601",
                 false,
             )
             // Personal flag
             .boolean(
                 "is_personal",
-                "Visibility flag: true for personal, false for team-visible (for create/update/list on todos, diagrams, docs; create_event; create_task; create_node; create_decision; import_batch, for each event that states none). On update_todo/update_diagram/update_doc, pass explicitly to change visibility or omit to leave unchanged.",
+                "true: only you see it; false: the team does. On an update, omit to leave it as it is",
                 false,
             )
             .build()
@@ -9478,7 +9478,11 @@ pub fn register_memory_tools(
                 .string("title", "Todo title", true)
                 .string("content", "Todo details (optional)", false)
                 .string("todo_priority", "low|medium|high|urgent", false)
-                .string("due_at", "Due date (ISO 8601)", false)
+                .string(
+                    "due_at",
+                    "ISO 8601 with a time, e.g. 2027-01-05T17:00:00Z",
+                    false,
+                )
                 .boolean("is_personal", "Mark as personal", false)
                 .uuid("workspace_id", "Workspace ID. Reuse current.", false)
                 .uuid("project_id", "Project ID. Reuse current.", false)

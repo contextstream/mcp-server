@@ -1854,7 +1854,7 @@ impl ToolHandler for SkillTool {
         META.get_or_init(|| ToolMetadata {
             name: "skill".to_string(),
             title: "Skill".to_string(),
-            description: "Manage and execute reusable skills (instruction + action bundles). Skills are portable across projects, sessions, and tools. Reuse the current project_id from init/context for project-scoped skills instead of guessing. Use 'list' to browse, 'create' to define, 'run' to execute, 'import' to bring skills from other tools, 'supersede' to retire a stale skill (archives it so it stops surfacing).".to_string(),
+            description: "Reusable instructions and actions that agents share across projects and tools: list, get, create, update, run, share, import (from other tools), export, supersede (retire one). When [MATCHED_SKILLS] names one, run it by name.".to_string(),
             category: ToolCategory::Memory,
             annotations: ToolAnnotations::destructive(),
             is_pro: false,
@@ -1867,101 +1867,83 @@ impl ToolHandler for SkillTool {
             .description("Manage reusable skills (instruction + action bundles)")
             .string_enum(
                 "action",
-                "The action to perform",
+                "",
                 &[
-                    "list", "get", "create", "update", "supersede", "run", "delete", "import",
-                    "export", "share",
+                    "list",
+                    "get",
+                    "create",
+                    "update",
+                    "supersede",
+                    "run",
+                    "delete",
+                    "import",
+                    "export",
+                    "share",
                 ],
                 true,
             )
-            .string("skill_id", "Skill ID (UUID)", false)
+            .string("skill_id", "UUID", false)
             .string(
                 "name",
-                "Skill name (slug, e.g. 'deploy-checker'). Means a skill of the current project or of no project; another project's skill takes skill_id.",
+                "A slug, e.g. deploy-checker; of this project or of none",
                 false,
             )
-            .string("title", "Skill display title", false)
-            .string("description", "Skill description", false)
-            .string(
-                "instruction_body",
-                "Markdown instruction text (the prompt)",
-                false,
-            )
+            .string("title", "", false)
+            .string("description", "When to use it", false)
+            .string("instruction_body", "The instructions, markdown", false)
             .array(
                 "trigger_patterns",
-                "Keywords/phrases for auto-activation",
+                "Words that suggest it; create needs these or trigger_regex",
                 "string",
                 false,
             )
-            .string(
-                "trigger_regex",
-                "Optional regex for advanced trigger matching",
-                false,
-            )
-            .array(
-                "categories",
-                "Tags for discovery/filtering",
-                "string",
-                false,
-            )
-            .object(
-                "actions",
-                "Action steps array [{type, tool, params, ...}]",
-                false,
-            )
+            .string("trigger_regex", "", false)
+            .array("categories", "Tags", "string", false)
+            .object("actions", "Steps [{type, tool, params, ...}]", false)
             .object(
                 "capability_manifest",
-                "Structured capability manifest describing runtime, tools, filesystem, network, UI, and repair requirements",
+                "What it needs: runtime, tools, files, network",
                 false,
             )
-            .object("params", "Parameters passed to skill execution", false)
-            .boolean("dry_run", "run only: preview execution without running", false)
-            .string_enum(
-                "repair_policy",
-                "Override repair behavior for this run",
-                &["none", "suggest", "auto"],
-                false,
-            )
+            .object("params", "run", false)
+            .boolean("dry_run", "run: preview only", false)
+            .string_enum("repair_policy", "run", &["none", "suggest", "auto"], false)
             .string_enum(
                 "scope",
-                "Visibility scope ('personal', 'team', or 'public'; 'all' is for list). On import, defaults to 'personal' unless scope='team' or is_personal=false is passed. For action='share', only team or public are allowed.",
+                "list also takes all; share takes team or public",
                 &["personal", "team", "public", "all"],
                 false,
             )
             .string_enum(
                 "status",
-                "Skill status. Defaults to 'active' on create and import when omitted; pass 'draft' to save as a draft.",
+                "Default active, on import too; draft saves a draft",
                 SKILL_STATUSES,
                 false,
             )
             .string(
                 "superseded_by",
-                "Replacement skill (name or id), recorded when action='supersede'",
+                "supersede: the new skill, by name or id",
                 false,
             )
             .boolean(
                 "is_personal",
-                "Whether the skill is personal (private to you). On import, defaults to true (personal) unless is_personal=false or scope='team' is passed.",
+                "true: only you see it. An import is personal unless false",
                 false,
             )
-            .integer(
-                "priority",
-                "Skill priority 0-100 (higher = matched first)",
-                false,
-            )
+            .integer("priority", "0-100, higher is matched first", false)
             .string(
                 "content",
-                "Skill content string for import (required on the hosted MCP gateway; pair with source_file for provenance).",
+                "import: the skill's text (needed on the hosted gateway)",
                 false,
             )
             .string(
                 "file_path",
-                "Local file path for import (local/stdio MCP only; on the hosted MCP gateway read the file locally and pass content plus source_file, or pass both content and file_path to use file_path as source_file metadata).",
+                "import: a local file (not on the hosted gateway)",
                 false,
             )
             .string_enum(
                 "format",
-                "Import/export format",
+                "import, export",
                 &[
                     "auto",
                     "json",
@@ -1974,45 +1956,25 @@ impl ToolHandler for SkillTool {
                 ],
                 false,
             )
-            .string(
-                "source_tool",
-                "Source tool name (for import provenance)",
-                false,
-            )
-            .string(
-                "source_file",
-                "Source filename (for import provenance)",
-                false,
-            )
-            .array("skill_ids", "Skill IDs for export", "string", false)
-            .string(
-                "change_summary",
-                "Summary of changes (for version history)",
-                false,
-            )
-            .string(
-                "workspace_id",
-                "Workspace ID (UUID). Reuse the current workspace_id returned by init/context when overriding session scope.",
-                false,
-            )
+            .string("source_tool", "import: which tool it came from", false)
+            .string("source_file", "import: where it came from", false)
+            .array("skill_ids", "export", "string", false)
+            .string("change_summary", "For the version history", false)
+            .string("workspace_id", "UUID", false)
             .string(
                 "project_id",
-                "Project ID (UUID). On import, defaults to the session's current project_id when omitted. For project-scoped skills, pass the current project_id returned by init/context instead of guessing.",
+                "UUID; import: default the session's project",
                 false,
             )
             .string(
                 "target_project",
-                "Target child project by folder name or project name (e.g. 'contextstream', 'mcp-server'). Use this only after init from a multi-project parent folder.",
+                "A project by name, instead of project_id",
                 false,
             )
-            .string("query", "Search query", false)
-            .string("category", "Filter by category tag", false)
-            .integer("limit", "Max results to return", false)
-            .integer(
-                "offset",
-                "list: where the page starts, with limit (a page of `limit` skills)",
-                false,
-            )
+            .string("query", "Search words", false)
+            .string("category", "list: filter", false)
+            .integer("limit", "", false)
+            .integer("offset", "", false)
             .build()
     }
 }
@@ -3227,9 +3189,12 @@ mod import_forwarding_tests {
             desc("status")
         );
         assert!(
-            desc("file_path").contains("content") && desc("file_path").contains("source_file"),
-            "file_path description must document content + source_file for hosted gateway: {}",
-            desc("file_path")
+            desc("file_path").contains("not on the hosted gateway")
+                && desc("content").contains("needed on the hosted gateway")
+                && desc("source_file").contains("import"),
+            "the import parameters must say what the hosted gateway needs: {} / {}",
+            desc("file_path"),
+            desc("content")
         );
     }
 

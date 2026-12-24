@@ -2,9 +2,9 @@
 //! sent status "planned" for an experiment, a release's status, because the
 //! tool named no kind's statuses.
 //!
-//! Every kind's status values and an incident's severity are advertised;
-//! other fixed-value fields are left to the API, whose 400 names the values
-//! it takes. The lists below are the API's own: each kind's `EnumField`
+//! Every kind's status values are advertised, and the other fixed values that
+//! agents guessed wrong: severity, priority, likelihood, impact, unit, kind.
+//! The lists below are the API's own: each kind's `EnumField`
 //! table (and the ticket constants) in its handlers, the values a refusal
 //! names (file and table named per field). Synonyms the API also reads are
 //! not offered. The API is another repository, so this test cannot call its
@@ -25,19 +25,31 @@ type Pinned = (
 const API_FIXED_VALUES: &[Pinned] = &[
     (
         "ticket",
-        &[(
-            "status",
-            &[
-                "open",
-                "in_progress",
-                "blocked",
-                "in_review",
-                "resolved",
-                "closed",
-                "cancelled",
-            ],
-            "handlers/tickets.rs STATUSES",
-        )],
+        &[
+            (
+                "kind",
+                &["bug", "feature", "task", "chore", "incident", "epic"],
+                "handlers/tickets.rs KINDS",
+            ),
+            (
+                "priority",
+                &["low", "medium", "high", "urgent"],
+                "handlers/tickets.rs PRIORITIES",
+            ),
+            (
+                "status",
+                &[
+                    "open",
+                    "in_progress",
+                    "blocked",
+                    "in_review",
+                    "resolved",
+                    "closed",
+                    "cancelled",
+                ],
+                "handlers/tickets.rs STATUSES",
+            ),
+        ],
     ),
     (
         "handoff",
@@ -116,6 +128,14 @@ const API_FIXED_VALUES: &[Pinned] = &[
         )],
     ),
     (
+        "key_result",
+        &[(
+            "unit",
+            &["number", "percent", "currency", "boolean"],
+            "handlers/goals.rs KR_UNIT",
+        )],
+    ),
+    (
         "sprint",
         &[(
             "status",
@@ -125,33 +145,60 @@ const API_FIXED_VALUES: &[Pinned] = &[
     ),
     (
         "review",
-        &[(
-            "status",
-            &[
-                "requested",
-                "in_progress",
-                "changes_requested",
-                "approved",
-                "rejected",
-                "cancelled",
-            ],
-            "handlers/reviews.rs STATUS",
-        )],
+        &[
+            (
+                "kind",
+                &[
+                    "pr",
+                    "code",
+                    "design",
+                    "security",
+                    "architecture",
+                    "product",
+                    "other",
+                ],
+                "handlers/reviews.rs KIND",
+            ),
+            (
+                "status",
+                &[
+                    "requested",
+                    "in_progress",
+                    "changes_requested",
+                    "approved",
+                    "rejected",
+                    "cancelled",
+                ],
+                "handlers/reviews.rs STATUS",
+            ),
+        ],
     ),
     (
         "risk",
-        &[(
-            "status",
-            &[
-                "open",
-                "mitigating",
-                "accepted",
-                "transferred",
-                "avoided",
-                "closed",
-            ],
-            "handlers/risks.rs STATUS",
-        )],
+        &[
+            (
+                "likelihood",
+                &["rare", "unlikely", "possible", "likely", "almost_certain"],
+                "handlers/risks.rs LIKELIHOOD",
+            ),
+            (
+                "impact",
+                &["negligible", "minor", "moderate", "major", "severe"],
+                "handlers/risks.rs IMPACT",
+            ),
+            (
+                "status",
+                &[
+                    "open",
+                    "mitigating",
+                    "accepted",
+                    "transferred",
+                    "avoided",
+                    "closed",
+                ],
+                "handlers/risks.rs STATUS",
+            ),
+        ],
     ),
 ];
 
@@ -173,32 +220,36 @@ fn body_description() -> String {
         .to_string()
 }
 
-/// How the description writes one kind's fixed values: "experiment status
-/// draft|running|...", fields separated by ", ".
-fn segment(kind: &str, fields: &[(&str, &[&str], &str)]) -> String {
-    let fields = fields
-        .iter()
-        .map(|(field, values, _)| format!("{field} {}", values.join("|")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{kind} {fields}")
+/// The line of the description that is about `kind`: "- ticket: title*, ...".
+/// Goals and key results share one.
+fn line_of(body: &str, kind: &str) -> String {
+    let start = match kind {
+        "goal/key_result" | "key_result" => "- goal:".to_string(),
+        kind => format!("- {kind}:"),
+    };
+    body.lines()
+        .find(|line| line.starts_with(&start))
+        .unwrap_or_else(|| panic!("no line for {kind}\n{body}"))
+        .to_string()
 }
 
 #[test]
 fn the_body_names_every_kinds_fixed_values_as_the_api_takes_them() {
     let body = body_description();
     for (kind, fields) in API_FIXED_VALUES {
-        let expected = segment(kind, fields);
-        assert!(
-            body.contains(&expected),
-            "{kind}: the body description must say `{expected}` (API: {})\n{body}",
-            fields
-                .iter()
-                .map(|(_, _, source)| *source)
-                .collect::<Vec<_>>()
-                .join("; ")
-        );
+        let line = line_of(&body, kind);
+        for (field, values, source) in *fields {
+            let expected = match *kind {
+                "goal/key_result" => format!("Status of both: {}", values.join("|")),
+                _ => format!("{field} ({}", values.join("|")),
+            };
+            assert!(
+                line.contains(&expected),
+                "{kind}: the body description must say `{expected}` (API: {source})\n{line}"
+            );
+        }
     }
+    assert!(!body.contains('<'), "a value was not filled in: {body}");
 }
 
 #[test]
@@ -246,10 +297,11 @@ fn the_advertised_values_are_exactly_the_pinned_ones() {
 #[test]
 fn an_experiment_is_never_offered_planned() {
     let body = body_description();
-    let experiment = body
-        .split("experiment status ")
+    let line = line_of(&body, "experiment");
+    let experiment = line
+        .split("status (")
         .nth(1)
-        .and_then(|rest| rest.split([';', ',', '.', ' ']).next())
+        .and_then(|rest| rest.split(')').next())
         .unwrap_or_default();
     assert!(!experiment.is_empty(), "{body}");
     assert!(

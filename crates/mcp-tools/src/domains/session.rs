@@ -11771,7 +11771,7 @@ impl ToolHandler for SessionCaptureTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "session_capture".to_string(),
             title: "Capture Session State".to_string(),
-            description: "Capture the current session state including summary, decisions, and lessons learned.".to_string(),
+            description: "Save a decision with its reason, an insight, a preference or a note. A release, incident, ticket, goal, sprint, risk, review or handoff has a record of its own: `entity`.".to_string(),
             category: ToolCategory::Session,
             annotations: ToolAnnotations::write(),
             is_pro: false,
@@ -11784,12 +11784,12 @@ impl ToolHandler for SessionCaptureTool {
             .description("Capture session state")
             .string_enum(
                 "event_type",
-                "Event type",
+                "",
                 crate::domains::memory::VALID_EVENT_TYPES,
                 false,
             )
             .string("title", "Short descriptive title", true)
-            .string("content", "Full content/body", true)
+            .string("content", "", true)
             .string(
                 "rationale",
                 "For a decision: why it was made, as stated. Leave out when no reason was given.",
@@ -11797,18 +11797,18 @@ impl ToolHandler for SessionCaptureTool {
             )
             .array(
                 "alternatives",
-                "For a decision: the options considered and not taken.",
+                "For a decision: options not taken.",
                 "string",
                 false,
             )
             .string_enum(
                 "importance",
-                "Importance level",
+                "",
                 &["low", "medium", "high", "critical"],
                 false,
             )
-            .array("tags", "Tags for categorization", "string", false)
-            .string("session_id", "Session identifier", false)
+            .array("tags", "", "string", false)
+            .string("session_id", "", false)
             .boolean(
                 "is_personal",
                 "true: only you see it; false: the workspace's team does. Omitted: in a personal mode you chose it is yours; otherwise a decision or a lesson is the team's and anything else stays yours.",
@@ -11823,7 +11823,6 @@ impl ToolHandler for SessionCaptureTool {
                 "code_refs",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Code references (file_path, symbol_id, symbol_name)",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -11836,8 +11835,8 @@ impl ToolHandler for SessionCaptureTool {
                 }),
                 false,
             )
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
+            .uuid("workspace_id", "", false)
+            .uuid("project_id", "", false)
             .build()
     }
 }
@@ -18721,7 +18720,7 @@ impl SessionTool {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const SESSION_TOOL_DESCRIPTION: &str = "Session and memory — NOT for codebase/file search (use `search`). LESSONS: on a mistake or correction, action='capture_lesson', not local files. DECISIONS: action='capture', event_type='decision'. PAST SESSIONS: `context()` surfaces `[GROUNDING]`; when it is fresh and sufficient, do not immediately call action='recall'. Recall is the first explicit escalation when grounding is absent, thin, stale, off-topic, or history is asked for. smart_search: MEMORY only, not code. RESUME: action='resume' or 'resume_list', session_id = id init returned. PLANS: action='capture_plan' (structured steps; creates linked tasks by default); do not use action='capture'. PLAN LOOPS: start_loop, advance_loop, resolve_gate, loop_status. Snapshots: action='capture', event_type='session_snapshot'. Daily Recaps run around 23:00 user time, not at MCP session boundaries. Also: ground, retro_capture, user_context, list_suggested_rules, suggested_rule_action, suggested_rules_stats, set_account_mode, remote_checks (status/on/off).";
+const SESSION_TOOL_DESCRIPTION: &str = "Lessons, decisions, plans, plan loops and past sessions. NOT for code search (use `search`).\n- On a mistake or a correction: capture_lesson. A decision: capture with event_type=decision. A standing instruction: remember. Never a local file.\n- Plans: capture_plan (structured steps; creates linked tasks), not capture. Plan loops: start_loop, advance_loop, resolve_gate, loop_status.\n- Past sessions: `context()` already surfaces [GROUNDING]; use recall only when that is missing, stale or off-topic, or history is asked for. smart_search reads memory, not code. Pick up earlier work: resume or resume_list with the session_id init returned.\n- Reads need no confirmation through `session_read`.";
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
@@ -19919,85 +19918,85 @@ impl ToolHandler for SessionTool {
                 ],
                 true,
             )
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
             .string(
                 "session_id",
-                "Session ID for transcript/snapshot restore. For resume and resume_list: the id init returned (init's resume_hint), so your own session is left out.",
+                "The session_id init returned; resume and resume_list then leave your own session out",
                 false,
             )
             .string(
                 "resume_id",
-                "For resume: a session id or an unambiguous prefix of one (6+ characters) from resume_list, or \"latest\" (the default) for the newest session that did real work. Pass session_id (the one init returned) so your current session is left out of resume_list and latest; without it your own session can come back.",
+                "resume: a session id (or its first 6+ characters) from resume_list, or \"latest\" (default)",
                 false,
             )
             .string(
                 "target_project",
-                "Target child project by folder name or project name (e.g. 'contextstream', 'mcp-server')",
+                "A project by name, instead of project_id",
                 false,
             )
             .string_enum(
                 "event_type",
-                "Event type (for capture)",
+                "For capture",
                 crate::domains::memory::VALID_EVENT_TYPES,
                 false,
             )
             .string_enum(
                 "importance",
-                "Importance level (for capture, remember)",
+                "For capture, remember",
                 &["low", "medium", "high", "critical"],
                 false,
             )
-            .array("tags", "Tags (for capture)", "string", false)
+            .array("tags", "For capture", "string", false)
             .string(
                 "title",
-                "Title (for capture, retro_capture, capture_lesson, update_lesson, capture_plan, update_plan)",
+                "",
                 false,
             )
             .string(
                 "content",
-                "Content (for capture, retro_capture, remember, compress). For retro_capture this is the after-the-fact decision/note/snapshot body; if omitted, query/transcript sources are used as evidence.",
+                "Text for capture, remember, compress and retro_capture (left out there, query or the transcripts are the evidence)",
                 false,
             )
             .string(
                 "query",
-                "Query (for get_lessons, smart_search, decision_trace, recall, retro_capture). For action=ground prefer user_message; query is accepted as a fallback anchor. For retro_capture this finds prior recall/transcript evidence.",
+                "Search words (get_lessons, smart_search, decision_trace, recall, retro_capture), or a plan's title",
                 false,
             )
             .string(
                 "user_message",
-                "Natural-language anchor for action=ground (falls back to query)",
+                "ground: the message to ground on",
                 false,
             )
             .string(
                 "trigger",
-                "What caused the problem (for capture_lesson), or restore trigger for restore_context",
+                "capture_lesson: what caused the problem",
                 false,
             )
-            .string("impact", "What went wrong (for capture_lesson)", false)
-            .string("prevention", "How to prevent (for capture_lesson)", false)
+            .string("impact", "capture_lesson: what went wrong", false)
+            .string("prevention", "capture_lesson: how to prevent it", false)
             .string_enum(
                 "severity",
-                "Severity level (for capture_lesson, get_lessons)",
+                "Of a lesson",
                 &["low", "medium", "high", "critical"],
                 false,
             )
-            .boolean("enabled", "Turn remote checks on or off for this account. Omit to show status.", false)
-            .boolean("more_engines", "Include additional remote check languages (remote_checks). Omit to keep the current choice.", false)
+            .boolean("enabled", "remote_checks: on or off for this account; omit to see the status", false)
+            .boolean("more_engines", "remote_checks: include more languages", false)
             .string_enum(
                 "account_mode",
-                "Execution mode for set_account_mode or per-turn override: team, personal, or auto",
+                "For set_account_mode, or for this call only",
                 &["team", "personal", "auto"],
                 false,
             )
             .boolean(
                 "is_personal",
-                "For capture, capture_lesson, capture_plan and remember: true keeps it to you, false shares it with the workspace's team. Omitted: a remember is yours, a plan follows the session's mode; a capture is yours in a personal mode you chose, otherwise a decision or a lesson is the team's and anything else stays yours.",
+                "true: only you see it; false: the team does. Omitted: decisions and lessons are the team's (yours in a personal mode you chose), a plan follows the session's mode, everything else is yours",
                 false,
             )
             .string_enum(
                 "category",
-                "Lesson category (for capture_lesson, get_lessons)",
+                "Lesson category",
                 &[
                     "workflow",
                     "code_quality",
@@ -20009,78 +20008,78 @@ impl ToolHandler for SessionTool {
             )
             .array(
                 "keywords",
-                "Lesson keywords (for capture_lesson)",
+                "Of a lesson",
                 "string",
                 false,
             )
             .string(
                 "lesson_id",
-                "Lesson ID or lookup text (for update_lesson/supersede_lesson)",
+                "Id or title",
                 false,
             )
             .string(
                 "successor_id",
-                "Successor lesson ID or lookup text (for supersede_lesson)",
+                "supersede_lesson: the new lesson, by id or title",
                 false,
             )
             .string(
                 "rationale",
-                "Why the decision was made (capture with event_type=decision; routes to the typed decision create)",
+                "Why the decision was made",
                 false,
             )
             .property(
                 "alternatives",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Alternatives considered for a decision: strings or {option, rejected_reason} objects",
+                    "description": "Options a decision turned down: text or {option, rejected_reason}",
                     "items": {"anyOf": [{"type": "string"}, {"type": "object"}]}
                 }),
                 false,
             )
             .string(
                 "scope",
-                "Scope of a decision (capture with event_type=decision). For resume_list and resume: project (default when a project is known) or workspace. For add_coached_rule: workspace (default: every project) or project (needs project_id).",
+                "resume, resume_list: project (default) or workspace. add_coached_rule: workspace (default) or project. A decision: what it covers",
                 false,
             )
             .number(
                 "confidence",
-                "Confidence in a decision, 0.0-1.0 (capture with event_type=decision)",
+                "Of a decision, 0.0-1.0",
                 false,
             )
             .string(
                 "supersedes",
-                "Decision id or lookup text this decision replaces (capture with event_type=decision)",
+                "The decision this one replaces, by id or title",
                 false,
             )
-            .string("since", "ISO timestamp (for delta)", false)
+            .string("since", "delta: ISO 8601", false)
             .string(
                 "plan_id",
-                "Plan ID or lookup text (for get_plan/update_plan). For get_plan/update_plan, omit to resolve by query/title or latest actionable plan in scope.",
+                "Id or title. Omitted: resolved by query, else the latest actionable plan",
                 false,
             )
             .boolean(
                 "include_tasks",
-                "Include tasks (for get_plan/list_plans). Defaults to true when get_plan resolves latest automatically.",
+                "get_plan, list_plans",
                 false,
             )
             .string(
                 "description",
-                "Description (for capture_plan, update_plan). For capture_plan, the goal and scope in a few sentences.",
+                "capture_plan, update_plan: goal and scope in a few sentences",
                 false,
             )
-            .array("goals", "Goals (for capture_plan, update_plan)", "string", false)
+            .array("goals", "Of a plan", "string", false)
             .property(
                 "steps",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Structured plan steps (for capture_plan, update_plan). Each step description says what changes, where, and how it is verified in one to three sentences. update_plan replaces the complete list: omit to preserve, [] to clear. Preserve stable ids used by existing tasks; updating steps does not create or relink tasks.",
+                    "description": "Of a plan. update_plan replaces the whole list ([] clears it) and leaves tasks alone: keep the ids that tasks use",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": { "type": "string", "description": "Stable step id such as plan-step-1" },
-                            "title": { "type": "string", "description": "Actionable step title" },
+                            "id": { "type": "string", "description": "Stable, e.g. plan-step-1" },
+                            "title": { "type": "string", "description": "" },
                             "order": { "type": "integer" },
-                            "description": { "type": "string", "description": "What the step changes, where, and how it is verified (one to three sentences)" },
+                            "description": { "type": "string", "description": "What changes, where, and how it is verified, in one to three sentences" },
                             "estimated_effort": { "type": "string" }
                         },
                         "required": ["id", "title", "order", "description"]
@@ -20092,12 +20091,12 @@ impl ToolHandler for SessionTool {
                 "tasks",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Optional explicit tasks for capture_plan. If omitted and create_tasks is true, one linked task is derived from each step. Include plan_step_id when known.",
+                    "description": "capture_plan: explicit tasks; omitted, one per step",
                     "items": {
                         "type": "object",
                         "properties": {
                             "title": { "type": "string" },
-                            "description": { "type": "string", "description": "What to do and how it is verified (one to three sentences)" },
+                            "description": { "type": "string", "description": "What to do and how it is verified" },
                             "priority": { "type": "string" },
                             "task_status": { "type": "string" },
                             "plan_step_id": { "type": "string" },
@@ -20113,7 +20112,7 @@ impl ToolHandler for SessionTool {
                 "linked_items",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Indexed plan attachments for capture_plan/update_plan. Allowed kinds: doc, diagram, runbook, handoff.",
+                    "description": "Attachments of a plan",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -20130,143 +20129,143 @@ impl ToolHandler for SessionTool {
             )
             .boolean(
                 "create_tasks",
-                "For capture_plan, create linked tasks after the plan is saved. Defaults to true.",
+                "capture_plan: create linked tasks, default true",
                 false,
             )
             .string_enum(
                 "status",
-                "Plan status (for update_plan)",
+                "update_plan: the plan's status",
                 &["draft", "active", "completed", "archived"],
                 false,
             )
             .uuid(
                 "snapshot_id",
-                "Snapshot ID for restore_context",
+                "For restore_context",
                 false,
             )
             .integer(
                 "max_snapshots",
-                "Maximum recent snapshots to consider for restore_context",
+                "For restore_context",
                 false,
             )
             .boolean(
                 "include_durable_context",
-                "Include durable snapshots/transcripts/docs/decisions for restore_context",
+                "restore_context: also snapshots, transcripts, docs and decisions",
                 false,
             )
             .uuid(
                 "transcript_id",
-                "Transcript ID to use as source evidence for retro_capture",
+                "retro_capture: evidence",
                 false,
             )
             .array(
                 "transcript_ids",
-                "Transcript IDs to use as source evidence for retro_capture",
+                "retro_capture: evidence",
                 "string",
                 false,
             )
-            .integer("limit", "Max results", false)
+            .integer("limit", "", false)
             .integer(
                 "offset",
-                "For get_lessons: lessons to skip, the next offset a page names",
+                "",
                 false,
             )
             .uuid(
                 "rule_id",
-                "Suggested rule ID (for suggested_rule_action)",
+                "For suggested_rule_action",
                 false,
             )
             .string_enum(
                 "rule_action",
-                "Action for suggested rule",
+                "For suggested_rule_action",
                 &["accept", "reject", "modify"],
                 false,
             )
             .string(
                 "modified_instruction",
-                "Modified instruction (for suggested_rule_action with modify)",
+                "suggested_rule_action with modify",
                 false,
             )
             .number(
                 "min_confidence",
-                "Minimum confidence threshold (for list_suggested_rules)",
+                "For list_suggested_rules",
                 false,
             )
             .string(
                 "rule_text",
-                "The coaching rule, one standing instruction in the person's own words, up to 500 characters (for add_coached_rule)",
+                "add_coached_rule: one standing instruction in the person's own words, up to 500 characters",
                 false,
             )
             // Plan loops. start_loop and loop_status take the plan as
             // plan_id (a UUID or a title), the other loop actions loop_id.
             .string(
                 "loop_id",
-                "Loop ID (for loop_status, advance_loop, resolve_gate, abort_loop, resume_loop, attach_ticket, detach_ticket, loop_tickets); start_loop, loop_status and list_loops show it",
+                "From start_loop, loop_status or list_loops",
                 false,
             )
             .string(
                 "gate_id",
-                "Open gate ID (for resolve_gate); loop_status shows it",
+                "resolve_gate: the open gate, from loop_status",
                 false,
             )
             .string(
                 "step_id",
-                "The step the loop expects, once it is done (for advance_loop); loop_status names it. For attach_ticket: the step the ticket rides on (left out, it rides on the loop)",
+                "advance_loop: the step that is done, as loop_status names it. attach_ticket: the step the ticket belongs to; omit for the whole loop",
                 false,
             )
             .string(
                 "summary",
-                "What was done in the step (for advance_loop)",
+                "advance_loop: what was done in the step",
                 false,
             )
             .string_enum(
                 "outcome",
-                "Gate outcome (for resolve_gate)",
+                "For resolve_gate",
                 mcp_client::plan_loops::GATE_OUTCOMES,
                 false,
             )
             .string(
                 "note",
-                "Review note (for resolve_gate): required for request_changes; the loop carries it into the next pass as replan_context",
+                "resolve_gate: required for request_changes; the next pass gets it",
                 false,
             )
             .array(
                 "step_ids",
-                "Steps a request_changes affects, to redo on the next pass (for resolve_gate)",
+                "resolve_gate with request_changes: steps to redo",
                 "string",
                 false,
             )
-            .string("reason", "Why the loop is aborted (for abort_loop)", false)
+            .string("reason", "For abort_loop", false)
             .integer(
                 "max_iterations",
-                "Most passes the loop may make, 1-20, default 5 (for start_loop); resume_loop takes a higher one for a loop blocked at its limit",
+                "start_loop: passes the loop may make, 1-20, default 5; resume_loop: a higher limit",
                 false,
             )
             .string_enum(
                 "review_policy",
-                "Which steps get a review gate (for start_loop): explicit (default; only the listed gates), every_step, every_n (with review_every_n), milestone_only (the last step)",
+                "start_loop: which steps get a gate; explicit (default) means only the listed gates, milestone_only the last step",
                 mcp_client::plan_loops::REVIEW_POLICIES,
                 false,
             )
             .integer(
                 "review_every_n",
-                "With review_policy=every_n: a gate on every n-th step and the last (for start_loop)",
+                "start_loop with review_policy=every_n: a gate on every n-th step and the last",
                 false,
             )
             .property(
                 "gates",
                 serde_json::json!({
                     "type": "array",
-                    "description": "Review gates (for start_loop). A gate opens when its step is completed and reviews that step's result; a listed gate overrides the policy's gate for its step.",
+                    "description": "start_loop: review gates. A gate opens when its step is completed and reviews that step's result; a listed gate overrides the policy's",
                     "items": {
                         "type": "object",
                         "properties": {
                             "step_id": { "type": "string", "description": "The plan step whose result the gate reviews" },
                             "type": { "type": "string", "enum": mcp_client::plan_loops::GATE_TYPES, "description": "human_review stops the loop for a person (when required); status_report only reports" },
                             "required": { "type": "boolean", "description": "Default true" },
-                            "reviewer_roles": { "type": "array", "items": { "type": "string" }, "description": "Role labels such as engineering, product, design" },
-                            "reviewer_user_ids": { "type": "array", "items": { "type": "string" }, "description": "User UUIDs; when set, only they may resolve it" },
-                            "channel": { "type": "string", "enum": mcp_client::plan_loops::GATE_CHANNELS, "description": "Where it is announced; default both" },
+                            "reviewer_roles": { "type": "array", "items": { "type": "string" }, "description": "e.g. engineering, product, design" },
+                            "reviewer_user_ids": { "type": "array", "items": { "type": "string" }, "description": "When set, only they may resolve it" },
+                            "channel": { "type": "string", "enum": mcp_client::plan_loops::GATE_CHANNELS, "description": "Default both" },
                             "sla_hours": { "type": "integer", "description": "1-720; default 24 for human_review" }
                         },
                         "required": ["step_id"]
@@ -20276,12 +20275,12 @@ impl ToolHandler for SessionTool {
             )
             .integer(
                 "report_cadence_minutes",
-                "Status report cadence (for start_loop): 0 for none, else 5-10080",
+                "start_loop: 0 for none, else 5-10080",
                 false,
             )
             .array(
                 "audience",
-                "Role labels the loop's reports are for, default [\"engineering\"] (for start_loop)",
+                "start_loop: who the loop's reports are for, default [\"engineering\"]",
                 "string",
                 false,
             )
@@ -20290,32 +20289,32 @@ impl ToolHandler for SessionTool {
                 serde_json::json!({
                     "type": "string",
                     "enum": mcp_client::plan_loops::GATE_CHANNELS,
-                    "description": "Where the loop's own events are announced (for start_loop); default both"
+                    "description": "start_loop: where the loop's events are announced, default both"
                 }),
                 false,
             )
             .integer(
                 "after",
-                "Events cursor (for loop_status): next_after of the previous page, 0 for the first; with it, loop_status also lists the loop's events",
+                "loop_status: also list the loop's events after this cursor; 0 first, then next_after",
                 false,
             )
             .string_enum(
                 "loop_state",
-                "Loop state filter (for list_loops)",
+                "list_loops: filter",
                 mcp_client::plan_loops::LOOP_STATES,
                 false,
             )
             // Tickets on a loop.
             .string(
                 "ticket_id",
-                "Ticket ID (for attach_ticket: a ticket that exists; for detach_ticket); entity(kind=\"ticket\", action=\"list\") and loop_tickets show it",
+                "attach_ticket, detach_ticket: an existing ticket",
                 false,
             )
             .property(
                 "create",
                 serde_json::json!({
                     "type": "object",
-                    "description": "A ticket to create in the loop's project and attach (for attach_ticket, instead of ticket_id)",
+                    "description": "attach_ticket: a ticket to create in the loop's project and attach, instead of ticket_id",
                     "properties": {
                         "title": { "type": "string" },
                         "description": { "type": "string" },
@@ -20324,7 +20323,7 @@ impl ToolHandler for SessionTool {
                         "labels": { "type": "array", "items": { "type": "string" } },
                         "assignees": {
                             "type": "array",
-                            "description": "Who has the ticket: people, agents and teams",
+                            "description": "",
                             "items": {
                                 "type": "object",
                                 "properties": {

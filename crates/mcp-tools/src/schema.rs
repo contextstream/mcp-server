@@ -108,7 +108,14 @@ impl SchemaBuilder {
         self
     }
 
-    pub fn property(mut self, name: &str, schema: Value, required: bool) -> Self {
+    /// A parameter whose name says it all has the description `""`: it is
+    /// listed without one. The listing is paid for in every session.
+    pub fn property(mut self, name: &str, mut schema: Value, required: bool) -> Self {
+        if schema.get("description").and_then(Value::as_str) == Some("") {
+            if let Some(schema) = schema.as_object_mut() {
+                schema.remove("description");
+            }
+        }
         self.properties.insert(name.to_string(), schema);
         if required {
             self.required.push(name.to_string());

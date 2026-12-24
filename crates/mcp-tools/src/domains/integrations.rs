@@ -378,7 +378,7 @@ impl IntegrationTool {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const INTEGRATION_TOOL_DESCRIPTION: &str = "Integration operations for Slack, GitHub, Notion, Linear, Jira and Figma, and for the apps a person connected: Microsoft 365, Google Workspace, Dropbox, Box, Slack, Notion, Linear and Figma. Provider: slack, github, notion, linear, jira, figma, microsoft, google_workspace, dropbox, box, all.\n\nConnected apps: apps (what is connected and whether agents may edit), find (search items by name across apps), read (an attached item by reference_id, or an item find returned), capabilities (an app's operations and their arguments), edit (change an item; applies when the person allows agent edits; on a conflict read again and retry).\n\nOther actions: status, search, stats, activity, contributors, knowledge, summary, connected, channels, discussions, repos, issues, files, Notion pages and databases (create_page, get_page, update_page, search_pages, query_database, create_database, list_databases), team_activity, team_search. Every action's fields and filters: help(action=\"reference\", topic=\"integration\").";
+const INTEGRATION_TOOL_DESCRIPTION: &str = "Slack, GitHub, Notion, Linear, Jira and Figma, and the apps a person connected (Microsoft 365, Google Workspace, Dropbox, Box and others).\n- Connected apps: apps (what is connected and whether agents may edit), find (items by name), read (an item find returned, or reference_id), capabilities (an app's operations and arguments), edit (only where the person allows it; on a conflict read again and retry).\n- Synced content: status, search, stats, activity, contributors, knowledge, summary, connected, channels, discussions, repos, issues, files, team_activity, team_search.\n- Notion: create_page, get_page, update_page, search_pages, query_database, create_database, list_databases.";
 
 /// The connected-apps actions, which answer through the integration runtime
 /// with their own errors.
@@ -1065,7 +1065,7 @@ impl ToolHandler for IntegrationTool {
     fn input_schema(&self) -> Value {
         SchemaBuilder::new()
             .description("Integration operations")
-            .string_enum("provider", "Integration provider", VALID_PROVIDERS, true)
+            .string_enum("provider", "", VALID_PROVIDERS, true)
             .string_enum(
                 "action",
                 &crate::schema::with_reference_topic("Action to perform", "integration"),
@@ -1073,104 +1073,63 @@ impl ToolHandler for IntegrationTool {
                 true,
             )
             // Common fields
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
-            .string("query", "Search query", false)
-            .integer("limit", "Maximum results", false)
-            .integer("days", "Number of days for stats/summary", false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
+            .string("query", "Search words", false)
+            .integer("limit", "", false)
+            .integer("days", "stats, summary", false)
             // Activity fields
-            .string("since", "Start date (ISO 8601)", false)
-            .string("until", "End date (ISO 8601)", false)
-            .string("database_id", "Notion database ID", false)
+            .string("since", "ISO 8601", false)
+            .string("until", "ISO 8601", false)
+            .string("database_id", "Notion", false)
             // Knowledge fields
-            .string("node_type", "Node type filter", false)
+            .string("node_type", "Filter", false)
             // Summary fields
-            .integer("max_tokens", "Maximum tokens for summary", false)
+            .integer("max_tokens", "summary", false)
             // Notion page fields
-            .string("title", "Page/database title", false)
-            .string("content", "Page content (Markdown)", false)
-            .string("parent_page_id", "Parent page ID", false)
-            .string("parent_database_id", "Parent database ID", false)
-            .string("page_id", "Page ID", false)
-            .object("properties", "Page properties", false)
+            .string("title", "Of a page or database", false)
+            .string("content", "Of a page, markdown", false)
+            .string("parent_page_id", "", false)
+            .string("parent_database_id", "", false)
+            .string("page_id", "Notion", false)
+            .object("properties", "Of a page", false)
             // Notion search_pages fields
-            .string_enum(
-                "event_type",
-                "Notion content type",
-                VALID_NOTION_EVENT_TYPES,
-                false,
-            )
-            .string(
-                "status",
-                "Status filter (e.g., 'Done', 'In Progress')",
-                false,
-            )
-            .string(
-                "priority",
-                "Priority filter (e.g., 'High', 'Medium', 'Low')",
-                false,
-            )
-            .boolean("has_due_date", "Filter by due date presence", false)
-            .string("tags", "Tags filter (comma-separated)", false)
+            .string_enum("event_type", "", VALID_NOTION_EVENT_TYPES, false)
+            .string("status", "Filter, e.g. In Progress", false)
+            .string("priority", "Filter, e.g. High", false)
+            .boolean("has_due_date", "Filter", false)
+            .string("tags", "Filter, comma-separated", false)
             // Notion database fields
-            .string("description", "Database description", false)
-            .object("filter", "Query filter", false)
-            .array("sorts", "Sort order", "object", false)
+            .string("description", "Of a database", false)
+            .object("filter", "query_database", false)
+            .array("sorts", "query_database", "object", false)
             // Linear/Jira/Figma fields
-            .string("team_id", "Linear team ID filter", false)
-            .string("assignee", "Assignee filter (Linear/Jira)", false)
-            .string("project_key", "Jira project key (e.g. 'ENG')", false)
-            .string(
-                "issue_type",
-                "Jira issue type (Bug, Story, Task, Epic)",
-                false,
-            )
-            .string("file_key", "Figma file key", false)
-            .string("figma_project_id", "Figma project ID filter", false)
+            .string("team_id", "Linear", false)
+            .string("assignee", "Filter (Linear, Jira)", false)
+            .string("project_key", "Jira, e.g. ENG", false)
+            .string("issue_type", "Jira: Bug, Story, Task or Epic", false)
+            .string("file_key", "Figma", false)
+            .string("figma_project_id", "", false)
             // Connected app fields
-            .uuid("reference_id", "Attached item reference (read)", false)
-            .uuid(
-                "connection_id",
-                "Connected app account (apps lists them)",
-                false,
-            )
-            .string("resource_id", "Item id from find", false)
+            .uuid("reference_id", "read: an attached item", false)
+            .uuid("connection_id", "UUID from apps", false)
+            .string("resource_id", "From find", false)
             .string(
                 "resource_type",
-                "Item type from find (file, channel, issue, page)",
+                "From find: file, channel, issue or page",
                 false,
             )
-            .string("mime_type", "Item mime type from find", false)
-            .string(
-                "container",
-                "Item container from find (a Microsoft drive id)",
-                false,
-            )
-            .string(
-                "operation",
-                "Operation id from capabilities (read or edit)",
-                false,
-            )
-            .object(
-                "arguments",
-                "Operation arguments, as capabilities describes",
-                false,
-            )
+            .string("mime_type", "From find", false)
+            .string("container", "From find", false)
+            .string("operation", "read, edit: an id from capabilities", false)
+            .object("arguments", "read, edit: as capabilities describes", false)
             .object(
                 "base_revisions",
-                "Revisions the edit expects, by item id",
+                "edit: the revisions it expects, by item id",
                 false,
             )
-            .string(
-                "idempotency_key",
-                "Reuse to retry the same edit safely",
-                false,
-            )
-            .string(
-                "session_id",
-                "Session id init returned (edit; pass it when the client keeps no state)",
-                false,
-            )
+            .string("idempotency_key", "edit: reuse to retry safely", false)
+            .string("session_id", "edit: the session_id init returned", false)
             .build()
     }
 }

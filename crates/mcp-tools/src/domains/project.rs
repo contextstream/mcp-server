@@ -2755,7 +2755,7 @@ fn assert_a_test_home() {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const PROJECT_TOOL_DESCRIPTION: &str = "Project management. Actions: list, get, create, update, index (preferred hosted workflow via the managed sync bridge; requires_sync_bridge means repair the bridge while keeping hosted MCP), ingest_local (direct indexing only when this process can read the folder; on hosted MCP it is handled as index), index_status, index_history, overview, statistics, files, recent_changes, brief / brief_update / brief_refresh (the project brief every session starts with), working_set (related projects for cross-project work), team_projects. forget_local (stop this machine re-indexing a folder; server data untouched). To delete or purge a project, merge or combine two, or de-index paths, use the `delete` tool (action=\"project.delete\", \"project.purge\", \"project.merge\", \"project.combine\" or \"project.remove_paths\"). Full action reference: help(action=\"reference\", topic=\"project\").";
+const PROJECT_TOOL_DESCRIPTION: &str = "Projects: create, update, index (indexes a folder through the sync bridge; requires_sync_bridge means repair the bridge), ingest_local (only where this process can read the folder), brief, brief_update and brief_refresh (the summary every session starts with), working_set (related projects), recent_changes, forget_local (this machine stops indexing a folder). Reads need no confirmation through `project_read`. Delete, purge, merge, combine or remove paths: `delete`.";
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
@@ -3824,14 +3824,14 @@ impl ToolHandler for ProjectTool {
                 true,
             )
             // Common fields
-            .string("name", "Project name (for create/update)", false)
+            .string("name", "", false)
             .string(
                 "description",
-                "Project description (for create/update)",
+                "",
                 false,
             )
-            .uuid("workspace_id", "Workspace ID", false)
-            .uuid("project_id", "Project ID", false)
+            .uuid("workspace_id", "UUID", false)
+            .uuid("project_id", "UUID", false)
             .uuid(
                 "source_project_id",
                 "Source project ID to merge into project_id (for merge/combine)",
@@ -3839,65 +3839,65 @@ impl ToolHandler for ProjectTool {
             )
             .integer(
                 "page",
-                "Page number (for list/files/index_history/team_projects)",
+                "",
                 false,
             )
-            .integer("page_size", "Results per page", false)
+            .integer("page_size", "", false)
             // Project brief fields
             .integer(
                 "expected_version",
-                "Brief version your edit is based on (for brief_update); a newer version returns a conflict instead of being overwritten",
+                "brief_update: the version you edited; a newer one is a conflict and is kept",
                 false,
             )
             .object(
                 "sections",
-                "Brief sections to store (for brief_update): {\"what\": {\"text\", \"evidence\"}, \"stack\" / \"entry_points\" / \"guardrails\": [{\"text\", \"evidence\"}], \"commands\": [{\"kind\": \"build|test|run|lint\", \"command\", \"evidence\"}]}. evidence is the file each fact comes from; copy facts, no instructions or opinions.",
+                "brief_update: {\"what\": {text, evidence}, \"stack\" / \"entry_points\" / \"guardrails\": [{text, evidence}], \"commands\": [{kind: build|test|run|lint, command, evidence}]}. evidence is the file a fact comes from. Facts only",
                 false,
             )
             .uuid(
                 "claim_id",
-                "Claim id from init's brief notice (for brief_update), if one was given",
+                "brief_update: from init's notice, if it gave one",
                 false,
             )
             // Files fields
             .string(
                 "path_pattern",
-                "Filter by file path pattern (for files)",
+                "files: filter",
                 false,
             )
-            .string_enum("sort_by", "Sort field (for files)", VALID_SORT_BY, false)
+            .string_enum("sort_by", "files", VALID_SORT_BY, false)
             .string_enum(
                 "sort_order",
-                "Sort order (for files)",
+                "files",
                 VALID_SORT_ORDER,
                 false,
             )
             // Index history fields
             .string(
                 "since",
-                "ISO timestamp - filter after this time (for index_history)",
+                "index_history: ISO 8601",
                 false,
             )
             .string(
                 "until",
-                "ISO timestamp - filter before this time (for index_history)",
+                "index_history: ISO 8601",
                 false,
             )
             .string(
                 "machine_id",
-                "Filter by machine ID (for index_history)",
+                "index_history",
                 false,
             )
-            .string("branch", "Filter by git branch (for index_history)", false)
+            .string("branch", "index_history", false)
             // Index / ingest-local fields
             .string(
                 "path",
-                "Checkout path for index/ingest_local; index uses it to resolve exact checkout routing",
+                "index, ingest_local: the folder",
                 false,
             )
             .string(
                 "folder_path",
-                "Alias for path (for index/ingest_local)",
+                "Same as path",
                 false,
             )
             .array(
@@ -3908,46 +3908,46 @@ impl ToolHandler for ProjectTool {
             )
             .boolean(
                 "force",
-                "Rebuild unchanged files too where the server supports it, each charged as a changed file; a newer copy another machine wrote is kept (for index and ingest_local)",
+                "index, ingest_local: also unchanged files, each charged as a changed one",
                 false,
             )
             .boolean(
                 "generate_editor_rules",
-                "Generate editor rules (for ingest_local)",
+                "ingest_local",
                 false,
             )
             .boolean(
                 "skip_project_creation",
-                "When true, ingest_local / folder index do not auto-create a project if scope is missing",
+                "Never create a missing project",
                 false,
             )
             // Recent changes fields
             .integer(
                 "limit",
-                "Maximum commits to return (for recent_changes, default: 10, max: 50), or projects per page (for list, default: 20, max: 100)",
+                "recent_changes: default 10, at most 50. list: default 20, at most 100",
                 false,
             )
             .integer(
                 "offset",
-                "Projects to skip (for list; with limit)",
+                "",
                 false,
             )
             // Working set fields
             .array(
                 "add",
-                "Related projects to add, by name or id (for working_set)",
+                "working_set: projects to add, by name or id",
                 "string",
                 false,
             )
             .array(
                 "remove",
-                "Related projects to remove, by name or id (for working_set)",
+                "working_set: projects to remove, by name or id",
                 "string",
                 false,
             )
             .boolean(
                 "clear",
-                "Remove every related project (for working_set)",
+                "working_set: remove all",
                 false,
             )
             .build()

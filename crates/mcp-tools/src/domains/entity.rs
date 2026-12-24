@@ -1572,7 +1572,7 @@ fn format_entity_list(kind: &str, result: &Value) -> String {
 }
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-const ENTITY_TOOL_DESCRIPTION: &str = "USE THIS TOOL for: 'create a handoff' / 'prepare a handoff' / 'hand this over' / 'continue with another agent' (kind=handoff, body={title, summary, scope, next_steps}; add to_user_id only when known and never invent it) · 'create a ticket' / 'file a bug' (kind=ticket; file in the project that owns the code: target_project) · 'add a note to a ticket' (update body.description_append, not with description) · 'log an incident' · 'track this release' · 'start an experiment' · 'create an OKR' (kind=goal/key_result) · 'plan a sprint' · 'design review' (reviewers: [{entity_type: team, handle}, {email}]) · 'log a risk' · 'save a backlog filter'.\n\nNot this tool: memory(action=create_task) (todo), memory(action=create_doc) (a runbook is a doc), session(action=capture) (events). A handoff always creates entity(kind=handoff); additionally call capsule for a portable bundle or share link. HANDOFF.md or prose: local text is NOT the canonical handoff.\n\nActions: list | get | create | update; per-kind fields: see `action`.";
+const ENTITY_TOOL_DESCRIPTION: &str = "Structured records: ticket, handoff, incident, release, experiment, goal and key_result (OKR), sprint, review, risk, backlog_view. Use it for 'file a bug', 'create a ticket', 'hand this over' or 'continue with another agent' (kind=handoff), 'log an incident', 'record this release', 'create an OKR', 'plan a sprint', 'request a review' (code, design or security, from a person or team), 'log a risk'.\n\nA handoff is ALWAYS this record, never only HANDOFF.md or prose; add a capsule when a bundle or link is wanted too. File a ticket in the project that owns the code (target_project). A to-do is memory(create_task), a runbook memory(create_doc), a decision session(capture).";
 
 /// A kind's fixed-value fields: (field, the values it takes).
 type FixedFields = &'static [(&'static str, &'static [&'static str])];
@@ -1586,18 +1586,25 @@ type FixedFields = &'static [(&'static str, &'static [&'static str])];
 const ENTITY_FIXED_VALUES: &[(&str, FixedFields)] = &[
     (
         "ticket",
-        &[(
-            "status",
-            &[
-                "open",
-                "in_progress",
-                "blocked",
-                "in_review",
-                "resolved",
-                "closed",
-                "cancelled",
-            ],
-        )],
+        &[
+            (
+                "kind",
+                &["bug", "feature", "task", "chore", "incident", "epic"],
+            ),
+            ("priority", &["low", "medium", "high", "urgent"]),
+            (
+                "status",
+                &[
+                    "open",
+                    "in_progress",
+                    "blocked",
+                    "in_review",
+                    "resolved",
+                    "closed",
+                    "cancelled",
+                ],
+            ),
+        ],
     ),
     (
         "handoff",
@@ -1667,55 +1674,92 @@ const ENTITY_FIXED_VALUES: &[(&str, FixedFields)] = &[
         )],
     ),
     (
+        "key_result",
+        &[("unit", &["number", "percent", "currency", "boolean"])],
+    ),
+    (
         "sprint",
         &[("status", &["planned", "active", "completed", "cancelled"])],
     ),
     (
         "review",
-        &[(
-            "status",
-            &[
-                "requested",
-                "in_progress",
-                "changes_requested",
-                "approved",
-                "rejected",
-                "cancelled",
-            ],
-        )],
+        &[
+            (
+                "kind",
+                &[
+                    "pr",
+                    "code",
+                    "design",
+                    "security",
+                    "architecture",
+                    "product",
+                    "other",
+                ],
+            ),
+            (
+                "status",
+                &[
+                    "requested",
+                    "in_progress",
+                    "changes_requested",
+                    "approved",
+                    "rejected",
+                    "cancelled",
+                ],
+            ),
+        ],
     ),
     (
         "risk",
-        &[(
-            "status",
-            &[
-                "open",
-                "mitigating",
-                "accepted",
-                "transferred",
-                "avoided",
-                "closed",
-            ],
-        )],
+        &[
+            (
+                "likelihood",
+                &["rare", "unlikely", "possible", "likely", "almost_certain"],
+            ),
+            (
+                "impact",
+                &["negligible", "minor", "moderate", "major", "severe"],
+            ),
+            (
+                "status",
+                &[
+                    "open",
+                    "mitigating",
+                    "accepted",
+                    "transferred",
+                    "avoided",
+                    "closed",
+                ],
+            ),
+        ],
     ),
 ];
 
-/// "Fixed values (others are refused): ticket status open|...; handoff status
-/// draft|...; ...": one line for the body parameter.
-fn entity_fixed_values_text() -> String {
-    let kinds = ENTITY_FIXED_VALUES
-        .iter()
-        .map(|(kind, fields)| {
-            let fields = fields
-                .iter()
-                .map(|(field, values)| format!("{field} {}", values.join("|")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{kind} {fields}")
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    format!("Fixed values (others are refused): {kinds}.")
+/// The `body` parameter: one line per kind with its fields. `<kind.field>`
+/// stands for that field's values in [`ENTITY_FIXED_VALUES`], so that the text
+/// and the table cannot differ. The fields and values are the ones agents had
+/// to be refused for before they knew them: an agent that logged a risk sent
+/// "medium" and "high", a goal's key result the unit "minutes" (2026-12-24).
+const ENTITY_BODY_TEXT: &str = "The record's fields, for create and update (an update names only what changes).\n\
+         - ticket: title*, description, kind (<ticket.kind>), priority (<ticket.priority>), status (<ticket.status>), labels, due_at, assignees [{entity_type: human|agent|team, user_id or email or handle, name?, role?}] ([] clears), linked_items [{kind: doc|diagram|plan|task|todo|handoff|runbook|capsule|decision, id, title_snapshot?}]. To add a note: update with description_append alone.\n\
+         - handoff: title*, summary, scope, next_steps, open_questions, artifacts, verified_facts, eliminated_hypotheses, blockers, validation, environment, to_user_id (only when known, never invented), status (<handoff.status>); anything else under metadata.\n\
+         - incident: title*, summary, severity (<incident.severity>), services_affected [], status (<incident.status>), started_at, detected_at, mitigated_at, resolved_at, closed_at (RFC 3339; one left out follows the status).\n\
+         - release: version*, name, summary, git_ref, environments [], deployed_at, status (<release.status>).\n\
+         - experiment: name*, hypothesis, control, treatment, primary_metric, status (<experiment.status>).\n\
+         - goal: objective* (it has no title), description, period (e.g. 2026-Q4). key_result: goal_id*, title*, start_value, target_value, current_value, unit (<key_result.unit>; other units go in the title). Status of both: <goal/key_result.status>.\n\
+         - sprint: name*, starts_at*, ends_at* (RFC 3339, e.g. 2027-01-04T00:00:00Z), goal, status (<sprint.status>).\n\
+         - review: title*, summary, kind (<review.kind>), subject_ref (what is reviewed), reviewers (as assignees), status (<review.status>).\n\
+         - risk: title*, description, mitigation, likelihood (<risk.likelihood>), impact (<risk.impact>), status (<risk.status>).\n\
+         * needed on create. is_personal only when the person said who may see it.";
+
+fn entity_body_text() -> String {
+    let mut text = ENTITY_BODY_TEXT.to_string();
+    for (kind, fields) in ENTITY_FIXED_VALUES {
+        for (field, values) in *fields {
+            text = text.replace(&format!("<{kind}.{field}>"), &values.join("|"));
+        }
+    }
+    text
 }
 
 /// The complete reference, served by `help(action="reference")`; see
@@ -2277,15 +2321,7 @@ impl ToolHandler for EntityTool {
             )
             .string_enum(
                 "kind",
-                "Entity kind: ticket (bug/feature/task/chore/incident/epic — see body.kind), \
-                 handoff (canonical durable agent/session handoff; capsule is an optional \
-                 additional portable artifact), \
-                 incident (sev1-4, status timeline), release (versioned deploy), \
-                 experiment (A/B test), goal (OKR objective; child key_results), \
-                 key_result (measurable child of a goal), sprint (iteration), \
-                 review (PR/code/design/security/architecture review), \
-                 risk (active risk register), backlog_view (saved filter), \
-                 coordination (durable cross-workspace knowledge item).",
+                "",
                 VALID_ENTITY_KINDS,
                 true,
             )
@@ -2297,57 +2333,36 @@ impl ToolHandler for EntityTool {
             )
             .string(
                 "id",
-                "Entity ID or lookup text (title/name/objective/version) for get / update. An update that sets status needs an ID or the exact title.",
+                "get, update: the id or the title; to set a status, the id or the exact title",
                 false,
             )
             .uuid(
                 "workspace_id",
-                "Workspace ID. Defaults to the active workspace.",
+                "UUID, default the active one",
                 false,
             )
             .uuid(
                 "project_id",
-                "Project ID. Defaults to the active project. File an item in the project that \
-                 owns the code it is about, not the session's project.",
+                "UUID of the project that owns the code it is about; default the active one",
                 false,
             )
             .string(
                 "target_project",
-                "Project by name (e.g. \"mcp-server\"), resolved within the workspace; use \
-                 instead of project_id. An unknown name lists the workspace's projects.",
+                "A project by name, instead of project_id",
                 false,
             )
             .object(
                 "body",
-                &format!("{} {}", "JSON body for create / update. Required on create: title for ticket, handoff, incident, review, risk; \
-                 objective for goal (no title); goal_id and title for key_result (start_value, target_value, unit); \
-                 version for release; name for experiment; name, starts_at and ends_at for sprint. \
-                 For kind=handoff create: title, summary, scope, and next_steps preserve the \
-                 handoff; to_user_id is optional and must be omitted rather than invented. \
-                 A handoff also takes open_questions, artifacts and the lists verified_facts, \
-                 eliminated_hypotheses, blockers, validation and environment as body fields \
-                 (kept in metadata); anything else goes under metadata. \
-                 For kind=ticket: assignees (hybrid user_id/email/handle plus name, entity_type human|agent|team; [] clears them) \
-                 and linked_items (indexed refs: kind+id+title_snapshot+status_snapshot+updated_at; \
-                 no URLs). Linked kinds: doc, diagram, plan, task, todo, handoff, runbook, capsule. \
-                 To add a note to a ticket, update with description_append (added to the description \
-                 after a blank line; not with description). \
-                 For kind=review: reviewers (objects in the assignee shape; a team is {entity_type: team, handle}), \
-                 summary, kind (pr|code|design|security|architecture|product|other), subject_ref (what is reviewed). \
-                 is_personal: true or false only when the user said so. \
-                 For kind=incident: title, summary, severity (sev1-4), status, services_affected, \
-                 and the times started_at, detected_at, mitigated_at, resolved_at, closed_at \
-                 (RFC3339) on create and update; a lifecycle time left out follows the status \
-                 (status=resolved stamps resolved_at).", entity_fixed_values_text()),
+                &entity_body_text(),
                 false,
             )
             .object(
                 "query",
-                "Filter params for list. Object whose keys/values become URL query params.",
+                "list: filters, e.g. {\"status\": \"open\"}. Finished ones are left out unless {\"include_closed\": true}",
                 false,
             )
-            .integer("limit", "list: page size", false)
-            .integer("offset", "list: where the page starts, with limit", false)
+            .integer("limit", "", false)
+            .integer("offset", "", false)
             .build()
     }
 }
@@ -3384,12 +3399,11 @@ mod tests {
 
         let desc = tool.metadata().description.as_str();
         assert!(desc.chars().count() <= 1024, "{}", desc.chars().count());
-        assert!(desc.contains("'add a note to a ticket'"), "{desc}");
-        assert!(desc.contains("body.description_append"), "{desc}");
 
         let schema = tool.input_schema();
         let reference = ENTITY_TOOL_REFERENCE;
         for said in [
+            "'add a note to a ticket'",
             "body.description_append",
             "after a blank line",
             "never with description",
@@ -3532,7 +3546,7 @@ mod tests {
         let tool = EntityTool::new(ContextStreamClient::new(Config::default()), session);
         let desc = tool.metadata().description.as_str();
         assert!(desc.chars().count() <= 1024, "{}", desc.chars().count());
-        assert!(desc.contains("file in the project that owns the code"));
+        assert!(desc.contains("File a ticket in the project that owns the code"));
         let schema = tool.input_schema();
         assert!(schema["properties"]["target_project"].is_object());
         let reference = ENTITY_TOOL_REFERENCE;
@@ -3558,7 +3572,7 @@ mod tests {
             "mitigated_at",
             "resolved_at",
             "closed_at",
-            "RFC3339",
+            "RFC 3339",
         ] {
             assert!(body.contains(field), "{field}: {body}");
         }
@@ -3575,14 +3589,8 @@ mod tests {
         ));
         let tool = EntityTool::new(ContextStreamClient::new(Config::default()), session);
 
-        // The description is sent with every request: one short hint, and it
-        // still fits the function-description limit.
         let desc = tool.metadata().description.as_str();
-        assert!(desc.chars().count() <= 1024, "{}", desc.chars().count());
-        assert!(
-            desc.contains("'design review' (reviewers: [{entity_type: team, handle}, {email}])"),
-            "{desc}"
-        );
+        assert!(desc.contains("'request a review'"), "{desc}");
 
         let schema = tool.input_schema();
         let reference = ENTITY_TOOL_REFERENCE;
@@ -3602,8 +3610,11 @@ mod tests {
         let body = schema["properties"]["body"]["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(body.contains("entity_type human|agent|team"), "{body}");
-        assert!(body.contains("For kind=review: reviewers"), "{body}");
+        assert!(
+            body.contains("[{entity_type: human|agent|team, user_id or email or handle"),
+            "{body}"
+        );
+        assert!(body.contains("reviewers (as assignees)"), "{body}");
     }
 
     #[test]
@@ -3628,18 +3639,16 @@ mod tests {
 
         // Trigger phrases per kind.
         for phrase in [
-            "create a handoff",
-            "prepare a handoff",
             "hand this over",
             "continue with another agent",
             "create a ticket",
             "file a bug",
             "log an incident",
-            "track this release",
-            "start an experiment",
+            "record this release",
+            "experiment",
             "create an OKR",
             "log a risk",
-            "design review",
+            "request a review",
             "plan a sprint",
         ] {
             assert!(
@@ -3651,11 +3660,10 @@ mod tests {
 
         // Cross-tool disambiguation.
         for phrase in [
-            "memory(action=create_task)",
-            "memory(action=create_doc",
-            "session(action=capture",
-            "HANDOFF.md",
-            "entity(kind=handoff)",
+            "memory(create_task)",
+            "memory(create_doc)",
+            "session(capture)",
+            "never only HANDOFF.md or prose",
         ] {
             assert!(
                 desc.contains(phrase),
@@ -3664,10 +3672,13 @@ mod tests {
             );
         }
 
-        assert!(desc.contains("add to_user_id only when known"));
-        assert!(desc.contains("never invent it"));
-        assert!(desc.contains("local text is NOT the canonical handoff"));
-        assert!(desc.contains("additionally call capsule"));
+        assert!(desc.contains("A handoff is ALWAYS this record"));
+        let schema = tool.input_schema();
+        let body = schema["properties"]["body"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(body.contains("to_user_id (only when known, never invented)"));
+        assert!(ENTITY_TOOL_REFERENCE.contains("add to_user_id only when known"));
     }
 
     #[test]

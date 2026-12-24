@@ -541,7 +541,7 @@ impl ToolHandler for WorkspaceTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "workspace".to_string(),
             title: "Workspace Operations".to_string(),
-            description: "Workspace management. Actions: list, get, create, associate (link folder to workspace), bootstrap (create workspace and initialize), team_members (list members with access - team plans only), index_settings (get/update multi-machine sync settings - admin only), sharing (shared knowledge: the workspaces this one shares its knowledge with and uses knowledge from), share (link this workspace with another: with=<id or exact name>, direction both|share|use, include_code; takes an owner or admin of both), unshare (remove a link). Linked knowledge shows up in search, memory, recall and context, labeled with its workspace; a link never gives anyone access they don't already have, and personal items never cross.".to_string(),
+            description: "Workspaces: create, associate (a folder), bootstrap (create and initialize), index_settings (sync between machines; admins), share (link this workspace with another so that each finds the other's knowledge; needs an owner or admin of both; gives nobody new access, and personal items never cross), unshare. Reads (list, get, team_members, sharing) need no confirmation through `workspace_read`.".to_string(),
             category: ToolCategory::Workspace,
             annotations: ToolAnnotations::destructive(),
             is_pro: false,
@@ -566,98 +566,98 @@ impl ToolHandler for WorkspaceTool {
 
         SchemaBuilder::new()
             .description("Workspace operations")
-            .string_enum("action", "Operation to perform", all_actions, true)
+            .string_enum("action", "", all_actions, true)
             // Common fields
-            .string("name", "Workspace name (for create)", false)
+            .string("name", "For create", false)
             .string(
                 "description",
-                "Workspace description (for create/bootstrap)",
+                "",
                 false,
             )
-            .uuid("workspace_id", "Workspace ID", false)
-            .integer("page", "Page number (for list/team_members)", false)
+            .uuid("workspace_id", "UUID", false)
+            .integer("page", "", false)
             .integer(
                 "page_size",
-                "Results per page (for list/team_members)",
+                "",
                 false,
             )
             .integer(
                 "limit",
-                "Results per page (for list; same as page_size)",
+                "",
                 false,
             )
             .integer(
                 "offset",
-                "Where the page starts, with limit (for list)",
+                "",
                 false,
             )
             // Associate fields
             .string(
                 "folder_path",
-                "Absolute path to folder (for associate/bootstrap)",
+                "associate, bootstrap",
                 false,
             )
             // Bootstrap fields
-            .string("workspace_name", "Workspace name (for bootstrap)", false)
+            .string("workspace_name", "For bootstrap", false)
             .string(
                 "context_hint",
-                "Context hint for semantic search (for bootstrap)",
+                "bootstrap",
                 false,
             )
             .boolean(
                 "auto_index",
-                "Automatically index on creation (for bootstrap)",
+                "bootstrap",
                 false,
             )
             .boolean(
                 "generate_editor_rules",
-                "Generate AI editor rules (for bootstrap)",
+                "bootstrap",
                 false,
             )
             // Index settings fields
             .boolean(
                 "auto_sync_enabled",
-                "Enable auto-sync from all machines (for index_settings)",
+                "index_settings",
                 false,
             )
             .array(
                 "allowed_machines",
-                "List of allowed machine IDs (for index_settings)",
+                "index_settings",
                 "string",
                 false,
             )
             .integer(
                 "max_machines",
-                "Maximum machines allowed to index (for index_settings)",
+                "index_settings",
                 false,
             )
             .string_enum(
                 "branch_policy",
-                "Branch priority policy",
+                "index_settings",
                 VALID_BRANCH_POLICIES,
                 false,
             )
             .string_enum(
                 "conflict_resolution",
-                "How to resolve conflicts",
+                "index_settings",
                 VALID_CONFLICT_RESOLUTIONS,
                 false,
             )
             // Shared knowledge fields
             .string(
                 "with",
-                "The other workspace, by id or exact name (for share/unshare)",
+                "share, unshare: the other workspace, by id or exact name",
                 false,
             )
             .string_enum(
                 "direction",
-                "both (default): each uses the other's knowledge; share: this workspace's knowledge goes to the other; use: the other's comes here (for share/unshare)",
+                "both (default); share: only this one's knowledge goes over; use: only the other's comes here",
                 VALID_SHARING_DIRECTIONS,
                 false,
             )
             .boolean(
                 "include_code",
-                "Whether code goes with the knowledge (for share; a new link includes code unless this is false)",
+                "share: default true",
                 false,
             )
             .build()

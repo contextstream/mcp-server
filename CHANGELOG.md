@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Calls are much faster in current Claude Code on a local install.** In a client that speaks the MCP version of July 28, 2026, every tool call first started a new session: twelve requests before the one it was about. A session is now started once and used for the calls after it, for up to ten minutes. It is started again after `init`, `account`, `workspace`, `project` or `delete`, after a call that failed, and when the folder's link, the default workspace or project, or the key changes. The hosted server was not affected.
+- **Messages from other agents could be lost.** When a session was started in the background before a tool call, the messages waiting for the agent were marked as delivered although it was never shown them. They now wait for `init`, `context` or the hooks. If an agent seems to have missed something, `coordination(action="inbox", include_delivered=true)` lists it.
+- **The tool list is 40% smaller.** A client that loads every tool schema sends the list with each of its model's calls. The list is now about 116 KB instead of 191 KB, and 62 KB instead of 99 KB with the `light` toolset. No tool, action or argument is gone. (#319)
+  - The full reference of `session`, `memory`, `project`, `entity`, `capsule`, `progress`, `qa` and `integration` is in `help(action="reference", topic="<tool>")`, where that of `init`, `context` and `search` already was. For `progress` the topic is `progress_tool`.
+  - The descriptions name the values an agent used to be refused for before it knew them: a ticket's priority, a risk's likelihood and impact, a key result's unit, a sprint's dates.
+  - `memory_read`, `session_read`, `project_read`, `workspace_read` and `graph_read` list only the arguments a read uses. They still accept every argument they accepted before.
+- **A question or a knowledge base entry goes to the session's workspace.** `qa` calls that name no workspace now name the session's. Before, the server chose one of the workspaces you own.
+- **A refused argument is a tool result in newer clients too.** Over the MCP version of July 28, 2026 it was a protocol error, which many clients do not show their model. An unknown tool is still a protocol error.
+
 ## 1.0.210
 
 - **The `check` tool works again in newer clients on a local install.** In a client that speaks the MCP version of July 28, 2026, such as current Claude Code, the tool was listed, but each call ended with "Unknown or missing tool name". It now runs. Older clients were not affected.

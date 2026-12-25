@@ -25,7 +25,11 @@
 //! 8. never timed, but commands of its family were, in this checkout: here
 //!    when every one of them was fast here (or small there, with a warm
 //!    cache), else there;
-//! 9. nothing known: here when the build cache here is warm, else there.
+//! 9. nothing known in this checkout, and no warm build cache here: there;
+//! 10. with a warm one: here, unless it (or, where it never ran, a command of
+//!     its family) took longer than [`FAST_HERE`] in another checkout of the
+//!     same repository: then there. A new worktree is so judged by what the
+//!     others know, from its first check on.
 //!
 //! Times are kept per checkout in `~/.contextstream/check-times.json`: the
 //! wall time of the last run here and of the last hosted run (never one the
@@ -508,6 +512,9 @@ pub struct Evidence {
     pub family_there: Option<Duration>,
     /// See [`warm_cache`].
     pub warm_cache: Option<bool>,
+    /// What other checkouts of the repository know of it ([`Store::elsewhere`]). Asked only
+    /// where this one knows nothing and its build cache is warm.
+    pub elsewhere: Option<Duration>,
 }
 
 /// Why a command runs where it does.
@@ -525,6 +532,7 @@ pub enum Why {
     FamilyFastHere,
     FamilySlowHere,
     CacheWarm,
+    SlowElsewhere,
     NothingKnown,
 }
 
@@ -570,6 +578,10 @@ impl Why {
                 ),
             },
             Why::CacheWarm => "it was never timed, and the build cache here is warm".to_string(),
+            Why::SlowElsewhere => format!(
+                "it was never timed in this checkout, and in another one of the repository a check like it took {}",
+                took(evidence.elsewhere)
+            ),
             Why::NothingKnown => {
                 "it was never timed, and there is no warm build cache here".to_string()
             }
@@ -623,8 +635,11 @@ pub fn decide(evidence: &Evidence) -> Route {
             Route::Here(Why::SmallThereAndCacheWarm)
         }
         (None, Some(_)) => Route::Hosted(Why::FamilySlowHere),
-        (None, None) if warm => Route::Here(Why::CacheWarm),
-        (None, None) => Route::Hosted(Why::NothingKnown),
+        (None, None) if !warm => Route::Hosted(Why::NothingKnown),
+        (None, None) => match evidence.elsewhere {
+            Some(slowest) if slowest > FAST_HERE => Route::Hosted(Why::SlowElsewhere),
+            _ => Route::Here(Why::CacheWarm),
+        },
     }
 }
 
@@ -689,6 +704,28 @@ pub fn checkout_key(cwd: &Path) -> String {
         .unwrap_or(folder.as_path())
         .to_string_lossy()
         .into_owned()
+}
+
+/// The folder git keeps the repository of a checkout in: one for all its worktrees. `None` for a
+/// folder that is no checkout (any more).
+fn repository_of(checkout: &Path) -> Option<PathBuf> {
+    // A small text file of git's.
+    let pointer = |path: &Path| {
+        use std::io::Read;
+        let mut text = String::new();
+        let file = path.is_file().then(|| std::fs::File::open(path).ok())??;
+        file.take(4096).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let dot_git = checkout.join(".git");
+    let git = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // A worktree's `.git` is a file that names its own folder in the repository's.
+        checkout.join(pointer(&dot_git)?.strip_prefix("gitdir:")?.trim())
+    };
+    let common = pointer(&git.join("commondir")).map(|common| git.join(common.trim()));
+    common.unwrap_or(git).canonicalize().ok()
 }
 
 /// What happened to a command, to remember.
@@ -809,6 +846,58 @@ impl Store {
         }
         evidence.family_here = slowest_here.map(Duration::from_millis);
         evidence.family_there = slowest_there.map(Duration::from_millis);
+    }
+
+    /// How long `command`, which `checkout` knows nothing of, took in the other checkouts of the
+    /// same repository: the slowest recent run in any of them, here or on the hosted runner; of
+    /// a command of its family where none has run it. `None` where they know nothing either, and
+    /// where the host refused it in one of them lately: it would only be refused again.
+    pub fn elsewhere(
+        &self,
+        checkout: &str,
+        command: &str,
+        wrappers: &[String],
+        now: SystemTime,
+    ) -> Option<Duration> {
+        let now = unix_secs(now);
+        let own_key = command_key(command)?;
+        let own_family = family(behind_queue_wrapper(command, wrappers))?;
+        let repository = repository_of(Path::new(checkout))?;
+        let slowest = |timing: &Timing| {
+            [
+                (timing.here_ms, timing.here_at),
+                (timing.there_ms, timing.there_at),
+            ]
+            .into_iter()
+            .filter(|(_, at)| fresh(*at, EVIDENCE_MAX_AGE, now))
+            .filter_map(|(ms, _)| ms)
+            .max()
+        };
+        let (mut of_it, mut of_family) = (None, None);
+        for (other, commands) in &self.checkouts {
+            let of_familys = commands
+                .iter()
+                .filter(|(line, _)| {
+                    family(behind_queue_wrapper(line, wrappers)).as_ref() == Some(&own_family)
+                })
+                .filter_map(|(_, timing)| slowest(timing))
+                .max();
+            let its = commands.get(&own_key);
+            let refused = its.is_some_and(|it| fresh(it.refused_at, REFUSAL_MAX_AGE, now));
+            // Git's files are read only for a checkout that knows something.
+            if of_familys.is_none() && !refused
+                || other == checkout
+                || repository_of(Path::new(other)).as_ref() != Some(&repository)
+            {
+                continue;
+            }
+            if refused {
+                return None;
+            }
+            of_it = of_it.max(its.and_then(slowest));
+            of_family = of_family.max(of_familys);
+        }
+        of_it.or(of_family).map(Duration::from_millis)
     }
 
     /// When the hosted runner last ran a command of `checkout` (as recorded:
@@ -932,7 +1021,19 @@ pub fn evidence_with(
         warm_cache: warm_cache(check, run_in, home, env, now),
         ..Evidence::default()
     };
-    store.fill(&mut evidence, &checkout_key(cwd), command, wrappers, now);
+    let checkout = checkout_key(cwd);
+    store.fill(&mut evidence, &checkout, command, wrappers, now);
+    let nothing_known = [
+        evidence.here,
+        evidence.there,
+        evidence.family_here,
+        evidence.family_there,
+    ]
+    .iter()
+    .all(Option::is_none);
+    if nothing_known && evidence.warm_cache == Some(true) {
+        evidence.elsewhere = store.elsewhere(&checkout, command, wrappers, now);
+    }
     evidence
 }
 
@@ -1174,6 +1275,14 @@ mod tests {
                     ..installed()
                 },
                 "it was never timed, and the build cache here is warm",
+            ),
+            (
+                Evidence {
+                    warm_cache: Some(true),
+                    elsewhere: secs(45),
+                    ..installed()
+                },
+                "it was never timed in this checkout, and in another one of the repository a check like it took 45.0 s",
             ),
             (Evidence::default(), "its program is not installed here"),
         ] {
@@ -1913,6 +2022,177 @@ mod tests {
             now,
         );
         assert!(!cleared.refused_lately);
+    }
+
+    /// A new worktree has its packages at once and knows nothing of its checks. What the
+    /// repository's other checkouts know of one says where it is better run.
+    #[test]
+    fn a_checkout_that_knows_nothing_of_a_check_asks_the_others_of_its_repository() {
+        use Outcome::{HostRefused, RanHere, RanHosted};
+        use Route::{Here, Hosted};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let (main, stranger) = (root.join("main"), root.join("stranger"));
+        for checkout in [&main, &stranger] {
+            write(checkout.join(".git/HEAD"), "ref: refs/heads/main\n");
+        }
+        // Worktrees as git lays them out, one with a relative path.
+        let worktree = |name: &str, git: &str| {
+            let own = format!("main/.git/worktrees/{name}");
+            write(root.join(&own).join("commondir"), "../..\n");
+            let folder = root.join(name);
+            write(folder.join(".git"), &format!("gitdir: {git}/{own}\n"));
+            write(folder.join("node_modules/.package-lock.json"), "{}");
+            folder
+        };
+        let new = worktree("new", &root.to_string_lossy());
+        let old = worktree("old", "..");
+        // Folders that are no checkouts: one never was, the other's is gone.
+        let (loose, gone) = (root.join("loose"), root.join("gone"));
+        write(loose.join("node_modules/.package-lock.json"), "{}");
+        write(root.join("bin/npx"), "");
+        let path_var = std::env::join_paths([root.join("bin")]).unwrap();
+
+        let tsc = "npx tsc --noEmit";
+        let now = SystemTime::now();
+        let days_ago = |days: u64| now - Duration::from_secs(days * 24 * 3600);
+        let evidence_in = |folder: &Path, known: &[(&Path, &str, Outcome, SystemTime)]| {
+            let mut store = Store::default();
+            for (checkout, line, outcome, at) in known {
+                store.record(&checkout_key(checkout), line, *outcome, *at);
+            }
+            evidence_with(
+                &store,
+                tsc,
+                &[],
+                folder,
+                Some(&path_var),
+                None,
+                |_| None,
+                false,
+                now,
+            )
+        };
+        let (fast, slow) = (Duration::from_secs(9), Duration::from_secs(45));
+        let there = Hosted(Why::SlowElsewhere);
+        let stays = Here(Why::CacheWarm);
+        type Known<'a> = Vec<(&'a Path, &'a str, Outcome, SystemTime)>;
+        let cases: Vec<(&str, Known, Route)> = vec![
+            ("nobody knows it", vec![], stays),
+            (
+                "slow in another worktree",
+                vec![(&old, tsc, RanHere(slow), now)],
+                there,
+            ),
+            (
+                "slow in the main checkout",
+                vec![(&main, tsc, RanHere(slow), now)],
+                there,
+            ),
+            (
+                "slow on the hosted runner too",
+                vec![(&old, tsc, RanHosted(slow), now)],
+                there,
+            ),
+            (
+                "slow in one of them",
+                vec![
+                    (&main, tsc, RanHere(slow), now),
+                    (&old, tsc, RanHere(fast), now),
+                ],
+                there,
+            ),
+            (
+                "fast in all of them",
+                vec![
+                    (&main, tsc, RanHosted(fast), now),
+                    (&old, tsc, RanHere(fast), now),
+                ],
+                stays,
+            ),
+            (
+                "never run there, and one like it was slow",
+                vec![(&old, "npx tsc --build", RanHere(slow), now)],
+                there,
+            ),
+            (
+                "fast there, whatever one like it took",
+                vec![
+                    (&old, tsc, RanHere(fast), now),
+                    (&main, "npx tsc --build", RanHere(slow), now),
+                ],
+                stays,
+            ),
+            (
+                "only another check was slow there",
+                vec![(&old, "npx vitest run", RanHere(slow), now)],
+                stays,
+            ),
+            (
+                "slow in another repository",
+                vec![(&stranger, tsc, RanHere(slow), now)],
+                stays,
+            ),
+            (
+                "slow in a checkout that is gone",
+                vec![(&gone, tsc, RanHere(slow), now)],
+                stays,
+            ),
+            (
+                "slow there more than a week ago",
+                vec![(&old, tsc, RanHere(slow), days_ago(8))],
+                stays,
+            ),
+            (
+                "slow there, and the host refuses it",
+                vec![
+                    (&main, tsc, RanHere(slow), now),
+                    (&old, tsc, HostRefused, now),
+                ],
+                stays,
+            ),
+            (
+                "slow there, and the host refused it days ago",
+                vec![
+                    (&main, tsc, RanHere(slow), now),
+                    (&old, tsc, HostRefused, days_ago(2)),
+                ],
+                there,
+            ),
+            (
+                "slow there, and one like it is known to be fast in this one",
+                vec![
+                    (&old, tsc, RanHere(slow), now),
+                    (&new, "npx tsc --build", RanHere(fast), now),
+                ],
+                Here(Why::FamilyFastHere),
+            ),
+        ];
+        for (case, known, expected) in cases {
+            let evidence = evidence_in(&new, &known);
+            assert_eq!(decide(&evidence), expected, "{case}: {evidence:?}");
+        }
+
+        // Folders of no repository are not each other's.
+        let slow_in_gone = [(gone.as_path(), tsc, RanHere(slow), now)];
+        assert_eq!(decide(&evidence_in(&loose, &slow_in_gone)), stays);
+        // With no packages here it goes there whatever the others say: they are not asked.
+        let cold = evidence_in(&main, &[(&old, tsc, RanHere(fast), now)]);
+        assert_eq!(cold.elsewhere, None);
+        assert_eq!(decide(&cold), Hosted(Why::NothingKnown));
+        // Nor are they where this one has a time of its own.
+        let own = evidence_in(
+            &new,
+            &[
+                (&old, tsc, RanHere(slow), now),
+                (&new, tsc, RanHere(fast), now),
+            ],
+        );
+        assert_eq!((own.here, own.elsewhere), (Some(fast), None));
     }
 
     #[test]

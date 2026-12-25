@@ -398,11 +398,19 @@ fn the_tool_offers_a_producer_not_a_model_menu() {
     }
     // No model to choose anywhere: no parameter names one.
     assert!(!properties.keys().any(|k| k.contains("model")));
+    // The manual, which the listing names a help topic for, has every action.
+    let action = schema["properties"]["action"]["description"].as_str();
+    assert!(action.unwrap().contains("topic=\"studio\""), "{action:?}");
+    // Rules an agent needs before it opens the manual: without the first, it
+    // searched the workspace before each email draft.
+    for rule in ["search nothing first", "never ask for or pass an API key"] {
+        assert!(action.unwrap().contains(rule), "{rule}");
+    }
     for action in VALID_ACTIONS {
-        assert!(schema["properties"]["action"]["description"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("- {action}:")));
+        assert!(
+            action_with_manual().contains(&format!("- {action}:")),
+            "{action}"
+        );
     }
     // Brand work is named in the description an agent picks the tool by.
     for words in [

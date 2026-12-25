@@ -263,6 +263,9 @@ mod validation_tests {
             "progress_tool",
             "qa",
             "integration",
+            "studio",
+            "questions",
+            "agents",
         ] {
             assert!(index_text.contains(&format!("- {topic}:")), "{topic}");
         }
@@ -284,6 +287,9 @@ mod validation_tests {
             ("progress_tool", "run_key"),
             ("entity", "description_append"),
             ("capsule", "Review Capsule"),
+            ("studio", "never ask for or pass an API key"),
+            ("questions", "expected_revision"),
+            ("agents", "accepted_price_credits"),
             ("past_sessions", "Continuation-retrieval ladder"),
         ] {
             let result = tool

@@ -1007,7 +1007,21 @@ async fn studio_listing_entry(
     {
         return None;
     }
-    Some(contextstream_tool_list_entry(tool))
+    Some(studio_tool_entry(registry, tool))
+}
+
+/// `studio` as it is listed: with its whole manual where `help`, which serves
+/// it elsewhere, is not listed (the ContextStudio connector, router mode).
+fn studio_tool_entry(
+    registry: &ToolRegistry,
+    tool: &mcp_tools::RegisteredTool,
+) -> serde_json::Value {
+    let mut entry = contextstream_tool_list_entry(tool);
+    if !registry.names().contains(&"help") {
+        entry["inputSchema"]["properties"]["action"]["description"] =
+            domains::studio::action_with_manual().into();
+    }
+    entry
 }
 
 /// `questions` for a caller whose workspace has saved questions switched on
@@ -5374,9 +5388,29 @@ mod tests {
     async fn abridged_tools_name_the_help_topic_that_serves_their_reference() {
         for (label, config) in every_tool_surface_config() {
             let registry = test_registry(config);
-            let tools = contextstream_tools_list(&registry, None);
+            let mut tools = contextstream_tools_list(&registry, None);
+            // Listed per caller, as these entries.
+            for name in ["questions", "agents"] {
+                tools.extend(registry.get(name).map(contextstream_tool_list_entry));
+            }
+            let studio = registry
+                .get("studio")
+                .map(|tool| studio_tool_entry(&registry, tool));
+            let has_help = tools.iter().any(|tool| tool["name"] == "help");
+            match studio {
+                Some(studio) if !has_help => {
+                    let action = &studio["inputSchema"]["properties"]["action"];
+                    let manual = action["description"].as_str().unwrap_or_default();
+                    assert!(manual.contains("- email_diagnostics:"), "{label}: {manual}");
+                    assert!(!manual.contains("help("), "{label}: {manual}");
+                }
+                studio => tools.extend(studio),
+            }
             let listed = |name: &str| tools.iter().find(|tool| tool["name"] == name);
             for (name, topic, says) in [
+                ("studio", "studio", "email_diagnostics"),
+                ("questions", "questions", "write_back"),
+                ("agents", "agents", "list_runs"),
                 ("capsule", "capsule", "Review Capsule"),
                 ("entity", "entity", "description_append"),
                 ("integration", "integration", "query_database"),
@@ -5422,13 +5456,11 @@ mod tests {
             (Toolset::Standard, 122_000),
             (Toolset::Complete, 122_000),
         ] {
-            let tools = contextstream_tools_list(
-                &test_registry(Config {
-                    toolset,
-                    ..Config::default()
-                }),
-                None,
-            );
+            let registry = test_registry(Config {
+                toolset,
+                ..Config::default()
+            });
+            let tools = contextstream_tools_list(&registry, None);
             // What a model reads; `_meta` and annotations are for the client.
             let read: usize = tools
                 .iter()
@@ -5443,6 +5475,30 @@ mod tests {
                 })
                 .sum();
             println!("{toolset:?}: {} tools, {read} bytes", tools.len());
+            // Listed only for the callers they are offered to, so the list
+            // above has none of them: `studio` alone brought 27 KB, 11 KB of
+            // it its manual, and nothing noticed.
+            for (name, budget) in [
+                (domains::studio::TOOL_NAME, 17_000),
+                (domains::questions::TOOL_NAME, 8_500),
+                (domains::slipstream::TOOL_NAME, 4_500),
+            ] {
+                let Some(tool) = registry.get(name) else {
+                    continue;
+                };
+                let entry = contextstream_tool_list_entry(tool);
+                let read = serde_json::json!({
+                    "name": entry["name"],
+                    "description": entry["description"],
+                    "inputSchema": entry["inputSchema"],
+                })
+                .to_string()
+                .len();
+                println!("{toolset:?}: {name} {read} bytes");
+                if read > budget {
+                    over.push(format!("{toolset:?}: {name} {read} bytes, budget {budget}"));
+                }
+            }
             if read > budget {
                 over.push(format!("{toolset:?}: {read} bytes, budget {budget}"));
             }

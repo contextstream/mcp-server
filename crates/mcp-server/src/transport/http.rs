@@ -10424,6 +10424,12 @@ mod tests {
             )
             .await;
             assert_eq!(names(&list), ["studio"]);
+            // `help`, which serves the manual elsewhere, is not on this
+            // surface: the listing carries it.
+            let action = &list["result"]["tools"][0]["inputSchema"]["properties"]["action"];
+            let manual = action["description"].as_str().unwrap_or_default();
+            assert!(manual.contains("- email_diagnostics:"), "{manual}");
+            assert!(!manual.contains("help("), "{manual}");
 
             // Nothing else runs there.
             for name in ["memory", "search", "execute_operation", "workflow"] {

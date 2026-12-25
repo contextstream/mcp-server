@@ -168,6 +168,19 @@ const TOOL_REFERENCE_TOPICS: &[(&str, &str)] = &[
         "integration",
         "the integration tool: every action with its fields and filters",
     ),
+    // Listed only for the callers they are offered to.
+    (
+        "studio",
+        "the studio tool, where it is listed: every action, brand work, email",
+    ),
+    (
+        "questions",
+        "the questions tool, where it is listed: every action, the form of a spec",
+    ),
+    (
+        "agents",
+        "the agents tool, where it is listed: every action, prices",
+    ),
 ];
 
 fn tool_reference_text(topic: &str) -> Option<&'static str> {
@@ -183,6 +196,9 @@ fn tool_reference_text(topic: &str) -> Option<&'static str> {
         "progress_tool" => Some(crate::domains::progress::TOOL_REFERENCE),
         "qa" => Some(crate::domains::qa::TOOL_REFERENCE),
         "integration" => Some(crate::domains::integrations::INTEGRATION_TOOL_REFERENCE),
+        "studio" => Some(crate::domains::studio::TOOL_REFERENCE),
+        "questions" => Some(crate::domains::questions::TOOL_REFERENCE),
+        "agents" => Some(crate::domains::slipstream::TOOL_REFERENCE),
         _ => None,
     }
 }

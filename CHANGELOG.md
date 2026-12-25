@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **A check that you stop ends at once.** When a remote check was stopped, with Ctrl-C or by its caller's timeout, it could run for two more seconds on the remote host, and those were billed. The host now hears of the stop right away, and the command ends two seconds sooner on your machine too.
+- **A remote check runs on the files you have, also after a file was replaced.** When a folder, another file or a link had taken the place of a tracked file or of the folder it was in, the copy of your checkout that a remote check runs on could still hold the old file. It no longer does.
 
 ## 1.0.212
 

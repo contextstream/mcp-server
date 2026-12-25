@@ -275,6 +275,21 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_string()
 }
 
+/// Why a repository that names its objects by SHA-256 has no snapshot. One holds SHA-1 ids, and
+/// with the others its last commit was taken for an empty one: a check then ran on no files.
+const OTHER_IDS: &str =
+    "this repository names its files by SHA-256, which remote checks cannot read yet";
+
+/// The top folder of the checkout around `folder`, and whether its objects have ids that a
+/// snapshot cannot hold.
+async fn top_of(folder: &Path) -> Result<(PathBuf, bool), SnapshotError> {
+    let asked = ["rev-parse", "--show-toplevel", "--show-object-format"];
+    let said = text(&git(folder, &[], None, &asked).await?);
+    // An old git repeats a question it does not know, and has no other ids either.
+    let (top, format) = said.rsplit_once('\n').unwrap_or((&said, ""));
+    Ok((PathBuf::from(top), format == "sha256"))
+}
+
 fn is_oid(value: &str) -> bool {
     value.len() == 40
         && value
@@ -758,10 +773,12 @@ impl CheckoutSnapshot {
             return Err(SnapshotError::Refused(refusal(&denied).unwrap_or_default()));
         }
         let shown = folder.display().to_string();
-        let top = git(folder, &[], None, &["rev-parse", "--show-toplevel"])
+        let (repo, other_ids) = top_of(folder)
             .await
             .map_err(|_| SnapshotError::NotARepository(shown.clone()))?;
-        let repo = PathBuf::from(text(&top));
+        if other_ids {
+            return Err(SnapshotError::Refused(OTHER_IDS.to_string()));
+        }
         let origin = git(&repo, &[], None, &["config", "--get", "remote.origin.url"])
             .await
             .map(|out| text(&out))
@@ -1374,10 +1391,10 @@ async fn finish_target_tree(
 /// [`CheckoutSnapshot`]. Returns `None` when `cwd` is outside a git repository
 /// or on git failure.
 pub async fn compute_target_tree(cwd: &Path) -> Option<String> {
-    let top = git(cwd, &[], None, &["rev-parse", "--show-toplevel"])
-        .await
-        .ok()?;
-    let repo = PathBuf::from(text(&top));
+    let (repo, other_ids) = top_of(cwd).await.ok()?;
+    if other_ids {
+        return None;
+    }
     let (status_res, head_res) = tokio::join!(
         git(
             &repo,

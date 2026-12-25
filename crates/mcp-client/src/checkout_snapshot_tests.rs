@@ -1360,3 +1360,26 @@ async fn a_type_check_in_its_own_folder_or_with_an_ignored_file_never_sent_says_
         "nothing carried"
     );
 }
+
+/// A repository can name its objects by SHA-256. Its last commit was taken for an empty one, so a
+/// check ran on no files, and one that finds nothing to complain about passed.
+#[tokio::test]
+async fn a_repository_with_sha256_ids_is_refused_and_not_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    git_ok(dir, &["init", "-q", "--object-format=sha256"]);
+    for commits in 0..2 {
+        write(
+            dir,
+            "src/lib.rs",
+            &format!("pub const N: u8 = {commits};\n"),
+        );
+        for folder in [dir.to_path_buf(), dir.join("src")] {
+            let refused = CheckoutSnapshot::capture(&folder).await.err();
+            let said = refused.map(|error| error.to_string()).unwrap_or_default();
+            assert!(said.contains("SHA-256"), "{commits} commits: {said}");
+            assert_eq!(compute_target_tree(&folder).await, None);
+        }
+        commit_all(dir, "a commit");
+    }
+}

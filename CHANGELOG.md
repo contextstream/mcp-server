@@ -4,6 +4,7 @@
 
 - **Two calls less on every turn for an account in a team.** `init`, `context` and `session(action="ground")` asked for the team's priorities and searched the topics of teammates' transcripts, the second with your message. The API has neither route: both always answered "not found" and showed nothing. They are no longer asked. `memory(action="team_transcript_topics")` is unchanged.
 - **The privacy document names the searches with your message.** `docs/data-handling.md` lists the three searches that `context` starts with it, and that these do not say whether transcripts are off. A test now lists every call that carries your message, so a new one cannot be added unnoticed.
+- **A repository with SHA-256 ids is not checked remotely any more.** Its last commit was taken for an empty one, so a remote check ran there on no files, and one that finds nothing to complain about passed. Such a check now runs on your machine.
 
 ## 1.0.213
 

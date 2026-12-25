@@ -107,8 +107,15 @@ const WATCH_TARGETED_MAX: usize = 256;
 
 /// Bounded channel between the (sync) notify callback and the async loop.
 const EVENT_CHANNEL_CAP: usize = 4096;
-/// How many waiting events are recorded with one write of the ledger.
+/// How many waiting events are taken from the channel at once.
 const EVENT_BATCH_MAX: usize = 1024;
+/// How long changed files are gathered before they are written into the ledger.
+/// It is shorter than [`DEBOUNCE`], so no upload waits for it. The ledger holds
+/// the changes of every checkout and is written whole: once per event came to
+/// 17 times a second on a busy machine.
+const CHANGES_RECORD_INTERVAL: Duration = Duration::from_secs(1);
+/// So many gathered files are written at once.
+const CHANGES_GATHERED_MAX: usize = 16 * 1024;
 
 /// The least rest of a checkout between two full scans. It doubles from scan to
 /// scan up to [`FULL_SCAN_REST_MAX`], and is never less than
@@ -2400,7 +2407,7 @@ fn roots_missing(paths: &[PathBuf], roots: &[String]) -> Vec<String> {
 }
 
 /// The path that came and those already waiting behind it, as many as
-/// [`EVENT_BATCH_MAX`], so that one write of the ledger records them all.
+/// [`EVENT_BATCH_MAX`].
 fn waiting_paths(first: PathBuf, rx: &mut tokio::sync::mpsc::Receiver<PathBuf>) -> Vec<PathBuf> {
     let mut paths = vec![first];
     while paths.len() < EVENT_BATCH_MAX {
@@ -2410,6 +2417,99 @@ fn waiting_paths(first: PathBuf, rx: &mut tokio::sync::mpsc::Receiver<PathBuf>) 
         }
     }
     paths
+}
+
+/// Changed files the ledger does not have yet, each with the time of its last
+/// event.
+#[derive(Default)]
+struct GatheredChanges {
+    files: HashMap<PathBuf, Instant>,
+    since: Option<Instant>,
+}
+
+impl GatheredChanges {
+    fn add(&mut self, paths: Vec<PathBuf>, now: Instant) {
+        self.since.get_or_insert(now);
+        self.files.extend(paths.into_iter().map(|path| (path, now)));
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.files.len() >= CHANGES_GATHERED_MAX
+            || self
+                .since
+                .is_some_and(|since| now.duration_since(since) >= CHANGES_RECORD_INTERVAL)
+    }
+
+    fn take(&mut self) -> HashMap<PathBuf, Instant> {
+        self.since = None;
+        std::mem::take(&mut self.files)
+    }
+}
+
+/// Write changed files into the ledger and queue their checkouts. Each checkout
+/// is due [`DEBOUNCE`] after its own last event, however long the files were
+/// gathered.
+fn record_changes(
+    files: HashMap<PathBuf, Instant>,
+    targets: &[WatchTarget],
+    pending: &Mutex<HashMap<WatchTargetKey, PendingProject>>,
+) {
+    for (target, paths) in changed_by_target(files.keys().cloned().collect(), targets) {
+        let path_strings: Vec<String> = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let versions = dirty_drain::record_dirty_paths(&target.folder_path, &path_strings);
+        let lost = path_strings
+            .iter()
+            .filter(|path| !versions.contains_key(*path))
+            .count();
+        if lost > 0 {
+            let persisted = dirty_drain::mark_watch_force_full(&target.folder_path);
+            tracing::warn!(
+                project_id = %target.project_id,
+                paths = paths.len(),
+                lost,
+                persisted,
+                "watch: could not retain an exact dirty version; requiring a full rescan"
+            );
+        }
+        let last = paths.iter().filter_map(|path| files.get(path)).max();
+        let deadline = last.copied().unwrap_or_else(Instant::now) + DEBOUNCE;
+        queue_changes(pending, target, paths, lost > 0, deadline);
+    }
+}
+
+fn queue_changes(
+    pending: &Mutex<HashMap<WatchTargetKey, PendingProject>>,
+    target: &WatchTarget,
+    paths: Vec<PathBuf>,
+    requires_full_repair: bool,
+    deadline: Instant,
+) {
+    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .entry(watch_target_key(target))
+        .or_insert_with(|| PendingProject {
+            target: target.clone(),
+            changed: HashSet::new(),
+            deadline,
+            force_full: false,
+        });
+    entry.target = target.clone();
+    entry.deadline = deadline;
+    entry.force_full |= requires_full_repair;
+    // Bound memory if a single window goes wild; the bulk-scan
+    // fallback (changed.len() > WATCH_TARGETED_MAX) covers it.
+    for path in paths {
+        if entry.changed.len() <= WATCH_TARGETED_MAX {
+            entry.changed.insert(path);
+            entry.force_full |= entry.changed.len() > WATCH_TARGETED_MAX;
+        } else {
+            entry.force_full = true;
+            break;
+        }
+    }
 }
 
 /// The changed paths each watched checkout has to record, each path once. The
@@ -2678,13 +2778,14 @@ pub async fn run_watch() -> Result<()> {
     let bridge_claim_running = Arc::new(AtomicBool::new(false));
     let coordination_catchup_running = Arc::new(AtomicBool::new(false));
     let bridge_instance_id = lock.owner_id;
+    let mut gathered = GatheredChanges::default();
 
     loop {
         tokio::select! {
             maybe_path = rx.recv() => {
                 let Some(path) = maybe_path else { break; };
-                let changed = changed_by_target(waiting_paths(path, &mut rx), &targets);
-                if changed.is_empty() {
+                gathered.add(waiting_paths(path, &mut rx), Instant::now());
+                if !gathered.is_due(Instant::now()) {
                     continue;
                 }
                 // Recording the changes writes into ~/.contextstream; a
@@ -2693,51 +2794,7 @@ pub async fn run_watch() -> Result<()> {
                     tracing::info!("watch: {}; stopping", loss.describe());
                     break;
                 }
-                for (target, paths) in changed {
-                    let path_strings: Vec<String> = paths
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect();
-                    let versions =
-                        dirty_drain::record_dirty_paths(&target.folder_path, &path_strings);
-                    let lost = path_strings
-                        .iter()
-                        .filter(|path| !versions.contains_key(*path))
-                        .count();
-                    let requires_full_repair = lost > 0;
-                    if requires_full_repair {
-                        let persisted = dirty_drain::mark_watch_force_full(&target.folder_path);
-                        tracing::warn!(
-                            project_id = %target.project_id,
-                            paths = paths.len(),
-                            lost,
-                            persisted,
-                            "watch: could not retain an exact dirty version; requiring a full rescan"
-                        );
-                    }
-                    let deadline = Instant::now() + DEBOUNCE;
-                    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    let entry = guard.entry(watch_target_key(target)).or_insert_with(|| PendingProject {
-                        target: target.clone(),
-                        changed: HashSet::new(),
-                        deadline,
-                        force_full: false,
-                    });
-                    entry.target = target.clone();
-                    entry.deadline = deadline;
-                    entry.force_full |= requires_full_repair;
-                    // Bound memory if a single window goes wild; the bulk-scan
-                    // fallback (changed.len() > WATCH_TARGETED_MAX) covers it.
-                    for path in paths {
-                        if entry.changed.len() <= WATCH_TARGETED_MAX {
-                            entry.changed.insert(path);
-                            entry.force_full |= entry.changed.len() > WATCH_TARGETED_MAX;
-                        } else {
-                            entry.force_full = true;
-                            break;
-                        }
-                    }
-                }
+                record_changes(gathered.take(), &targets, &pending);
             }
             _ = flush_tick.tick() => {
                 if let Some(dir) = contextstream_dir() {
@@ -2773,8 +2830,11 @@ pub async fn run_watch() -> Result<()> {
                         spawn_link_audit(&client, &link_audit_running);
                     }
                 }
-                // It writes into ~/.contextstream, like the edits above.
+                // Both write into ~/.contextstream, like the branch above.
                 if liveness.state_dir_loss().is_none() {
+                    if gathered.is_due(Instant::now()) {
+                        record_changes(gathered.take(), &targets, &pending);
+                    }
                     settle_lost_events(&lost_events);
                 }
                 let now = Instant::now();
@@ -2912,6 +2972,7 @@ pub async fn run_watch() -> Result<()> {
     }
 
     if liveness.state_dir_loss().is_none() {
+        record_changes(gathered.take(), &targets, &pending);
         settle_lost_events(&lost_events);
     }
     drop(lock);
@@ -3770,6 +3831,59 @@ mod tests {
         let first = rx.try_recv().unwrap();
         assert_eq!(waiting_paths(first, &mut rx).len(), EVENT_BATCH_MAX);
         assert!(rx.try_recv().is_ok(), "the rest waits for the next round");
+    }
+
+    #[test]
+    fn changed_files_are_gathered_for_a_second_and_no_upload_waits_for_it() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let file = |name: &str| PathBuf::from(format!("/repo/a/{name}"));
+        let mut gathered = GatheredChanges::default();
+        assert!(!gathered.is_due(at(0)), "nothing came");
+
+        // A file written 50 times a second, and one more: one record of both.
+        for n in 0..50 {
+            gathered.add(vec![file("log.txt")], at(n * 20));
+            assert!(!gathered.is_due(at(n * 20)));
+        }
+        gathered.add(vec![file("lib.rs")], at(990));
+        assert!(gathered.is_due(at(1_000)));
+        let files = gathered.take();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[&file("log.txt")], at(980), "its last event counts");
+        assert!(!gathered.is_due(at(5_000)), "all of it is taken");
+        assert!(CHANGES_RECORD_INTERVAL < DEBOUNCE);
+
+        // The next second starts with the next event, and a flood ends it early.
+        gathered.add(vec![file("lib.rs")], at(7_000));
+        assert!(!gathered.is_due(at(7_500)));
+        let flood = (0..CHANGES_GATHERED_MAX).map(|n| file(&n.to_string()));
+        gathered.add(flood.collect(), at(7_600));
+        assert!(gathered.is_due(at(7_600)));
+    }
+
+    #[test]
+    fn a_checkout_is_due_after_its_own_last_event() {
+        let target = WatchSim::new().target;
+        let pending = Mutex::new(HashMap::new());
+        let key = watch_target_key(&target);
+        let start = Instant::now();
+        let file = |n: usize| PathBuf::from(format!("/repo/held-checkout/{n}.rs"));
+        queue_changes(&pending, &target, vec![file(1)], false, start);
+        queue_changes(&pending, &target, vec![file(2)], false, start + secs(1));
+        {
+            let queue = pending.lock().unwrap();
+            assert_eq!(queue[&key].deadline, start + secs(1));
+            assert_eq!(
+                (queue[&key].changed.len(), queue[&key].force_full),
+                (2, false)
+            );
+        }
+        let many = (0..5_000).map(file).collect();
+        queue_changes(&pending, &target, many, false, start + secs(2));
+        let queue = pending.lock().unwrap();
+        assert_eq!(queue[&key].changed.len(), WATCH_TARGETED_MAX + 1);
+        assert!(queue[&key].force_full, "so many are a scan's work");
     }
 
     /// The kernel's queue ran over: notify reports a rescan, on Linux without a

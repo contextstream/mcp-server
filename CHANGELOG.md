@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.215
 
 - **A code search sends one request.** Once its results were in, a search made up to four look-ups of its own in the code graph for the files it had found, and each of them used credits. It now asks for its results and nothing else, which also makes it faster by one round trip. What a file depends on, and who uses it, is one call away: `graph(action="dependencies")` and `graph(action="usages")`.
 - **A local install no longer reports each tool call.** 1.0.214 sent ContextStream a short report after every tool call of a local install: the tool's name, how long it took, whether it failed, the workspace and project ids, your client and its model where known. It held no message and no arguments, but `docs/data-handling.md` did not name it and `CONTEXTSTREAM_ACTIVATION_EVENTS=off` did not stop it. It came back by accident, as a side effect of a repair; 1.0.47 to 1.0.213 did not send it. It is gone, and a test now holds everything a local session sends to the calls' own requests and to what the document names.

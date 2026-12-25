@@ -826,12 +826,18 @@ impl ToolHandler for CoordinationTool {
                         status,
                     })
                     .await?;
-                Ok(ToolResult::with_structured(format_agents(&result), result))
+                let rows = input.limit;
+                Ok(ToolResult::with_structured(
+                    format_agents(&result, rows),
+                    result,
+                ))
             }
             "inbox" | "list" => {
                 let session_id = self.resolve_session_id(input.session_id.as_deref()).await;
                 let (identity, saved_agent_id, _, _) =
                     self.resolve_caller_context(None, None).await;
+                let after = clean_nonempty(input.after.as_deref());
+                let from_a_cursor = after.is_some();
                 let result = self
                     .client
                     .coordination_inbox_v3(mcp_client::CoordinationInboxParams {
@@ -842,12 +848,15 @@ impl ToolHandler for CoordinationTool {
                         host_session_id: clean_nonempty(input.host_session_id.as_deref()),
                         device_id: clean_nonempty(input.device_id.as_deref())
                             .or(identity.device_id),
-                        after: clean_nonempty(input.after.as_deref()),
+                        after,
                         limit: input.limit,
                         include_delivered: input.include_delivered,
                     })
                     .await?;
-                Ok(ToolResult::with_structured(format_inbox(&result), result))
+                Ok(ToolResult::with_structured(
+                    format_inbox(&result, from_a_cursor),
+                    result,
+                ))
             }
             "messages" => {
                 let session_id = self.resolve_session_id(input.session_id.as_deref()).await;
@@ -1814,6 +1823,64 @@ pub fn extract_notice_ids_from_text(text: &str) -> Vec<String> {
     ids
 }
 
+/// A text field of a notice. A row of an inbox holds subject, body and why
+/// itself; a notice read by its id holds them in its metadata.
+fn notice_field<'a>(notice: &'a Value, field: &str) -> Option<&'a str> {
+    [Some(notice), notice.get("metadata")]
+        .into_iter()
+        .flatten()
+        .find_map(|holder| {
+            holder
+                .get(field)?
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// All that a notice says, on one line: subject, body and why it matters.
+/// Its `reason` is made of the same three, but the API ends it after 1,200
+/// characters without a word. `None` when the notice has no reason, or one
+/// that says something else.
+fn whole_reason(notice: &Value) -> Option<String> {
+    let reason = display_title::one_line(notice_field(notice, "reason")?);
+    let part = |field: &str| {
+        notice_field(notice, field)
+            .map(display_title::one_line)
+            .unwrap_or_default()
+    };
+    let (subject, body, why) = (part("subject"), part("body"), part("why_it_matters"));
+    let mut whole = if subject.is_empty() {
+        body
+    } else if body.is_empty() || body.eq_ignore_ascii_case(&subject) {
+        subject
+    } else {
+        format!("{subject} — {body}")
+    };
+    if !why.is_empty() && !whole.to_lowercase().contains(&why.to_lowercase()) {
+        whole = format!("{whole} ({why})");
+    }
+    whole.starts_with(&reason).then_some(whole)
+}
+
+/// Who a notice is from, by the name it is known by.
+fn notice_sender(notice: &Value) -> Option<&str> {
+    [
+        "/sender/agent_title",
+        "/from_agent_title",
+        "/from_title",
+        "/sender/owner_name",
+    ]
+    .into_iter()
+    .find_map(|at| {
+        notice
+            .pointer(at)?
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    })
+}
+
 /// One notice as its `[COORDINATION]` line: what it says, then the call that
 /// acknowledges it. `None` for an empty line of the API's.
 fn notice_line(notice: &Value, current_project_id: Option<Uuid>) -> Option<String> {
@@ -1913,20 +1980,43 @@ fn is_truncated(payload: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// A notice as the inbox lists it: what it says within the next share, the
-/// item it is about, and the acknowledging call, whole.
+/// A notice as the inbox lists it: what it says within the next share, then,
+/// whole whatever the share, the item it is about, the day it was sent, how
+/// urgent it is, and the call that acknowledges it.
 fn inbox_notice_line(notice: &Value, shares: &mut Shares) -> Option<String> {
-    let line = notice_line(notice, None)?;
+    let mut notice = notice.clone();
+    if let Some(whole) = whole_reason(&notice) {
+        notice["reason"] = Value::String(whole);
+    }
+    let line = notice_line(&notice, None)?;
     let (says, call) = match line.rfind(crate::notices::COORDINATION_ACK) {
         Some(at) => line.split_at(at),
         None => (line.as_str(), ""),
     };
-    let item = notice
-        .get("item_id")
-        .and_then(Value::as_str)
-        .map(|item| format!(" (item {})", display_title::one_line(item)))
-        .unwrap_or_default();
-    Some(format!("{}{item}{call}", shares.line(says)))
+    let (says, urgency) = match says.rfind(crate::notices::COORDINATION_URGENCY) {
+        Some(at) if says.ends_with(')') && !call.is_empty() => says.split_at(at),
+        _ => (says, ""),
+    };
+    let about: Vec<String> = [
+        notice
+            .get("item_id")
+            .and_then(Value::as_str)
+            .map(|item| format!("item {}", display_title::one_line(item))),
+        notice
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(day)
+            .map(|day| format!("sent {day}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let about = if about.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", about.join(", "))
+    };
+    Some(format!("{}{about}{urgency}{call}", shares.line(says)))
 }
 
 /// Render `[COORDINATION]` lines for an inbox payload.
@@ -1982,7 +2072,7 @@ const INBOX_ROW_CHARS: (usize, usize) = (240, 1_200);
 /// the reader back to this same call for the others, and it cut long items
 /// without a word; the whole of both stood only in the fields, which are often
 /// more than a client shows.
-fn format_inbox(result: &Value) -> String {
+fn format_inbox(result: &Value, from_a_cursor: bool) -> String {
     let data = inbox_payload(result);
     let notices = inbox_notices(result);
     let items = data
@@ -2006,14 +2096,33 @@ fn format_inbox(result: &Value) -> String {
         text.push('\n');
         text.push_str(crate::notices::COORDINATION_CUT_LINE);
     }
-    let pending = pending_notices(data);
-    if pending.is_some_and(|pending| pending > notices.len()) || is_truncated(data) {
-        let more = pending.map_or(String::new(), |pending| {
-            format!("{} ", pending.saturating_sub(notices.len()).max(1))
-        });
-        text.push_str(&format!(
-            "\n[COORDINATION] {more}more notices are pending: a higher limit, or this call again after these are acknowledged, lists them."
-        ));
+    // The API counts every notice that waits, whatever the cursor; a listed
+    // one that was already read is not among them.
+    let waiting = |notice: &&Value| {
+        !matches!(
+            notice.get("status").and_then(Value::as_str),
+            Some("read" | "acked" | "dismissed" | "replied")
+        )
+    };
+    let listed = notices.iter().filter(waiting).count();
+    let unlisted = pending_notices(data).map_or(0, |pending| pending.saturating_sub(listed));
+    if unlisted > 0 || is_truncated(data) {
+        let more = match unlisted {
+            0 => "More".to_string(),
+            1 => "1 more notice is pending:".to_string(),
+            count => format!("{count} more"),
+        };
+        let more = if unlisted == 1 {
+            more
+        } else {
+            format!("{more} notices are pending:")
+        };
+        let way = if from_a_cursor {
+            "this call without `after` lists the older ones, and with the cursor below the newer ones."
+        } else {
+            "a higher limit, or this call again after these are acknowledged, lists them."
+        };
+        text.push_str(&format!("\n[COORDINATION] {more} {way}"));
     }
     // The items themselves: over stdio the count was all an agent saw (#377).
     let item_lines = coordination_item_lines(data);
@@ -2282,10 +2391,15 @@ fn format_agent_update(result: &Value) -> String {
     format!("Updated agent {agent_id}: \"{label}\" (role={role}{vis}).")
 }
 
-/// How many agents a list shows, a row each.
+/// How many agents a list shows, a row each, when the call names no `limit`,
+/// and the most it shows.
 const AGENT_ROWS: usize = 40;
+const AGENT_ROWS_MOST: usize = 200;
 
-fn format_agents(result: &Value) -> String {
+fn format_agents(result: &Value, limit: Option<i64>) -> String {
+    let rows = limit
+        .and_then(|limit| usize::try_from(limit).ok())
+        .map_or(AGENT_ROWS, |limit| limit.clamp(1, AGENT_ROWS_MOST));
     let payload = result.get("data").unwrap_or(result);
     let agents = payload
         .get("agents")
@@ -2327,7 +2441,7 @@ fn format_agents(result: &Value) -> String {
         states.join(", ")
     ));
 
-    for agent in agents.iter().take(AGENT_ROWS) {
+    for agent in agents.iter().take(rows) {
         let label = agent_display_label(agent);
         let id = agent
             .get("agent_id")
@@ -2373,16 +2487,30 @@ fn format_agents(result: &Value) -> String {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|a| format!(" — {}", one_line(a, 100)))
+            .map(|activity| format!(" — {}", cut_line(activity, 160)))
+            .unwrap_or_default();
+        // To the minute: whether an agent still answers is a matter of minutes.
+        let seen = agent
+            .get("last_heartbeat_at")
+            .and_then(Value::as_str)
+            .filter(|at| day(at).is_some())
+            .and_then(|at| at.get(..16))
+            .map(|minute| format!(", seen {}Z", display_title::one_line(minute)))
             .unwrap_or_default();
         lines.push(format!(
-            "- [{status}] {label} (id={id}, role={role}, owner={owner}, {harness}@{device}{repo_branch}){activity}"
+            "- [{status}] {} (id={id}, role={role}, owner={owner}, {harness}@{device}{repo_branch}{seen}){activity}",
+            display_title::one_line(&label)
         ));
     }
-    if agents.len() > AGENT_ROWS {
+    if agents.len() > rows {
+        let raise = if rows < AGENT_ROWS_MOST {
+            format!("limit={} lists them; ", agents.len().min(AGENT_ROWS_MOST))
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "… and {} more. status=, role= or device_id= narrows the list.",
-            agents.len() - AGENT_ROWS
+            "… and {} more. {raise}status=, role= or device_id= narrows the list.",
+            agents.len() - rows
         ));
     }
     lines.join("\n")
@@ -2470,16 +2598,21 @@ fn format_route_preview(result: &Value) -> String {
     let target_list: Vec<String> = targets
         .iter()
         .map(|t| {
-            t.as_str()
-                .map(str::to_string)
-                .or_else(|| {
-                    t.get("label")
-                        .or_else(|| t.get("title"))
-                        .or_else(|| t.get("agent_id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| "agent".to_string())
+            if let Some(name) = t.as_str() {
+                return display_title::one_line(name);
+            }
+            let text = |key: &str| {
+                t.get(key)
+                    .and_then(Value::as_str)
+                    .map(display_title::one_line)
+                    .filter(|value| !value.is_empty())
+            };
+            match (text("label").or_else(|| text("title")), text("agent_id")) {
+                (Some(name), Some(id)) => format!("{name} (id={id})"),
+                (Some(name), None) => name,
+                (None, Some(id)) => id,
+                (None, None) => "agent".to_string(),
+            }
         })
         .collect();
     let reason = payload
@@ -2551,7 +2684,7 @@ pub(crate) fn format_item(result: &Value, id: &str) -> String {
         .into_iter()
         .flatten()
         .filter_map(|artifact| match artifact {
-            Value::String(reference) => Some(reference.clone()),
+            Value::String(reference) => Some(display_title::one_line(reference)),
             Value::Object(fields) => {
                 let kind = fields
                     .get("kind")
@@ -2565,7 +2698,11 @@ pub(crate) fn format_item(result: &Value, id: &str) -> String {
                     .and_then(Value::as_str)
                     .map(|title| format!(" ({})", display_title::one_line(title)))
                     .unwrap_or_default();
-                Some(format!("{kind} {reference}{title}"))
+                Some(format!(
+                    "{} {}{title}",
+                    display_title::one_line(kind),
+                    display_title::one_line(reference)
+                ))
             }
             _ => None,
         })
@@ -2638,21 +2775,50 @@ fn format_reply(result: &Value, notice_id: &str) -> String {
     }
 }
 
+/// One notice as `get` shows it: its line with the call that acknowledges it,
+/// who sent it and when, and its body on its own lines. The one-line reason
+/// of a long message ends after 1,200 characters, so a body is shown for
+/// itself.
 pub(crate) fn format_notice(result: &Value, id: &str) -> String {
     let payload = result.get("data").unwrap_or(result);
-    let text = |field: &str| {
-        payload
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
+    let text = |field: &str| notice_field(payload, field);
+    // A body that is the reason itself says nothing of its own.
+    let body = text("body").filter(|body| Some(*body) != text("reason"));
+    let subject = text("subject").filter(|_| body.is_some());
     let mut out = crate::notices::coordination_notice_line(
-        text("reason").unwrap_or("shared context"),
+        subject.or(text("reason")).unwrap_or("shared context"),
         id,
         false,
         text("urgency"),
     );
+    let mut from: Vec<String> = notice_sender(payload)
+        .map(|name| format!("from {}", display_title::one_line(name)))
+        .into_iter()
+        .collect();
+    if let Some(session) = payload
+        .get("from_session_id")
+        .or_else(|| payload.pointer("/sender/session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+    {
+        from.push(format!("session {}", display_title::one_line(session)));
+    }
+    if let Some(at) = text("created_at") {
+        from.push(display_title::one_line(at));
+    }
+    if !from.is_empty() {
+        out.push_str(&format!("\n{}", from.join(", ")));
+    }
+    if let Some(body) = body {
+        out.push_str("\n\n");
+        out.push_str(&display_title::quoted_body(body));
+        if let Some(why) = text("why_it_matters") {
+            out.push_str("\n\nWhy it matters: ");
+            out.push_str(&display_title::quoted_body(why));
+        }
+        out.push('\n');
+    }
     if let Some(item) = text("item_id") {
         out.push_str(&format!(
             "\nThe item it is about: coordination(action=\"get\", id=\"{}\")",
@@ -2701,36 +2867,66 @@ fn format_settings(result: &Value) -> String {
         };
     }
 
-    let mut parts = Vec::new();
-    if let Some(e) = enabled {
-        parts.push(format!("enabled={e}"));
-    }
-    if let Some(we) = workspace_enabled {
-        parts.push(format!("workspace_enabled={we}"));
-    }
-    if let Some(pe) = project_enabled {
-        parts.push(format!("project_enabled={pe}"));
-    }
-    if let Some(te) = team_enabled {
-        parts.push(format!("team_coordination_enabled={te}"));
-    }
-    if let Some(scope) = ws_payload.get("team_scope").and_then(Value::as_str) {
-        parts.push(format!("team_scope={scope}"));
-    }
+    let shown = |value: &Value| match value {
+        Value::Bool(on) => Some(on.to_string()),
+        Value::String(text) => Some(display_title::one_line(text)),
+        _ => None,
+    };
+    let workspace: Vec<String> = [
+        "enabled",
+        "workspace_enabled",
+        "project_enabled",
+        "team_coordination_enabled",
+        "team_scope",
+        "allow_cross_member_discovery",
+        "allow_cross_member_messaging",
+        "allow_cross_member_role_routing",
+        "allow_cross_member_broadcast",
+        "broadcast_permission",
+        "bison_routing_enabled",
+        "bison_cross_member_routing",
+        "default_member_opt_in",
+    ]
+    .into_iter()
+    .filter_map(|key| Some(format!("{key}={}", shown(ws_payload.get(key)?)?)))
+    .collect();
+    let mut own: Vec<String> = Vec::new();
     if let Some(opt) = member_opt_in {
-        parts.push(format!("member_opt_in={opt}"));
+        own.push(format!("member_opt_in={opt}"));
     }
     if let Some(vis) = visibility {
-        parts.push(format!("visibility_level={vis}"));
+        own.push(format!("visibility_level={}", display_title::one_line(vis)));
     }
-    if let Some(bison) = ws_payload
-        .get("bison_routing_enabled")
+    let preference = |key: &str| {
+        pref_root
+            .get(key)
+            .or_else(|| pref_root.get("member_preference")?.get(key))
+            .or_else(|| ws_payload.get("member_preference")?.get(key))
+    };
+    own.extend(
+        [
+            "receive_from",
+            "default_agent_team_visible",
+            "expose_device_name",
+            "expose_activity_summary",
+        ]
+        .into_iter()
+        .filter_map(|key| Some(format!("{key}={}", shown(preference(key)?)?))),
+    );
+    own.push("share_transcripts=false (owner-only transcript bodies stay private)".to_string());
+    let mut out = format!("Coordination settings: {}", workspace.join(", "));
+    if let Some(may) = ws_payload
+        .get("can_manage_workspace_settings")
         .and_then(Value::as_bool)
     {
-        parts.push(format!("bison_routing_enabled={bison}"));
+        out.push_str(if may {
+            " (you may change them)"
+        } else {
+            " (an owner or admin changes them)"
+        });
     }
-    parts.push("share_transcripts=false (owner-only transcript bodies stay private)".to_string());
-    format!("Coordination settings: {}", parts.join(", "))
+    out.push_str(&format!("\nYour own: {}", own.join(", ")));
+    out
 }
 
 pub fn register_coordination_tools(
@@ -2758,7 +2954,7 @@ mod tests {
         let notices = inbox_notices(&inbox);
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0]["id"], "n1");
-        let text = format_inbox(&inbox);
+        let text = format_inbox(&inbox, false);
         assert!(text.contains("[COORDINATION] API contract changed"));
         assert!(text.contains("notice_id=\"n1\""));
     }
@@ -2772,7 +2968,7 @@ mod tests {
             }
         });
         assert_eq!(inbox_notices(&inbox).len(), 1);
-        assert!(format_inbox(&inbox).contains("notice_id=\"n2\""));
+        assert!(format_inbox(&inbox, false).contains("notice_id=\"n2\""));
     }
 
     #[test]
@@ -3092,7 +3288,7 @@ mod coordination_item_line_tests {
             {"id": "247b1040", "kind": "decision", "title": "To mcp-eng: #365 is yours",
              "summary": "The first tool call re-stamps associated_at.", "created_by": "coordinator"},
         ], "notices": []});
-        let text = format_inbox(&result);
+        let text = format_inbox(&result, false);
         assert!(
             text.contains("Coordination inbox: 0 notice(s), 1 item(s)."),
             "{text}"

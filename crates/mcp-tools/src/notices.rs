@@ -62,6 +62,10 @@ pub fn rules_notice_drift(installed_hash: &str, canonical_hash: &str) -> String 
 /// `[COORDINATION]` notice. A notice ends with that call.
 pub const COORDINATION_ACK: &str = " — ack via coordination(";
 
+/// What stands before the urgency of a notice that has one other than normal,
+/// after what the notice says.
+pub const COORDINATION_URGENCY: &str = " (urgency=";
+
 /// The line under `[COORDINATION]` notices that were shortened.
 pub const COORDINATION_CUT_LINE: &str = "[COORDINATION] Cut to fit — coordination(action=\"get\", id=\"<notice_id>\") returns a whole notice.";
 
@@ -84,7 +88,7 @@ pub fn coordination_notice_line(
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("normal"))
     {
-        line.push_str(&format!(" (urgency={urgency})"));
+        line.push_str(&format!("{COORDINATION_URGENCY}{urgency})"));
     }
     line.push_str(&format!(
         "{COORDINATION_ACK}action=\"ack\", notice_id=\"{notice_id}\")"

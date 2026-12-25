@@ -10181,7 +10181,7 @@ mod plan_visibility_tests {
     }
 
     #[test]
-    fn capture_plan_names_a_task_only_when_its_visibility_differs_from_the_plan() {
+    fn capture_plan_names_each_task_and_says_a_visibility_other_than_the_plans() {
         let tasks = [
             json!({"id": "t1", "title": "Same", "is_personal": false}),
             json!({"id": "t2", "title": "Mine", "is_personal": true}),
@@ -10190,7 +10190,7 @@ mod plan_visibility_tests {
         let text = capture_plan_text("QA plan", "p1", Some(false), &tasks, &[], &[]);
         assert_eq!(text.matches("Visibility").count(), 2, "{text}");
         assert!(
-            text.contains("\nTask \"Mine\" (ID: t2): Visibility: personal (only you can see it)."),
+            text.contains("\nTask \"Same\" (ID: t1)\nTask \"Mine\" (ID: t2): Visibility: personal (only you can see it).\nTask \"Unsaid\" (ID: t3)\n"),
             "{text}"
         );
         let text = capture_plan_text("QA plan", "p1", None, &tasks, &[], &[]);

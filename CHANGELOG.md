@@ -14,7 +14,12 @@
   - `get_transcript` takes `offset`, `limit` and `max_chars`. It showed 40 messages of a conversation and no more.
   - `entity(action="get")` takes `offset` when a record's fields are longer than one answer.
   - `get_lessons` shows when a lesson applies and what it cost, not only its rule.
+  - A long message from another agent says how much of it is shown. `coordination(action="get")` returns it whole, with its sender.
+- **The next page holds the next rows.** A list of tasks did not say that there were more than its first 50. The offset it named for events of one type, or with a `limit` above 100, brought the same rows again. An `offset` beside a `query` that names a page was ignored in `entity` lists.
 - **A decision says why it was made.** `get_node` and `get_event` show the rationale and the options that were turned down, and `memory(action="decisions")` names those options.
+- **A record that no longer holds says so.** A decision, node or event that was replaced, withdrawn or disputed is marked in lists and in its own text, with the reason. A decision that may contradict another one names it with its id, and `create_decision` says whether the decision it `supersedes` was really replaced.
+- **An import says what it saved.** `import_batch` named the number of events it was given. It now names those that were saved, and says when some were not.
+- **A task and a plan show all they hold:** a task its content, tags, order and files, a plan the reason a task is blocked, and `capture_plan` the id of every task it created.
 - **Lists say when.** A listed event, node, task, todo, doc, diagram, transcript, ticket or handoff shows the day it is from. A ticket also shows its priority, due day and labels, and a doc its length. `limit` and `offset` inside the `query` of an `entity` list are no longer ignored.
 - **The inbox lists every notice and item.** The text named five notices. Each notice now has the call that acknowledges it, and each item what it says. `coordination(action="agents")` shows what each agent is doing.
 - **A record named by its whole id is read at once.** For a node, event, task, todo or diagram, the server first listed 100 records to match the id against. That took longer and needed a workspace. A short id or a title is still matched.
@@ -23,6 +28,7 @@
   - `memory(action="search")` no longer holds `raw_memory_search`. The rows of `doc_matches` hold no bodies, and `resolved_doc` holds the part of the doc that the text shows.
   - `get_transcript` holds the messages it shows, and `messages_window` says which these are. `list_transcripts` leaves the messages out.
   - `list_plans` leaves out `content` and the descriptions of steps. `get_plan` returns them.
+  - `get_doc` with a title that several docs share answers with `matches`. Each of them now holds a `preview` and `content_chars`, not its `content`. A call with the `doc_id` of one of them returns it.
 - **A refused argument no longer slows the next call.** On a local install with a client that speaks the MCP version of July 28, 2026, a call refused only for its arguments made the next call start a new session, twelve requests before its own. The session is now kept when the API refused nothing and it already has a workspace and a project.
 - **`studio`, `questions` and `agents` take less room in the tool list.** They are listed only for the accounts they are offered to, and still carried their whole manuals there: `studio` alone 27 KB. The manuals now come from `help(action="reference", topic="studio")`, as those of the other tools do since 1.0.211. The ContextStudio connector lists no `help`, so it keeps the manual in its list.
 - **Lists say what they leave out.** A list of tickets or incidents says that finished ones are not in it and how to list them; "No tickets found." read as if a resolved ticket did not exist. A team list names the workspaces it could not read, and is an error when none could be read, instead of "No team tasks found."

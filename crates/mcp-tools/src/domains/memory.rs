@@ -763,13 +763,49 @@ fn passage_of<'a>(text: &'a str, wanted: &HashSet<String>, title: &str) -> (&'a 
         }
         at += line.len();
     }
-    let start = best.2;
+    // Not the line before it when that one alone fills the part: the words
+    // that were looked for would stand behind its end.
+    let line_ends = best.1 + text[best.1..].find('\n').unwrap_or(text.len() - best.1);
+    let fits = |part: &str| part.char_indices().nth(MEMORY_HIT_PASSAGE_CHARS).is_none();
+    let line = &text[best.1..line_ends];
+    let start = if fits(&text[best.2..line_ends]) {
+        best.2
+    } else if fits(line) {
+        best.1
+    } else {
+        best.1 + sentence_with(line, &stems)
+    };
     let part = &text[start..];
     let end = part
         .char_indices()
         .nth(MEMORY_HIT_PASSAGE_CHARS)
         .map_or(part.len(), |(end, _)| end);
     (&part[..end], start > 0, end < part.len())
+}
+
+/// Where in `line` the sentence starts that holds the first word whose stem is
+/// one of `stems`, or a few words before that one when the sentence began long
+/// before it.
+fn sentence_with(line: &str, stems: &[&str]) -> usize {
+    const LONG_BEFORE: usize = 600;
+    const WORDS_BEFORE: usize = 12;
+    let word = line
+        .split(|ch: char| !ch.is_alphanumeric())
+        .find(|word| {
+            let stem: String = word.chars().flat_map(char::to_lowercase).take(4).collect();
+            stems.contains(&stem.as_str())
+        })
+        .map_or(0, |word| word.as_ptr() as usize - line.as_ptr() as usize);
+    let sentence = line[..word].rfind(". ").map_or(0, |dot| dot + 2);
+    if word - sentence <= LONG_BEFORE {
+        return sentence;
+    }
+    line[sentence..word]
+        .char_indices()
+        .rev()
+        .filter(|(_, ch)| ch.is_whitespace())
+        .nth(WORDS_BEFORE)
+        .map_or(word, |(at, ch)| sentence + at + ch.len_utf8())
 }
 
 /// A heading or a title without its marks (`# `, `**`), in lower case, to
@@ -1021,35 +1057,66 @@ fn extract_memory_result_score(item: &Value) -> i64 {
         .unwrap_or(0)
 }
 
+/// How the API pages a list: how many rows a page has when the call names no
+/// limit, and whether it is read by page number, not from a row on. A list
+/// made here of several workspaces has neither.
+fn list_paging(entity_name: &str) -> (Option<usize>, bool) {
+    match entity_name {
+        "tasks" => (Some(50), false),
+        "diagrams" => (Some(30), true),
+        "events" | "memory nodes" | "docs" | "transcripts" | "todos" => (Some(20), true),
+        _ => (None, false),
+    }
+}
+
 /// Where a page of a list sits and how to get the next one (#411). Uses
-/// the API's total when it covers what was shown, and a full page otherwise.
-fn paging_footer(result: &Value, offset: Option<i64>, limit: Option<i64>) -> String {
+/// the API's total when it covers what was shown, and what it says of more
+/// rows or a full page otherwise.
+fn paging_footer(
+    entity_name: &str,
+    result: &Value,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> String {
     let shown = extract_collection_array(result).map_or(0, Vec::len);
     if shown == 0 {
         return String::new();
     }
-    let start = usize::try_from(offset.unwrap_or(0).max(0)).unwrap_or(0);
-    let end = start + shown;
-    let total = result
-        .get("total")
-        .and_then(Value::as_u64)
-        .map(|total| total as usize)
-        .filter(|total| *total >= end);
+    let number = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|number| usize::try_from(number).ok())
+    };
+    let (usual_size, by_page) = list_paging(entity_name);
     let page_size = limit
         .filter(|limit| *limit > 0)
-        .map(|limit| limit as usize)
-        .or_else(|| {
-            result
-                .get("per_page")
-                .and_then(Value::as_u64)
-                .map(|size| size as usize)
-        });
+        .and_then(|limit| usize::try_from(limit).ok())
+        .or_else(|| number("per_page"))
+        .or(usual_size)
+        // The API gives no more than this in one page.
+        .map(|size| size.clamp(1, 100));
+    let asked = usize::try_from(offset.unwrap_or(0).max(0)).unwrap_or(0);
+    // A list that is read by page number starts where the page does that the
+    // offset falls into. One that says where it starts is taken at its word.
+    let start = match (number("offset"), page_size) {
+        (Some(start), _) => start,
+        (None, Some(size)) if by_page => asked - asked % size,
+        _ => asked,
+    };
+    let end = start + shown;
+    let total = number("total").filter(|total| *total >= end);
     let full_page = page_size.is_some_and(|size| shown >= size);
-    let more = total.map_or(full_page, |total| end < total);
+    let more = result.get("has_more").and_then(Value::as_bool) == Some(true)
+        || total.map_or(full_page, |total| end < total);
+    let next = number("next_offset").unwrap_or(match page_size {
+        Some(size) if by_page => start + size.max(shown),
+        _ => end,
+    });
     let range = format!("Showing {}–{end}", start + 1);
     match (total, more) {
-        (Some(total), true) => format!("\n{range} of {total}. Pass offset={end} for more."),
-        (None, true) => format!("\n{range}. Pass offset={end} for more."),
+        (Some(total), true) => format!("\n{range} of {total}. Pass offset={next} for more."),
+        (None, true) => format!("\n{range}. Pass offset={next} for more."),
         (Some(total), false) if start > 0 => format!("\n{range} of {total} (the end)."),
         (None, false) if start > 0 => format!("\n{range} (the end)."),
         _ => String::new(),
@@ -1680,6 +1747,19 @@ fn format_team_page(
             not_read.join(", ")
         );
     }
+    let kind = entity_name.trim_start_matches("team ");
+    let page = team_fetch_limit(offset, limit)
+        .and_then(|limit| u64::try_from(limit).ok())
+        .filter(|limit| *limit > 0)
+        .or(list_paging(kind).0.map(|size| size as u64))
+        .map(|size| size.min(100));
+    if page.is_some_and(|page| number("most_rows_of_a_workspace") >= page) {
+        text = format!(
+            "{}\nEach workspace gave its first {} {kind} at the most. The list of one workspace, with workspace_id and offset, has all of its own.",
+            text.trim_end(),
+            page.unwrap_or_default()
+        );
+    }
     let (total, asked) = (
         number("workspaces_total"),
         number("workspaces_searched") + not_read.len() as u64,
@@ -1721,7 +1801,7 @@ fn format_collection_page(
     format!(
         "{}{}",
         format_collection(entity_name, result),
-        paging_footer(result, offset, limit)
+        paging_footer(entity_name, result, offset, limit)
     )
 }
 
@@ -1881,14 +1961,8 @@ fn format_collection(entity_name: &str, value: &Value) -> String {
             } else if let Some(name) = super::linked_workspaces::linked_workspace_name(item) {
                 line.push_str(&format!(" [from {}]", one_line(name)));
             }
-            // A node another one replaced reads as current otherwise (#415).
-            if let Some(successor) = item
-                .get("superseded_by")
-                .and_then(|v| v.as_str())
-                .filter(|successor| !successor.is_empty())
-            {
-                line.push_str(&format!(" [superseded → {}]", one_line(successor)));
-            }
+            // A record another one replaced reads as current otherwise (#415).
+            line.push_str(&Standing::of(item).mark());
             let blocked_reason = item
                 .get("blocked_reason")
                 .and_then(|v| v.as_str())
@@ -1901,12 +1975,22 @@ fn format_collection(entity_name: &str, value: &Value) -> String {
                 (None, Some(reason)) => Some(format!("({})", one_line(reason))),
                 (None, None) => None,
             };
+            // A team list holds rows of several workspaces.
+            let workspace = item
+                .get("workspace_name")
+                .and_then(Value::as_str)
+                .filter(|_| entity_name.starts_with("team "))
+                .map(|name| format!("in {}", one_line(name)));
             let facts: Vec<String> = [
                 state,
                 priority.filter(|_| own_type.is_some()).map(one_line),
                 due_day(item),
                 day_of(item),
-                (entity_name == "docs").then(|| doc_length(item)).flatten(),
+                entity_name
+                    .ends_with("docs")
+                    .then(|| doc_length(item))
+                    .flatten(),
+                workspace,
             ]
             .into_iter()
             .flatten()
@@ -2208,6 +2292,60 @@ fn format_doc_detail(value: &Value) -> String {
     text
 }
 
+/// Whether `line`, without the marks of a list or a heading, begins with
+/// `words`: `- Go — rejected: …` with "Go", `Google …` not.
+fn line_begins_with(line: &str, words: &str) -> bool {
+    line.trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '-' | '*' | '+' | '#' | '>' | '•' | '"' | '`')
+    })
+    .strip_prefix(words)
+    .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+/// Whether `text` says `words` already: a line of it begins with them, or,
+/// when they are a sentence, they stand anywhere in it. A short name inside a
+/// text is no option listed there.
+fn says(text: &str, words: &str) -> bool {
+    const SENTENCE_CHARS: usize = 30;
+    text.lines().any(|line| line_begins_with(line, words))
+        || (words.chars().count() >= SENTENCE_CHARS && text.contains(words))
+}
+
+/// What an import of `sent` events did. The API answers with the events it
+/// saved and leaves out one it could not save.
+fn imported_events_text(result: &Value, sent: usize) -> String {
+    const IDS_NAMED: usize = 50;
+    let Some(saved) = extract_collection_array(result) else {
+        return format!("Imported {sent} events.\nProgress: completed.");
+    };
+    let mut text = if saved.len() < sent {
+        format!(
+            "Imported {} of {sent} events; {} could not be saved. Compare the ids below with what you sent, and send the missing ones again.",
+            saved.len(),
+            sent - saved.len()
+        )
+    } else {
+        format!("Imported {sent} events.")
+    };
+    let ids: Vec<String> = saved
+        .iter()
+        .filter_map(|event| {
+            let id = one_line(event.get("id")?.as_str()?);
+            let title = event.get("title").and_then(Value::as_str).map(one_line);
+            Some(match title.filter(|title| !title.is_empty()) {
+                Some(title) => format!("\n- {id} {}", cut_line(&title, 120)),
+                None => format!("\n- {id}"),
+            })
+        })
+        .collect();
+    text.extend(ids.iter().take(IDS_NAMED).map(String::as_str));
+    if ids.len() > IDS_NAMED {
+        text.push_str(&format!("\n… and {} more", ids.len() - IDS_NAMED));
+    }
+    text.push_str("\nProgress: completed.");
+    text
+}
+
 /// Why a decision was made and what was turned down for it. A record keeps
 /// that beside its text, and some repeat it there.
 struct DecisionReason<'a> {
@@ -2244,13 +2382,19 @@ impl<'a> DecisionReason<'a> {
     /// What of it `text`, the record's own, does not say.
     fn beyond(&self, text: &str) -> String {
         let mut beyond = String::new();
-        if let Some(why) = self.why.filter(|why| !text.contains(why)) {
+        if let Some(why) = self.why.filter(|why| !says(text, why)) {
             beyond.push_str(&format!("\n\nWhy: {}", quoted_body(why)));
         }
         let mut heading = "\n\nTurned down:";
         for (option, reason) in &self.turned_down {
-            let reason = reason.filter(|reason| !text.contains(reason));
-            if reason.is_none() && text.contains(option) {
+            // An option and why it was rejected stand on one line of a list.
+            let reason = reason.filter(|reason| {
+                !says(text, reason)
+                    && !text
+                        .lines()
+                        .any(|line| line_begins_with(line, option) && line.contains(reason))
+            });
+            if reason.is_none() && says(text, option) {
                 continue;
             }
             beyond.push_str(&format!("{heading}\n- {}", one_line(option)));
@@ -2260,6 +2404,111 @@ impl<'a> DecisionReason<'a> {
             }
         }
         beyond
+    }
+}
+
+/// What became of a record since it was written: replaced by another one,
+/// withdrawn, or disputed. A node says so in its `context` and an event in
+/// its `metadata`; a reader that is not told takes the record for current.
+#[derive(Debug, Default, PartialEq)]
+struct Standing {
+    /// The record that replaced it, when the reader may open that one.
+    replaced_by: Option<String>,
+    /// Replaced, whether or not it says by which record.
+    replaced: bool,
+    withdrawn: bool,
+    disputed: bool,
+    verified: bool,
+    reason: Option<String>,
+    /// Since when it is replaced or withdrawn, when it says.
+    since: Option<String>,
+    valid_until: Option<String>,
+}
+
+impl Standing {
+    fn of(record: &Value) -> Self {
+        let holders = || {
+            [
+                Some(record),
+                record.get("context"),
+                record.get("metadata"),
+                record.pointer("/metadata/context"),
+            ]
+            .into_iter()
+            .flatten()
+        };
+        let text = |key: &str| {
+            holders().find_map(|holder| {
+                Some(one_line(holder.get(key)?.as_str()?)).filter(|text| !text.is_empty())
+            })
+        };
+        let holds = |key: &str| {
+            holders().any(|holder| holder.get(key).and_then(Value::as_bool) == Some(true))
+        };
+        let review = text("review_status").unwrap_or_default();
+        let replaced_by = text("superseded_by");
+        let replaced = replaced_by.is_some() || holds("has_replacement");
+        Self {
+            withdrawn: !replaced
+                && (review == "superseded"
+                    || review == "invalidated"
+                    || holds("invalidated")
+                    || text("invalidated_reason").is_some()),
+            disputed: review == "disputed",
+            verified: review == "verified",
+            reason: text("superseded_reason").or_else(|| text("invalidated_reason")),
+            since: text("superseded_at").or_else(|| text("invalidated_at")),
+            valid_until: text("valid_until"),
+            replaced_by,
+            replaced,
+        }
+    }
+
+    /// The mark of a row in a list, with the space before it.
+    fn mark(&self) -> String {
+        match &self.replaced_by {
+            Some(successor) => format!(" [superseded → {successor}]"),
+            None if self.replaced => " [superseded]".to_string(),
+            None if self.withdrawn => " [withdrawn]".to_string(),
+            None if self.disputed => " [disputed]".to_string(),
+            None => String::new(),
+        }
+    }
+
+    /// The lines under a record's title, each with the line feed before it.
+    fn lines(&self) -> String {
+        let mut lines = String::new();
+        let mut state = match &self.replaced_by {
+            Some(successor) => format!("Superseded by: {successor}"),
+            None if self.replaced => "Superseded: a newer record replaced this one.".to_string(),
+            None if self.withdrawn => "Withdrawn: this no longer holds.".to_string(),
+            None => String::new(),
+        };
+        if !state.is_empty() {
+            let facts: Vec<String> = [
+                self.since.as_deref().and_then(day).map(str::to_string),
+                self.reason
+                    .as_ref()
+                    .map(|reason| format!("reason: {reason}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !facts.is_empty() {
+                state.push_str(&format!(" ({})", facts.join("; ")));
+            }
+            lines.push_str(&format!("\n{state}"));
+        }
+        if self.disputed {
+            lines.push_str("\nDisputed: somebody marked this as in doubt.");
+        }
+        if self.verified && state.is_empty() {
+            lines.push_str("\nVerified: somebody confirmed that this holds.");
+        }
+        if let Some(until) = &self.valid_until {
+            lines.push_str(&format!("\nValid until: {until}"));
+        }
+        lines
     }
 }
 
@@ -2287,9 +2536,7 @@ fn format_node_detail(value: &Value) -> String {
         one_line(title),
         one_line(text_of("id").unwrap_or("unknown"))
     );
-    if let Some(successor) = text_of("superseded_by") {
-        text.push_str(&format!("\nSuperseded by: {successor}"));
-    }
+    text.push_str(&Standing::of(node).lines());
     let tags: Vec<&str> = node
         .get("tags")
         .and_then(Value::as_array)
@@ -2526,6 +2773,7 @@ fn format_event_detail(value: &Value) -> String {
     {
         text.push_str(&format!(" (captured as {})", one_line(original)));
     }
+    text.push_str(&Standing::of(event).lines());
     if let Some(ts) = occurred_at {
         text.push_str(&format!("\nOccurred: {}", ts));
     }
@@ -2623,11 +2871,64 @@ fn format_task_detail(value: &Value) -> String {
     if let Some(reason) = pick("blocked_reason").filter(|reason| !reason.trim().is_empty()) {
         text.push_str(&format!("\nBlocked: {}", one_line(&reason)));
     }
+    let field = |key: &str| {
+        task.get(key)
+            .or_else(|| metadata.and_then(|metadata| metadata.get(key)))
+            .filter(|value| !value.is_null())
+    };
+    let tags: Vec<String> = field("tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(one_line)
+        .collect();
+    if !tags.is_empty() {
+        text.push_str(&format!("\nTags: {}", tags.join(", ")));
+    }
+    if let Some(order) = field("order").and_then(Value::as_i64) {
+        text.push_str(&format!("\nOrder: {order}"));
+    }
+    let files: Vec<String> = field("code_refs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|reference| {
+            let path = reference
+                .as_str()
+                .or_else(|| reference.get("file_path")?.as_str())?;
+            let symbol = reference.get("symbol_name").and_then(Value::as_str);
+            Some(match symbol {
+                Some(symbol) => format!("{} ({})", one_line(path), one_line(symbol)),
+                None => one_line(path),
+            })
+        })
+        .collect();
+    if !files.is_empty() {
+        text.push_str(&format!("\nFiles: {}", files.join(", ")));
+    }
     text.push_str("\n\n");
     if description.is_empty() {
         text.push_str("Description is empty.");
     } else {
         text.push_str(&quoted_body(description));
+    }
+    // A task may have a longer text beside its description. Some repeat the
+    // title and the description in it.
+    if let Some(content) = task
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|content| {
+            let content = one_line(content);
+            let (title, description) = (one_line(title), one_line(description));
+            !content.is_empty()
+                && content != title
+                && content != description
+                && content != format!("{title} {description}")
+        })
+    {
+        text.push_str(&format!("\n\nContent:\n{}", quoted_body(content)));
     }
     text
 }
@@ -2739,15 +3040,23 @@ fn show_transcript(
     let Some(Value::Array(messages)) = transcript.get_mut("messages") else {
         return text;
     };
-    if total == 0 {
-        return text;
-    }
     if offset >= total {
         messages.clear();
-        text.push_str(&format!(
-            "\n\nOffset {offset} is past the end: the transcript has {} messages.",
-            group_digits(total)
-        ));
+        if total > 0 {
+            text.push_str(&format!(
+                "\n\nOffset {offset} is past the end: the transcript has {} messages.",
+                group_digits(total)
+            ));
+        }
+        transcript.insert(
+            "messages_window".to_string(),
+            serde_json::json!({
+                "offset": offset,
+                "messages": 0,
+                "total_messages": total,
+                "next_offset": null,
+            }),
+        );
         return text;
     }
     let end = offset.saturating_add(limit).min(total);
@@ -2803,7 +3112,12 @@ fn show_transcript(
         notes.push(note);
     }
     if cut_any {
-        notes.push(if shown == 1 {
+        notes.push(if shown == 1 && room >= DOC_CONTENT_MAX_CHARS {
+            format!(
+                "That is the most one answer holds of a message ({} characters).",
+                group_digits(DOC_CONTENT_MAX_CHARS)
+            )
+        } else if shown == 1 {
             format!(
                 "max_chars shows more of the message (up to {}).",
                 group_digits(DOC_CONTENT_MAX_CHARS)
@@ -3477,7 +3791,9 @@ async fn search_docs_by_title_reporting(
     bodies: DocBodies,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let fetch_limit = limit.unwrap_or(50).clamp(5, 100);
-    let return_limit = limit.unwrap_or(10).clamp(1, 25) as usize;
+    let return_limit = usize::try_from(limit.unwrap_or(10))
+        .unwrap_or(1)
+        .clamp(1, MEMORY_SEARCH_MOST);
     let query = query.trim();
     let doc_type = doc_type.map(str::to_string);
     let asked = Some(query.to_string());
@@ -3993,8 +4309,13 @@ fn format_hybrid_search_results_with(
     }
 
     if found > results.len() {
+        let way = if results.len() < MEMORY_SEARCH_MOST {
+            format!("a higher limit (at most {MEMORY_SEARCH_MOST}) lists them")
+        } else {
+            "more of the words you look for, or a narrower filter, brings them up".to_string()
+        };
         text.push_str(&format!(
-            "{} more were found; a higher limit (at most 25) lists them.\n",
+            "{} more were found; {way}.\n",
             group_digits(found - results.len())
         ));
     }
@@ -4228,7 +4549,9 @@ impl ToolHandler for MemorySearchTool {
         let hybrid_results = build_hybrid_search_results(
             &memory_results,
             &docs,
-            limit.unwrap_or(10).clamp(1, 25) as usize,
+            usize::try_from(limit.unwrap_or(10))
+                .unwrap_or(1)
+                .clamp(1, MEMORY_SEARCH_MOST),
         );
         let found = memory_results.len() + docs.len();
 
@@ -4666,6 +4989,60 @@ pub(crate) fn render_degraded_lines(envelope: &Value) -> String {
 /// The most a listed decision says of the options turned down for it.
 const TURNED_DOWN_CHARS: usize = 240;
 
+/// The most rows a memory search lists.
+const MEMORY_SEARCH_MOST: usize = 25;
+
+/// Which decisions of other sessions this one may contradict, with the ids
+/// `decision_action` takes. The API flags them; a reader that is not told
+/// follows one of two decisions that exclude each other.
+fn possible_conflict_line(decision: &Value) -> Option<String> {
+    let note = crate::domains::grounding::decision_conflict_note(decision)?;
+    let ids: Vec<String> = decision
+        .get("possible_conflicts")
+        .or_else(|| decision.pointer("/metadata/possible_conflicts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|other| other.get("id").and_then(Value::as_str))
+        .map(one_line)
+        .filter(|id| !id.is_empty())
+        .take(2)
+        .collect();
+    let note = one_line(&note);
+    Some(match ids.as_slice() {
+        [] => note,
+        [id] => format!("{note} (id: {id})"),
+        _ => format!("{note} (ids: {})", ids.join(", ")),
+    })
+}
+
+/// What became of the decision a new one was to replace. The new one is saved
+/// in every case; the old one may still stand.
+fn replaced_decision_line(answer: &Value, asked: Option<Uuid>) -> Option<String> {
+    let new_id = answer
+        .get("id")
+        .and_then(Value::as_str)
+        .map_or_else(|| "<id of this one>".to_string(), one_line);
+    let named = answer
+        .get("superseded")
+        .and_then(Value::as_str)
+        .map(one_line)
+        .or_else(|| asked.map(|id| id.to_string()))
+        .unwrap_or_else(|| "the older decision".to_string());
+    match answer.get("supersede_status").and_then(Value::as_str)? {
+        "done" => Some(format!("Replaced: {named} is superseded by this decision.")),
+        "same_decision" => Some(format!(
+            "Nothing was replaced: {named} is this same decision."
+        )),
+        "not_an_id" => Some(format!(
+            "NOT replaced: no decision has the id {named}. memory(action=\"decisions\", query=\"...\") finds the one you mean."
+        )),
+        _ => Some(format!(
+            "NOT replaced: {named} still stands beside this decision. memory(action=\"decision_action\", decision_action=\"supersede\", decision_id=\"{named}\", successor_id=\"{new_id}\") retires it."
+        )),
+    }
+}
+
 /// Render the `decisions.v1` envelope as typed `[DECISION]` lines.
 ///
 /// Missing typed fields render as `unknown` / `none`; nothing is inferred.
@@ -4799,6 +5176,9 @@ pub(crate) fn render_decisions_envelope(
                     "   turned down: {}\n",
                     cut_line(&turned_down.join("; "), TURNED_DOWN_CHARS)
                 ));
+            }
+            if let Some(conflict) = possible_conflict_line(node) {
+                text.push_str(&format!("   {conflict}\n"));
             }
             let mut links = Vec::new();
             if let Some(value) = decision_str(node, &["superseded_by"]) {
@@ -5154,6 +5534,16 @@ pub async fn execute_create_decision(
             if let Some((_, notice)) = conflict_check_notice {
                 text.push('\n');
                 text.push_str(notice);
+            }
+            for line in [
+                possible_conflict_line(result.get("decision").unwrap_or(&result)),
+                replaced_decision_line(&result, supersedes),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                text.push('\n');
+                text.push_str(&line);
             }
             if let Some(obj) = result.as_object_mut() {
                 obj.insert(
@@ -6125,10 +6515,12 @@ impl MemoryTool {
         let workspaces_searched: usize;
         let mut workspaces_total = 1;
         let mut not_read: Vec<String> = Vec::new();
+        let mut most_rows = 0;
 
         if let Some(ws_id) = explicit_workspace_id {
             let result = fetcher(self.client.clone(), ws_id).await?;
             if let Some(arr) = extract_collection_array(&result) {
+                most_rows = arr.len();
                 all_items.extend(arr.iter().cloned());
             }
             workspaces_searched = 1;
@@ -6149,6 +6541,7 @@ impl MemoryTool {
                         continue;
                     }
                 };
+                most_rows = most_rows.max(extract_collection_array(&result).map_or(0, Vec::len));
                 for item in extract_collection_array(&result).into_iter().flatten() {
                     let mut item = item.clone();
                     if let Some(obj) = item.as_object_mut() {
@@ -6189,6 +6582,7 @@ impl MemoryTool {
             "workspaces_searched": workspaces_searched,
             "workspaces_total": workspaces_total,
             "workspaces_not_read": not_read,
+            "most_rows_of_a_workspace": most_rows,
         }))
     }
 }
@@ -7268,17 +7662,39 @@ impl MemoryTool {
                     // type and limit were applied when it was kept (#410).
                     bundle.payload
                 } else {
-                    let primary = match mcp_client::with_list_offset(
-                        input.offset,
-                        self.client.list_memory_events(
-                            workspace_id,
-                            project_id,
-                            input.event_type.clone(),
-                            input.limit,
-                        ),
-                    )
-                    .await
-                    {
+                    let event_type = input
+                        .event_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|event_type| !event_type.is_empty());
+                    let listed = match event_type {
+                        // A type's rows are counted as they are shown: the
+                        // API counts those of the type they are stored under.
+                        Some(event_type) => {
+                            self.client
+                                .list_typed_memory_events(
+                                    workspace_id,
+                                    project_id,
+                                    event_type,
+                                    input.limit,
+                                    input.offset,
+                                )
+                                .await
+                        }
+                        None => {
+                            mcp_client::with_list_offset(
+                                input.offset,
+                                self.client.list_memory_events(
+                                    workspace_id,
+                                    project_id,
+                                    None,
+                                    input.limit,
+                                ),
+                            )
+                            .await
+                        }
+                    };
+                    let primary = match listed {
                         Ok(p) => p,
                         Err(err)
                             if super::workspace_drift::is_workspace_access_error(&err) =>
@@ -7329,16 +7745,17 @@ impl MemoryTool {
                         );
                     }
                 }
-                let text = if served_from_cache {
-                    format!(
-                        "[WARM_CACHE] {} (age {}ms)\n{}",
-                        format_collection("events", &result),
-                        cache_age_ms.unwrap_or(0),
-                        ""
-                    )
-                } else {
-                    format_collection_page("events", &result, input.offset, input.limit)
-                };
+                let mut text = format_collection_page("events", &result, input.offset, input.limit);
+                if let Some(read) = result.get("looked_through").and_then(Value::as_u64) {
+                    text = format!(
+                        "{}\nOnly the newest {} events stored as this type were looked through. memory(action=\"search\", query=\"...\") finds older ones.",
+                        text.trim_end(),
+                        group_digits(read as usize)
+                    );
+                }
+                if served_from_cache {
+                    text = format!("[WARM_CACHE] {text} (age {}ms)\n", cache_age_ms.unwrap_or(0));
+                }
                 Ok(ToolResult::with_structured(text, result))
             }
             "import_batch" => {
@@ -7368,6 +7785,7 @@ impl MemoryTool {
                     |client, params| async move { client.import_memory_events(params).await },
                 )
                 .await?;
+                let text = imported_events_text(&result, event_count);
                 attach_scope_recovery_metadata(&mut result, &scope);
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert(
@@ -7385,7 +7803,6 @@ impl MemoryTool {
                         }),
                     );
                 }
-                let text = format!("Imported {} events.\nProgress: completed.", event_count);
                 let mut output = ToolResult::with_structured(text, result);
                 if let Some(note) = scope.note {
                     output = output.with_prefix(format!("{}\n", note));
@@ -8106,7 +8523,7 @@ impl MemoryTool {
                     page: input
                         .offset
                         .filter(|offset| *offset > 0)
-                        .map(|offset| offset / input.limit.unwrap_or(20).max(1) + 1),
+                        .map(|offset| offset / input.limit.unwrap_or(20).clamp(1, 100) + 1),
                 };
                 let filter_str = format!(
                     "status={};priority={};personal={};scope={};query={};limit={};page={}",

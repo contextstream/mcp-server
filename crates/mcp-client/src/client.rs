@@ -1193,9 +1193,11 @@ fn list_offset() -> Option<i64> {
     LIST_OFFSET.try_with(|offset| *offset).ok()
 }
 
-/// The page holding the list offset, for endpoints that page by number.
+/// The page holding the list offset, for endpoints that page by number. They
+/// give at most 100 rows a page: counted in pages of 200, offset 100 brought
+/// the first page again.
 fn list_page(per_page: i64) -> Option<i64> {
-    list_offset().map(|offset| offset / per_page.max(1) + 1)
+    list_offset().map(|offset| offset / per_page.clamp(1, 100) + 1)
 }
 
 tokio::task_local! {
@@ -18820,6 +18822,103 @@ impl ContextStreamClient {
         Ok(result)
     }
 
+    /// A page of the events captured as `event_type`: `limit` of them (80 when
+    /// none is named, at most 100) from the `offset`-th on. The API lists by
+    /// the type an event is stored under, which several captured types share.
+    /// One small page often holds these rows; otherwise the largest pages are
+    /// read one after the other until they are found, the list ends, or
+    /// [`TYPED_EVENTS_READ`] rows were looked through (the answer then says so
+    /// in `looked_through`).
+    pub async fn list_typed_memory_events(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        event_type: &str,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> Result<serde_json::Value> {
+        let config = self.config.read().await;
+        let (ws_id, proj_id) = scope_ids_with_defaults(workspace_id, project_id, &config);
+        let ws_id = ws_id.ok_or_else(|| {
+            Error::Validation("workspace_id is required for listing memory events".to_string())
+        })?;
+        drop(config);
+
+        let count = |given: Option<i64>| given.and_then(|given| usize::try_from(given).ok());
+        let offset = count(offset).unwrap_or(0);
+        let limit = count(limit)
+            .filter(|limit| *limit > 0)
+            .unwrap_or(80)
+            .min(100);
+        let wanted = offset.saturating_add(limit).saturating_add(1);
+        let mut page_rows = wanted.saturating_mul(4).clamp(20, LARGEST_PAGE);
+        let mut path = format!("/memory/events/workspace/{ws_id}?");
+        if let Some(id) = proj_id {
+            path.push_str(&format!("project_id={id}&"));
+        }
+        let stored_type = list_filter_api_type(event_type);
+        path.push_str(&format!("event_type={}", urlencoding::encode(&stored_type)));
+
+        let mut answer = serde_json::Value::Null;
+        let mut found: Vec<serde_json::Value> = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        let mut read = 0;
+        let mut ended = false;
+        while !ended && found.len() < wanted && read < TYPED_EVENTS_READ {
+            if answer.is_object() && page_rows < LARGEST_PAGE {
+                // From the start: the rows of the small page are known.
+                (page_rows, read) = (LARGEST_PAGE, 0);
+            }
+            let asked = format!("{path}&limit={page_rows}&offset={read}");
+            let mut page = match self.get::<serde_json::Value>(&asked).await {
+                Ok(page) => page,
+                // What was found so far is an answer, and not a whole one.
+                Err(_) if answer.is_object() => break,
+                Err(err) => return Err(err),
+            };
+            let rows = event_rows_mut(&mut page).map_or(0, |rows| rows.len());
+            ended = rows < page_rows;
+            filter_memory_events_by_type(&mut page, event_type, None);
+            for row in event_rows_mut(&mut page).into_iter().flatten() {
+                // An event saved meanwhile moves the rows on by one.
+                let id = row.get("id").and_then(serde_json::Value::as_str);
+                if id.is_none_or(|id| known.insert(id.to_string())) {
+                    found.push(row.take());
+                }
+            }
+            answer = match page {
+                page @ serde_json::Value::Object(_) => page,
+                _ => serde_json::json!({}),
+            };
+            read += rows;
+        }
+
+        let more = found.len() > offset.saturating_add(limit);
+        let total = found.len();
+        let rows: Vec<serde_json::Value> = found.into_iter().skip(offset).take(limit).collect();
+        let next_offset = more.then(|| offset + rows.len());
+        match event_rows_mut(&mut answer) {
+            Some(place) => *place = rows,
+            None => answer["items"] = rows.into(),
+        }
+        if let Some(answer) = answer.as_object_mut() {
+            // They count the stored type.
+            for raw in ["total", "total_pages", "page", "has_more"] {
+                answer.remove(raw);
+            }
+            answer.insert("offset".to_string(), offset.into());
+            answer.insert("per_page".to_string(), limit.into());
+            answer.insert("has_more".to_string(), more.into());
+            answer.insert("next_offset".to_string(), next_offset.into());
+            if ended {
+                answer.insert("total".to_string(), total.into());
+            } else if !more {
+                answer.insert("looked_through".to_string(), read.into());
+            }
+        }
+        Ok(answer)
+    }
+
     /// The workspace's memory events whose id starts with `id_prefix`, in any
     /// project: the listing asked with `id_prefix`. An API that does not know
     /// the parameter answers with its newest events instead, so the caller
@@ -28746,6 +28845,24 @@ fn drop_lower_bound_total(result: &mut serde_json::Value) {
     }
 }
 
+/// The most rows the API gives in one page of a list.
+const LARGEST_PAGE: usize = 100;
+
+/// How many stored events a list of one captured type looks through at most.
+const TYPED_EVENTS_READ: usize = 1_000;
+
+/// The rows of an answer that lists events.
+fn event_rows_mut(result: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+    if result.is_array() {
+        return result.as_array_mut();
+    }
+    ["items", "events", "data"]
+        .into_iter()
+        .find(|key| result.get(*key).is_some_and(serde_json::Value::is_array))
+        .and_then(|key| result.get_mut(key))
+        .and_then(serde_json::Value::as_array_mut)
+}
+
 /// Keep the events captured as `requested` (the type a caller passed to
 /// create_event), at most `limit` (#410). A captured event records it in
 /// `metadata.original_type`; an event without one is matched on its own type.
@@ -28788,16 +28905,7 @@ pub fn filter_memory_events_by_type(
                 }),
         }
     };
-    let list = if result.is_array() {
-        result.as_array_mut()
-    } else {
-        ["items", "events", "data"]
-            .into_iter()
-            .find(|key| result.get(*key).is_some_and(serde_json::Value::is_array))
-            .and_then(|key| result.get_mut(key))
-            .and_then(serde_json::Value::as_array_mut)
-    };
-    if let Some(events) = list {
+    if let Some(events) = event_rows_mut(result) {
         events.retain(|event| keep(event));
         if let Some(limit) = limit.filter(|limit| *limit > 0) {
             events.truncate(limit as usize);

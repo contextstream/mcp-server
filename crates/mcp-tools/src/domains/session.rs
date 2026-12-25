@@ -12368,6 +12368,10 @@ const RECALL_ROW_CHARS: (usize, usize) = (240, 1_200);
 /// A text longer than this is printed once in a recall. A decision and the
 /// event it was taken down in often carry the same one.
 const RECALL_REPEATED_CHARS: usize = 120;
+/// From this length on, a text that starts another one is that text cut
+/// short: an event brings the first 1,024 bytes of its own. A shorter one is a
+/// record that says less.
+const RECALL_CUT_TEXT_BYTES: usize = 900;
 
 /// The texts of a recall's rows: the room they share, and what the rows
 /// before showed.
@@ -12394,11 +12398,10 @@ impl RecallTexts {
             return String::new();
         }
         let earlier = self.shown.iter().find_map(|(id, shown)| {
-            if shown.starts_with(text.as_str()) {
-                return Some((id.clone(), text.len()));
-            }
-            text.starts_with(shown.as_str())
-                .then(|| (id.clone(), shown.len()))
+            let same = shown.len().min(text.len());
+            let one_starts_the_other = shown.as_bytes()[..same] == text.as_bytes()[..same];
+            (one_starts_the_other && (shown.len() == text.len() || same >= RECALL_CUT_TEXT_BYTES))
+                .then(|| (id.clone(), same))
         });
         let line = match earlier {
             Some((id, same)) if same == text.len() => {
@@ -12735,7 +12738,7 @@ fn format_recall_augmented_text(
 
 /// A recall that is not complete says so: `[PARTIAL] …`. `None` for one the
 /// API calls complete.
-fn recall_partial_line(result: &Value) -> Option<String> {
+fn partial_line(result: &Value, what: &str) -> Option<String> {
     if result.get("degraded").and_then(Value::as_bool) != Some(true) {
         return None;
     }
@@ -12751,7 +12754,7 @@ fn recall_partial_line(result: &Value) -> Option<String> {
                     .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
         });
     Some(format!(
-        "[PARTIAL] This recall is not complete{}: something missing here may still exist.",
+        "[PARTIAL] This {what} is not complete{}: something missing here may still exist.",
         reason.map_or_else(String::new, |reason| format!(" ({reason})"))
     ))
 }
@@ -13584,7 +13587,7 @@ impl ToolHandler for SessionRecallTool {
         if selection.selection_mode != "shadow" {
             text = crate::domains::grounding::format_grounding_block(&selection.hits, false);
         }
-        if let Some(partial) = recall_partial_line(&result) {
+        if let Some(partial) = partial_line(&result, "recall") {
             text = format!("{partial}\n\n{text}");
         }
         if result.get("supplemental_status").and_then(Value::as_str) == Some("unavailable") {
@@ -15518,6 +15521,9 @@ impl ToolHandler for SessionSmartSearchTool {
             "Found {} results for \"{}\"\n\n",
             results_count, input.query
         );
+        if let Some(partial) = partial_line(&result, "search") {
+            text = format!("{partial}\n\n{text}");
+        }
 
         if let Some(results) = result.get("results").and_then(|v| v.as_array()) {
             // Each row with its kind, title, id and text (#394), as many as
@@ -16213,13 +16219,16 @@ fn validate_capture_plan_input(input: &CapturePlanInput) -> Result<()> {
     Ok(())
 }
 
+/// The most created tasks a captured plan's text names.
+const CAPTURED_TASK_ROWS: usize = 100;
+
 /// What capture_plan says. Each warning and task error is listed under its
 /// count: the counts alone told a client that shows only text (stdio sends no
 /// structured content) that the plan had problems, not which (#355).
 ///
 /// `is_personal` is the plan's visibility as the API stored it, and
-/// `created_tasks` the linked-task summaries: a task is named only when its
-/// stored visibility differs from the plan's.
+/// `created_tasks` the linked-task summaries: each is named with the id its
+/// updates go to, and with its visibility when that differs from the plan's.
 fn capture_plan_text(
     title: &str,
     plan_id: &str,
@@ -16239,16 +16248,25 @@ fn capture_plan_text(
         task_errors.len(),
         warnings.len()
     ));
-    for task in created_tasks {
-        if let Some(visibility) = task_visibility_line(is_personal, task) {
-            text.push_str(&format!(
-                "\nTask \"{}\" (ID: {}): {visibility}",
+    for task in created_tasks.iter().take(CAPTURED_TASK_ROWS) {
+        text.push_str(&format!(
+            "\nTask \"{}\" (ID: {})",
+            one_line(
                 task.get("title")
                     .and_then(Value::as_str)
-                    .unwrap_or("Untitled task"),
-                json_id(task).unwrap_or("unknown"),
-            ));
+                    .unwrap_or("Untitled task")
+            ),
+            json_id(task).unwrap_or("unknown"),
+        ));
+        if let Some(visibility) = task_visibility_line(is_personal, task) {
+            text.push_str(&format!(": {visibility}"));
         }
+    }
+    if created_tasks.len() > CAPTURED_TASK_ROWS {
+        text.push_str(&format!(
+            "\n… {} more tasks: session(action=\"get_plan\", plan_id=\"{plan_id}\", include_tasks=true) lists them.",
+            created_tasks.len() - CAPTURED_TASK_ROWS
+        ));
     }
     for (heading, items) in [
         ("Plan quality warnings", warnings),
@@ -17361,6 +17379,9 @@ fn format_task_item(task: &Value, index: usize) -> String {
     if let Some(priority) = stated(task, "priority").filter(|priority| *priority != "medium") {
         line.push_str(&format!(" — priority: {}", one_line(priority)));
     }
+    if let Some(reason) = stated(task, "blocked_reason") {
+        line.push_str(&format!(" — blocked: {}", cut_line(reason, 240)));
+    }
     line
 }
 
@@ -17376,13 +17397,36 @@ fn task_description(task: &Value) -> Option<&str> {
     stated(task, "description").or_else(|| stated(task, "content"))
 }
 
-/// The room for the texts of one plan: its description, its goals and the
-/// descriptions of its steps and tasks.
+/// The room for the texts of one plan. Its own ones, the description, the
+/// goals and the steps, are found nowhere else and take what they need of it;
+/// the texts of its tasks, which `get_task` shows whole, share the rest, at
+/// the least [`PLAN_TASK_TEXT_CHARS`].
 const PLAN_TEXT_CHARS: usize = 40_000;
+const PLAN_TASK_TEXT_CHARS: usize = 12_000;
+/// The most characters of a plan's own texts, all of them together.
+const PLAN_OWN_TEXT_CHARS: usize = 200_000;
 /// The most tasks a plan's text lists.
 const PLAN_TASK_ROWS: usize = 200;
 /// Above a list of plans: tasks of the latest one, and characters of each.
 const LATEST_PLAN_TASKS: (usize, usize) = (10, 220);
+
+/// A text under its heading, moved in by `pad`: whole, on its own lines, when
+/// it has at most `chars` characters, else its start on one line and how much
+/// of it that is.
+fn text_block(text: &str, chars: usize, pad: &str) -> String {
+    if text.chars().count() > chars {
+        return format!("{pad}{}\n", cut_line(text, chars));
+    }
+    let mut out = String::new();
+    for line in crate::domains::display_title::quoted_body(text).lines() {
+        if !line.trim().is_empty() {
+            out.push_str(pad);
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
 
 /// The first `rows` tasks of a plan, each with its description, at most
 /// `chars` characters of it. `rest` names the call that lists the others.
@@ -17405,7 +17449,7 @@ fn format_plan_tasks_section(
             out.push_str(&format!("   {visibility}\n"));
         }
         if let Some(description) = task_description(task) {
-            out.push_str(&format!("   {}\n", cut_line(description, chars)));
+            out.push_str(&text_block(description, chars, "   "));
         }
     }
     if tasks.len() > rows {
@@ -17441,18 +17485,24 @@ fn format_plan_text(result: &Value) -> String {
             .then(|| stated(result, "content"))
             .flatten()
     });
-    let tasks = rows("tasks");
-    let texts = description
+    let own: Vec<usize> = description
         .into_iter()
         .chain(goals.iter().copied())
         .chain(steps.iter().filter_map(|step| stated(step, "description")))
-        .chain(
-            tasks
-                .iter()
-                .take(PLAN_TASK_ROWS)
-                .filter_map(task_description),
-        );
-    let chars = common_limit(texts.map(|text| text.chars().count()), PLAN_TEXT_CHARS);
+        .map(|text| text.chars().count())
+        .collect();
+    let taken: usize = own.iter().sum();
+    let own_chars = common_limit(own, PLAN_OWN_TEXT_CHARS);
+    let task_chars = common_limit(
+        rows("tasks")
+            .iter()
+            .take(PLAN_TASK_ROWS)
+            .filter_map(task_description)
+            .map(|text| text.chars().count()),
+        PLAN_TEXT_CHARS
+            .saturating_sub(taken)
+            .max(PLAN_TASK_TEXT_CHARS),
+    );
 
     let day = super::row_text::day_of(result).map_or_else(String::new, |day| format!(", {day}"));
     let mut text = format!(
@@ -17472,15 +17522,18 @@ fn format_plan_text(result: &Value) -> String {
         text.push_str("\n\n");
     }
     if let Some(description) = description {
-        text.push_str(&format!(
-            "Description: {}\n\n",
-            cut_line(description, chars)
-        ));
+        let block = text_block(description, own_chars, "  ");
+        // One line stands beside its name, several stand under it.
+        if block.lines().count() == 1 {
+            text.push_str(&format!("Description: {}\n", block.trim_start()));
+        } else {
+            text.push_str(&format!("Description:\n{block}\n"));
+        }
     }
     if !goals.is_empty() {
         text.push_str("Goals:\n");
         for goal in &goals {
-            text.push_str(&format!("- {}\n", cut_line(goal, chars)));
+            text.push_str(&format!("- {}\n", cut_line(goal, own_chars)));
         }
         text.push('\n');
     }
@@ -17494,7 +17547,7 @@ fn format_plan_text(result: &Value) -> String {
                 .map_or_else(String::new, |id| format!(" — id: {}", one_line(id)));
             text.push_str(&format!("{order}. {title}{id}\n"));
             if let Some(description) = stated(step, "description") {
-                text.push_str(&format!("   {}\n", cut_line(description, chars)));
+                text.push_str(&text_block(description, own_chars, "   "));
             }
         }
         text.push('\n');
@@ -17502,7 +17555,7 @@ fn format_plan_text(result: &Value) -> String {
 
     // The task actions insist on being told the workspace.
     let workspace = stated(result, "workspace_id").unwrap_or("<workspace id>");
-    let section = format_plan_tasks_section(result, PLAN_TASK_ROWS, chars, |id| {
+    let section = format_plan_tasks_section(result, PLAN_TASK_ROWS, task_chars, |id| {
         format!(
             "memory(action=\"list_tasks\", plan_id=\"{id}\", workspace_id=\"{workspace}\", offset={PLAN_TASK_ROWS})"
         )
@@ -17513,9 +17566,9 @@ fn format_plan_text(result: &Value) -> String {
     if let Some(linked) = format_linked_summary(result) {
         text.push_str(&format!("\nLinked items: {}\n", linked));
     }
-    if chars < usize::MAX {
+    if task_chars < usize::MAX {
         text.push_str(&format!(
-            "\n[OUTPUT_BUDGET] Texts of this plan are cut to fit. memory(action=\"get_task\", task_id=\"<id>\", workspace_id=\"{workspace}\") shows a task whole.\n",
+            "\n[OUTPUT_BUDGET] Texts of its tasks are cut to fit. memory(action=\"get_task\", task_id=\"<id>\", workspace_id=\"{workspace}\") shows a task whole.\n",
         ));
     }
 
@@ -18411,7 +18464,11 @@ impl ToolHandler for ListPlansTool {
             "resolution_hint": "Call session(action=\"get_plan\", query=\"Fix Daily Recap On Dashboard\", include_tasks=true) to open a named plan."
         });
 
-        Ok(ToolResult::with_structured(text, structured))
+        let output = ToolResult::with_structured(text, structured);
+        Ok(match scope.note.as_deref() {
+            Some(note) => output.with_prefix(format!("{note}\n")),
+            None => output,
+        })
     }
 
     fn metadata(&self) -> &ToolMetadata {

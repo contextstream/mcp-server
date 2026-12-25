@@ -87,6 +87,26 @@ fn a_note_goes_on_where_the_event_it_was_made_of_stops() {
 }
 
 #[test]
+fn a_record_that_only_begins_like_another_keeps_its_own_text() {
+    // A short decision and a longer note may open with the same words; only a
+    // text as long as an event's cut one is the same text.
+    let short = sentences(5);
+    let long = format!("{short} And then it says something else.");
+    let text = recalled(
+        &[recall_event_row(&short), recall_node_row(&long)],
+        &[],
+        &[],
+    );
+    assert!(text.contains(&format!("\n   {long}\n")), "{text}");
+    let text = recalled(
+        &[recall_event_row(&long), recall_node_row(&short)],
+        &[],
+        &[],
+    );
+    assert!(text.contains(&format!("\n   {short}\n")), "{text}");
+}
+
+#[test]
 fn a_long_row_ends_at_a_sentence_and_says_how_much_is_shown() {
     // Sixty sentences on lines of their own, different in each row.
     let long = |row: usize| format!("Row {row}. {}", sentences_with(60, "\n"));

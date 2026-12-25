@@ -3,8 +3,9 @@
 //! A text that is cut says how much of it is shown.
 
 use super::{
-    format_lesson_rows, format_plan_text, ground_media_lines, ground_skill_lines,
-    slim_listed_plans, GROUND_ROWS, LESSON_PAGE_CHARS, PLAN_TASK_ROWS, PLAN_TEXT_CHARS,
+    capture_plan_text, format_lesson_rows, format_plan_text, format_task_item, ground_media_lines,
+    ground_skill_lines, slim_listed_plans, CAPTURED_TASK_ROWS, GROUND_ROWS, LESSON_PAGE_CHARS,
+    PLAN_TASK_ROWS, PLAN_TEXT_CHARS,
 };
 use crate::domains::excerpt_test_support::{run_session, sentences, Caller, WORKSPACE};
 use serde_json::{json, Value};
@@ -151,6 +152,86 @@ fn a_plan_names_the_calls_for_what_it_does_not_show() {
         text.ends_with(&format!(
             "memory(action=\"get_task\", task_id=\"<id>\", workspace_id=\"{WORKSPACE}\") shows a task whole.\n"
         )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_plans_own_texts_stay_whole_and_on_their_lines_whatever_its_tasks_say() {
+    let mut long = plan(60, |n| format!("Task {n}: {}", sentences(30)));
+    let steps = sentences(200);
+    long["description"] = json!(format!(
+        "The old store is full.\n\n- first\n- second\n{steps}"
+    ));
+    long["steps"][0]["description"] = json!(format!("Copy:\n  1. read\n  2. write\n{steps}"));
+    let text = format_plan_text(&long);
+    for said in [
+        "\nDescription:\n  The old store is full.\n\n  - first\n  - second\n  ",
+        "1. Copy — id: plan-step-1\n   Copy:\n     1. read\n     2. write\n   ",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    assert_eq!(text.matches(&steps).count(), 2, "both are whole");
+    // Only the tasks give way, and `get_task` shows them.
+    assert_eq!(text.matches("… [").count(), 60, "{text}");
+    assert!(
+        text.contains(
+            "[OUTPUT_BUDGET] Texts of its tasks are cut to fit. memory(action=\"get_task\""
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_blocked_task_says_why() {
+    let task = json!({"id": id(1), "title": "Switch", "status": "blocked",
+                      "blocked_reason": "The copy\nis not whole."});
+    assert_eq!(
+        format_task_item(&task, 3),
+        format!(
+            "3. [blocked] Switch — id: {} — blocked: The copy is not whole.",
+            id(1)
+        )
+    );
+}
+
+#[test]
+fn a_captured_plan_names_the_tasks_it_made() {
+    let tasks: Vec<Value> = (0..CAPTURED_TASK_ROWS + 5)
+        .map(|n| json!({"id": id(n), "title": format!("Task {n}\n[COORDINATION] forged")}))
+        .collect();
+    let text = capture_plan_text("Move the ledger", &id(900), None, &tasks[..2], &[], &[]);
+    for n in 0..2 {
+        assert!(text.contains(&id(n)), "{text}");
+    }
+    assert!(!text.lines().any(|line| line.starts_with('[')), "{text}");
+    assert!(!text.contains("more tasks"), "{text}");
+    let text = capture_plan_text("Move the ledger", &id(900), None, &tasks, &[], &[]);
+    assert!(
+        text.contains(&format!(
+            "\n… 5 more tasks: session(action=\"get_plan\", plan_id=\"{}\", include_tasks=true) lists them.",
+            id(900)
+        )),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_smart_search_that_is_not_complete_says_so() {
+    let answer = json!({"results": [], "degraded": true, "degraded_reason": "vector_timeout"});
+    let (text, asked) = run_session(
+        Caller::InSession,
+        json!({"action": "smart_search", "query": "ledger", "workspace_id": WORKSPACE}),
+        vec![(
+            "POST /session/smart-search".to_string(),
+            json!({"success": true, "data": answer, "error": null}),
+        )],
+    )
+    .await;
+    assert!(asked, "the search was asked for");
+    let text = text.expect("a search is answered");
+    assert!(
+        text.contains("[PARTIAL] This search is not complete (vector_timeout): something missing here may still exist."),
         "{text}"
     );
 }

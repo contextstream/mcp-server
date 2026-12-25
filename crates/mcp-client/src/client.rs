@@ -37813,6 +37813,14 @@ mod tests {
     /// project when the caller stated nothing (`crate::folder_active`).
     #[tokio::test]
     async fn session_init_states_what_is_known_about_the_folder_being_on() {
+        // Whole requests are compared below, and each names the installation.
+        // Other tests of this process set HOME meanwhile, and another home is
+        // another installation.
+        let installation = Uuid::new_v4();
+        run_with_installation_id(installation, init_states_what_is_known_about_the_folder).await;
+    }
+
+    async fn init_states_what_is_known_about_the_folder() {
         use crate::folder_active::{
             run_with_caller_active, run_with_local_project_creation, CallerActive,
             LocalProjectCreation,

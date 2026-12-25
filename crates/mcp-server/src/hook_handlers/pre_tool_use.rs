@@ -3241,14 +3241,14 @@ pub async fn handle() -> Result<()> {
             answer::publish(rewritten.clone());
             // A check the line keeps on this machine is timed, so the next
             // decision about it rests on a measurement.
-            super::check_timing::stamp(&input, &cwd, &routed);
+            super::check_timing::stamp(&input, &routed);
             if answer::give(rewritten) {
                 super::run_progress::tool_started(&input, &cwd, &tool);
             }
             return Ok(());
         }
         deadline.rule(Rule::Routing, Ruling::Lets);
-        super::check_timing::stamp(&input, &cwd, &routed);
+        super::check_timing::stamp(&input, &routed);
     }
 
     // Keep the index hot for the turn's searches: when the agent is about to

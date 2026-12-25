@@ -34,6 +34,7 @@ pub mod host;
 mod hosted_hook;
 pub mod instructions_loaded;
 pub(crate) mod journal;
+mod line_folders;
 pub use journal::show_session_journal;
 pub(crate) mod mcp_headers;
 pub mod mid_run_notices;

@@ -1055,9 +1055,32 @@ async fn handed_over(
     wrappers: Option<&str>,
     line: &str,
 ) -> Option<String> {
+    let input = json!({
+        "hook_event_name": "PreToolUse", "session_id": "queued-check", "tool_use_id": "toolu_queued",
+        "cwd": cli.repo.path(), "tool_name": "Bash", "tool_input": {"command": line},
+    });
+    hook_answers(cli, "pre-tool-use", path, wrappers, &input)
+        .await
+        .iter()
+        .find_map(|answer| {
+            answer
+                .pointer("/hookSpecificOutput/updatedInput/command")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+/// What the editor hook `name` prints for `input`, run as in [`handed_over`].
+async fn hook_answers(
+    cli: &Cli,
+    name: &str,
+    path: &std::ffi::OsStr,
+    wrappers: Option<&str>,
+    input: &Value,
+) -> Vec<Value> {
     use tokio::io::AsyncWriteExt;
     let mut hook = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
-    hook.args(["hook", "pre-tool-use", "--contextstream-managed-hook=v1"])
+    hook.args(["hook", name, "--contextstream-managed-hook=v1"])
         .current_dir(cli.repo.path())
         .env_clear()
         .env("HOME", cli.home.path())
@@ -1075,10 +1098,6 @@ async fn handed_over(
         hook.env(check_routing::QUEUE_WRAPPERS_ENV, wrappers);
     }
     let mut hook = hook.spawn().unwrap();
-    let input = json!({
-        "hook_event_name": "PreToolUse", "session_id": "queued-check", "tool_use_id": "toolu_queued",
-        "cwd": cli.repo.path(), "tool_name": "Bash", "tool_input": {"command": line},
-    });
     let mut stdin = hook.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).await.unwrap();
     drop(stdin);
@@ -1091,12 +1110,7 @@ async fn handed_over(
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|answer| {
-            answer
-                .pointer("/hookSpecificOutput/updatedInput/command")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+        .collect()
 }
 
 /// A `queue-slot` inside a quoted value is part of the value, not a wrapper: what the service is
@@ -1322,6 +1336,84 @@ async fn a_check_a_tool_takes_as_typed_is_sent_as_typed_with_its_program_named_a
     assert_eq!(
         handed_over(&cli, &path, Some("cargo"), PLAIN).await,
         Some(run)
+    );
+}
+
+/// A session is in one checkout and types checks of another (`cd <other> && tsc`). What is known of
+/// the session's checkout says nothing about the other's: with its packages installed here and the
+/// other's not, the other's check goes to the hosted runner; the other way round it stays here, and
+/// the time it took is kept for the checkout it ran in.
+#[tokio::test]
+async fn a_check_typed_after_a_cd_is_judged_and_timed_in_the_checkout_it_runs_in() {
+    use std::os::unix::fs::PermissionsExt;
+    const TYPES: &str = "tsc --noEmit";
+    let (worker_url, _) = scripted_worker(vec![]).await;
+    let (api, _) = queue_api_taking(worker_url, TYPES).await;
+    let cli = Cli::new(api);
+    // A `tsc` on `PATH`, so nothing but the packages of a checkout speaks for one place or the other.
+    let (path, _) = wrapper_named(&cli, "tsc");
+    let tsc = cli.home.path().join("bin").join("tsc");
+    std::fs::write(&tsc, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The hints the hook reads, as `run` keeps them.
+    let fetched = cli
+        .run_command(&["--tool", "none"], "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(fetched.status.success(), "{fetched:?}");
+
+    let session = cli.repo.path().canonicalize().unwrap();
+    let others = tempfile::tempdir().unwrap();
+    let other = others.path().canonicalize().unwrap().join("other app");
+    std::fs::create_dir_all(other.join("web")).unwrap();
+    std::fs::create_dir(other.join(".git")).unwrap();
+    std::fs::create_dir(session.join("node_modules")).unwrap();
+    let there = format!("cd '{}/web' && {TYPES} | cat", other.display());
+    let sent = format!(
+        "cd '{}/web' && {} run --tool {} -- {} | cat",
+        other.display(),
+        command_hints::shell_quote(env!("CARGO_BIN_EXE_contextstream-mcp")),
+        command_hints::shell_quote("check"),
+        command_hints::shell_quote(TYPES)
+    );
+    let handed = |line: String| {
+        let (cli, path) = (&cli, &path);
+        async move { handed_over(cli, path, None, &line).await }
+    };
+
+    // Installed in the session's checkout alone.
+    assert_eq!(handed(TYPES.to_string()).await, None);
+    assert_eq!(handed(there.clone()).await, Some(sent.clone()));
+    // Back in the session's folder, the check is the session's again.
+    let both = format!("({there}); {TYPES} | cat");
+    assert_eq!(handed(both).await, Some(format!("({sent}); {TYPES} | cat")));
+    assert!(!cli.hints_dir().join("check-times.json").exists());
+
+    // Installed in the other checkout alone.
+    std::fs::remove_dir(session.join("node_modules")).unwrap();
+    std::fs::create_dir(other.join("node_modules")).unwrap();
+    assert!(handed(TYPES.to_string()).await.is_some());
+    assert_eq!(handed(there.clone()).await, None);
+    let ended = json!({
+        "hook_event_name": "PostToolUse", "session_id": "queued-check", "tool_use_id": "toolu_queued",
+        "cwd": session, "tool_name": "Bash", "tool_input": {"command": there},
+        "tool_response": {"stdout": "", "exit_code": 0},
+    });
+    hook_answers(&cli, "git-bash-observed", &path, None, &ended).await;
+    let times: Value = serde_json::from_slice(
+        &std::fs::read(cli.hints_dir().join("check-times.json")).expect("a time was kept"),
+    )
+    .unwrap();
+    let checkouts = times["checkouts"].as_object().unwrap();
+    assert_eq!(
+        checkouts.keys().collect::<Vec<_>>(),
+        [&other.display().to_string()],
+        "{times}"
+    );
+    assert!(
+        checkouts[&other.display().to_string()][TYPES]["here_ms"].is_u64(),
+        "{times}"
     );
 }
 

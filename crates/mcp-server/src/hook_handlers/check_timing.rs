@@ -8,6 +8,9 @@
 //! the call's time is then that check's, give or take the `cd` or the edit
 //! typed before it. A call sent to the background is not timed.
 //!
+//! The time is kept for the checkout the check ran in, which the line may have
+//! changed to (`cd ../other && go test ./...`), not for the session's.
+//!
 //! The time includes any wait for the person's approval of the command, so
 //! it can be too long, never too short. Too long sends the check to the
 //! hosted runner next time, which is what happened to every check before.
@@ -61,28 +64,23 @@ fn call_key(input: &Value) -> Option<String> {
 
 /// Before the call: when the line keeps exactly one check here and sends
 /// none, leave a stamp for it.
-pub(crate) fn stamp(input: &Value, cwd: &str, rewrite: &super::command_rewrite::Rewrite) {
+pub(crate) fn stamp(input: &Value, rewrite: &super::command_rewrite::Rewrite) {
     if let Some(dir) = stamp_dir() {
-        stamp_in(&dir, input, cwd, rewrite, now_ms());
+        stamp_in(&dir, input, rewrite, now_ms());
     }
 }
 
-fn stamp_in(
-    dir: &Path,
-    input: &Value,
-    cwd: &str,
-    rewrite: &super::command_rewrite::Rewrite,
-    now_ms: u64,
-) {
-    let [check] = rewrite.kept_here.as_slice() else {
+fn stamp_in(dir: &Path, input: &Value, rewrite: &super::command_rewrite::Rewrite, now_ms: u64) {
+    let [kept] = rewrite.kept_here.as_slice() else {
         return;
     };
+    let folder = kept.folder.to_string_lossy();
     let in_background = input
         .get("tool_input")
         .and_then(|tool_input| tool_input.get("run_in_background"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if rewrite.output.is_some() || in_background || cwd.trim().is_empty() {
+    if rewrite.output.is_some() || in_background || folder.trim().is_empty() {
         return;
     }
     let Some(key) = call_key(input) else {
@@ -92,7 +90,7 @@ fn stamp_in(
         return;
     }
     prune(dir, now_ms);
-    let stamp = json!({"command": check, "cwd": cwd, "started_ms": now_ms});
+    let stamp = json!({"command": kept.check, "cwd": folder, "started_ms": now_ms});
     let _ = std::fs::write(dir.join(format!("{key}.json")), stamp.to_string());
 }
 
@@ -167,7 +165,7 @@ pub(crate) fn settle(input: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::command_rewrite::Rewrite;
+    use super::super::command_rewrite::{KeptHere, Rewrite};
     use super::*;
 
     fn call(id: &str, command: &str) -> Value {
@@ -179,10 +177,17 @@ mod tests {
         })
     }
 
+    /// What the hook makes of a line that keeps `checks` here, each run in `/work/gitea`.
     fn kept(checks: &[&str]) -> Rewrite {
         Rewrite {
             output: None,
-            kept_here: checks.iter().map(|check| check.to_string()).collect(),
+            kept_here: checks
+                .iter()
+                .map(|check| KeptHere {
+                    check: check.to_string(),
+                    folder: "/work/gitea".into(),
+                })
+                .collect(),
         }
     }
 
@@ -193,13 +198,7 @@ mod tests {
         let line = "sed -i s/a/b/ models/git/a.go && go test ./models/git/";
         let input = call("toolu_1", line);
 
-        stamp_in(
-            &dir,
-            &input,
-            "/work/gitea",
-            &kept(&["go test ./models/git/"]),
-            1_000_000,
-        );
+        stamp_in(&dir, &input, &kept(&["go test ./models/git/"]), 1_000_000);
         // The hook after the call names the same call; the stamp is used once.
         assert_eq!(
             settle_in(&dir, &input, 1_003_400),
@@ -219,7 +218,6 @@ mod tests {
         stamp_in(
             &dir,
             &anonymous,
-            "/work/gitea",
             &kept(&["go test ./models/git/"]),
             2_000_000,
         );
@@ -241,31 +239,24 @@ mod tests {
         stamp_in(
             &dir,
             &input,
-            "/work/gitea",
             &kept(&["go build ./...", "go test ./..."]),
             1_000,
         );
         assert!(none_left(&dir));
         // No check kept here.
-        stamp_in(&dir, &input, "/work/gitea", &kept(&[]), 1_000);
+        stamp_in(&dir, &input, &kept(&[]), 1_000);
         assert!(none_left(&dir));
         // A check of the line went to the hosted runner: `run` times that one.
         let sent = Rewrite {
             output: Some(json!({})),
-            kept_here: vec!["go build ./...".to_string()],
+            ..kept(&["go build ./..."])
         };
-        stamp_in(&dir, &input, "/work/gitea", &sent, 1_000);
+        stamp_in(&dir, &input, &sent, 1_000);
         assert!(none_left(&dir));
         // Sent to the background: the call returns before the check ends.
         let mut background = call("toolu_3", "go test ./...");
         background["tool_input"]["run_in_background"] = json!(true);
-        stamp_in(
-            &dir,
-            &background,
-            "/work/gitea",
-            &kept(&["go test ./..."]),
-            1_000,
-        );
+        stamp_in(&dir, &background, &kept(&["go test ./..."]), 1_000);
         assert!(none_left(&dir));
     }
 
@@ -307,13 +298,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(ended.as_object().unwrap().clone());
-            stamp_in(
-                &dir,
-                &input,
-                "/work/gitea",
-                &kept(&["go test ./a"]),
-                1_000_000,
-            );
+            stamp_in(&dir, &input, &kept(&["go test ./a"]), 1_000_000);
             let settled = settle_in(&dir, &input, 1_000_000 + took_ms);
             assert_eq!(
                 settled.map(|(_, _, took)| took),
@@ -331,7 +316,7 @@ mod tests {
         let dir = temp.path().join("stamps");
         let first = call("toolu_1", "go test ./a");
         let now = now_ms();
-        stamp_in(&dir, &first, "/work/gitea", &kept(&["go test ./a"]), now);
+        stamp_in(&dir, &first, &kept(&["go test ./a"]), now);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // A day later another call is stamped: the old stamp goes.
@@ -339,7 +324,6 @@ mod tests {
         stamp_in(
             &dir,
             &call("toolu_2", "go test ./b"),
-            "/work/gitea",
             &kept(&["go test ./b"]),
             later,
         );
@@ -347,7 +331,7 @@ mod tests {
         assert_eq!(settle_in(&dir, &first, later), None);
         // And a stamp read far too late times nothing.
         let stale = call("toolu_9", "go test ./c");
-        stamp_in(&dir, &stale, "/work/gitea", &kept(&["go test ./c"]), later);
+        stamp_in(&dir, &stale, &kept(&["go test ./c"]), later);
         assert_eq!(settle_in(&dir, &stale, later + 7 * 3600 * 1000), None);
     }
 }

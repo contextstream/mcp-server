@@ -18,6 +18,9 @@
 //! alias) is left to the person's shell, as it always was. A line a tool
 //! takes as typed is never read past: a listed name that is the check's own
 //! program (`cargo`) is the check's.
+//! A check is judged by the folder it runs in, not by the session's: a line
+//! that changes folder before its check (`cd ../other && npx tsc`) is followed
+//! there (`line_folders`), as `run` itself goes by the folder it is started in.
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
@@ -25,7 +28,9 @@
 use mcp_client::check_routing;
 use mcp_client::command_hints::{self, shell_quote};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use super::line_folders::LineFolders;
 
 /// What the hook says to the editor about the model of the change.
 const NOTE: &str = "This command was handed to `contextstream-mcp run`, which sends it to a tool your ContextStream account has for it when that tool takes it, and otherwise runs it here. Its output and exit status are the command's own; the last line says if it ran remotely.";
@@ -37,7 +42,16 @@ pub struct Rewrite {
     /// `None` leaves the call as it is.
     pub output: Option<Value>,
     /// The checks of the line a tool takes that stay on this machine.
-    pub kept_here: Vec<String>,
+    pub kept_here: Vec<KeptHere>,
+}
+
+/// A check of the line that stays on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptHere {
+    /// The check as typed.
+    pub check: String,
+    /// The folder it runs in; the session's where the line does not tell.
+    pub folder: PathBuf,
 }
 
 /// What the hook makes of a `Bash` call: its answer when a check of the line
@@ -72,6 +86,7 @@ pub fn routed_bash_noting(tool_input: &Value, cwd: &str, taken: &dyn Fn()) -> Re
         return Rewrite::default();
     };
     let path_var = std::env::var_os("PATH");
+    let home = dirs::home_dir();
     // The local queue wrappers the person named: none unless named.
     let wrappers = check_routing::queue_wrappers_in_env();
     let matcher = cache.matcher();
@@ -79,7 +94,8 @@ pub fn routed_bash_noting(tool_input: &Value, cwd: &str, taken: &dyn Fn()) -> Re
         tool_input,
         &binary.to_string_lossy(),
         &matcher,
-        &|check| {
+        LineFolders::from(Path::new(cwd), home.as_deref()),
+        &|check, folder| {
             taken();
             // A line a tool takes as typed is the check already: its program is no wrapper here.
             let of_check;
@@ -89,16 +105,11 @@ pub fn routed_bash_noting(tool_input: &Value, cwd: &str, taken: &dyn Fn()) -> Re
             } else {
                 &wrappers
             };
-            check_routing::route(check, wrappers, Path::new(cwd)).is_hosted()
+            check_routing::route(check, wrappers, folder).is_hosted()
         },
-        &|line| {
-            check_routing::without_queue_wrapper_in(
-                line,
-                &wrappers,
-                Path::new(cwd),
-                path_var.as_deref(),
-            )
-            .into_owned()
+        &|line, folder| {
+            check_routing::without_queue_wrapper_in(line, &wrappers, folder, path_var.as_deref())
+                .into_owned()
         },
     )
 }
@@ -115,8 +126,9 @@ fn rewrite_with_cache(
         tool_input,
         binary,
         &cache.matcher(),
-        &|_| true,
-        &str::to_string,
+        LineFolders::from(Path::new("/work/app"), None),
+        &|_, _| true,
+        &|line, _| line.to_string(),
     )
     .output
 }
@@ -127,13 +139,15 @@ fn rewrite_with_cache(
 /// matched against: without a named local queue wrapper the shell finds here
 /// in front of its check (`check_routing::without_queue_wrapper_in`), else as
 /// typed. A line a tool takes as typed is that tool's, and `matched` is not
-/// asked about it.
+/// asked about it. Both are asked with the folder the check runs in, which
+/// `folders` follows from the session's through the line.
 fn rewrite_routed(
     tool_input: &Value,
     binary: &str,
     cache: &command_hints::Matcher<'_>,
-    hosted: &dyn Fn(&str) -> bool,
-    matched: &dyn Fn(&str) -> String,
+    folders: LineFolders<'_>,
+    hosted: &dyn Fn(&str, &Path) -> bool,
+    matched: &dyn Fn(&str, &Path) -> String,
 ) -> Rewrite {
     let mut rewrite = Rewrite::default();
     let Some(command) = tool_input.get("command").and_then(Value::as_str) else {
@@ -152,12 +166,15 @@ fn rewrite_routed(
     // A line a tool takes as typed is the check already, whatever its first word is named.
     if let Some(tool) = cache
         .tool_for(command)
-        .or_else(|| cache.tool_for(&matched(command)))
+        .or_else(|| cache.tool_for(&matched(command, folders.here())))
     {
-        if hosted(command) {
+        if hosted(command, folders.here()) {
             rewrite.output = wrap(tool_input, binary, &tool.name, command);
         } else {
-            rewrite.kept_here.push(command.trim().to_string());
+            rewrite.kept_here.push(KeptHere {
+                check: command.trim().to_string(),
+                folder: folders.here().to_path_buf(),
+            });
         }
         return rewrite;
     }
@@ -165,6 +182,7 @@ fn rewrite_routed(
         command,
         &prefix,
         cache,
+        folders,
         hosted,
         matched,
         &mut rewrite.kept_here,
@@ -231,9 +249,9 @@ fn build_rewrite_output(tool_input: &Value, rewritten_command: String) -> Value 
 const LEADING_KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "do", "while", "until", "!", "time",
 ];
-/// Words that start a list item this reader does not follow (a loop's variable and words, a function's name): the item
-/// is left as it is, and the items around it are read as usual.
-const OPAQUE_KEYWORDS: &[&str] = &["for", "select", "function", "coproc"];
+/// Words with no command behind them that this reader follows (a loop's variable and words, a function's name, the end of
+/// an `if` or a loop): the item is left as it is, and the items around it are read as usual.
+const OPAQUE_KEYWORDS: &[&str] = &["for", "select", "function", "coproc", "fi", "done"];
 /// A `case` ends its patterns with `)`, which this reader takes for the end of a group: the whole line is left alone.
 const REFUSED_KEYWORDS: &[&str] = &["case", "esac"];
 /// The longest line read. A line that edits a file from a here-document and then runs the check is long.
@@ -671,71 +689,95 @@ fn scan_braces(bytes: &[u8], mut i: usize) -> Option<usize> {
 /// file from a here-document, times the check (`time`), tests it (`if … ; then`) or groups it (`( … )`) still has its
 /// check sent. Left as typed: a command put in the background (`&`), one that reads its input from a redirection, what
 /// is inside a substitution, and a line that names the switch that turns remote checks off.
+///
+/// `folders` is told of every command, pipe and separator in their order, so a check is asked about with the folder it
+/// runs in.
 fn rewrite_wrapped_command(
     command: &str,
     prefix: &str,
     cache: &command_hints::Matcher<'_>,
-    hosted: &dyn Fn(&str) -> bool,
-    matched: &dyn Fn(&str) -> String,
-    kept_here: &mut Vec<String>,
+    mut folders: LineFolders<'_>,
+    hosted: &dyn Fn(&str, &Path) -> bool,
+    matched: &dyn Fn(&str, &Path) -> String,
+    kept_here: &mut Vec<KeptHere>,
 ) -> Option<String> {
     let tokens = tokenize_shell(command)?;
     if tokens.is_empty() {
         return None;
     }
 
+    let as_typed = |token: &Token| &command[token.start..token.end];
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut separator: Option<&Token> = None;
     let mut idx = 0;
 
     while idx < tokens.len() {
+        // The one that ended the item before, whatever became of that item.
+        if let Some(separator) = separator {
+            folders.separator(as_typed(separator));
+        }
         let item_start = idx;
         while idx < tokens.len()
             && !matches!(tokens[idx].kind, TokenKind::ListSep | TokenKind::Background)
         {
             idx += 1;
         }
-        let mut item = &tokens[item_start..idx];
-        let background = idx < tokens.len() && tokens[idx].kind == TokenKind::Background;
+        let item = &tokens[item_start..idx];
+        separator = tokens.get(idx);
+        let background = separator.is_some_and(|token| token.kind == TokenKind::Background);
         // Advance past the separator for the next iteration.
         if idx < tokens.len() {
             idx += 1;
         }
-        if background {
-            continue;
-        }
-        // The words before the command that leave it a command, and the ones that start what is not followed.
-        let mut opaque = false;
-        while let Some(first) = item.first().filter(|first| first.kind == TokenKind::Word) {
-            let word = &command[first.start..first.end];
-            if REFUSED_KEYWORDS.contains(&word) {
-                return None;
+        // The item's first command may be a check; the others are only followed.
+        let mut leading = None;
+        for (at, mut piped) in item
+            .split(|token| token.kind == TokenKind::Pipe)
+            .enumerate()
+        {
+            if at > 0 {
+                folders.pipe();
             }
-            if OPAQUE_KEYWORDS.contains(&word) {
-                opaque = true;
-                break;
+            // The words before the command that leave it a command, and the ones no command is behind.
+            let mut opaque = false;
+            while let Some(first) = piped.first().filter(|first| first.kind == TokenKind::Word) {
+                let word = as_typed(first);
+                if REFUSED_KEYWORDS.contains(&word) {
+                    return None;
+                }
+                folders.keyword(word);
+                if OPAQUE_KEYWORDS.contains(&word) {
+                    opaque = true;
+                    break;
+                }
+                if !LEADING_KEYWORDS.contains(&word) {
+                    break;
+                }
+                piped = &piped[1..];
             }
-            if !LEADING_KEYWORDS.contains(&word) {
-                break;
+            // The simple command, before its first redirection.
+            let words: Vec<&str> = piped
+                .iter()
+                .take_while(|token| token.kind == TokenKind::Word)
+                .map(as_typed)
+                .collect();
+            if opaque || words.is_empty() {
+                continue;
             }
-            item = &item[1..];
+            folders.command(&words);
+            if at == 0 {
+                leading = Some((piped, words.len(), folders.here().to_path_buf()));
+            }
         }
-        if opaque || item.is_empty() {
+        // What is put in the background is left as typed.
+        let Some((item, word_end_idx, folder)) = leading.filter(|_| !background) else {
             continue;
-        }
-        // Inspect the leading simple command of this list item (before the first pipe/redirect).
-        let mut word_end_idx = 0;
-        while word_end_idx < item.len() && item[word_end_idx].kind == TokenKind::Word {
-            word_end_idx += 1;
-        }
-        if word_end_idx == 0 {
-            continue;
-        }
-        // Validate any redirections between the simple command and the first pipe / end of item.
+        };
+        // Validate any redirections between the simple command and the first pipe or the end of the item.
         let mut j = word_end_idx;
         let mut valid_tail = true;
         while j < item.len() {
             match item[j].kind {
-                TokenKind::Pipe => break,
                 TokenKind::InputRedir => {
                     valid_tail = false;
                     break;
@@ -751,7 +793,7 @@ fn rewrite_wrapped_command(
                         j += 1;
                     }
                 }
-                TokenKind::Word | TokenKind::ListSep | TokenKind::Background => {
+                TokenKind::Word | TokenKind::Pipe | TokenKind::ListSep | TokenKind::Background => {
                     // Stray argument after a redirect (e.g. `cargo check > out --workspace`):
                     // never split arguments away from the command.
                     valid_tail = false;
@@ -772,10 +814,13 @@ fn rewrite_wrapped_command(
         // As typed first, as for the whole line.
         if let Some(tool) = cache
             .tool_for(candidate)
-            .or_else(|| cache.tool_for(&matched(candidate)))
+            .or_else(|| cache.tool_for(&matched(candidate, &folder)))
         {
-            if !hosted(candidate) {
-                kept_here.push(candidate.to_string());
+            if !hosted(candidate, &folder) {
+                kept_here.push(KeptHere {
+                    check: candidate.to_string(),
+                    folder,
+                });
                 continue;
             }
             replacements.push((
@@ -808,6 +853,35 @@ fn rewrite_wrapped_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folder the session of these tests is in.
+    const SESSION: &str = "/work/app";
+
+    /// [`super::rewrite_routed`] in [`SESSION`], with answers that do not depend on the folder.
+    fn rewrite_routed(
+        tool_input: &Value,
+        binary: &str,
+        cache: &command_hints::Matcher<'_>,
+        hosted: &dyn Fn(&str) -> bool,
+        matched: &dyn Fn(&str) -> String,
+    ) -> Rewrite {
+        super::rewrite_routed(
+            tool_input,
+            binary,
+            cache,
+            LineFolders::from(Path::new(SESSION), None),
+            &|check, _| hosted(check),
+            &|line, _| matched(line),
+        )
+    }
+
+    /// A check kept here that runs in the session's own folder.
+    fn in_session(check: &str) -> KeptHere {
+        KeptHere {
+            check: check.to_string(),
+            folder: SESSION.into(),
+        }
+    }
 
     #[test]
     fn the_command_is_replaced_and_the_rest_of_the_call_is_kept() {
@@ -921,7 +995,7 @@ mod tests {
                     argument: "command".to_string(),
                     cwd_argument: Some("cwd".to_string()),
                     patterns: vec![
-                        r#"^(cd [A-Za-z0-9._/-]+ && )?([A-Z][A-Z0-9_]*=(?:[A-Za-z0-9._:@+,=/-]+|"[A-Za-z0-9._:@+,=/ -]+") )*(timeout [0-9]{1,5}[smh]? )?(cargo (check|clippy|test)( [A-Za-z0-9=:,._/+-]+)*)( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"#.to_string(),
+                        r#"^(cd (?:[A-Za-z0-9_-]|\.[A-Za-z0-9_/-])(?:[A-Za-z0-9_/-]|\.[A-Za-z0-9_/-])*\.? && )?([A-Z][A-Z0-9_]*=(?:[A-Za-z0-9._:@+,=/-]+|"[A-Za-z0-9._:@+,=/ -]+") )*(timeout [0-9]{1,5}[smh]? )?(cargo (check|clippy|test)( [A-Za-z0-9=:,._/+-]+)*)( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"#.to_string(),
                     ],
                 },
             }],
@@ -947,7 +1021,7 @@ mod tests {
             &as_typed,
         );
         assert_eq!(kept.output, None);
-        assert_eq!(kept.kept_here, vec!["cargo clippy --workspace".to_string()]);
+        assert_eq!(kept.kept_here, vec![in_session("cargo clippy --workspace")]);
 
         // A line with both: only the check that goes there is wrapped, and
         // chaining with `&&` or `;` is no obstacle.
@@ -961,7 +1035,7 @@ mod tests {
         );
         assert_eq!(
             mixed.kept_here,
-            vec!["cargo clippy --workspace".to_string()]
+            vec![in_session("cargo clippy --workspace")]
         );
 
         // Nothing a tool takes: nothing sent, nothing kept.
@@ -983,6 +1057,486 @@ mod tests {
             &as_typed,
         );
         assert_eq!(off, Rewrite::default());
+    }
+
+    /// The checks of `line`, each with the folder the hook asks about it with, as a session in
+    /// [`SESSION`] types it and a person whose home folder is `/home/me`. Every one stays here, so
+    /// each is also named as kept here, with the same folder.
+    fn asked_in(line: &str) -> Vec<(String, String)> {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let cache = test_cache();
+        let rewrite = super::rewrite_routed(
+            &json!({"command": line}),
+            "/bin/b",
+            &cache.matcher(),
+            LineFolders::from(Path::new(SESSION), Some(Path::new("/home/me"))),
+            &|check, folder| {
+                asked.borrow_mut().push(KeptHere {
+                    check: check.to_string(),
+                    folder: folder.to_path_buf(),
+                });
+                false
+            },
+            &|line, _| line.to_string(),
+        );
+        assert_eq!(rewrite.output, None, "{line}");
+        assert_eq!(rewrite.kept_here, *asked.borrow(), "{line}");
+        rewrite
+            .kept_here
+            .into_iter()
+            .map(|kept| (kept.check, kept.folder.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// Each line's checks run in these folders: `check` is the first, `test` the second.
+    fn assert_folders(cases: &[(&str, &[&str])]) {
+        for (line, folders) in cases {
+            let expected: Vec<(String, String)> = ["cargo check", "cargo test", "cargo clippy"]
+                .iter()
+                .zip(folders.iter())
+                .map(|(check, folder)| (check.to_string(), folder.to_string()))
+                .collect();
+            assert_eq!(asked_in(line), expected, "{line}");
+        }
+    }
+
+    /// A session is in one folder and works in many: what is known of the session's own checkout
+    /// says nothing about a check of another.
+    #[test]
+    fn a_check_is_asked_about_with_the_folder_the_line_runs_it_in() {
+        assert_folders(&[
+            ("cargo check", &[SESSION]),
+            ("git status && cargo check > o", &[SESSION]),
+            // Absolute, relative, from the home folder; quoted; to a folder with a blank in its name.
+            ("cd /srv/api && cargo check > o", &["/srv/api"]),
+            ("cd ../other && cargo check > o", &["/work/other"]),
+            ("cd ./web/ && cargo check > o", &["/work/app/web"]),
+            ("cd ~/api && cargo check > o", &["/home/me/api"]),
+            ("cd ~ && cargo check > o", &["/home/me"]),
+            ("cd && cargo check > o", &["/home/me"]),
+            ("cd '/srv/my api' && cargo check > o", &["/srv/my api"]),
+            ("cd \"/srv/my api\" && cargo check > o", &["/srv/my api"]),
+            ("cd /srv/my\\ api && cargo check > o", &["/srv/my api"]),
+            ("cd ~/\"my api\" && cargo check > o", &["/home/me/my api"]),
+            ("cd -- /srv/api && cargo check > o", &["/srv/api"]),
+            // However the check is joined to it, and whatever stands between.
+            ("cd /srv/api; cargo check", &["/srv/api"]),
+            ("cd /srv/api\ncargo check", &["/srv/api"]),
+            ("cd /srv/api &&\n  cargo check", &["/srv/api"]),
+            ("cd /srv/api || exit 1; cargo check", &["/srv/api"]),
+            (
+                "cd /srv/api 2>/dev/null && git pull -q; cargo check | cat",
+                &["/srv/api"],
+            ),
+            ("time cd /srv/api && time cargo check", &["/srv/api"]),
+            // From one to the next, and back.
+            (
+                "cd web && cargo check > o; cd ../api && cargo test > o; cd /srv; cargo clippy",
+                &["/work/app/web", "/work/app/api", "/srv"],
+            ),
+            (
+                "cd /srv/api && cargo check > o; cd - && cargo test",
+                &["/srv/api", SESSION],
+            ),
+            (
+                "pushd /srv/api > /dev/null && cargo check; popd; cargo test",
+                &["/srv/api", SESSION],
+            ),
+            // The hints take this line whole, its folder included.
+        ]);
+        assert_eq!(
+            asked_in("cd web && cargo check"),
+            [("cd web && cargo check".to_string(), SESSION.to_string())]
+        );
+    }
+
+    /// The queue wrapper in front of a check is looked for from the folder the check runs in.
+    #[test]
+    fn a_wrapper_is_looked_for_from_the_folder_the_line_runs_it_in() {
+        let cache = test_cache();
+        let looked = std::cell::RefCell::new(Vec::new());
+        super::rewrite_routed(
+            &json!({"command": "cd /srv/api && ./queue-slot cargo check > o"}),
+            "/bin/b",
+            &cache.matcher(),
+            LineFolders::from(Path::new(SESSION), None),
+            &|_, _| true,
+            &|line, folder| {
+                looked
+                    .borrow_mut()
+                    .push((line.to_string(), folder.to_path_buf()));
+                line.to_string()
+            },
+        );
+        assert_eq!(
+            looked.into_inner().last(),
+            Some(&(
+                "./queue-slot cargo check".to_string(),
+                PathBuf::from("/srv/api")
+            ))
+        );
+    }
+
+    /// A folder changed in a shell of its own is that shell's.
+    #[test]
+    fn a_folder_changed_in_a_subshell_is_left_at_its_end() {
+        assert_folders(&[
+            (
+                "(cd /srv/api && cargo check); cargo test",
+                &["/srv/api", SESSION],
+            ),
+            (
+                "cd /srv && (cd api; cargo check; (cd /opt); cargo test); cargo clippy",
+                &["/srv/api", "/srv/api", "/srv"],
+            ),
+            // `&` puts the whole list before it in the background.
+            ("cd /srv/api && npm start & cargo check", &[SESSION]),
+            ("cd /srv/api &&\n npm start &\ncargo check", &[SESSION]),
+            (
+                "cd /srv/api; cargo check; cd web && npm start & cargo test",
+                &["/srv/api", "/srv/api"],
+            ),
+            (
+                "(cd /srv/api; cargo check) & cargo test",
+                &["/srv/api", SESSION],
+            ),
+            // So does a pipe, for each of its commands.
+            ("cd /srv/api | cat; cargo check", &[SESSION]),
+            ("echo y |\ncd /srv/api; cargo check", &[SESSION]),
+            // Braces are the same shell, unless they are part of a pipeline.
+            (
+                "{ cd /srv/api && cargo check; }; cargo test",
+                &["/srv/api", "/srv/api"],
+            ),
+            (
+                "{ cd /srv/api && cargo check; } > o; cargo test",
+                &["/srv/api", "/srv/api"],
+            ),
+            (
+                "{ cd /srv/api && cargo check; } 2>&1 | tail -3; cargo test",
+                &["/srv/api", SESSION],
+            ),
+            (
+                "echo y | { cd /srv/api; cargo check; }; cargo test",
+                &["/srv/api", SESSION],
+            ),
+            (
+                "{ cd /srv/api; cargo check; } & cargo test",
+                &["/srv/api", SESSION],
+            ),
+            // So are an `if` and a loop, whatever they hold.
+            (
+                "cd /srv; ls | while read a; do cd $a; done; cargo check",
+                &["/srv"],
+            ),
+            (
+                "cd /srv; ls |\n if cd api; then ls; fi; cargo check",
+                &["/srv"],
+            ),
+            (
+                "cd /srv; for a in x y; do cd $a; done | cat; cargo check",
+                &["/srv"],
+            ),
+            // The list a `&` ends may hold one with lists of its own.
+            (
+                "cd /srv; cd api && for a in x y; do ls; ls; done & cargo check",
+                &["/srv"],
+            ),
+            // An argument that looks like the end of a group ends none.
+            ("(echo } ; cd /srv/api); cargo check", &[SESSION]),
+        ]);
+    }
+
+    /// Where the line does not tell the folder, a check is taken for one of the session's, as every
+    /// check once was, until the line names a folder in full.
+    #[test]
+    fn a_folder_the_line_does_not_tell_leaves_the_check_to_the_sessions() {
+        assert_folders(&[
+            ("cd $API && cargo check > o", &[SESSION]),
+            ("cd \"$API/web\" && cargo check > o", &[SESSION]),
+            (
+                "cd $(git rev-parse --show-toplevel) && cargo check > o",
+                &[SESSION],
+            ),
+            ("cd `pwd`/web && cargo check > o", &[SESSION]),
+            ("cd /srv/* && cargo check > o", &[SESSION]),
+            ("cd /srv/{a,b} && cargo check > o", &[SESSION]),
+            ("cd ~you/api && cargo check > o", &[SESSION]),
+            ("cd -P /srv/api && cargo check > o", &[SESSION]),
+            ("cd /srv api && cargo check > o", &[SESSION]),
+            ("cd - && cargo check > o", &[SESSION]),
+            // A relative one after it is not known either; an absolute one is.
+            (
+                "cd $API && cargo check > o; cd web && cargo test > o; cd /srv && cargo clippy > o",
+                &[SESSION, SESSION, "/srv"],
+            ),
+            ("cd /srv; cd $API; cd - && cargo check > o", &["/srv"]),
+            // Nobody can say what a `cd -` goes back from after one that may not have happened.
+            (
+                "cd /srv; [ -d web ] || cd /opt; cd - && cargo check > o",
+                &[SESSION],
+            ),
+            // One that may not happen, or not once.
+            ("if [ -d /srv ]; then cd /srv; fi; cargo check", &[SESSION]),
+            (
+                "if cd /srv; then cargo check; fi; cargo test",
+                &[SESSION, SESSION],
+            ),
+            (
+                "while read a; do cd /srv; cargo check; done; cargo test",
+                &[SESSION, SESSION],
+            ),
+            (
+                "for a in x y; do cd /srv; cargo check; done; cargo test",
+                &[SESSION, SESSION],
+            ),
+            (
+                "cd /opt; ls | while read a; do cd /srv; cargo check; done",
+                &[SESSION],
+            ),
+            ("if true; then cd /srv; cd - ; fi; cargo check", &[SESSION]),
+            ("[ -d web ] || cd /srv; cargo check", &[SESSION]),
+            ("[ -d web ] ||\n cd /srv; cargo check", &[SESSION]),
+            (
+                "[ -d web ] || { cd /srv; cargo check; }; cargo test",
+                &[SESSION, SESSION],
+            ),
+            // One in a shell of its own happens each time the shell is started.
+            (
+                "for a in x y; do (cd /srv && cargo check); done; cd /opt; cargo test",
+                &["/srv", "/opt"],
+            ),
+            ("if true; then ls; fi; cd /srv; cargo check", &["/srv"]),
+        ]);
+    }
+
+    /// Shell lines made up at random, of commands that go well: changes of folder and checks in
+    /// lists, groups, pipelines, `if`s and loops. Each check has a number of its own.
+    #[cfg(unix)]
+    struct Lines {
+        state: u64,
+        checks: usize,
+        /// Folders named in full.
+        folders: Vec<String>,
+    }
+
+    #[cfg(unix)]
+    impl Lines {
+        fn below(&mut self, most: usize) -> usize {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            (self.state % most as u64) as usize
+        }
+
+        fn one_of(&mut self, texts: &[&str]) -> String {
+            texts[self.below(texts.len())].to_string()
+        }
+
+        fn list(&mut self, depth: usize) -> String {
+            let mut line = self.joined(depth);
+            for _ in 0..self.below(4) {
+                line += &self.one_of(&["; ", ";\n", "\n", "\n", " & ", " &\n"]);
+                line += &self.joined(depth);
+            }
+            line
+        }
+
+        fn joined(&mut self, depth: usize) -> String {
+            let mut line = self.pipeline(depth);
+            for _ in 0..self.below(3) {
+                // What follows a `||` runs only behind the one that fails.
+                line += &self.one_of(&[" && ", " && ", " &&\n", " || ", " ||\n", " && false || "]);
+                line += &self.pipeline(depth);
+            }
+            line
+        }
+
+        fn pipeline(&mut self, depth: usize) -> String {
+            let mut line = self.command(depth);
+            if self.below(7) == 0 {
+                line += &self.one_of(&[" | ", " |\n", " 2>&1 | "]);
+                // Behind a pipe `time` is a program, and that one knows no `cd`.
+                line += self.command(depth).trim_start_matches("time ");
+            }
+            line
+        }
+
+        fn command(&mut self, depth: usize) -> String {
+            match self.below(if depth == 0 { 10 } else { 16 }) {
+                0..=3 => {
+                    self.checks += 1;
+                    format!("cargo check c{}", self.checks)
+                }
+                4..=7 => {
+                    let folder = match self.below(3) {
+                        0 => {
+                            let one = self.below(self.folders.len());
+                            self.folders[one].clone()
+                        }
+                        _ => self.one_of(&[
+                            "x", "y", "x/y", "./x/", "..", "../y", "x/../y", "'x'", "\"x\"/y", "~",
+                            "~/x", "", "-", "-- x", "$PWD", "`pwd`/x",
+                        ]),
+                    };
+                    let before =
+                        self.one_of(&["cd", "cd", "cd", "time cd", "A=1 cd", "command cd"]);
+                    format!("{before} {folder} > /dev/null 2>&1")
+                }
+                8 => "{ pushd x > /dev/null && popd > /dev/null; }".to_string(),
+                9 => "pushd x > /dev/null".to_string(),
+                10 | 11 => format!("( {} )", self.list(depth - 1)),
+                12 | 13 => format!("{{ {}; }}", self.list(depth - 1)),
+                14 => {
+                    let test = self.one_of(&["true", "false", "cd x", "! false"]);
+                    let (then, other) = (self.list(depth - 1), self.list(depth - 1));
+                    format!("if {test}; then {then}\nelse {other}\nfi")
+                }
+                _ => {
+                    let head = self.one_of(&[
+                        "for a in 1 2; do",
+                        "for a in 1; do",
+                        "while true; do break; ",
+                    ]);
+                    format!("{head} {}\ndone", self.list(depth - 1))
+                }
+            }
+        }
+    }
+
+    /// A real shell is asked where it runs each check of such lines: in the folder the hook asked
+    /// about it with, wherever the line told it one.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_runs_each_check_in_the_folder_it_was_asked_about_with() {
+        let scratch = tempfile::tempdir().unwrap();
+        // Every folder has an `x` and a `y`, and they are the folder itself: names that can be
+        // followed as deep as a line goes, and back by the names alone.
+        let mut session = scratch.path().canonicalize().unwrap();
+        let furnish = |folder: &Path| {
+            std::fs::create_dir_all(folder).unwrap();
+            for name in ["x", "y"] {
+                std::os::unix::fs::symlink(".", folder.join(name)).unwrap();
+            }
+        };
+        for level in 0..24 {
+            session.push(format!("l{level}"));
+            furnish(&session);
+        }
+        let (home, elsewhere) = (session.join("home"), session.join("elsewhere"));
+        furnish(&home);
+        furnish(&elsewhere);
+        let untold = Path::new("/untold");
+        let lines_run = std::env::var("SHELL_TEST_LINES")
+            .ok()
+            .and_then(|lines| lines.parse().ok())
+            .unwrap_or(1000);
+
+        let mut lines = Lines {
+            state: 0x9e37_79b9_7f4a_7c15,
+            checks: 0,
+            folders: [&session, &home.join("x"), &elsewhere]
+                .iter()
+                .map(|folder| folder.to_string_lossy().into_owned())
+                .collect(),
+        };
+        let ran = scratch.path().join("ran");
+        // `time` says nothing: into a pipe whose reader is gone, that would end its shell.
+        let mut script = format!(
+            "TIMEFORMAT=\nexport HOME='{}'\ncargo() {{ printf '%s %s\\n' \"$2\" \"$PWD\" >> '{}'; }}\n",
+            home.display(),
+            ran.display()
+        );
+        let cache = test_cache();
+        let asked = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let mut line_of = std::collections::BTreeMap::new();
+        for _ in 0..lines_run {
+            let first = lines.checks + 1;
+            let line = format!("true; {}", lines.list(2));
+            for check in first..=lines.checks {
+                line_of.insert(format!("c{check}"), line.clone());
+            }
+            super::rewrite_routed(
+                &json!({"command": line}),
+                "/bin/b",
+                &cache.matcher(),
+                LineFolders::with_untold(&session, &home, untold),
+                &|check, folder| {
+                    let name = check.rsplit(' ').next().unwrap_or_default().to_string();
+                    asked.borrow_mut().insert(name, folder.to_path_buf());
+                    false
+                },
+                &|line, _| line.to_string(),
+            );
+            script += &format!(
+                "(\nbuiltin cd '{}'; builtin cd '{}'\n{line}\nwait\n)\n",
+                elsewhere.display(),
+                session.display()
+            );
+        }
+        script += "echo whole\n";
+        let lines_file = scratch.path().join("lines");
+        std::fs::write(&lines_file, script).unwrap();
+        let shell = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc"])
+            .arg(&lines_file)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            shell.stdout.ends_with(b"whole\n"),
+            "{}",
+            String::from_utf8_lossy(&shell.stderr)
+        );
+
+        // A check in a loop runs more than once, and a later `cd` of the loop's moves it.
+        let mut ran_in: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
+        for one in std::fs::read_to_string(&ran).unwrap().lines() {
+            let (name, folder) = one.split_once(' ').unwrap();
+            ran_in.entry(name.into()).or_default().push(folder.into());
+        }
+        let (mut told, mut not_told, mut wrong) = (0, 0, Vec::new());
+        for (name, folder) in asked.into_inner() {
+            match ran_in.get(&name) {
+                None => {}
+                Some(_) if folder == untold => not_told += 1,
+                Some(real) if real.contains(&folder) => told += 1,
+                Some(real) => wrong.push(format!(
+                    "{}\n{name} was asked about in {folder:?} and ran in {real:?}",
+                    line_of[&name]
+                )),
+            }
+        }
+        wrong.sort_by_key(String::len);
+        assert!(
+            wrong.is_empty(),
+            "{} of {told}: {}",
+            wrong.len(),
+            wrong[..wrong.len().min(5)].join("\n\n")
+        );
+        assert!(
+            told > lines_run / 2 && not_told > 0,
+            "{told} told, {not_told} not"
+        );
+    }
+
+    /// What only looks like a change of folder changes none.
+    #[test]
+    fn words_that_are_no_change_of_folder_are_not_followed() {
+        assert_folders(&[
+            ("echo cd /srv; cargo check", &[SESSION]),
+            ("cat > o <<EOF\ncd /srv\nEOF\ncargo check", &[SESSION]),
+            ("echo start # cd /srv\ncargo check", &[SESSION]),
+            ("X=$(cd /srv && pwd); cargo check", &[SESSION]),
+            ("ssh box 'cd /srv'; cargo check", &[SESSION]),
+            ("cdk synth; cargo check", &[SESSION]),
+            ("command -v cd; cargo check", &[SESSION]),
+        ]);
+        // One the shell's own words stand before is one.
+        assert_folders(&[
+            ("CDPATH= cd /srv; cargo check", &["/srv"]),
+            ("builtin cd /srv; cargo check", &["/srv"]),
+        ]);
     }
 
     /// On a shared machine a heavy check waits for a local slot: `queue-slot
@@ -1063,7 +1617,7 @@ mod tests {
         assert_eq!(kept.output, None);
         assert_eq!(
             kept.kept_here,
-            vec!["queue-slot cargo clippy --workspace".to_string()]
+            vec![in_session("queue-slot cargo clippy --workspace")]
         );
 
         // Read as typed, and so left as typed: the wrapper after a `timeout`,
@@ -1212,7 +1766,7 @@ mod tests {
         ] {
             let rewrite = routed(line, false);
             assert_eq!(rewrite.output, None, "{line}");
-            assert_eq!(rewrite.kept_here, vec![kept.to_string()], "{line}");
+            assert_eq!(rewrite.kept_here, vec![in_session(kept)], "{line}");
         }
     }
 

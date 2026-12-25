@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`graph` answers about a file when you send its path.** `graph(action="dependencies")` with a path and no `target_type` asked for a function of that name, found nothing, and called the file "likely low-risk" to edit. A path is now asked for as a file. `impact` and `usages` did the same with paths that begin with a capital letter, such as `App.tsx`. When the graph holds no link for a target, the answer now says that this does not show that nothing uses it.
+
 ## 1.0.215
 
 - **A code search sends one request.** Once its results were in, a search made up to four look-ups of its own in the code graph for the files it had found, and each of them used credits. It now asks for its results and nothing else, which also makes it faster by one round trip. What a file depends on, and who uses it, is one call away: `graph(action="dependencies")` and `graph(action="usages")`.

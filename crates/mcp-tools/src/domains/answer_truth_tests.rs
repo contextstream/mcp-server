@@ -605,6 +605,79 @@ async fn graph_answers_name_what_they_count() {
     }
 }
 
+/// The graph answers a file that is asked for as a function with nothing, and
+/// that answer was called "likely low-risk".
+#[tokio::test]
+async fn dependencies_of_a_path_are_those_of_the_file_and_none_found_is_not_called_safe() {
+    let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+    let own = json!({"id": project, "workspace_id": workspace, "name": "p",
+                     "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"});
+    for (id, given, sent) in [
+        (
+            "src/a.ts",
+            None,
+            json!({"type": "module", "path": "src/a.ts"}),
+        ),
+        (
+            "App.tsx",
+            Some(" "),
+            json!({"type": "module", "path": "App.tsx"}),
+        ),
+        (
+            "ShipCard",
+            None,
+            json!({"type": "function", "id": "ShipCard"}),
+        ),
+        (
+            "src/a.ts::f",
+            None,
+            json!({"type": "function", "id": "src/a.ts::f"}),
+        ),
+        (
+            "src/a.ts",
+            Some("type"),
+            json!({"type": "type", "id": "src/a.ts"}),
+        ),
+    ] {
+        let api = Api::start(vec![
+            ("GET /projects/", 200, json!({"success": true, "data": own})),
+            (
+                "POST /graph/dependencies",
+                200,
+                json!({"success": true, "data": {"dependencies": [], "reverse_dependencies": []}}),
+            ),
+        ])
+        .await;
+        let (client, session) = client_and_session(&api.base_url, workspace, Some(project));
+        let mut call = json!({"action": "dependencies", "target_id": id,
+                              "workspace_id": workspace, "project_id": project});
+        if let Some(given) = given {
+            call["target_type"] = json!(given);
+        }
+        let text = text_of(
+            &GraphTool::with_session(client, session)
+                .execute(call)
+                .await
+                .expect("answered"),
+        );
+        let asked: Vec<_> = api
+            .requests()
+            .into_iter()
+            .filter(|seen| seen.target.contains("/graph/dependencies"))
+            .collect();
+        assert_eq!(asked.len(), 1, "{id}");
+        let target = &asked[0].body["target"];
+        for (field, value) in sent.as_object().unwrap() {
+            assert_eq!(&target[field], value, "{id}: {target}");
+        }
+        assert!(!text.contains("low-risk"), "{id}: {text}");
+        assert!(
+            text.contains("does not show that nothing uses it"),
+            "{id}: {text}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn help_names_the_bundles_and_the_teams_plan() {
     let s = setup(vec![(

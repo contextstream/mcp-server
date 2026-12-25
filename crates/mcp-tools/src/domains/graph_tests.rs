@@ -223,6 +223,27 @@ mod usages_target_type_tests {
     }
 
     #[test]
+    fn a_path_with_a_capital_letter_is_a_module_and_a_member_of_a_type_is_not() {
+        for (id, expected) in [
+            ("App.tsx", Some("module")),
+            ("Services/label.ts", Some("module")),
+            ("Sources/App", Some("module")),
+            ("src/a.ts", Some("module")),
+            ("Order.total", Some("type")),
+            ("ShipCard", Some("type")),
+            ("Services/label.ts::printLabel", Some("type")),
+            ("src/label.ts::printLabel", None),
+            ("printLabel", None),
+        ] {
+            assert_eq!(
+                normalize_graph_target_type(None, id).as_deref(),
+                expected,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn normalizes_service_alias_to_type() {
         assert_eq!(
             normalize_usages_target_type(Some("service".to_string()), "HydrationStateService"),

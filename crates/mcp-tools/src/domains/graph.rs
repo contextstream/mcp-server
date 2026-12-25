@@ -1411,6 +1411,34 @@ fn looks_like_type_identifier(target_id: &str) -> bool {
     matches!(chars.next(), Some(ch) if ch.is_ascii_uppercase())
 }
 
+/// Extensions that make a capitalized name without a folder a file: `App.tsx`
+/// is one, `Order.total` is a member of a type.
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "c", "cc", "cjs", "cpp", "cs", "cts", "dart", "go", "h", "hpp", "java", "js", "jsx", "kt",
+    "lua", "mjs", "mts", "php", "py", "rb", "rs", "scala", "svelte", "swift", "ts", "tsx", "vue",
+];
+
+/// Whether an id is the path of a file or folder. `path::name` is an element
+/// in that file.
+fn names_a_file(target_id: &str) -> bool {
+    let id = target_id.trim();
+    if id.contains("::") {
+        return false;
+    }
+    id.contains('/')
+        || id.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty()
+                && if looks_like_type_identifier(id) {
+                    SOURCE_EXTENSIONS.contains(&extension)
+                } else {
+                    (1..=5).contains(&extension.len())
+                }
+        })
+}
+
+/// The target type as given, else read from the id's shape. The graph answers
+/// a path that is asked for as a function or a type with nothing, so a path is
+/// a module, also one that begins with a capital letter.
 fn normalize_graph_target_type(target_type: Option<String>, target_id: &str) -> Option<String> {
     let normalized = target_type
         .as_deref()
@@ -1427,6 +1455,7 @@ fn normalize_graph_target_type(target_type: Option<String>, target_id: &str) -> 
         Some("file" | "path") => Some("module".to_string()),
         Some("data" | "const" | "constant") => Some("variable".to_string()),
         Some(value) => Some(value.to_string()),
+        None if names_a_file(target_id) => Some("module".to_string()),
         None if looks_like_type_identifier(target_id) => Some("type".to_string()),
         None => None,
     }
@@ -1468,15 +1497,7 @@ fn usage_row(usage: &Value) -> String {
 /// "component", matched no Python function or module, so usages answered 0
 /// for targets with callers (#468).
 fn normalize_usages_target_type(target_type: Option<String>, target_id: &str) -> String {
-    normalize_graph_target_type(target_type, target_id).unwrap_or_else(|| {
-        let id = target_id.trim();
-        let path_like = !id.contains("::")
-            && (id.contains('/')
-                || id
-                    .rsplit_once('.')
-                    .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=5).contains(&ext.len())));
-        if path_like { "module" } else { "any" }.to_string()
-    })
+    normalize_graph_target_type(target_type, target_id).unwrap_or_else(|| "any".to_string())
 }
 
 fn array_len_for_any_key(result: &Value, keys: &[&str]) -> usize {
@@ -1808,6 +1829,13 @@ fn attach_recommendations(result: &mut Value, recommendations: &[String]) {
 }
 
 fn dependency_recommendations(deps: usize, reverse: usize) -> Vec<String> {
+    // Nothing found is no small surface: the target may be of another type.
+    if deps + reverse == 0 {
+        return vec![
+            "The graph holds no link for this target as the type named above. That does not show that nothing uses it: ask again with another target_type (module, function, type, variable), or use search(mode=\"refactor\"), before you change it."
+                .to_string(),
+        ];
+    }
     let mut recommendations = Vec::new();
     if reverse > 0 {
         recommendations.push(
@@ -2096,8 +2124,16 @@ impl GraphTool {
                 Ok(output)
             }
             "dependencies" | "deps" => {
-                let target_type = input.target_type.unwrap_or_else(|| "function".to_string());
                 let target_id = input.target_id.ok_or_else(|| Error::Validation("target_id is required for dependencies action".to_string()))?;
+                // A capital letter does not make a type here: components and
+                // exported Go functions have one too, and a function asked for
+                // as a type has no dependencies.
+                let target_type = input
+                    .target_type
+                    .filter(|given| !given.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if names_a_file(&target_id) { "module" } else { "function" }.to_string()
+                    });
                 let deps_input = GraphDependenciesInput {
                     target_type,
                     target_id,

@@ -12,7 +12,8 @@
 //! asked about the passages that speak to it. The nightly watch asks each
 //! answerer made-up rows again and checks a question whose answerer changed;
 //! the agent reads it and its checks, and takes a check when the person says
-//! so.
+//! so. A decision asked in a sentence is a ranking ([`rankings`]): the items
+//! in order with reasons, which the person chooses from.
 //!
 //! A thin client of the ContextStream API ([`mcp_client::questions`]): each
 //! action is one call made with the caller's own credential, and this process
@@ -28,6 +29,8 @@
 
 #[path = "questions_gate.rs"]
 pub(crate) mod gate;
+#[path = "questions_rankings.rs"]
+mod rankings;
 
 use async_trait::async_trait;
 use mcp_client::questions::{
@@ -88,6 +91,12 @@ pub(crate) const VALID_ACTIONS: &[&str] = &[
     "watch",
     "checks",
     "take_check",
+    "suggestions",
+    "rank",
+    "ranking",
+    "rankings",
+    "choose",
+    "share",
 ];
 
 /// Rows a page of results shows when the call does not say: a run's rows
@@ -108,11 +117,11 @@ const EXPORT_ROWS_SHOWN: usize = 50;
 const EXPORT_CHARS_SHOWN: usize = 16_000;
 
 /// Routing summary advertised as the tool description (<= 1024 chars).
-pub(crate) const TOOL_DESCRIPTION: &str = "Decision Tables and saved questions. Use an active question as a rubric in a skill. Find tables with questions(action=\"tables\") and saved questions with list. A table holds the rows. A question defines the fixed answers. Inspect it with get and preview columns with describe.\n\nTo save a new question, use create with a spec or starter template (templates). For changes use version. Label sample rows with the person's answers, try, then activate a ready version. With confirmation, run on a table or list (document for a requirement check), or answer one row. A run spends credits. Follow with status, results (which=check for decisions and Sure spot checks), export CSV, cancel, resume or write_back. A person settles Check rows. Nightly watch, checks and take_check (when requested).\n\nworkspace_id defaults to the session's. If unavailable, stop and tell the person.";
+pub(crate) const TOOL_DESCRIPTION: &str = "Decision Tables, rankings and saved questions. To help a person decide, rank: ask in one sentence (options, rows or source name the items) and get them in order with reasons and sources. ranking reads one again, rankings lists them, suggestions says what to decide next. choose saves the person's choice as a decision, share shows a ranking to the project.\n\nFind Decision Tables with questions(action=\"tables\") and saved questions with list. A table holds the rows. A question defines the fixed answers: use an active one as a rubric in a skill. Inspect it with get, preview columns with describe. Save a new one with create (spec or a template from templates), change it with version, label sample rows with the person's answers, try, activate. With confirmation, run on a table or list, or answer one row; a run spends credits. Then status, results (which=check), export, cancel, resume, write_back. Also watch, checks and take_check.\n\nworkspace_id defaults to the session's.";
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
-pub(crate) const TOOL_REFERENCE: &str = "Saved questions: a question with fixed answers asked about every row of a list. Each row gets an answer and Sure (it stands) or Check (a person settles it). Every call names the workspace: workspace_id, else the session's.\n\nActions:\n- list: the saved questions you can see; archived=true for the ones put away; limit.\n- templates: the starter templates to copy (key, name, what a row is, the question). An unchanged copy needs fewer labeled rows before it may answer on its own.\n- tables: the decision tables you can see: lists the workspace keeps whole (every row and column), made in the Decision Tables tab, with their table_id, columns, rows and questions; archived=true for the ones put away; limit. Run an active question over one with source {kind: \"table\", table_id}: its rows keep the table's keys, and the run becomes that question's column of the table.\n- get: question_id, version (else the one that answers, else the newest): the question with its revision, that version's spec and what trying it came to, its versions, and how many rows are labeled.\n- create: name, then spec, or template (a starter template's key, which templates lists) to save a copy of it; shared (default true). It is a draft: it answers nothing until a version is tried and activated.\n- version: question_id, spec, expected_revision (the revision get shows). A change is a new version; the shape stays.\n- label: question_id, rows=[{key, fields: {<field>: <value>}, want: {<question key, or \"answer\" for the row's answer>: <answer>}}]. The answers are the person's own, never your guesses. A row labeled before takes the new label. Without rows: the labeled rows.\n- sample: question_id, rows=[{key, fields}] from the list (up to 200), pick (how many, default 25), version: the rows worth asking the person to label, spread over every kind of answer, unclear ones first.\n- try: question_id, version (else the newest), and who answers: bison (the default; its trial decides whether the version may answer on its own) or mammoth, the second answerer (a version tried on it too has it answer the rows of a run bison gives no answer to). Tries it on the labeled rows and says in plain words what it came to. A question that decides about people (a job, credit, a place to live or insurance) is kept for a person: none of its rows is Sure, and each comes back as Check, about a person.\n- activate: question_id, version, expected_revision: lets a version its trial calls ready answer on its own.\n- describe: question_id, source (or rows): the list's columns with a few values each, the fields the question looks at, and the ones the list lacks (name their columns with mapping).\n- run: question_id, source (or rows), mapping, document: asks an active question about every row, in the background; answers with the run and an estimate (rows, credits at most, minutes at least). With document it is a requirement check, for a match question of one requirement field and one passage field asked as one yes-or-no question, such as a copy of the requirement-match starter template (Requirement check): each row's requirement is asked about the 3 passages of the document that speak to it best. A sure yes quotes its passage; a requirement no passage says yes to comes back as Check, not found in the document.\n- status: question_id, run_id: how far a run is (answered, sure, to check) and its spot checks; without run_id, the question's runs.\n- results: question_id, run_id, which=all|check|sure, after (the next a page gave), limit (default 25): rows with their answer, Sure or Check and why, and the person's call. which=check includes Check and unanswered rows to decide AND Sure spot checks to confirm; report both groups using the review summary for this page. A requirement check's row has its requirement, the passage its answer rests on and where that is (requirement, passage, where).\n- export: question_id, run_id: the run's rows as a CSV, done or not: row, the fields the question looks at, its answer (the person's call first), Sure or check, Why, and each question's answer when it asks more than one. The text shows the first rows; the structured result has the whole file (csv).\n- answer: question_id, fields={<field>: <value>}, key, mapping: one row now, by an active question; an answer kept for the same row is read, not asked again.\n- cancel, resume: question_id, run_id: stop a run; go on with a paused or stalled one.\n- write_back: question_id, run_id, mapping: writes a finished run's answers where its list lives. A Google Sheet or an Excel workbook gets two columns right of the list's range (the answer, and Sure, Check or Your call), recorded under session_id (default: the session's). An audience gets two properties on each contact: the answer under attribute (default: the question's name; at most 26 letters, digits or _) and Sure, Check or Your call under the same name with _sure_or_check. Any other list (rows, a CSV, Notion, Linear, a repository's issues, Jira, your mail): export it.\n- watch: the nightly watch. Each night every answerer is asked the starter templates' made-up rows again and compared with its last reference: steady, moved (what answers changed, so the active questions it answers are checked again) or a new reference, with its counts; and this workspace's checks of the last 30 days by outcome.\n- checks: question_id: the question's checks, newest first. A check asks the labeled rows again after the answerer changed, or after a person corrected enough rows, and says whether the numbers moved and why. One that finds the version sure and wrong on a labeled row holds it: it still answers, but every row is Check (held) until a person takes the check or tries the version again.\n- take_check: question_id, check_id: what a done check chose becomes the version's trial on its answerer, which ends a hold. Only when the person says so.\n\nA spec, sent without lines (trying chooses them): {spec: 1, shape: screen|sort|rate|checklist|match, about: \"what a row is\", show: [the fields it looks at], questions: [{key, ask, type: noul (yes or no) or choice, options: [{key, means}] with one keyed \"none\"}], pair: {first: [fields], second: [fields]} (match only, without show), rollup: {rule: all|any|at_least, k} (checklist only)}.\nA source: {kind: \"rows\", rows: [{key, fields}]}, {kind: \"csv\", text, key_column}, {kind: \"audience\", audience_id}, {kind: \"sheet\", connection_id, spreadsheet_id, range, key_column}, {kind: \"excel\", connection_id, drive_id, item_id, worksheet_id, range, key_column}, {kind: \"notion\", connection_id, data_source_id} (one row a page, each property a field), {kind: \"linear\", connection_id, project_id} (a project's issues: identifier, title, state, url), {kind: \"issues\", repository_id, state: open|closed|all} (a repository's issues as ContextStream keeps them in sync; open when left out), {kind: \"jira\", project_key, status} (the Jira issues ContextStream keeps in sync that you may see, newest first: key, summary, description, status, priority, type, assignee, reporter, project, labels, updated; every project's and any status when left out), {kind: \"table\", table_id} (a decision table of the workspace that you may see: every row with every column, keyed as the table keys it; tables lists them), {kind: \"mail\", address, folder, query, type, flagged, priority, since, unread, from} (your own mail, read with your own sign-in or key as ContextStream Mail lets you read it: address is one of your mailboxes; folder inbox (the default), archive, sent, drafts, spam, ignore, trash or id:<a folder's id>; query searches it; type is what triage calls it (customer, newsletter, ...); flagged=true or unread=true for only those; priority any, high, medium or low; since a date or an RFC 3339 time; from a sender's address or name. One row a message, keyed by its id: from, to, cc, subject, preview, received, folder, unread, flagged, priority, kind, attachment, replied; no body. A run over your mail is yours alone: nobody else sees it, and it is never written back).\nA document: {kind: \"text\", text, title} (at most 2 MiB; a form feed marks a page, a blank line a paragraph), {kind: \"google_doc\", connection_id, document_id} or {kind: \"word\", connection_id, drive_id, item_id} (a Word document in OneDrive or SharePoint).\nA mapping: {<field the question looks at>: <column of the list>}.\n\nA refusal says what to do next; one that ends with a code in brackets ([NOT_ACTIVE], [NOT_READY], [NO_TEST_ROWS], [NOT_WRITABLE], [NOT_EMPTY], ...) names why. When saved questions are not switched on for the workspace, they are not offered there yet: stop and tell the person.";
+pub(crate) const TOOL_REFERENCE: &str = "Saved questions: a question with fixed answers asked about every row of a list. Each row gets an answer and Sure (it stands) or Check (a person settles it). Every call names the workspace: workspace_id, else the session's.\n\nActions:\n- list: the saved questions you can see; archived=true for the ones put away; limit.\n- templates: the starter templates to copy (key, name, what a row is, the question). An unchanged copy needs fewer labeled rows before it may answer on its own.\n- tables: the decision tables you can see: lists the workspace keeps whole (every row and column), made in the Decision Tables tab, with their table_id, columns, rows and questions; archived=true for the ones put away; limit. Run an active question over one with source {kind: \"table\", table_id}: its rows keep the table's keys, and the run becomes that question's column of the table.\n- get: question_id, version (else the one that answers, else the newest): the question with its revision, that version's spec and what trying it came to, its versions, and how many rows are labeled.\n- create: name, then spec, or template (a starter template's key, which templates lists) to save a copy of it; shared (default true). It is a draft: it answers nothing until a version is tried and activated.\n- version: question_id, spec, expected_revision (the revision get shows). A change is a new version; the shape stays.\n- label: question_id, rows=[{key, fields: {<field>: <value>}, want: {<question key, or \"answer\" for the row's answer>: <answer>}}]. The answers are the person's own, never your guesses. A row labeled before takes the new label. Without rows: the labeled rows.\n- sample: question_id, rows=[{key, fields}] from the list (up to 200), pick (how many, default 25), version: the rows worth asking the person to label, spread over every kind of answer, unclear ones first.\n- try: question_id, version (else the newest), and who answers: bison (the default; its trial decides whether the version may answer on its own) or mammoth, the second answerer (a version tried on it too has it answer the rows of a run bison gives no answer to). Tries it on the labeled rows and says in plain words what it came to. A question that decides about people (a job, credit, a place to live or insurance) is kept for a person: none of its rows is Sure, and each comes back as Check, about a person.\n- activate: question_id, version, expected_revision: lets a version its trial calls ready answer on its own.\n- describe: question_id, source (or rows): the list's columns with a few values each, the fields the question looks at, and the ones the list lacks (name their columns with mapping).\n- run: question_id, source (or rows), mapping, document: asks an active question about every row, in the background; answers with the run and an estimate (rows, credits at most, minutes at least). With document it is a requirement check, for a match question of one requirement field and one passage field asked as one yes-or-no question, such as a copy of the requirement-match starter template (Requirement check): each row's requirement is asked about the 3 passages of the document that speak to it best. A sure yes quotes its passage; a requirement no passage says yes to comes back as Check, not found in the document.\n- status: question_id, run_id: how far a run is (answered, sure, to check) and its spot checks; without run_id, the question's runs.\n- results: question_id, run_id, which=all|check|sure, after (the next a page gave), limit (default 25): rows with their answer, Sure or Check and why, and the person's call. which=check includes Check and unanswered rows to decide AND Sure spot checks to confirm; report both groups using the review summary for this page. A requirement check's row has its requirement, the passage its answer rests on and where that is (requirement, passage, where).\n- export: question_id, run_id: the run's rows as a CSV, done or not: row, the fields the question looks at, its answer (the person's call first), Sure or check, Why, and each question's answer when it asks more than one. The text shows the first rows; the structured result has the whole file (csv).\n- answer: question_id, fields={<field>: <value>}, key, mapping: one row now, by an active question; an answer kept for the same row is read, not asked again.\n- cancel, resume: question_id, run_id: stop a run; go on with a paused or stalled one.\n- write_back: question_id, run_id, mapping: writes a finished run's answers where its list lives. A Google Sheet or an Excel workbook gets two columns right of the list's range (the answer, and Sure, Check or Your call), recorded under session_id (default: the session's). An audience gets two properties on each contact: the answer under attribute (default: the question's name; at most 26 letters, digits or _) and Sure, Check or Your call under the same name with _sure_or_check. Any other list (rows, a CSV, Notion, Linear, a repository's issues, Jira, your mail): export it.\n- watch: the nightly watch. Each night every answerer is asked the starter templates' made-up rows again and compared with its last reference: steady, moved (what answers changed, so the active questions it answers are checked again) or a new reference, with its counts; and this workspace's checks of the last 30 days by outcome.\n- checks: question_id: the question's checks, newest first. A check asks the labeled rows again after the answerer changed, or after a person corrected enough rows, and says whether the numbers moved and why. One that finds the version sure and wrong on a labeled row holds it: it still answers, but every row is Check (held) until a person takes the check or tries the version again.\n- take_check: question_id, check_id: what a done check chose becomes the version's trial on its answerer, which ends a hold. Only when the person says so.\n- suggestions: what the workspace could decide next, from its own open work, each with why; a question rank takes. project_id, else the session's.\n- rank: question (one sentence, at most 300 characters), and what to rank: options (two to eight, a few words each), rows=[{key, fields}] (a list of your own), or source {kind: tickets|todos|docs|decisions}, {kind: \"issues\", repository_id} or {kind: \"table\", table_id}; without any of them the question says it. Weighs up to 100 items against each other and against the workspace's own records, and answers with the order, a verdict and a reason for each and the records it rests on ([1], [2]). It waits up to 40 seconds; when it is still working, read it with ranking. Private to the person until shared. for_all=true weighs only what everyone in the project may read, for one to share. A question that decides about a person's job, credit, home or insurance is not ranked.\n- ranking: ranking_id: one ranking, waiting for it when it is still working.\n- rankings: the person's recent rankings and those shared with them.\n- choose: ranking_id, key (an item's key in it). Without title nothing is saved: it shows the decision the choice would become. With title, why and team (true for everyone who reads the project, false for the person alone), and optionally review_on (YYYY-MM-DD, when to look at it again) and expected (what should come of it), it is saved as a decision, with the other options and why not. Only when the person has said which one and agreed to the words.\n- share: ranking_id, shared (default true; false takes it back): everyone who reads the project sees it. Nothing is shared when it rests on what not all of them may read; it then names those. Only when the person says so.\n\nA spec, sent without lines (trying chooses them): {spec: 1, shape: screen|sort|rate|checklist|match, about: \"what a row is\", show: [the fields it looks at], questions: [{key, ask, type: noul (yes or no) or choice, options: [{key, means}] with one keyed \"none\"}], pair: {first: [fields], second: [fields]} (match only, without show), rollup: {rule: all|any|at_least, k} (checklist only)}.\nA source: {kind: \"rows\", rows: [{key, fields}]}, {kind: \"csv\", text, key_column}, {kind: \"audience\", audience_id}, {kind: \"sheet\", connection_id, spreadsheet_id, range, key_column}, {kind: \"excel\", connection_id, drive_id, item_id, worksheet_id, range, key_column}, {kind: \"notion\", connection_id, data_source_id} (one row a page, each property a field), {kind: \"linear\", connection_id, project_id} (a project's issues: identifier, title, state, url), {kind: \"issues\", repository_id, state: open|closed|all} (a repository's issues as ContextStream keeps them in sync; open when left out), {kind: \"jira\", project_key, status} (the Jira issues ContextStream keeps in sync that you may see, newest first: key, summary, description, status, priority, type, assignee, reporter, project, labels, updated; every project's and any status when left out), {kind: \"table\", table_id} (a decision table of the workspace that you may see: every row with every column, keyed as the table keys it; tables lists them), {kind: \"mail\", address, folder, query, type, flagged, priority, since, unread, from} (your own mail, read with your own sign-in or key as ContextStream Mail lets you read it: address is one of your mailboxes; folder inbox (the default), archive, sent, drafts, spam, ignore, trash or id:<a folder's id>; query searches it; type is what triage calls it (customer, newsletter, ...); flagged=true or unread=true for only those; priority any, high, medium or low; since a date or an RFC 3339 time; from a sender's address or name. One row a message, keyed by its id: from, to, cc, subject, preview, received, folder, unread, flagged, priority, kind, attachment, replied; no body. A run over your mail is yours alone: nobody else sees it, and it is never written back).\nA document: {kind: \"text\", text, title} (at most 2 MiB; a form feed marks a page, a blank line a paragraph), {kind: \"google_doc\", connection_id, document_id} or {kind: \"word\", connection_id, drive_id, item_id} (a Word document in OneDrive or SharePoint).\nA mapping: {<field the question looks at>: <column of the list>}.\n\nA refusal says what to do next; one that ends with a code in brackets ([NOT_ACTIVE], [NOT_READY], [NO_TEST_ROWS], [NOT_WRITABLE], [NOT_EMPTY], ...) names why. When saved questions are not switched on for the workspace, they are not offered there yet: stop and tell the person.";
 
 /// The form of a spec, said with a refusal of one.
 const SPEC_FORM: &str = "A spec is {spec: 1, shape: screen|sort|rate|checklist|match, about, show: [fields], questions: [{key, ask, type: noul|choice, options: [{key, means}]}], pair: {first, second} (match only), rollup: {rule: all|any|at_least, k} (checklist only)}, without lines.";
@@ -173,6 +182,18 @@ pub struct QuestionsInput {
     // write_back
     pub session_id: Option<String>,
     pub attribute: Option<String>,
+    // rankings
+    pub ranking_id: Option<String>,
+    pub project_id: Option<String>,
+    pub question: Option<String>,
+    pub options: Option<Vec<String>>,
+    pub for_all: Option<bool>,
+    // choose
+    pub title: Option<String>,
+    pub why: Option<String>,
+    pub team: Option<bool>,
+    pub review_on: Option<String>,
+    pub expected: Option<String>,
 }
 
 /// The live `questions` tool.
@@ -213,6 +234,20 @@ impl QuestionsTool {
             .await
             .0),
         }
+    }
+
+    /// The project a ranking is about: `project_id`, else the session's when
+    /// the call is about the session's workspace.
+    async fn project(&self, input: &QuestionsInput) -> Result<Option<Uuid>> {
+        let given = optional_uuid(input.project_id.as_deref(), "project_id", "a project's id")?;
+        if given.is_some() {
+            return Ok(given);
+        }
+        let (home, project) =
+            super::scope::read_scope_defaults(&self.client, Some(self.session.as_ref())).await;
+        let elsewhere = non_empty(input.workspace_id.as_deref())
+            .is_some_and(|raw| Uuid::parse_str(raw).ok() != home);
+        Ok(project.filter(|_| !elsewhere))
     }
 
     /// The session a write-back to a sheet or a workbook is recorded under:
@@ -270,6 +305,10 @@ impl QuestionsTool {
         input: QuestionsInput,
     ) -> Result<ToolResult> {
         let client = &self.client;
+        if rankings::is_ranking_action(action) {
+            let project = self.project(&input).await?;
+            return rankings::run(client, action, workspace, project, &input).await;
+        }
         match action {
             "list" => {
                 let result = client
@@ -673,7 +712,7 @@ impl ToolHandler for QuestionsTool {
             .string_enum(
                 "action",
                 &crate::schema::with_reference_topic(
-                    "Find Decision Tables with tables and saved rubrics with list. Preview with describe before starting a run",
+                    "rank answers what to decide. Find Decision Tables with tables and saved rubrics with list. Preview with describe before starting a run",
                     TOOL_NAME,
                 ),
                 VALID_ACTIONS,
@@ -681,7 +720,7 @@ impl ToolHandler for QuestionsTool {
             )
             .uuid(
                 "question_id",
-                "The saved question (list shows ids); every action but tables, list, templates, create and watch",
+                "The saved question (list shows ids); every action about one: not tables, list, templates, create, watch or the rankings",
                 false,
             )
             .uuid(
@@ -702,7 +741,7 @@ impl ToolHandler for QuestionsTool {
             )
             .boolean(
                 "shared",
-                "create: shared with the workspace (default true)",
+                "create: shared with the workspace; share: with the project (default true)",
                 false,
             )
             .string(
@@ -724,7 +763,7 @@ impl ToolHandler for QuestionsTool {
                 "rows",
                 json!({
                     "type": "array",
-                    "description": "label: [{key, fields, want}] with the person's answers; sample: [{key, fields}] from the list; describe, run: the list itself when there is no source",
+                    "description": "label: [{key, fields, want}] with the person's answers; sample: [{key, fields}] from the list; describe, run: the list itself when there is no source; rank: the items to put in order",
                     "items": {"type": "object"}
                 }),
                 false,
@@ -738,7 +777,7 @@ impl ToolHandler for QuestionsTool {
             .integer("pick", "sample: how many rows to offer (default 25)", false)
             .object(
                 "source",
-                "describe, run: {kind: table, table_id} from tables, or {kind: rows|csv|audience|sheet|excel|notion|linear|issues|jira|mail, ...} (help topic questions names each kind's fields). A mail run is yours alone.",
+                "rank: {kind: tickets|todos|docs|decisions|issues|table}; describe, run: {kind: table, table_id} from tables, or {kind: rows|csv|audience|sheet|excel|notion|linear|issues|jira|mail, ...} (help topic questions names each kind's fields). A mail run is yours alone.",
                 false,
             )
             .object(
@@ -756,7 +795,11 @@ impl ToolHandler for QuestionsTool {
                 "answer: the row, {<field>: <value>}",
                 false,
             )
-            .string("key", "answer: the row's key, to find its answer again", false)
+            .string(
+                "key",
+                "answer: the row's key, to find its answer again; choose: the item's key in the ranking",
+                false,
+            )
             .string_enum(
                 "which",
                 "results: all rows; check for decisions and Sure spot checks together; sure for Sure answers",
@@ -786,6 +829,48 @@ impl ToolHandler for QuestionsTool {
             .string(
                 "attribute",
                 "write_back to an audience: the contact property the answer goes under (default: the question's name; at most 26 letters, digits or _); Sure, Check or Your call goes under the same name with _sure_or_check",
+                false,
+            )
+            .uuid(
+                "ranking_id",
+                "ranking, choose, share: the ranking (rank and rankings show ids)",
+                false,
+            )
+            .string(
+                "question",
+                "rank: the decision in one sentence, such as \"Which open tickets block the release?\"",
+                false,
+            )
+            .property(
+                "options",
+                json!({
+                    "type": "array",
+                    "description": "rank: two to eight options to compare, a few words each",
+                    "items": {"type": "string"}
+                }),
+                false,
+            )
+            .boolean(
+                "for_all",
+                "rank: weigh only what everyone in the project may read, for one to share",
+                false,
+            )
+            .string(
+                "title",
+                "choose: the decision in one sentence, as the person agreed to it; without it nothing is saved",
+                false,
+            )
+            .string("why", "choose: why this one (default: the ranking's reason)", false)
+            .boolean(
+                "team",
+                "choose: true for the team's decision, false for the person's own; needed to save",
+                false,
+            )
+            .string("review_on", "choose: YYYY-MM-DD, when to look at it again", false)
+            .string("expected", "choose: what should come of it", false)
+            .uuid(
+                "project_id",
+                "rank, rankings, suggestions: the project (default: the session's)",
                 false,
             )
             .uuid("workspace_id", "Workspace ID. Defaults to the session's.", false)
@@ -1144,11 +1229,15 @@ fn advice(
     let target = id_ref("question_id", question);
     let run_ref = id_ref("run_id", run);
     let export = format!("questions(action=\"export\", {target}, {run_ref})");
+    if rankings::is_ranking_action(action) && !(status == 404 && routes_not_there(message)) {
+        return rankings::advice(status, message, refusal_code(message)).map(str::to_string);
+    }
     match status {
         404 if routes_not_there(message) => Some(
             match action {
                 "export" => NO_EXPORT_HERE,
                 "checks" | "take_check" => NO_CHECKS_HERE,
+                ranking if rankings::is_ranking_action(ranking) => rankings::NOT_HERE,
                 _ => NOT_SWITCHED_ON,
             }
             .to_string(),

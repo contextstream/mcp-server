@@ -406,7 +406,7 @@ fn run_path(question_id: Uuid, run_id: Uuid, rest: &str) -> String {
 impl ContextStreamClient {
     /// The workspace a saved-question call names: the one given, else the
     /// session's default. Every route takes one.
-    async fn question_workspace(&self, workspace_id: Option<Uuid>) -> Result<Uuid> {
+    pub(crate) async fn question_workspace(&self, workspace_id: Option<Uuid>) -> Result<Uuid> {
         let config = self.config().await;
         scope_ids_with_defaults(workspace_id, None, &config)
             .0

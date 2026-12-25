@@ -2465,6 +2465,8 @@ const UNKEYED_CREATE_ROUTES: &[&str] = &[
     "questions",
     "questions/*/versions",
     "questions/*/runs",
+    // A ranking is several model calls; a resend would start another one.
+    "decision-tables/rankings",
 ];
 
 fn route_matches_pattern(path: &str, pattern: &str) -> bool {

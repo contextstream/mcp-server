@@ -42,6 +42,7 @@ pub mod parity;
 pub mod path_inside;
 pub mod plan_loops;
 pub mod questions;
+pub mod rankings;
 pub mod rejected_files;
 pub mod remote_checks;
 pub mod retry;
@@ -272,6 +273,7 @@ pub use questions::{
     LabeledRow, ListRow, ListSource, NewQuestion, OneRow, QuestionSpec, RowsPage, RunDocument,
     WriteBack,
 };
+pub use rankings::{NewChoice, NewRanking};
 pub use retry::IngestFailure;
 pub use run_progress::{
     observe_api_answers, sent_credential, ApiAnswer, RunFilter, SentCredential,

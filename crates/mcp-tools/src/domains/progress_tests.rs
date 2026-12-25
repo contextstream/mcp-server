@@ -435,6 +435,78 @@ fn the_agent_is_named_by_its_handle_else_by_its_client_and_session() {
 }
 
 #[test]
+fn a_wait_carries_its_choices_and_the_one_the_run_would_take() {
+    let fixture = Fixture::new();
+    let asked = report_of(
+        &fixture,
+        json!({"waiting": {
+            "on": "person", "question": "Keep the pool warm?",
+            "options": [
+                {"id": "warm", "label": "Keep it warm", "detail": "Starts at once"},
+                {"id": "cold", "label": "Let it sleep"},
+            ],
+            "recommended": "warm",
+        }}),
+    );
+    assert_eq!(
+        asked.body["waiting"],
+        json!({
+            "on": "person", "question": "Keep the pool warm?",
+            "options": [
+                {"id": "warm", "label": "Keep it warm", "detail": "Starts at once"},
+                {"id": "cold", "label": "Let it sleep"},
+            ],
+            "recommended": "warm",
+        })
+    );
+    // Words alone are a choice too, known by those words, and the one
+    // recommended may be named by its words.
+    let words = report_of(
+        &fixture,
+        json!({"waiting": {"question": "Which?", "options": ["Postgres", "SQLite"], "recommended": "SQLite"}}),
+    );
+    assert_eq!(
+        words.body["waiting"]["options"],
+        json!([{"id": "Postgres", "label": "Postgres"}, {"id": "SQLite", "label": "SQLite"}])
+    );
+    assert_eq!(words.body["waiting"]["recommended"], "SQLite");
+    let id = report_of(
+        &fixture,
+        json!({"waiting": {"question": "Which?", "options": [{"id": "a", "label": "One"}, {"id": "b", "label": "Two"}], "recommended": "Two"}}),
+    );
+    assert_eq!(id.body["waiting"]["recommended"], "b");
+    // No choices: the question alone, as before.
+    let plain = report_of(
+        &fixture,
+        json!({"waiting": {"question": "Which?", "options": [], "recommended": "a"}}),
+    );
+    assert_eq!(
+        plain.body["waiting"],
+        json!({"on": "person", "question": "Which?"})
+    );
+}
+
+#[test]
+fn choices_the_api_would_drop_are_refused_here() {
+    for (waiting, says) in [
+        (json!({"options": "a or b"}), "must be a list"),
+        (json!({"options": ["one"]}), "2 to 6 choices, not 1"),
+        (json!({"options": ["a", "a"]}), "its own id"),
+        (json!({"options": [{"id": "a"}, "b"]}), "needs a label"),
+        (
+            json!({"options": ["a", "b"], "recommended": "c"}),
+            "one of waiting.options",
+        ),
+    ] {
+        let refused = match waiting_argument(Some(&waiting)) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("{waiting} was taken"),
+        };
+        assert!(refused.contains(says), "{waiting}: {refused}");
+    }
+}
+
+#[test]
 fn the_status_follows_what_the_call_says() {
     let fixture = Fixture::new();
 

@@ -205,7 +205,7 @@ fn the_tool_is_listed_with_its_actions_and_a_portable_description() {
     assert!(properties["question_id"]["description"]
         .as_str()
         .unwrap()
-        .contains("but tables"));
+        .contains("not tables"));
     assert_eq!(
         schema["properties"]["which"]["enum"],
         json!(["all", "check", "sure"])

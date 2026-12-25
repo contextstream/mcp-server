@@ -551,7 +551,9 @@ fn write_observation_labels(name: &str, input: &Value) -> Option<(&'static str, 
             _ => None,
         },
         // `label` without rows reads the labeled rows; list, templates, get,
-        // describe, status, results, export, watch and checks are reads.
+        // describe, status, results, export, watch and checks are reads, and
+        // so are suggestions, ranking and rankings. `choose` without a title
+        // only shows what it would save.
         "questions" => Some((
             "questions",
             match input_action(input)? {
@@ -567,6 +569,9 @@ fn write_observation_labels(name: &str, input: &Value) -> Option<(&'static str, 
                 "resume" => "resume",
                 "write_back" => "write_back",
                 "take_check" => "take_check",
+                "rank" => "rank",
+                "choose" if input.get("title").is_some_and(|title| !title.is_null()) => "choose",
+                "share" => "share",
                 _ => return None,
             },
         )),
@@ -2149,7 +2154,18 @@ mod acceleration_observation_tests {
             write_observation_labels("questions", &json!({"action": "take_check"})),
             Some(("questions", "take_check"))
         );
-        for read in ["watch", "checks"] {
+        assert_eq!(
+            write_observation_labels("questions", &json!({"action": "choose", "title": "Ship"})),
+            Some(("questions", "choose"))
+        );
+        for read in [
+            "watch",
+            "checks",
+            "suggestions",
+            "ranking",
+            "rankings",
+            "choose",
+        ] {
             assert_eq!(
                 write_observation_labels("questions", &json!({"action": read})),
                 None,
@@ -2962,9 +2978,14 @@ fn discovery_hints(name: &str, metadata: &ToolMetadata) -> DiscoveryHints {
                 "requirement check",
                 "check requirements against a document",
                 "nightly watch",
+                "help me decide",
+                "which should we do first",
+                "rank options",
+                "compare options",
+                "what should we decide next",
             ],
-            tags: &["questions", "tables", "rubrics", "lists", "rows", "answers", "review", "runs"],
-            when_to_use: "Ask a saved question with fixed answers about every row of a list (leads, tickets, Jira issues, your own mail, contracts): find or save one, label rows with the person's answers, try it, activate it, run it on a list or answer one row, check a list of requirements against a document, read which rows are Sure and which a person checks, export a run as a CSV, write its answers back to a Google Sheet, an Excel workbook or an audience, and read the nightly watch's checks of its answers.",
+            tags: &["questions", "ranking", "tables", "rubrics", "lists", "rows", "answers", "review", "runs"],
+            when_to_use: "Help a person decide: put tickets, issues, docs or named options in order with reasons and the records they rest on, then save the one they choose as a decision. Or ask a saved question with fixed answers about every row of a list (leads, tickets, Jira issues, your own mail, contracts): find or save one, label rows with the person's answers, try it, activate it, run it on a list or answer one row, check a list of requirements against a document, read which rows are Sure and which a person checks, export a run as a CSV, write its answers back to a Google Sheet, an Excel workbook or an audience, and read the nightly watch's checks of its answers.",
             avoid_when: "Do not use for questions about the codebase or memory (search, answer, memory), or to label rows with your own guesses: labels are the person's answers.",
             examples: &[
                 "use my saved question as a rubric in a skill",

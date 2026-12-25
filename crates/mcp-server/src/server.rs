@@ -431,7 +431,13 @@ fn contextstream_status_metadata(name: &str, title: &str, read_only: bool) -> se
             "write_back": "Writing answers back where the list lives",
             "watch": "Reading the nightly watch of saved questions",
             "checks": "Listing a question's checks",
-            "take_check": "Taking a check of a question"
+            "take_check": "Taking a check of a question",
+            "suggestions": "Reading what to decide next",
+            "rank": "Ranking the options for a decision",
+            "ranking": "Reading a ranking",
+            "rankings": "Listing rankings",
+            "choose": "Choosing from a ranking",
+            "share": "Sharing a ranking with the project"
         });
     } else if name == "memory" {
         metadata["actions"] = serde_json::json!({
@@ -4334,7 +4340,7 @@ mod tests {
             // New row for plan loops contract v1.3: the live progress tool
             // (report, get, list). No argument is required.
             "progress",
-            "859c47a825f5cff316f204bc6ca79db541137f5169c5a25df66a46a976c10769",
+            "a1401865aa6858088725fda8f5d200f87d0d563d1929e8e87e5c1c661c7f8039",
         ),
         (
             // Additive: action=working_set with `add`, `remove` and `clear`
@@ -4361,7 +4367,7 @@ mod tests {
             // and the decision tables (`tables`); additive only
             // (later_inputs_only_add_to_the_questions_schema).
             "questions",
-            "eeccc2818061d1d8d4673959446b61a9cd3feee8e249051ca13391e71e43d059",
+            "1a663a2946cf6d92e9e2fc76d44689455c7e8866e999d6064d0dfbb150f202b9",
         ),
         (
             "reminder",
@@ -5113,7 +5119,17 @@ mod tests {
         // parameters to `progress`. Without them the schema is exactly the
         // contract v1.3 gave it, so a report, a read and every other
         // parameter are unchanged, and still nothing is required.
-        let tools = contextstream_tools_list(&test_registry(Config::default()), None);
+        // What a person may choose from (`waiting.options`, `waiting.recommended`)
+        // came later and is taken out the same way.
+        let mut tools = contextstream_tools_list(&test_registry(Config::default()), None);
+        for tool in tools.iter_mut().filter(|tool| tool["name"] == "progress") {
+            let waiting = tool["inputSchema"]["properties"]["waiting"]["properties"]
+                .as_object_mut()
+                .expect("waiting properties");
+            for (input, kind) in [("options", "array"), ("recommended", "string")] {
+                assert_eq!(waiting.remove(input).expect(input)["type"], kind, "{input}");
+            }
+        }
         assert_eq!(
             schema_contract_without(
                 &tools,
@@ -5197,8 +5213,8 @@ mod tests {
         // answers go under (`attribute`), the starter templates (`templates`),
         // who answers a trial (`model`), a requirement check's `document`,
         // the nightly watch (`watch`, `checks`, `take_check` and its
-        // `check_id`) and the decision tables (`tables`) came after the tool's
-        // first contract. Without them the schema is exactly that contract, so
+        // `check_id`), the decision tables (`tables`) and the rankings (`rank`
+        // to `share`, with their inputs) came after the tool's first contract. Without them the schema is exactly that contract, so
         // every other action and parameter is unchanged.
         let tools = tools_with_questions(&test_registry(Config::default()));
         assert_eq!(
@@ -5211,9 +5227,30 @@ mod tests {
                     "tables",
                     "watch",
                     "checks",
-                    "take_check"
+                    "take_check",
+                    "suggestions",
+                    "rank",
+                    "ranking",
+                    "rankings",
+                    "choose",
+                    "share"
                 ],
-                &["attribute", "model", "document", "check_id"]
+                &[
+                    "attribute",
+                    "model",
+                    "document",
+                    "check_id",
+                    "ranking_id",
+                    "project_id",
+                    "question",
+                    "options",
+                    "for_all",
+                    "title",
+                    "why",
+                    "team",
+                    "review_on",
+                    "expected"
+                ]
             ),
             "ce91789331c82c91d5f63f43295062ed24121d308c7b19a68f3f1ad72feaa2b5"
         );
@@ -5269,7 +5306,13 @@ mod tests {
                 "write_back",
                 "watch",
                 "checks",
-                "take_check"
+                "take_check",
+                "suggestions",
+                "rank",
+                "ranking",
+                "rankings",
+                "choose",
+                "share"
             ])
         );
         assert_eq!(questions["annotations"]["readOnlyHint"], false);
@@ -5344,6 +5387,15 @@ mod tests {
                 &serde_json::json!({"action": "take_check"})
             ),
             "Taking a check of a question"
+        );
+        assert_eq!(
+            contextstream_call_title(
+                "questions",
+                "Saved Questions",
+                false,
+                &serde_json::json!({"action": "rank"})
+            ),
+            "Ranking the options for a decision"
         );
     }
 

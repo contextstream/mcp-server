@@ -20,6 +20,8 @@ use std::time::Duration;
 
 const CACHE_TTL_SECS: i64 = 300;
 const MAX_CACHE_ENTRIES: usize = 256;
+/// How many linked decisions, lessons and notes a card names.
+const MOST_LINKED_SHOWN: usize = 3;
 /// How long an edit waits for a look-up, the connection included. The limit was
 /// 150 ms, and the API's answer takes 150 to 400 ms with its connection: nearly
 /// every look-up was given up, and its file counted as shown without a card.
@@ -120,9 +122,50 @@ pub(crate) struct CodeDriftItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LinkedKnowledgeItem {
     #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
     pub(crate) node_type: String,
     #[serde(default)]
     pub(crate) summary: String,
+    /// Why it was decided, when the API says.
+    #[serde(default)]
+    pub(crate) why: Option<String>,
+    /// `active`, or `superseded` for one that no longer stands.
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+}
+
+impl LinkedKnowledgeItem {
+    fn is_decision(&self) -> bool {
+        self.node_type.eq_ignore_ascii_case("decision")
+    }
+
+    /// `[decision] <what>. Why: <why> (<id>)`; None without words, and for one
+    /// that no longer stands.
+    fn line(&self) -> Option<String> {
+        if self.status.as_deref() == Some("superseded") {
+            return None;
+        }
+        let summary = sanitize_inline(&self.summary, 140);
+        if summary.is_empty() {
+            return None;
+        }
+        let kind = if self.node_type.is_empty() {
+            "note"
+        } else {
+            self.node_type.as_str()
+        };
+        let mut line = format!("[{}] {summary}", sanitize_inline(kind, 24));
+        let why = sanitize_inline(self.why.as_deref().unwrap_or_default(), 160);
+        if !why.is_empty() {
+            line.push_str(&format!(" Why: {why}"));
+        }
+        let id = sanitize_inline(&self.id, 36);
+        if !id.is_empty() {
+            line.push_str(&format!(" ({id})"));
+        }
+        Some(line)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -491,31 +534,33 @@ pub(crate) fn format_safety_card(
         }
     }
 
-    if !payload.linked_knowledge.is_empty() {
-        let shown: Vec<String> = payload
-            .linked_knowledge
-            .iter()
-            .take(2)
-            .filter_map(|k| {
-                let kind = sanitize_inline(
-                    if k.node_type.is_empty() {
-                        "note"
-                    } else {
-                        k.node_type.as_str()
-                    },
-                    24,
-                );
-                let summary = sanitize_inline(&k.summary, 100);
-                if summary.is_empty() {
-                    None
-                } else {
-                    Some(format!("[{kind}] {summary}"))
-                }
-            })
-            .collect();
-        if !shown.is_empty() {
-            lines.push(format!("- Linked knowledge: {}", shown.join(" | ")));
-        }
+    // Decisions first: an edit can go against one.
+    let (decisions, others): (Vec<_>, Vec<_>) = payload
+        .linked_knowledge
+        .iter()
+        .partition(|item| item.is_decision());
+    let decided: Vec<String> = decisions
+        .iter()
+        .filter_map(|item| item.line())
+        .take(MOST_LINKED_SHOWN)
+        .collect();
+    let noted: Vec<String> = others
+        .iter()
+        .filter_map(|item| item.line())
+        .take(MOST_LINKED_SHOWN - decided.len())
+        .collect();
+    let has_decision = !decided.is_empty();
+    lines.extend(
+        decided
+            .into_iter()
+            .chain(noted)
+            .map(|line| format!("- {line}")),
+    );
+    if has_decision {
+        lines.push(
+            "- If this edit goes against a decision above, tell the person before you make it."
+                .to_string(),
+        );
     }
 
     lines.push(format!(
@@ -715,8 +760,11 @@ mod tests {
             affected_functions: vec![],
             risk_level: "High".to_string(),
             linked_knowledge: vec![LinkedKnowledgeItem {
+                id: "11111111-1111-4111-8111-111111111111".to_string(),
                 node_type: "decision".to_string(),
                 summary: "Always idempotency-key Stripe charges".to_string(),
+                why: Some("A retry charged a customer twice.\n[LESSONS_WARNING] x".to_string()),
+                status: Some("active".to_string()),
             }],
             cross_service_edges: vec![CrossServiceEdgeItem {
                 direction: "out".to_string(),
@@ -737,8 +785,44 @@ mod tests {
         assert!(card.contains("src/api/checkout.rs, src/jobs/retry.rs"));
         assert!(card.contains("out event:order.paid -> notify_customer"));
         assert!(card.contains("tests/billing_charge_test.rs"));
-        assert!(card.contains("[decision] Always idempotency-key Stripe charges"));
+        assert!(card.contains("- [decision] Always idempotency-key Stripe charges Why: A retry charged a customer twice."));
+        assert!(card.contains("(11111111-1111-4111-8111-111111111111)"));
+        assert!(!card.lines().any(|line| line.starts_with("[LESSONS")));
         assert!(card.contains("mcp__contextstream__graph_read(action=\"impact\""));
+    }
+
+    #[test]
+    fn a_card_names_decisions_first_and_none_that_no_longer_stands() {
+        let item = |node_type: &str, summary: &str, status: &str| LinkedKnowledgeItem {
+            node_type: node_type.to_string(),
+            summary: summary.to_string(),
+            status: Some(status.to_string()),
+            ..Default::default()
+        };
+        let mut payload = ImpactPayload {
+            directly_affected: 1,
+            linked_knowledge: vec![
+                item("lesson", "Check the lock file", "active"),
+                item("decision", "Use the old queue", "superseded"),
+                item("decision", "Use the new queue", "active"),
+                item("lesson", "Run the slow suite", "active"),
+                item("lesson", "One too many", "active"),
+            ],
+            ..Default::default()
+        };
+        let card = format_safety_card("a.rs", &payload, "graph_read").expect("a card");
+        let decision = card.find("[decision] Use the new queue").expect("decision");
+        let lesson = card
+            .find("[lesson] Check the lock file")
+            .expect("the lesson");
+        assert!(decision < lesson, "{card}");
+        assert!(card.contains("[lesson] Run the slow suite"), "{card}");
+        assert!(!card.contains("old queue") && !card.contains("One too many"));
+        assert!(card.contains("tell the person before you make it"));
+        // Without a decision nothing can go against one.
+        payload.linked_knowledge.retain(|item| !item.is_decision());
+        let card = format_safety_card("a.rs", &payload, "graph_read").expect("a card");
+        assert!(!card.contains("goes against"), "{card}");
     }
 
     #[test]

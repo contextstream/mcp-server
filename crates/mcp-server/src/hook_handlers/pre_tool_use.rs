@@ -1291,19 +1291,14 @@ fn is_contextstream_read_only_operation(tool_name: &str, tool_input: &Value) -> 
         "progress" => true,
         // Saved questions: the reads, the nightly watch's among them. A save,
         // a label, a trial, a run, an answer or a check taken changes
-        // something.
-        "questions" => matches!(
-            action.as_str(),
-            "list"
-                | "templates"
-                | "get"
-                | "status"
-                | "results"
-                | "export"
-                | "describe"
-                | "watch"
-                | "checks"
-        ),
+        // something. So do asking for a ranking, sharing one and choosing
+        // from one; a choice without a title only shows what it would save.
+        "questions" => match action.as_str() {
+            "list" | "templates" | "tables" | "get" | "status" | "results" | "export"
+            | "describe" | "watch" | "checks" | "suggestions" | "ranking" | "rankings" => true,
+            "choose" => first_str(tool_input, &["title"]).is_none(),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -5953,6 +5948,7 @@ mod tests {
         for action in [
             "list",
             "templates",
+            "tables",
             "get",
             "status",
             "results",
@@ -5960,6 +5956,11 @@ mod tests {
             "describe",
             "watch",
             "checks",
+            "suggestions",
+            "ranking",
+            "rankings",
+            // Without a title it shows what it would save.
+            "choose",
         ] {
             assert!(
                 !is_likely_state_changing_tool(
@@ -5981,6 +5982,8 @@ mod tests {
             "answer",
             "write_back",
             "take_check",
+            "rank",
+            "share",
         ] {
             assert!(
                 is_likely_state_changing_tool(
@@ -5992,6 +5995,12 @@ mod tests {
                 "{action}"
             );
         }
+        assert!(is_likely_state_changing_tool(
+            "questions",
+            &serde_json::json!({"action": "choose", "title": "Ship on Friday"}),
+            true,
+            "questions"
+        ));
     }
 
     #[test]

@@ -6,6 +6,12 @@
   - The session goes on as it was. After such an update the server began a new one by itself, and a choice not to save the conversation (`save_exchange: false`) was gone, so later exchanges could be saved again. The new version now knows that choice, the session's workspace, project and folder, the run that `progress` reports, and whether ContextStream is off in that folder.
   - The version that is replaced does this. It holds for updates from this version on, not yet for the update to it. On Windows an update takes effect with the next start, as before.
 - **A second `init` keeps your choice not to save a conversation.** Agents call `init` again in the middle of one, after a compaction for example. That forgot `save_exchange: false`, and later exchanges could be saved again. The choice now stays until you say otherwise, or until `init` names another session.
+- **Help a person decide.** `questions(action="rank", question="...")` puts tickets, todos, docs, decisions, a repository's issues, a decision table, rows of your own or two to eight named options in order. Each item has a verdict, a reason and the records of the workspace it rests on. `ranking` reads one again, `rankings` lists the recent ones, and `suggestions` says what the workspace could decide next.
+  - `choose` saves the person's choice as a decision, with the other options and why not. Without a `title` it only shows what it would save. With one it needs `team`: true for everyone who reads the project, false for the person alone.
+  - A ranking is private to the person until `share` shows it to the project. Nothing is shared when it rests on something not all of them may read.
+- **A question to a person can carry its choices.** `progress` takes `options` and `recommended` in `waiting`. The person sees a card and answers with one press.
+- **The card ahead of an edit names decisions first.** It shows each decision with its id, leaves out those that no longer stand, and gives the reason where the server sends one.
+- **`questions(action="tables")` counts as a read** in the hooks.
 
 ## 1.0.217
 

@@ -9656,7 +9656,7 @@ impl ToolHandler for ContextTool {
                 // Attempt a fast hook overlay to pick up any new flash entries
                 let hook_overlay = self
                     .client
-                    .context_fast_for_checkout(
+                    .context_fast_overlay(
                         workspace_id,
                         project_id,
                         context_session_id.as_deref(),

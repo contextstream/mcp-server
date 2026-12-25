@@ -17277,6 +17277,30 @@ impl ContextStreamClient {
         .await
     }
 
+    /// [`Self::context_fast_for_checkout`] for an answer that shows only what is
+    /// new in it, such as notices. It says that it does not show earlier work
+    /// that fits the message, so the answer does not wait for a look for it.
+    pub async fn context_fast_overlay(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        session_id: Option<&str>,
+        user_message: Option<&str>,
+        folder_path: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut body = self
+            .fast_context_body(
+                workspace_id,
+                project_id,
+                session_id,
+                user_message,
+                folder_path,
+            )
+            .await;
+        body["want_message_finds"] = serde_json::json!(false);
+        self.post_fast_context(body).await
+    }
+
     /// [`Self::context_fast_for_checkout`], also asking the hook to save the
     /// exchange (`user_message`, and `exchange.assistant_message`) to the
     /// session's transcript after its answer. The answer's `exchange_saved`
@@ -17290,6 +17314,36 @@ impl ContextStreamClient {
         folder_path: Option<&str>,
         exchange: Option<&FastContextExchange>,
     ) -> Result<serde_json::Value> {
+        let mut body = self
+            .fast_context_body(
+                workspace_id,
+                project_id,
+                session_id,
+                user_message,
+                folder_path,
+            )
+            .await;
+        if let Some(exchange) = exchange {
+            body["save_exchange"] = serde_json::json!(true);
+            if let Some(message) = exchange.assistant_message.as_deref() {
+                body["assistant_message"] = serde_json::json!(message);
+            }
+            if let Some(name) = exchange.client_name.as_deref() {
+                body["client_name"] = serde_json::json!(name);
+            }
+        }
+        self.post_fast_context(body).await
+    }
+
+    /// The request for a fast context, before what only some callers ask of it.
+    async fn fast_context_body(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        session_id: Option<&str>,
+        user_message: Option<&str>,
+        folder_path: Option<&str>,
+    ) -> serde_json::Value {
         let config = self.config.read().await;
         let is_http = config.is_http_transport;
         let (ws_id, proj_id) = scope_ids_with_defaults(workspace_id, project_id, &config);
@@ -17340,16 +17394,10 @@ impl ContextStreamClient {
             body["installation_id"] = serde_json::json!(scope.installation_id);
             body["checkout_locator"] = serde_json::json!(scope.checkout_locator);
         }
-        if let Some(exchange) = exchange {
-            body["save_exchange"] = serde_json::json!(true);
-            if let Some(message) = exchange.assistant_message.as_deref() {
-                body["assistant_message"] = serde_json::json!(message);
-            }
-            if let Some(name) = exchange.client_name.as_deref() {
-                body["client_name"] = serde_json::json!(name);
-            }
-        }
+        body
+    }
 
+    async fn post_fast_context(&self, body: serde_json::Value) -> Result<serde_json::Value> {
         self.post_with_options(
             "/context/hook",
             body,
@@ -32181,6 +32229,46 @@ mod tests {
         assert_eq!(body(1)["assistant_message"], "done");
         assert_eq!(body(1)["client_name"], "claude-code");
         assert_eq!(body(1)["user_message"], "continue");
+        // Both show what fits the message.
+        assert!(body(0).get("want_message_finds").is_none());
+        assert!(body(1).get("want_message_finds").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_overlay_asks_for_the_same_fast_context_without_what_it_does_not_show() {
+        let ready = serde_json::json!({"context": "ready"}).to_string();
+        let (client, server) =
+            client_with_http_sequence(vec![("200 OK", ready.clone()), ("200 OK", ready)]).await;
+        let (workspace_id, project_id) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+        let (session_id, message) = (Some("session-1"), Some("continue"));
+        client
+            .context_fast_for_checkout(workspace_id, project_id, session_id, message, None)
+            .await
+            .expect("fast context");
+        client
+            .context_fast_overlay(workspace_id, project_id, session_id, message, None)
+            .await
+            .expect("overlay");
+        let requests = server.await.expect("fast context server");
+        let body = |n: usize| -> serde_json::Value {
+            let (_, body) = requests[n].split_once("\r\n\r\n").expect("a body");
+            serde_json::from_str(body).expect("a JSON body")
+        };
+        let (shown, overlay) = (body(0), body(1));
+        assert!(shown.get("want_message_finds").is_none());
+        assert_eq!(overlay["want_message_finds"], false);
+        // Not the caller's identity: other tests change where it is read from.
+        for same in [
+            "workspace_id",
+            "project_id",
+            "session_id",
+            "coordination_session_id",
+            "user_message",
+            "consume_notices",
+        ] {
+            assert!(!shown[same].is_null(), "{same} is sent");
+            assert_eq!(shown[same], overlay[same], "{same}");
+        }
     }
 
     #[tokio::test]

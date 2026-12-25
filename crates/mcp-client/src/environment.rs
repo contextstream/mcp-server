@@ -24,6 +24,10 @@
 //! version. So a warm-up (`prepare`), which a hook sends by itself when a
 //! session starts in a repository, asks them in a folder outside it
 //! ([`folder_outside`]): only a command that somebody ran asks in its folder.
+//! Even then a tool is asked outside when a file of the repository may make it
+//! start a program or a script the repository brings along
+//! ([`own_programs::may_answer`]). The service reads the versions a repository
+//! pins by itself.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -35,6 +39,8 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+
+use crate::own_programs;
 
 /// `off`, `0`, `false`, `no` or `disabled` sends no `environment` at all, and
 /// the service then treats it as unknown.
@@ -91,8 +97,9 @@ async fn describe_using(
     program: impl Fn(&str) -> Option<PathBuf>,
     hidden: &Names,
 ) -> Value {
+    let outside = folder_outside(root, dirs::home_dir());
     let folder = if request.get("prepare").and_then(Value::as_bool) == Some(true) {
-        folder_outside(root, dirs::home_dir())
+        outside.clone()
     } else {
         probe_folder(
             root,
@@ -100,9 +107,14 @@ async fn describe_using(
         )
     };
     let names = tool_names(request);
-    let (program, folder) = (&program, &folder);
+    let (program, folder, outside) = (&program, &folder, &outside);
     let answers = futures::future::join_all(names.iter().map(|name| async move {
         let program = program(name.as_str())?;
+        let folder = if own_programs::may_answer(name, folder, root) {
+            outside
+        } else {
+            folder
+        };
         version_of(name, program.as_os_str(), folder, PROBE_LIMIT, hidden).await
     }))
     .await;

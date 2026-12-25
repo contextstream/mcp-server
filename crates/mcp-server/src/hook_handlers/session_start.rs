@@ -206,7 +206,13 @@ pub async fn handle() -> Result<()> {
                     }
                 },
                 fetch_initial_context(&config),
-                fetch_hook_context(&config, session_id, &cwd, cursor),
+                fetch_hook_context(
+                    &config,
+                    session_id,
+                    &cwd,
+                    cursor,
+                    super::client_name(&input),
+                ),
                 ensure_remote_checks_hints(&config),
             )
         }
@@ -1154,7 +1160,15 @@ fn render_initial_context(
 /// Body for POST /api/v1/context/hook as this hook sends it: the prompt hook's
 /// scope, with `hook_type=session_start` (the API adds the [COACHING] block of
 /// rules the person taught their agent for this hook type too).
-fn standing_rules_body(config: &ApiConfig, session_id: &str, cwd: &str, cursor: bool) -> Value {
+/// `client` is who runs the hook, where `editor` does not say it
+/// ([`super::client_name`]).
+fn standing_rules_body(
+    config: &ApiConfig,
+    session_id: &str,
+    cwd: &str,
+    cursor: bool,
+    client: Option<&str>,
+) -> Value {
     let mut body = serde_json::Map::new();
     if let Some(ref ws_id) = config.workspace_id {
         body.insert("workspace_id".to_string(), Value::String(ws_id.clone()));
@@ -1192,6 +1206,9 @@ fn standing_rules_body(config: &ApiConfig, session_id: &str, cwd: &str, cursor: 
     let editor = if cursor { "cursor" } else { "claude" };
     body.insert("editor".to_string(), Value::String(editor.to_string()));
     body.insert("harness".to_string(), Value::String(editor.to_string()));
+    if let Some(client) = client {
+        body.insert("client_name".to_string(), Value::String(client.to_string()));
+    }
     body.insert("transport".to_string(), Value::String("hook".to_string()));
     if let Some(agent_name) = mcp_client::agent_handle::agent_handle(Some(cwd)) {
         body.insert("agent_name".to_string(), Value::String(agent_name));
@@ -1229,13 +1246,16 @@ async fn fetch_hook_context(
     session_id: &str,
     cwd: &str,
     cursor: bool,
+    client: Option<&str>,
 ) -> Option<String> {
     let url = format!("{}/api/v1/context/hook", config.api_url);
     let response = super::api_http_client()
         .post(&url)
         .header("X-API-Key", &config.api_key)
         .header("Content-Type", "application/json")
-        .json(&standing_rules_body(config, session_id, cwd, cursor))
+        .json(&standing_rules_body(
+            config, session_id, cwd, cursor, client,
+        ))
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await
@@ -1506,17 +1526,21 @@ mod tests {
             workspace_id: Some("ws".into()),
             project_id: Some("proj".into()),
         };
-        let body = standing_rules_body(&config, "sess", "/repo", false);
+        let body = standing_rules_body(&config, "sess", "/repo", false, None);
         assert_eq!(body["hook_type"], "session_start");
         assert_eq!(body["workspace_id"], "ws");
         assert_eq!(body["project_id"], "proj");
         assert_eq!(body["session_id"], "sess");
         assert_eq!(body["editor"], "claude");
+        assert!(body.get("client_name").is_none());
+        let codex = standing_rules_body(&config, "sess", "/repo", false, Some("codex"));
+        assert_eq!(codex["editor"], "claude", "it takes Claude Code's answer");
+        assert_eq!(codex["client_name"], "codex", "and is an agent of its own");
         assert_eq!(
-            standing_rules_body(&config, "", "", true)["editor"],
+            standing_rules_body(&config, "", "", true, None)["editor"],
             "cursor"
         );
-        assert!(standing_rules_body(&config, "", "", true)
+        assert!(standing_rules_body(&config, "", "", true, None)
             .get("session_id")
             .is_none());
     }

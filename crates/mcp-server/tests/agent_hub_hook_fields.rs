@@ -291,6 +291,90 @@ fn the_prompt_hook_body_holds_these_keys_and_no_others() {
     assert_eq!(start, &device_id[..4], "{device_name}");
 }
 
+/// The hub names an agent by its client. A request's `editor` shapes the API's
+/// answer, and Codex and the clients with hook names of their own take Claude
+/// Code's: their sessions stood on the hub as "Claude Code".
+#[test]
+fn a_hook_names_the_client_that_runs_it() {
+    let checkout = checkout();
+    let asked = |hook: &str, input: &Value| -> Value {
+        let (api_url, bodies) = recording_api();
+        let output = run_hook(
+            hook,
+            &checkout.home,
+            &checkout.repo,
+            &api_url,
+            input,
+            &[("CONTEXTSTREAM_WATCH", "0")],
+            Duration::from_secs(20),
+        )
+        .expect("the hook ends");
+        assert!(
+            output.status.success(),
+            "{hook}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bodies = bodies.lock().unwrap();
+        bodies
+            .iter()
+            .find(|body| {
+                body["hook_type"] == "session_start" || body["hook_type"] == "user_prompt_submit"
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("{hook} asked for no context: {:?}", *bodies))
+    };
+    let with = |input: &Value, more: Value| {
+        let mut input = input.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        input
+    };
+    let session = json!({"session_id": "hub-session", "cwd": checkout.repo});
+    let start = with(
+        &session,
+        json!({"hook_event_name": "SessionStart", "source": "startup"}),
+    );
+    let prompt = with(
+        &session,
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": "Explain this module."}),
+    );
+
+    for (hook, input) in [("session-start", &start), ("user-prompt-submit", &prompt)] {
+        let body = asked(hook, input);
+        assert_eq!(body["editor"], "claude", "{hook}: {body:#}");
+        assert!(body.get("client_name").is_none(), "{hook}: {body:#}");
+    }
+
+    let codex =
+        json!({"model": "gpt-6.1-sol", "permission_mode": "default", "transcript_path": null});
+    let codex_prompt = with(&with(&prompt, codex.clone()), json!({"turn_id": "turn-1"}));
+    let mut others = vec![
+        ("codex", "session-start".to_string(), with(&start, codex)),
+        ("codex", "user-prompt-submit".to_string(), codex_prompt),
+    ];
+    for (client, hooks) in [
+        ("droid", "droid"),
+        ("copilot-cli", "copilot"),
+        ("gemini", "gemini"),
+        ("qwen", "qwen"),
+        ("kimi", "kimi"),
+    ] {
+        others.push((client, format!("{hooks}-session-start"), start.clone()));
+        others.push((
+            client,
+            format!("{hooks}-user-prompt-submit"),
+            prompt.clone(),
+        ));
+    }
+    for (client, hook, input) in others {
+        let body = asked(&hook, &input);
+        assert_eq!(body["client_name"], client, "{hook}: {body:#}");
+        assert_eq!(body["editor"], "claude", "{hook}: {body:#}");
+    }
+}
+
 /// Git capture off is the switch docs/data-handling.md gives for branch
 /// names leaving the machine (`CONTEXTSTREAM_GIT_CAPTURE=off`, or
 /// `git_capture.enabled: false` in the checkout's `.contextstream/config.json`).

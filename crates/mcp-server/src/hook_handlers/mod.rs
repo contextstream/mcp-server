@@ -73,7 +73,7 @@ pub(crate) mod verification_gate;
 pub(crate) mod working_set;
 
 use anyhow::Result;
-use mcp_types::config::VERSION;
+use mcp_types::{config::VERSION, HarnessId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Mutex, OnceLock};
@@ -403,6 +403,15 @@ fn is_codex_session_start(input: &Value) -> bool {
             .is_some_and(|name| name.starts_with("rollout-")),
         None => text("permission_mode").is_some(),
     }
+}
+
+/// Who runs this hook, where a request's `editor` does not say it: that field
+/// shapes the API's answer, and Codex and the clients with hook names of their
+/// own ([`host`]) take Claude Code's. The API lists the agent under this name.
+pub(crate) fn client_name(input: &Value) -> Option<&'static str> {
+    host::named_host()
+        .map(|host| host.harness_id().as_str())
+        .or_else(|| input_is_codex(input).then(|| HarnessId::Codex.as_str()))
 }
 
 /// Remember which client sent this hook's input; [`write_stdout_json`] shapes
@@ -1283,6 +1292,7 @@ mod tests {
             "source": "startup"
         });
         assert!(super::input_is_codex(&codex_start));
+        assert_eq!(super::client_name(&codex_start), Some("codex"));
         // A session that keeps no file.
         let mut no_file = codex_start.clone();
         no_file["transcript_path"] = Value::Null;
@@ -1299,6 +1309,7 @@ mod tests {
             "prompt": "say hi"
         });
         assert!(super::input_is_codex(&codex_prompt));
+        assert_eq!(super::client_name(&codex_prompt), Some("codex"));
 
         let claude_start = serde_json::json!({
             "session_id": "11111111-2222-4333-8444-555555555555",
@@ -1308,6 +1319,7 @@ mod tests {
             "source": "startup"
         });
         assert!(!super::input_is_codex(&claude_start));
+        assert_eq!(super::client_name(&claude_start), None);
         // Claude Code names its model at session start in some versions, and
         // may come to send its permission mode there: its session file still
         // says it is not Codex.

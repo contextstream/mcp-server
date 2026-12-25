@@ -891,7 +891,13 @@ pub async fn handle() -> Result<()> {
         } else {
             match until_answer(
                 deadline,
-                fetch_hook_context(&config, editor, &effective_folder, &cwd),
+                fetch_hook_context(
+                    &config,
+                    editor,
+                    super::client_name(&input),
+                    &effective_folder,
+                    &cwd,
+                ),
             )
             .await?
             {
@@ -1347,12 +1353,14 @@ fn queue_the_prompt(
 
 /// Body for POST /api/v1/context/hook. The prompt's summary rides along so the
 /// server checks this session in for live coordination on every turn, without
-/// relying on the model to call `context()`. `cwd` is the folder the scope is
-/// read for (the repository a scratch session works on); `working_dir` is the
-/// session's own folder, whose branch it is on.
+/// relying on the model to call `context()`. `client` is who runs the hook,
+/// where `editor` does not say it ([`super::client_name`]). `cwd` is the folder
+/// the scope is read for (the repository a scratch session works on);
+/// `working_dir` is the session's own folder, whose branch it is on.
 fn hook_context_body(
     config: &ApiConfig,
     editor: EditorFormat,
+    client: Option<&str>,
     cwd: &str,
     working_dir: &str,
 ) -> serde_json::Map<String, Value> {
@@ -1395,6 +1403,9 @@ fn hook_context_body(
         "harness".to_string(),
         Value::String(editor.as_api_str().to_string()),
     );
+    if let Some(client) = client {
+        body.insert("client_name".to_string(), Value::String(client.to_string()));
+    }
     body.insert("transport".to_string(), Value::String("hook".to_string()));
     if let Some(ref summary) = config.task_summary {
         body.insert("task_summary".to_string(), Value::String(summary.clone()));
@@ -1480,14 +1491,14 @@ fn prompt_task_summary(input: &Value) -> Option<String> {
 async fn fetch_hook_context(
     config: &ApiConfig,
     editor: EditorFormat,
+    client: Option<&str>,
     cwd: &str,
     working_dir: &str,
 ) -> Option<String> {
     let url = format!("{}/api/v1/context/hook", config.api_url);
-    let body = hook_context_body(config, editor, cwd, working_dir);
+    let body = hook_context_body(config, editor, client, cwd, working_dir);
 
-    let client = super::api_http_client();
-    let response = client
+    let response = super::api_http_client()
         .post(&url)
         .header("X-API-Key", &config.api_key)
         .header("Content-Type", "application/json")
@@ -1615,13 +1626,14 @@ mod tests {
             agent_title: None,
             transcripts_off: false,
         };
-        let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
+        let body = hook_context_body(&config, EditorFormat::Claude, None, "/repo", "/repo");
         assert!(!body.contains_key("task_summary"));
+        assert!(!body.contains_key("client_name"));
         assert_eq!(body["session_id"], "claude-session");
         assert_eq!(body["hook_type"], "user_prompt_submit");
 
         config.task_summary = Some("Add free shipping when order.total is $50 or more".to_string());
-        let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
+        let body = hook_context_body(&config, EditorFormat::Claude, None, "/repo", "/repo");
         assert_eq!(
             body["task_summary"],
             "Add free shipping when order.total is $50 or more"
@@ -1629,9 +1641,15 @@ mod tests {
         assert!(!body.contains_key("coordination_session_id"));
 
         config.coordination_session_id = Some("api-session-7".to_string());
-        let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
+        let body = hook_context_body(&config, EditorFormat::Claude, None, "/repo", "/repo");
         assert_eq!(body["coordination_session_id"], "api-session-7");
         assert_eq!(body["session_id"], "claude-session");
+
+        // Codex takes Claude Code's answer and is an agent of its own.
+        let codex = Some("codex");
+        let body = hook_context_body(&config, EditorFormat::Claude, codex, "/repo", "/repo");
+        assert_eq!(body["editor"], "claude");
+        assert_eq!(body["client_name"], "codex");
     }
 
     #[test]
@@ -1655,11 +1673,11 @@ mod tests {
             transcripts_off: false,
         };
         let repo = root.path().to_str().unwrap();
-        let body = hook_context_body(&config, EditorFormat::Claude, repo, repo);
+        let body = hook_context_body(&config, EditorFormat::Claude, None, repo, repo);
         assert_eq!(body["git_branch"], "fix/hub");
         let outside = tempfile::tempdir().expect("a folder");
         let outside = outside.path().to_str().unwrap();
-        let body = hook_context_body(&config, EditorFormat::Claude, outside, outside);
+        let body = hook_context_body(&config, EditorFormat::Claude, None, outside, outside);
         assert!(!body.contains_key("git_branch"));
     }
 

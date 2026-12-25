@@ -1383,3 +1383,266 @@ async fn a_repository_with_sha256_ids_is_refused_and_not_empty() {
         commit_all(dir, "a commit");
     }
 }
+
+/// The tree that `git add -A` would make now, from the repository's own index: what a commit of
+/// these files is.
+fn tree_git_adds(dir: &Path) -> String {
+    let scratch = tempfile::tempdir().unwrap();
+    let index = scratch.path().join("index");
+    let own = dir.join(".git/index");
+    std::fs::copy(&own, &index).unwrap();
+    // By the time of its index git knows which files it has to read again.
+    let written = std::fs::metadata(&own).unwrap().modified().unwrap();
+    let copy = std::fs::File::options().write(true).open(&index).unwrap();
+    copy.set_modified(written).unwrap();
+    let run = |args: &[&str]| {
+        let out = Std::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {said}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["add", "-A"]);
+    run(&["write-tree"])
+}
+
+async fn is_what_git_adds(dir: &Path, what: &str) {
+    let snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    let tree = tree_git_adds(dir);
+    if snapshot.target_tree != tree {
+        let base = &snapshot.base_tree;
+        let added = git_ok(dir, &["diff-tree", "-r", "--no-renames", base, &tree]);
+        let asked = ["status", "--porcelain=v2", "--untracked-files=all"];
+        panic!(
+            "{what}\nsnapshot: {:#?}\ndeleted: {:?}\ngit add: {added}\nstatus: {}",
+            snapshot.overlay,
+            snapshot.deletes,
+            git_ok(dir, &asked)
+        );
+    }
+    // What is sent makes that tree: every blob is there.
+    let pack = snapshot.initial_pack().await.unwrap();
+    if !snapshot.overlay.is_empty() {
+        let store = unpack(&pack);
+        for entry in &snapshot.overlay {
+            git_ok(store.path(), &["cat-file", "-e", &entry.oid]);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_executable(file: &Path, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if yes { 0o755 } else { 0o644 };
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// On a disk where every file can be run, or none, `core.fileMode` tells git not to look.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_changed_file_has_the_mode_that_git_would_add_it_with() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    write(dir, "run.sh", "#!/bin/sh\n");
+    set_executable(&dir.join("run.sh"), true);
+    commit_all(dir, "a script");
+    for looks in ["true", "false"] {
+        git_ok(dir, &["config", "core.fileMode", looks]);
+        write(dir, "run.sh", &format!("#!/bin/sh\n# {looks}\n"));
+        set_executable(&dir.join("run.sh"), false);
+        write(dir, "a.txt", &format!("{looks}\n"));
+        set_executable(&dir.join("a.txt"), true);
+        write(dir, "new.sh", "#!/bin/sh\n");
+        set_executable(&dir.join("new.sh"), true);
+        is_what_git_adds(dir, looks).await;
+        let snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+        let (looked, not_looked) = ("100755".to_string(), "100644".to_string());
+        let expected = match looks {
+            "true" => [&looked, &looked, &not_looked],
+            _ => [&not_looked, &not_looked, &looked],
+        };
+        let modes: Vec<String> = paths(&snapshot.overlay)
+            .into_iter()
+            .map(|(_, mode)| mode)
+            .collect();
+        assert_eq!(modes.iter().collect::<Vec<_>>(), expected, "{looks}");
+    }
+}
+
+/// Git leaves CRLF in a changed file where the index has it, whatever the settings say of new
+/// files. A check that reads such a file is to see the same.
+#[tokio::test]
+async fn lines_end_as_git_would_add_them() {
+    for (settings, attributes) in [
+        ("false", ""),
+        ("true", ""),
+        ("input", ""),
+        ("false", "* text=auto\n"),
+        ("false", "*.txt text\n"),
+        ("true", "*.txt -text\n"),
+    ] {
+        let repo = repo_with_history();
+        let dir = repo.path();
+        let what = format!("{settings} {attributes:?}");
+        git_ok(dir, &["config", "core.autocrlf", "false"]);
+        write(dir, "crlf.txt", "one\r\ntwo\r\n");
+        write(dir, "lf.txt", "one\ntwo\n");
+        write(dir, "staged.txt", "one\r\n");
+        commit_all(dir, "both kinds");
+        write(dir, "staged.txt", "one\n");
+        // This one is not touched again: it stays as it was staged, whatever the settings say now.
+        write(dir, "kept.txt", "one\r\n");
+        git_ok(dir, &["add", "staged.txt", "kept.txt"]);
+        git_ok(dir, &["config", "core.autocrlf", settings]);
+        write(dir, ".gitattributes", attributes);
+        for path in [
+            "crlf.txt",
+            "lf.txt",
+            "staged.txt",
+            "new.txt",
+            "a b/\u{fc}.txt",
+        ] {
+            write(dir, path, "one\r\nthree\r\n");
+        }
+        is_what_git_adds(dir, &what).await;
+    }
+}
+
+/// In a merge the index has three versions of a file, and git goes by ours.
+#[tokio::test]
+async fn a_file_in_a_merge_is_added_as_git_adds_it() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    let name = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    write(dir, "crlf.txt", "one\r\n");
+    commit_all(dir, "with crlf");
+    git_ok(dir, &["checkout", "-q", "-b", "other"]);
+    write(dir, "crlf.txt", "two\r\n");
+    commit_all(dir, "theirs");
+    git_ok(dir, &["checkout", "-q", "-"]);
+    write(dir, "crlf.txt", "three\r\n");
+    commit_all(dir, "ours");
+    let merged = Std::new("git")
+        .args(name)
+        .args(["merge", "-q", "other"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "the two do not go together");
+    git_ok(dir, &["config", "core.autocrlf", "true"]);
+    write(dir, "crlf.txt", "two and three\r\n");
+    is_what_git_adds(dir, "a merge").await;
+}
+
+/// Where links cannot be made, git keeps a tracked one as a file with its target in it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_that_is_kept_as_a_file_is_still_a_link() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+    commit_all(dir, "a link");
+    git_ok(dir, &["config", "core.symlinks", "false"]);
+    std::fs::remove_file(dir.join("link")).unwrap();
+    std::fs::write(dir.join("link"), "src/lib.rs").unwrap();
+    is_what_git_adds(dir, "a link").await;
+    let snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    let expected = [("link".to_string(), "120000".to_string())];
+    assert_eq!(paths(&snapshot.overlay), expected);
+}
+
+/// Changes of every kind, under every setting: the tree is the one `git add -A` makes.
+///
+/// `SNAPSHOT_ROUNDS` runs more of it, `SNAPSHOT_SEED` starts at another place.
+#[cfg(unix)]
+#[tokio::test]
+async fn whatever_changed_the_tree_is_the_one_git_adds() {
+    const NAMES: [&str; 8] = [
+        "a.txt",
+        "run.sh",
+        "src/lib.rs",
+        "src/deep/x.txt",
+        "docs/a b.md",
+        "docs/\u{fc}.txt",
+        "data.bin",
+        "\"quoted\".txt",
+    ];
+    const TEXTS: [&str; 5] = [
+        "one\ntwo\n",
+        "one\r\ntwo\r\n",
+        "one\r\ntwo\n",
+        "one\rtwo",
+        "one\0\r\ntwo\r\n",
+    ];
+    const ATTRIBUTES: [&str; 5] = [
+        "",
+        "* text=auto\n",
+        "* text=auto eol=crlf\n",
+        "*.txt text\n*.md -text\n",
+        "*.txt text eol=crlf\n",
+    ];
+    let number = |name: &str| std::env::var(name).ok().and_then(|text| text.parse().ok());
+    let rounds: u64 = number("SNAPSHOT_ROUNDS").unwrap_or(24);
+    let first: u64 = number("SNAPSHOT_SEED").unwrap_or(1);
+    for seed in first..first + rounds {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |sides: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % sides as u64) as usize
+        };
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git_ok(dir, &["init", "-q"]);
+        write(dir, "a.txt", "alpha\n");
+        commit_all(dir, "first");
+        for step in 0..5 {
+            for (name, values) in [
+                ("core.autocrlf", &["true", "false", "input"][..]),
+                ("core.fileMode", &["true", "true", "false"][..]),
+            ] {
+                git_ok(dir, &["config", name, values[roll(3)]]);
+            }
+            if roll(3) == 0 {
+                write(dir, ".gitattributes", ATTRIBUTES[roll(ATTRIBUTES.len())]);
+            }
+            for _ in 0..1 + roll(5) {
+                let path = dir.join(NAMES[roll(NAMES.len())]);
+                match roll(8) {
+                    0 => drop(std::fs::remove_file(&path)),
+                    1 if path.is_file() => set_executable(&path, roll(2) == 0),
+                    2 => {
+                        let _ = std::fs::remove_file(&path);
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::os::unix::fs::symlink("a.txt", &path).unwrap();
+                    }
+                    3 => drop(
+                        Std::new("git")
+                            .args(["add", "-A"])
+                            .current_dir(dir)
+                            .output(),
+                    ),
+                    _ => {
+                        let _ = std::fs::remove_file(&path);
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let text = format!("{}{}", TEXTS[roll(TEXTS.len())], roll(3));
+                        std::fs::write(&path, text).unwrap();
+                    }
+                }
+            }
+            is_what_git_adds(dir, &format!("seed {seed}, step {step}")).await;
+            if roll(2) == 0 {
+                git_ok(dir, &["add", "-A"]);
+                let mut commit = Std::new("git");
+                commit.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+                commit.args(["commit", "-q", "--allow-empty", "-m", "some of it"]);
+                assert!(commit.current_dir(dir).status().unwrap().success());
+            }
+        }
+    }
+}

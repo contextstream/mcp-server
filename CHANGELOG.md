@@ -5,6 +5,7 @@
 - **Two calls less on every turn for an account in a team.** `init`, `context` and `session(action="ground")` asked for the team's priorities and searched the topics of teammates' transcripts, the second with your message. The API has neither route: both always answered "not found" and showed nothing. They are no longer asked. `memory(action="team_transcript_topics")` is unchanged.
 - **The privacy document names the searches with your message.** `docs/data-handling.md` lists the three searches that `context` starts with it, and that these do not say whether transcripts are off. A test now lists every call that carries your message, so a new one cannot be added unnoticed.
 - **A repository with SHA-256 ids is not checked remotely any more.** Its last commit was taken for an empty one, so a remote check ran there on no files, and one that finds nothing to complain about passed. Such a check now runs on your machine.
+- **A remote check gets each changed file as a commit would have it.** Where the index has a file with CRLF line ends, `git add` leaves them, whatever `core.autocrlf` or `text=auto` say; a check was sent LF. Where git is told not to look at the mode of files (`core.fileMode=false`, as in Windows folders under WSL), every changed file was sent as one that can be run, and on Windows a changed script as one that cannot. A changed link on a disk without links was sent as a file. A test now compares the snapshots of random changes with what `git add -A` makes of them.
 
 ## 1.0.213
 

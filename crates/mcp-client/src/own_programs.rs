@@ -55,18 +55,15 @@ const READS_NO_PROJECT: &[&str] = &[
     "zig",
 ];
 
-/// Files that hold versions, a line for each or one alone.
-const LINES_OF_VERSIONS: &[&str] = &[
-    ".tool-versions",
-    ".go-version",
-    ".java-version",
-    ".node-version",
-    ".nvmrc",
-    ".php-version",
-    ".python-version",
-    ".ruby-version",
-    ".swift-version",
-];
+/// Whether a hidden file of this name holds versions, a line for each or one
+/// alone: `.tool-versions`, `.ruby-version`, whatever the tool.
+fn is_a_file_of_versions(name: &str) -> bool {
+    name.starts_with('.')
+        && (["-version", "-versions"]
+            .iter()
+            .any(|end| name.ends_with(end))
+            || name == ".nvmrc")
+}
 
 /// Files that hold versions as TOML, and the table they stand in.
 const TABLES_OF_VERSIONS: &[(&str, Option<&str>)] = &[
@@ -76,9 +73,22 @@ const TABLES_OF_VERSIONS: &[(&str, Option<&str>)] = &[
 ];
 
 /// How the names of a version manager's other files and folders begin. There are
-/// too many to read them all, so one is a sign because it is there. `.erlang` is
-/// a script that Erlang runs when it starts.
-const OTHER_FILES: &[&str] = &["mise", ".mise", ".prototools.", ".erlang"];
+/// too many to read them all, so one is a sign because it is there. `rtx` is what
+/// mise was called before. `.erlang` is a script that Erlang runs when it starts.
+const OTHER_FILES: &[&str] = &[
+    "mise",
+    ".mise",
+    "rtx",
+    ".rtx",
+    ".prototools.",
+    ".volta",
+    ".java-options",
+    ".erlang",
+];
+
+/// How the names of such files end, for the managers that are named after their
+/// language (`rbenv`, `pyenv`) and what is added to them.
+const OTHER_ENDS: &[&str] = &["env-vars", "-gemset", "-gemsets"];
 
 /// Whether asking `tool` its version in `folder`, inside the repository whose top
 /// folder is `root`, may start something the repository brings along. In doubt it
@@ -116,17 +126,11 @@ fn outermost(root: &Path, home: Option<PathBuf>) -> PathBuf {
 
 /// [`finds_more_than_versions`] in `folder` alone.
 fn holds_more_than_versions(tool: &str, folder: &Path) -> bool {
-    let more = |file: &str, is_plain: &dyn Fn(&str) -> bool| match std::fs::read(folder.join(file))
-    {
-        Ok(bytes) => !std::str::from_utf8(&bytes).is_ok_and(is_plain),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    };
-    LINES_OF_VERSIONS
+    let more =
+        |file: &str, is_plain: &dyn Fn(&str) -> bool| holds_more(&folder.join(file), is_plain);
+    TABLES_OF_VERSIONS
         .iter()
-        .any(|file| more(file, &lines_of_versions))
-        || TABLES_OF_VERSIONS
-            .iter()
-            .any(|(file, table)| more(file, &|text| is_a_table_of_versions(text, *table)))
+        .any(|(file, table)| more(file, &|text| is_a_table_of_versions(text, *table)))
         || match tool {
             "cargo" | "clippy-driver" | "rustc" | "rustdoc" | "rustfmt" => {
                 ["rust-toolchain", "rust-toolchain.toml"]
@@ -140,21 +144,44 @@ fn holds_more_than_versions(tool: &str, folder: &Path) -> bool {
             _ => false,
         }
         || has_other_files(folder)
+        || has_other_files(&folder.join(".config"))
 }
 
-/// Whether `folder` has one of [`OTHER_FILES`] in it, also under `.config`.
+/// Whether the file at `path` holds something that is not plain. In doubt it does.
+fn holds_more(path: &Path, is_plain: impl Fn(&str) -> bool) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => !std::str::from_utf8(&bytes).is_ok_and(is_plain),
+        Err(error) => !is_not_there(&error),
+    }
+}
+
+/// Whether `folder` has a file of versions in it that holds more, or another file
+/// of a version manager. The two that [`TABLES_OF_VERSIONS`] names are read there,
+/// and only in the folder itself.
 fn has_other_files(folder: &Path) -> bool {
-    [folder.to_path_buf(), folder.join(".config")]
-        .iter()
-        .filter_map(|place| std::fs::read_dir(place).ok())
-        .flat_map(|entries| entries.flatten())
-        .any(|entry| {
-            // Where the file system does not tell `MISE.toml` from `mise.toml`, neither may we.
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let in_config = entry.path().parent() != Some(folder);
-            let is_read = matches!(&*name, "mise.toml" | ".mise.toml") && !in_config;
-            !is_read && OTHER_FILES.iter().any(|start| name.starts_with(start))
-        })
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) => return !is_not_there(&error),
+    };
+    let in_config = folder.ends_with(".config");
+    entries.into_iter().any(|entry| {
+        let Ok(entry) = entry else { return true };
+        // Where the file system does not tell `MISE.toml` from `mise.toml`, neither may we.
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if is_a_file_of_versions(&name) {
+            return holds_more(&entry.path(), lines_of_versions);
+        }
+        let is_read = matches!(&*name, "mise.toml" | ".mise.toml") && !in_config;
+        !is_read
+            && (OTHER_FILES.iter().any(|start| name.starts_with(start))
+                || OTHER_ENDS.iter().any(|end| name.ends_with(end)))
+    })
+}
+
+/// Whether a file or folder could not be read because there is none.
+fn is_not_there(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
 }
 
 /// Whether a text is made of versions, of names, and of comments.
@@ -265,6 +292,15 @@ mod tests {
             ("node", ".nvmrc", "lts/*"),
             ("node", ".node-version", ">=22 <23\r\n"),
             ("python3", ".python-version", "3.12\nmy-env\n"),
+            ("perl", ".perl-version", "5.40.0\n"),
+            ("bun", ".bun-version", "1.4.5"),
+            ("ruby", ".rbenv-version", "3.4.1\n"),
+            // Names that only look alike.
+            ("node", ".env", "A=../x"),
+            ("node", ".envrc", "use ../x"),
+            ("node", ".venv/pyvenv.cfg", "home = /usr/bin\n"),
+            ("node", ".config/other.toml", "path = \"../x\"\n"),
+            ("java", "java-options.md", "../x"),
             (
                 "node",
                 "mise.toml",
@@ -323,6 +359,9 @@ mod tests {
             ("node", ".tool-versions", "nodejs {{ exec(command='x') }}\n"),
             ("python3", ".python-version", "../../x/python\n"),
             ("ruby", ".ruby-version", "..\n"),
+            ("perl", ".perl-version", "../../x\n"),
+            ("bun", ".bun-version", "path:./x\n"),
+            ("node", ".NODE-VERSION", "../x\n"),
             ("node", ".nvmrc", "lts/../x\n"),
             ("node", "mise.toml", "[tools]\nnode = \"path:./x\"\n"),
             ("node", "mise.toml", "[tools]\nnode = \"2#/../../x\"\n"),
@@ -381,6 +420,17 @@ mod tests {
             "MISE.LOCAL.TOML",
             ".prototools.production",
             ".erlang",
+            ".rtx.toml",
+            ".config/rtx/config.toml",
+            ".java-options",
+            ".volta/hooks.json",
+            ".rbenv-vars",
+            ".pyenv-vars",
+            ".nodenv-vars",
+            ".goenv-vars",
+            ".phpenv-vars",
+            ".rbenv-gemsets",
+            ".ruby-gemset",
         ] {
             assert!(with("node", file, "[tools]\nnode = \"22\"\n"), "{file}");
         }

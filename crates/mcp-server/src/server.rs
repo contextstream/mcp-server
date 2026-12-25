@@ -4287,8 +4287,10 @@ mod tests {
             // confidence, supersedes, decision_id, decision_action,
             // successor_id) plus the `create_decision` / `decision_action`
             // enum values. Every earlier field and action still accepted.
+            // Later: `decision_action` also takes `kept` and `broken`, with
+            // the `url` of the pull request the report is about.
             "memory",
-            "3a98162c010172f711e88f34f095ef16b68c49bdfe61856c3386ad6a21cab27d",
+            "10bce93b16f10b94ef89a6591cb77687026ef0d3560fb12a7fd87cde9254e134",
         ),
         (
             "memory_complete_todo",
@@ -4323,7 +4325,7 @@ mod tests {
         (
             // New rows for #330: the read-only twins are listed for every client.
             "memory_read",
-            "602c6fe50fa5be9bbb6a31fd6b08db20912815fbd337e61905df39f82d805efd",
+            "b3c8a20513aa0973e32ec803415fa78d193da97c0bf391eb213e68c038fcec25",
         ),
         (
             // Advanced for `is_personal` on doc updates (ticket 4454bb26):

@@ -803,6 +803,7 @@ mod read_scope_resolution_tests {
             decision_id: None,
             decision_action: None,
             successor_id: None,
+            url: None,
             task_id: None,
             description: None,
             priority: None,

@@ -11,6 +11,7 @@
   - A ranking is private to the person until `share` shows it to the project. Nothing is shared when it rests on something not all of them may read.
 - **A question to a person can carry its choices.** `progress` takes `options` and `recommended` in `waiting`. The person sees a card and answers with one press.
 - **The card ahead of an edit names decisions first.** It shows each decision with its id, leaves out those that no longer stand, and gives the reason where the server sends one.
+- **Agents say whether they followed a decision.** `memory(action="decision_action", decision_action="kept"` or `"broken", decision_id="...", reason="...")`, with the pull request's address in `url`. People see it on the decision's page. It changes nothing of the decision itself. The card ahead of an edit asks for it.
 - **`questions(action="tables")` counts as a read** in the hooks.
 
 ## 1.0.217

@@ -394,3 +394,48 @@ fn lists_and_suggestions_are_told_in_a_line_each() {
     assert!(text.contains("- Ship on Friday? Why:"), "{text}");
     assert!(suggestions_text(&json!({"suggestions": [], "pending": true})).contains("in a minute"));
 }
+
+#[tokio::test]
+async fn an_agent_reports_whether_it_kept_to_a_decision() {
+    let f = Fixture::new();
+    let api = Api::start(vec![(
+        "POST /api/v1/memory/decisions/",
+        200,
+        data(json!({"kept": 2, "broken": 1, "latest": []})),
+    )])
+    .await;
+    let (client, session) = client_and_session(&api.base_url, f.workspace, Some(f.project));
+    let tool = crate::domains::memory::MemoryTool::new(
+        client,
+        session,
+        mcp_types::atlas_layer::noop_layer(),
+    );
+    let page = "https://github.com/acme/otters/pull/7";
+    let answer = crate::client_identity::run_with_client_name(
+        Some("Claude Code".to_string()),
+        tool.execute(json!({
+            "action": "decision_action", "decision_action": "broken", "decision_id": f.decision,
+            "reason": " Added a second queue ", "url": page, "workspace_id": f.workspace,
+        })),
+    )
+    .await
+    .unwrap();
+    let text = text_of(&answer);
+    assert!(
+        text.contains("broken reported") && text.contains("kept 2, broken 1"),
+        "{text}"
+    );
+    let requests = api.requests();
+    let sent = requests
+        .iter()
+        .find(|request| request.method == "POST")
+        .unwrap();
+    assert_eq!(
+        sent.target,
+        format!("/api/v1/memory/decisions/{}/checks", f.decision)
+    );
+    assert_eq!(
+        sent.body,
+        json!({"kept": false, "note": "Added a second queue", "agent": "Claude Code", "url": page})
+    );
+}

@@ -5343,13 +5343,15 @@ pub struct DecisionActionInput {
     pub project_id: Option<String>,
     /// Decision id or lookup text.
     pub decision_id: String,
-    /// `supersede` | `dispute` | `verify` | `invalidate` | `choose_successor`
+    /// One of [`mcp_client::DECISION_ACTIONS`].
     pub decision_action: String,
     /// Successor decision id or lookup text (supersede / choose_successor).
     pub successor_id: Option<String>,
     pub reason: Option<String>,
     /// Title for a successor created inline by the server.
     pub title: Option<String>,
+    /// `kept` / `broken`: the pull request the work is in.
+    pub url: Option<String>,
 }
 
 /// True when any typed decision field is present, which routes a plain
@@ -5424,6 +5426,7 @@ fn decision_lookup_action(action: &str) -> LookupAction {
     match action {
         "verify" => LookupAction::edit("verified"),
         "dispute" => LookupAction::edit("disputed"),
+        "kept" | "broken" => LookupAction::edit("reported on"),
         "invalidate" => LookupAction::retire("invalidated"),
         "supersede" | "choose_successor" => LookupAction::SUPERSEDE,
         _ => LookupAction::retire("changed"),
@@ -5776,6 +5779,45 @@ pub async fn execute_decision_action(
         Lookup::Candidates(candidates) => return Ok(candidates),
     };
     let decision_id = target.id;
+    if mcp_client::DECISION_REPORTS.contains(&action.as_str()) {
+        let said = |text: &Option<String>| {
+            text.as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let answer = client
+            .report_decision_check(
+                decision_id,
+                action == "kept",
+                said(&input.reason).as_deref(),
+                crate::client_identity::current_client_name().as_deref(),
+                said(&input.url).as_deref(),
+            )
+            .await
+            .map_err(|error| match error {
+                error if is_not_found_error(&error) => Error::Validation(format!(
+                    "Nothing was reported: this server takes no reports on decisions yet, or the decision {decision_id} is gone."
+                )),
+                error => error,
+            })?;
+        let mut text = String::new();
+        if let Some(note) = target.note.as_deref() {
+            text.push_str(note);
+            text.push('\n');
+        }
+        let many = |key: &str| answer.get(key).and_then(Value::as_i64).unwrap_or(0);
+        text.push_str(&format!(
+            "[DECISION_ACTION] {action} reported (id={decision_id}). Reported so far: kept {}, broken {}. The decision itself is unchanged.",
+            many("kept"),
+            many("broken"),
+        ));
+        let mut output = ToolResult::with_structured(text, answer);
+        if let Some(note) = scope.note {
+            output = output.with_prefix(format!("{note}\n"));
+        }
+        return Ok(output);
+    }
     let successor = match input
         .successor_id
         .as_deref()
@@ -6311,6 +6353,9 @@ pub struct MemoryInput {
     pub decision_action: Option<String>,
     #[serde(default)]
     pub successor_id: Option<String>,
+    /// decision_action=kept or broken: the pull request the work is in.
+    #[serde(default)]
+    pub url: Option<String>,
     // Task fields
     pub task_id: Option<String>,
     pub description: Option<String>,
@@ -6796,7 +6841,7 @@ const MEMORY_TOOL_DESCRIPTION: &str = "Create and change what ContextStream reme
 
 /// The complete reference, served by `help(action="reference")`; see
 /// [`crate::schema::with_reference_topic`].
-pub(crate) const MEMORY_TOOL_REFERENCE: &str = "Persistent memory storage — docs, runbooks, specs, ADRs, RFCs, decisions, lessons, preferences, tasks, todos, knowledge nodes, transcripts. NOT for codebase/file search.\n\n⚠️ FINDING A DOC, RUNBOOK, SPEC, OR ARCHITECTURE NOTE? USE THIS TOOL — NOT `find`, `ls`, `grep`, or filesystem searches. ContextStream docs/runbooks/specs/decisions/lessons live ONLY in this tool's storage (Postgres + indexes), NEVER on disk under ~/.claude, /tmp, or the project tree. If the user mentions 'the doc on X', 'our runbook for Y', 'the design spec', 'the ADR/RFC', 'a postmortem', 'the architecture note', 'why we decided Z' — go through:\n  · memory(action=\"search\", query=\"…\") — hybrid across docs + nodes (try this first when unsure)\n  · memory(action=\"list_docs\", query=\"…\") then memory(action=\"get_doc\", doc_id=\"<id-or-title>\")\n  · memory(action=\"decisions\", query=\"…\") for past architectural decisions\n  · session(action=\"recall\", query=\"…\") if it might be in past-session transcripts\nFalling back to filesystem tools to find a ContextStream doc is wrong — the doc is not on disk.\n\nCodebase / source / files? Use the `search` tool, not memory.\n\nPlans? Use session(action=\"capture_plan\") instead of memory(action=\"create_event\", event_type=\"plan\"). Plan tasks should be created with plan_id, plan_step_id, priority/status, and a short description.\n\nDISTINCT FROM (don't use memory for these):\n· entity(kind=ticket|handoff|incident|release|experiment|goal|key_result|sprint|review|risk|backlog_view) — structured taxonomy entities with their own status timelines and per-kind fields. When the user says 'create a ticket', 'file a bug', 'create a handoff', 'log an incident', 'track this release' — that's `entity`, not memory(create_task).\n· session(action=capture_lesson|capture|recall|capture_plan) — lessons / decisions / snapshots / plans tied to the current session.\n· capsule(...) — portable context bundles for cross-agent handoffs.\n\nThis tool's `create_task` is a lightweight project-tracking todo with priority/status — NOT a 'ticket'. This tool's `create_task` should include plan_id and plan_step_id when the task belongs to a plan. This tool's `create_doc(doc_type=runbook)` is a versioned markdown doc — NOT a 'handoff'.\n\nNode actions: create_node, get_node, update_node, list_nodes, supersede_node (a *_id argument takes an id or a title: get/update take a title that names one record; delete, supersede and complete need an id or the exact title; anything else returns a [CANDIDATES] list and changes nothing). Query actions: search (searches memory nodes and relevant docs together, not code), decisions (typed envelope: query, category, sort=recency|relevance, status=active|superseded|disputed|verified|all, since, offset, limit), timeline, summary. Decision actions: create_decision (title, content, rationale, alternatives, scope, confidence, supersedes, category, tags), decision_action (decision_id or lookup text + decision_action=supersede|dispute|verify|invalidate|choose_successor, successor_id, reason). Event actions: create_event, get_event, update_event, list_events, distill_event, import_batch. Task actions: create_task, get_task, update_task, list_tasks, reorder_tasks. Todo actions: create_todo, list_todos, get_todo, update_todo (pass is_personal=true|false to change visibility), complete_todo. Diagram actions: create_diagram, list_diagrams, get_diagram, update_diagram (pass is_personal=true|false to change visibility; diagram_type values: flowchart, sequence, class, er, gantt, mindmap, pie, other — use sequence for API/request flows and er for data models). Doc actions: create_doc, list_docs, get_doc, update_doc (pass is_personal=true|false to change visibility; doc_type values: roadmap, spec, runbook, adr, rfc, postmortem, retro, release_notes, playbook, prd, user_story, persona, interview, design_spec, critique, glossary, oncall_schedule, slo, q_and_a, changelog, style_guide, general — `get_doc` accepts ID or natural-language title query; to change part of a doc, `update_doc` takes ops=[...] (append, prepend, replace_section, str_replace) instead of the whole content), create_roadmap. Transcript actions: list_transcripts, get_transcript, search_transcripts, search_archive. `search_archive` queries the cold storage tier for transcripts past the hot-retention window (remote/hosted deployments only). Team actions: team_tasks, team_todos, team_diagrams, team_docs, team_discussions, team_transcript_topics (pass workspace_id to list a workspace's team items in any account mode, or switch with session(action=\"set_account_mode\", account_mode=\"team\")).";
+pub(crate) const MEMORY_TOOL_REFERENCE: &str = "Persistent memory storage — docs, runbooks, specs, ADRs, RFCs, decisions, lessons, preferences, tasks, todos, knowledge nodes, transcripts. NOT for codebase/file search.\n\n⚠️ FINDING A DOC, RUNBOOK, SPEC, OR ARCHITECTURE NOTE? USE THIS TOOL — NOT `find`, `ls`, `grep`, or filesystem searches. ContextStream docs/runbooks/specs/decisions/lessons live ONLY in this tool's storage (Postgres + indexes), NEVER on disk under ~/.claude, /tmp, or the project tree. If the user mentions 'the doc on X', 'our runbook for Y', 'the design spec', 'the ADR/RFC', 'a postmortem', 'the architecture note', 'why we decided Z' — go through:\n  · memory(action=\"search\", query=\"…\") — hybrid across docs + nodes (try this first when unsure)\n  · memory(action=\"list_docs\", query=\"…\") then memory(action=\"get_doc\", doc_id=\"<id-or-title>\")\n  · memory(action=\"decisions\", query=\"…\") for past architectural decisions\n  · session(action=\"recall\", query=\"…\") if it might be in past-session transcripts\nFalling back to filesystem tools to find a ContextStream doc is wrong — the doc is not on disk.\n\nCodebase / source / files? Use the `search` tool, not memory.\n\nPlans? Use session(action=\"capture_plan\") instead of memory(action=\"create_event\", event_type=\"plan\"). Plan tasks should be created with plan_id, plan_step_id, priority/status, and a short description.\n\nDISTINCT FROM (don't use memory for these):\n· entity(kind=ticket|handoff|incident|release|experiment|goal|key_result|sprint|review|risk|backlog_view) — structured taxonomy entities with their own status timelines and per-kind fields. When the user says 'create a ticket', 'file a bug', 'create a handoff', 'log an incident', 'track this release' — that's `entity`, not memory(create_task).\n· session(action=capture_lesson|capture|recall|capture_plan) — lessons / decisions / snapshots / plans tied to the current session.\n· capsule(...) — portable context bundles for cross-agent handoffs.\n\nThis tool's `create_task` is a lightweight project-tracking todo with priority/status — NOT a 'ticket'. This tool's `create_task` should include plan_id and plan_step_id when the task belongs to a plan. This tool's `create_doc(doc_type=runbook)` is a versioned markdown doc — NOT a 'handoff'.\n\nNode actions: create_node, get_node, update_node, list_nodes, supersede_node (a *_id argument takes an id or a title: get/update take a title that names one record; delete, supersede and complete need an id or the exact title; anything else returns a [CANDIDATES] list and changes nothing). Query actions: search (searches memory nodes and relevant docs together, not code), decisions (typed envelope: query, category, sort=recency|relevance, status=active|superseded|disputed|verified|all, since, offset, limit), timeline, summary. Decision actions: create_decision (title, content, rationale, alternatives, scope, confidence, supersedes, category, tags), decision_action (decision_id or lookup text + decision_action=supersede|dispute|verify|invalidate|choose_successor, successor_id, reason; or decision_action=kept|broken with reason and url, to report whether your work followed the decision, which changes nothing of it). Event actions: create_event, get_event, update_event, list_events, distill_event, import_batch. Task actions: create_task, get_task, update_task, list_tasks, reorder_tasks. Todo actions: create_todo, list_todos, get_todo, update_todo (pass is_personal=true|false to change visibility), complete_todo. Diagram actions: create_diagram, list_diagrams, get_diagram, update_diagram (pass is_personal=true|false to change visibility; diagram_type values: flowchart, sequence, class, er, gantt, mindmap, pie, other — use sequence for API/request flows and er for data models). Doc actions: create_doc, list_docs, get_doc, update_doc (pass is_personal=true|false to change visibility; doc_type values: roadmap, spec, runbook, adr, rfc, postmortem, retro, release_notes, playbook, prd, user_story, persona, interview, design_spec, critique, glossary, oncall_schedule, slo, q_and_a, changelog, style_guide, general — `get_doc` accepts ID or natural-language title query; to change part of a doc, `update_doc` takes ops=[...] (append, prepend, replace_section, str_replace) instead of the whole content), create_roadmap. Transcript actions: list_transcripts, get_transcript, search_transcripts, search_archive. `search_archive` queries the cold storage tier for transcripts past the hot-retention window (remote/hosted deployments only). Team actions: team_tasks, team_todos, team_diagrams, team_docs, team_discussions, team_transcript_topics (pass workspace_id to list a workspace's team items in any account mode, or switch with session(action=\"set_account_mode\", account_mode=\"team\")).";
 
 impl MemoryTool {
     async fn execute_action(&self, input: Value) -> Result<ToolResult> {
@@ -7354,6 +7399,7 @@ impl MemoryTool {
                     // dropped silently, leaving the default reason (#404).
                     reason: input.reason.or(input.rationale),
                     title: input.title,
+                    url: input.url,
                 };
                 execute_decision_action(&self.client, self.session.as_ref(), action_input).await
             }
@@ -10149,10 +10195,11 @@ impl ToolHandler for MemoryTool {
             )
             .string_enum(
                 "decision_action",
-                "For decision_action",
+                "For decision_action. kept and broken say whether your work followed it (reason: what you did)",
                 mcp_client::DECISION_ACTIONS,
                 false,
             )
+            .string("url", "decision_action=kept or broken: the pull request", false)
             .string(
                 "successor_id",
                 "decision_action=supersede or choose_successor: id or title",

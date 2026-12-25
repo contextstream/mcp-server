@@ -102,7 +102,13 @@ pub const DECISION_ACTIONS: &[&str] = &[
     "verify",
     "invalidate",
     "choose_successor",
+    "kept",
+    "broken",
 ];
+
+/// The actions that say whether work kept to a decision. They change nothing of
+/// it and go to `POST /memory/decisions/:id/checks`.
+pub const DECISION_REPORTS: &[&str] = &["kept", "broken"];
 
 /// Query parameters for `GET /lessons`.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -296,6 +302,27 @@ impl ContextStreamClient {
             .await?;
         self.invalidate_memory_read_caches();
         Ok(result)
+    }
+
+    /// `POST /memory/decisions/:id/checks`: whether work kept to a decision,
+    /// answered `{kept, broken, latest}`. The same page, or the same agents on
+    /// one day, reporting again takes its own place.
+    pub async fn report_decision_check(
+        &self,
+        decision_id: Uuid,
+        kept: bool,
+        note: Option<&str>,
+        agent: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<Value> {
+        let body = strip_nulls(serde_json::json!({
+            "kept": kept,
+            "note": note,
+            "agent": agent,
+            "url": url,
+        }));
+        self.post(&format!("/memory/decisions/{decision_id}/checks"), body)
+            .await
     }
 
     /// `GET /memory/decisions/:id/trace`.

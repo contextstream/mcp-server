@@ -1007,6 +1007,28 @@ async fn decision_action_resolves_lookup_text_and_reports_applied() {
 }
 
 #[tokio::test]
+async fn a_server_without_reports_is_said_plainly() {
+    let ws = Uuid::new_v4();
+    let mut routes = scope_routes(ws, None);
+    routes.push(route(
+        "POST",
+        &format!("/api/v1/memory/decisions/{D1}/checks"),
+        404,
+        json!({"error": "not found"}),
+    ));
+    let api = MockApi::start(routes).await;
+    let (client, session) = client_and_session(&api.base_url, ws, None);
+    session.initialize(Some(ws), None, None, None).await;
+    let tool = MemoryTool::new(client, session, mcp_types::atlas_layer::noop_layer());
+    let error = tool
+        .execute(json!({"action": "decision_action", "decision_id": D1, "decision_action": "kept", "workspace_id": ws}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Nothing was reported"), "{error}");
+}
+
+#[tokio::test]
 async fn decision_action_without_typed_endpoint_is_honest() {
     let ws = Uuid::new_v4();
     let mut routes = scope_routes(ws, None);

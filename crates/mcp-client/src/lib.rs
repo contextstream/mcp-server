@@ -263,7 +263,7 @@ pub use mcp_types::answer::{
 };
 pub use parity::{
     normalize_decisions_envelope, CreateDecisionParams, CreateLessonParams, DecisionActionParams,
-    ListDecisionsParams, ListLessonsParams, UpdateLessonParams, DECISION_ACTIONS,
+    ListDecisionsParams, ListLessonsParams, UpdateLessonParams, DECISION_ACTIONS, DECISION_REPORTS,
 };
 pub use plan_loops::{
     GateResolution, LoopTicketAttachment, NewLoopTicket, PlanLoopConfig, PlanLoopConflict,

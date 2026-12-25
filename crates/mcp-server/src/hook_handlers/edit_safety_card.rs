@@ -561,6 +561,10 @@ pub(crate) fn format_safety_card(
             "- If this edit goes against a decision above, tell the person before you make it."
                 .to_string(),
         );
+        lines.push(
+            "- When the work is done, report once for each decision it touched: memory(action=\"decision_action\", decision_action=\"kept\" or \"broken\", decision_id=\"<id>\", reason=\"<what you did>\")."
+                .to_string(),
+        );
     }
 
     lines.push(format!(

@@ -3061,6 +3061,19 @@ impl ToolHandler for InitTool {
                     self.session.clear_cached_workspace().await;
                     self.client.clear_defaults(true, true).await;
                 }
+                Err(err) if super::workspace_drift::is_workspace_access_error(&err) => {
+                    let account =
+                        tokio::time::timeout(Duration::from_secs(3), self.client.me()).await;
+                    let email = account
+                        .ok()
+                        .and_then(|user| user.ok())
+                        .map(|user| user.email);
+                    return Err(super::workspace_drift::refused_init(
+                        err,
+                        candidate_workspace_id,
+                        email.as_deref(),
+                    ));
+                }
                 Err(err) => return Err(err),
             }
         }

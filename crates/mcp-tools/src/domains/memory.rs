@@ -1578,6 +1578,43 @@ fn list_nodes_status_problem(status: Option<&str>) -> Option<String> {
     ))
 }
 
+/// [`format_collection_page`] of a list read from several workspaces, with the
+/// workspaces it could not or did not read: an agent took "No team tasks
+/// found." for the whole answer.
+fn format_team_page(
+    entity_name: &str,
+    result: &Value,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> String {
+    let mut text = format_collection_page(entity_name, result, offset, limit);
+    let number = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let not_read: Vec<&str> = (result.get("workspaces_not_read"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !not_read.is_empty() {
+        text = format!(
+            "{}\nCould not be read: {}. Their {entity_name} are missing here.",
+            text.trim_end(),
+            not_read.join(", ")
+        );
+    }
+    let (total, asked) = (
+        number("workspaces_total"),
+        number("workspaces_searched") + not_read.len() as u64,
+    );
+    if total > asked {
+        text = format!(
+            "{}\nOnly {asked} of your {total} workspaces were read. Pass workspace_id for another one.",
+            text.trim_end()
+        );
+    }
+    text
+}
+
 /// A page of a list and where it sits, or, for an empty page after the
 /// last one, that it is past the end (#452): it said "No docs found. Create
 /// one …" for a workspace with 51 docs.
@@ -5519,6 +5556,8 @@ impl MemoryTool {
     {
         let mut all_items: Vec<serde_json::Value> = Vec::new();
         let workspaces_searched: usize;
+        let mut workspaces_total = 1;
+        let mut not_read: Vec<String> = Vec::new();
 
         if let Some(ws_id) = explicit_workspace_id {
             let result = fetcher(self.client.clone(), ws_id).await?;
@@ -5531,28 +5570,33 @@ impl MemoryTool {
                 return Err(team_mode_required_error(action, true));
             }
 
-            let workspaces = self
-                .client
-                .list_workspaces(None, Some(100))
-                .await
-                .unwrap_or_default();
-
-            workspaces_searched = workspaces.len().min(10);
+            let workspaces = self.client.list_workspaces(None, Some(100)).await?;
+            workspaces_total = workspaces.len();
+            let mut last_error = None;
             for ws in workspaces.iter().take(10) {
-                if let Ok(result) = fetcher(self.client.clone(), ws.id).await {
-                    if let Some(arr) = extract_collection_array(&result) {
-                        for item in arr {
-                            let mut item = item.clone();
-                            if let Some(obj) = item.as_object_mut() {
-                                obj.insert(
-                                    "workspace_name".to_string(),
-                                    serde_json::Value::String(ws.name.clone()),
-                                );
-                            }
-                            all_items.push(item);
-                        }
+                let result = match fetcher(self.client.clone(), ws.id).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        not_read.push(ws.name.clone());
+                        last_error = Some(error);
+                        continue;
                     }
+                };
+                for item in extract_collection_array(&result).into_iter().flatten() {
+                    let mut item = item.clone();
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert(
+                            "workspace_name".to_string(),
+                            serde_json::Value::String(ws.name.clone()),
+                        );
+                    }
+                    all_items.push(item);
                 }
+            }
+            workspaces_searched = workspaces.len().min(10) - not_read.len();
+            // Nothing could be read: that is not an empty list.
+            if let Some(error) = last_error.filter(|_| workspaces_searched == 0) {
+                return Err(error);
             }
         }
 
@@ -5576,6 +5620,8 @@ impl MemoryTool {
             "items": all_items,
             "total": total,
             "workspaces_searched": workspaces_searched,
+            "workspaces_total": workspaces_total,
+            "workspaces_not_read": not_read,
         }))
     }
 }
@@ -8610,7 +8656,7 @@ impl MemoryTool {
                     })
                     .await?;
                 keep_team_page(&mut items, input.offset, input.limit);
-                let text = format_collection_page("team tasks", &items, input.offset, input.limit);
+                let text = format_team_page("team tasks", &items, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, items))
             }
             "team_todos" => {
@@ -8655,7 +8701,7 @@ impl MemoryTool {
                     })
                     .await?;
                 keep_team_page(&mut items, input.offset, input.limit);
-                let text = format_collection_page("team todos", &items, input.offset, input.limit);
+                let text = format_team_page("team todos", &items, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, items))
             }
             "team_diagrams" => {
@@ -8671,7 +8717,7 @@ impl MemoryTool {
                     })
                     .await?;
                 keep_team_page(&mut items, input.offset, input.limit);
-                let text = format_collection_page("team diagrams", &items, input.offset, input.limit);
+                let text = format_team_page("team diagrams", &items, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, items))
             }
             "team_docs" => {
@@ -8695,7 +8741,7 @@ impl MemoryTool {
                     })
                     .await?;
                 keep_team_page(&mut items, input.offset, input.limit);
-                let text = format_collection_page("team docs", &items, input.offset, input.limit);
+                let text = format_team_page("team docs", &items, input.offset, input.limit);
                 slim_listed_docs(&mut items);
                 Ok(ToolResult::with_structured(text, items))
             }

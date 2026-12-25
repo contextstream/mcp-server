@@ -227,6 +227,106 @@ async fn a_team_list_skips_its_offset() {
 }
 
 #[tokio::test]
+async fn a_team_list_names_the_workspaces_it_did_not_read() {
+    let ids: Vec<Uuid> = (0..12).map(|_| Uuid::new_v4()).collect();
+    let workspaces: Vec<Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| json!({"id": id, "name": format!("Space {n}"), "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}))
+        .collect();
+    let ask = |answers: Vec<(&'static str, u16, Value)>| async move {
+        let s = setup(answers).await;
+        s.session
+            .set_account_execution_state(
+                mcp_types::AccountModePreference::Auto,
+                mcp_types::ExecutionMode::Team,
+                Some(mcp_types::AccountContextSnapshot {
+                    has_team_membership: true,
+                    ..Default::default()
+                }),
+                false,
+            )
+            .await;
+        let answer = s.memory().execute(json!({"action": "team_tasks"})).await;
+        answer.map(|result| text_of(&result))
+    };
+    let listed = |items: &[Value]| json!({"success": true, "data": {"items": items}});
+    let tasks = json!({"success": true, "data": []});
+    let second: &'static str = format!("GET /tasks?workspace_id={}", ids[1]).leak();
+
+    let text = ask(vec![
+        ("GET /workspaces", 200, listed(&workspaces)),
+        (second, 403, json!({"error": "No access to workspace"})),
+        ("GET /tasks", 200, tasks.clone()),
+    ])
+    .await
+    .expect("nine of them answer");
+    assert!(text.contains("Could not be read: Space 1."), "{text}");
+    assert!(
+        text.contains("Only 10 of your 12 workspaces were read"),
+        "{text}"
+    );
+
+    let text = ask(vec![
+        ("GET /workspaces", 200, listed(&workspaces[..2])),
+        ("GET /tasks", 200, tasks),
+    ])
+    .await
+    .expect("both answer");
+    assert!(!text.contains("read"), "{text}");
+
+    // Nothing could be read, or not even the workspaces: no empty list.
+    let refused = json!({"error": "No access to workspace"});
+    for answers in [
+        vec![
+            ("GET /workspaces", 200, listed(&workspaces[..2])),
+            ("GET /tasks", 403, refused.clone()),
+        ],
+        vec![("GET /workspaces", 403, refused)],
+    ] {
+        let error = ask(answers).await.expect_err("nothing was read");
+        assert!(error.to_string().contains("403"), "{error}");
+    }
+}
+
+/// The id came from a rules file another account wrote (35 times in 30 days).
+#[tokio::test]
+async fn init_with_a_workspace_of_another_account_says_how_to_go_on() {
+    let user = json!({"success": true, "data": {"id": Uuid::new_v4(),
+        "email": "ada@example.com", "created_at": "2026-01-01T00:00:00Z"}});
+    for (me, account) in [
+        (200, "The account in use, ada@example.com, is not a member"),
+        (500, "The account in use is not a member"),
+    ] {
+        let theirs = Uuid::new_v4();
+        let s = setup(vec![
+            ("GET /auth/me", me, user.clone()),
+            (
+                "GET /workspaces/",
+                403,
+                json!({"error": "No access to workspace"}),
+            ),
+        ])
+        .await;
+        let error = super::InitTool::new(s.client.clone(), s.session.clone())
+            .execute(json!({"workspace_id": theirs}))
+            .await
+            .expect_err("another account's workspace");
+        let text = error.to_string();
+        for part in [
+            "No access to workspace",
+            account,
+            &format!("workspace {theirs}"),
+            "without workspace_id",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(super::workspace_drift::is_workspace_access_error(&error));
+        s.wrote_nothing();
+    }
+}
+
+#[tokio::test]
 async fn a_decision_search_without_a_match_does_not_say_there_are_none() {
     let empty = json!({"success": true, "data": {"items": [], "total": 0}});
     let s = setup(vec![("GET /memory/decisions", 200, empty)]).await;

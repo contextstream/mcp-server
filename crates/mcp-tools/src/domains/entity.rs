@@ -1516,6 +1516,32 @@ fn entity_page_position(result: &Value, shown: usize) -> Option<(usize, usize, u
     Some(((page - 1) * per_page, total, per_page))
 }
 
+/// What a list of tickets or incidents says when the API left the finished
+/// ones out, which it does unless the `query` names a status or asks for them.
+/// "No tickets found." read as if the ticket did not exist.
+fn finished_left_out(kind: &str, query: &Option<Value>) -> Option<String> {
+    let finished = match kind {
+        "ticket" => "Resolved, closed and cancelled",
+        "incident" => "Resolved and closed",
+        _ => return None,
+    };
+    let given = |key: &str| {
+        let value = query.as_ref()?.get(key)?;
+        match value {
+            Value::String(text) => Some(text.trim().to_string()).filter(|text| !text.is_empty()),
+            Value::Bool(flag) => Some(flag.to_string()),
+            _ => None,
+        }
+    };
+    if given("status").is_some() || given("include_closed").as_deref() == Some("true") {
+        return None;
+    }
+    Some(format!(
+        "{finished} {} are left out: query={{\"include_closed\": true}} lists them too.",
+        plural_kind(kind)
+    ))
+}
+
 fn format_entity_list(kind: &str, result: &Value) -> String {
     let items = extract_items_array(result);
     let count = items.map(|a| a.len()).unwrap_or(0);
@@ -1961,7 +1987,10 @@ impl ToolHandler for EntityTool {
                     self.client.entity_list(&kind, params).await
                 };
                 let result = listed.map_err(|error| list_refusal(&kind, error))?;
-                let text = format_entity_list(&kind, &result);
+                let mut text = format_entity_list(&kind, &result);
+                if let Some(note) = finished_left_out(&kind, &input.query) {
+                    text = format!("{}\n{note}", text.trim_end());
+                }
                 let output = ToolResult::with_structured(text, result);
                 Ok(match scope_note.or_else(|| default_project_note.clone()) {
                     Some(note) => output.with_prefix(format!("{note}\n")),
@@ -4009,6 +4038,24 @@ mod tests {
         ]);
         let risk_text = format_entity_list("risk", &risks);
         assert!(risk_text.contains("[severe]"));
+    }
+
+    #[test]
+    fn a_list_says_when_finished_ones_are_left_out() {
+        let left_out = |kind: &str, query: Value| finished_left_out(kind, &Some(query));
+        let note = finished_left_out("ticket", &None).expect("the API hides them");
+        assert!(note.contains(r#"query={"include_closed": true}"#), "{note}");
+        assert!(left_out("incident", serde_json::json!({"severity": "sev1"})).is_some());
+        assert!(left_out("ticket", serde_json::json!({"include_closed": false})).is_some());
+        for query in [
+            serde_json::json!({"status": "resolved"}),
+            serde_json::json!({"include_closed": true}),
+            serde_json::json!({"include_closed": "true"}),
+        ] {
+            assert_eq!(left_out("ticket", query.clone()), None, "{query}");
+        }
+        // The other kinds list every status.
+        assert_eq!(finished_left_out("risk", &None), None);
     }
 
     #[test]

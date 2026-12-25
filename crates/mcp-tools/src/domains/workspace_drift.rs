@@ -90,6 +90,38 @@ pub fn drift_text_hint(workspace_id: Option<Uuid>) -> String {
     )
 }
 
+/// `init` with a workspace_id the account has no access to. The id is mostly
+/// from a project's rules file that another account wrote (35 times in 30
+/// days), so "No access to workspace" alone left the agent without a way on.
+pub fn refused_init(error: Error, workspace_id: Uuid, email: Option<&str>) -> Error {
+    let Error::Http {
+        status,
+        message,
+        code,
+        source,
+    } = error
+    else {
+        return error;
+    };
+    let account = match email.map(str::trim).filter(|email| !email.is_empty()) {
+        Some(email) => format!("The account in use, {email},"),
+        None => "The account in use".to_string(),
+    };
+    Error::Http {
+        status,
+        message: format!(
+            "{}. {account} is not a member of workspace {workspace_id}; no session was started. \
+             The id may come from this project's rules file, written for another account. \
+             To use a workspace of this account, call init with folder_path and without \
+             workspace_id. To use that one, the user signs in to the account that has it, or \
+             asks its owner for an invitation.",
+            message.trim_end_matches('.')
+        ),
+        code,
+        source,
+    }
+}
+
 /// Generic builder for "I would have read X but the workspace drifted"
 /// responses. Action handlers pass:
 ///

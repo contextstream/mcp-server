@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Asking a tool its version starts nothing that a repository brings along.** Before a remote check, some tools are asked their version in your project's folder. A version manager starts the program that a file there names, so a cloned repository could have had one of its own started. A tool is now asked there only when those files hold nothing but plain versions, and outside of the repository in every other case.
 - **Two calls less on every turn for an account in a team.** `init`, `context` and `session(action="ground")` asked for the team's priorities and searched the topics of teammates' transcripts, the second with your message. The API has neither route: both always answered "not found" and showed nothing. They are no longer asked. `memory(action="team_transcript_topics")` is unchanged.
 - **The privacy document names the searches with your message.** `docs/data-handling.md` lists the three searches that `context` starts with it, and that these do not say whether transcripts are off. A test now lists every call that carries your message, so a new one cannot be added unnoticed.
 

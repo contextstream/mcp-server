@@ -280,6 +280,23 @@ fn the_hello_holds_what_the_api_decided_and_nothing_it_did_not() {
     assert_eq!(root["cwd"], "");
 }
 
+/// Without it the host answers with what it kept for the same command and files.
+#[test]
+fn a_check_asked_for_anew_tells_the_host_so() {
+    for asked in [true, false] {
+        let mut request = request();
+        request["fresh"] = json!(asked);
+        let hello = hello(&request, Map::new(), Map::new(), Delivery::ToolResult).unwrap();
+        assert_eq!(hello["fresh"], asked);
+    }
+    for other in [json!("yes"), json!(1), Value::Null] {
+        let mut request = request();
+        request["fresh"] = other;
+        let hello = hello(&request, Map::new(), Map::new(), Delivery::ToolResult).unwrap();
+        assert!(hello.get("fresh").is_none());
+    }
+}
+
 #[test]
 fn only_plain_names_that_hold_no_credentials_are_forwarded() {
     for ok in ["TZ", "LANG", "NODE_OPTIONS", "RUST_LOG", "_X1"] {

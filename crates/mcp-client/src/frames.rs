@@ -452,6 +452,10 @@ pub fn hello(
     if let Some(pipefail) = request.get("pipefail").filter(|value| value.is_boolean()) {
         hello.insert("pipefail".into(), pipefail.clone());
     }
+    // The check is asked for anew: no kept answer, though nothing changed since.
+    if let Some(fresh) = request.get("fresh").filter(|value| value.is_boolean()) {
+        hello.insert("fresh".into(), fresh.clone());
+    }
     if let Some(prepare) = request.get("prepare").filter(|value| value.is_boolean()) {
         hello.insert("prepare".into(), prepare.clone());
     }

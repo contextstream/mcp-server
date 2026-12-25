@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A session stays one agent after its context is compacted.** `init` and `context` now send your editor's session id beside the ContextStream one, so other agents and the Agent Hub no longer see a second agent for the same session. A server that has only started does not count as an agent.
+- **Messages from other agents reach the one they are for.** A message that arrives while a Claude Code subagent works waits for the main agent; the subagent sees a copy only of one that stops the work. A message that came with `init` or `context` is not shown again at the next tool call. `coordination` says when a message reached no agent.
+- **What you asked is not shown as your agent's activity.** The first words of your message were sent as the activity of the agent. They are now marked as what you asked, for the title of your own card. With transcripts off, every call that carries your words says so. `docs/data-handling.md` describes the check-in.
 - **A check that you stop ends at once.** When a remote check was stopped, with Ctrl-C or by its caller's timeout, it could run for two more seconds on the remote host, and those were billed. The host now hears of the stop right away, and the command ends two seconds sooner on your machine too.
 - **A remote check runs on the files you have, also after a file was replaced.** When a folder, another file or a link had taken the place of a tracked file or of the folder it was in, the copy of your checkout that a remote check runs on could still hold the old file. It no longer does.
 

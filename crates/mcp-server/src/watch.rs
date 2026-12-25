@@ -107,6 +107,8 @@ const WATCH_TARGETED_MAX: usize = 256;
 
 /// Bounded channel between the (sync) notify callback and the async loop.
 const EVENT_CHANNEL_CAP: usize = 4096;
+/// How many waiting events are recorded with one write of the ledger.
+const EVENT_BATCH_MAX: usize = 1024;
 
 const WATCH_LOCK_FILE: &str = "watch.lock";
 const WATCH_HEARTBEAT_FILE: &str = "watch.heartbeat.json";
@@ -2144,15 +2146,8 @@ fn watch_roots(targets: &[WatchTarget]) -> Vec<String> {
         .collect()
 }
 
-fn mark_full_rescan_obligations_with<F>(roots: &[String], mut mark: F) -> usize
-where
-    F: FnMut(&str) -> bool,
-{
-    roots.iter().filter(|root| mark(root)).count()
-}
-
 fn mark_full_rescan_obligations(roots: &[String], reason: &str) {
-    let marked = mark_full_rescan_obligations_with(roots, dirty_drain::mark_watch_force_full);
+    let marked = dirty_drain::mark_watch_roots_force_full(roots);
     tracing::warn!(
         reason = %reason,
         targets = roots.len(),
@@ -2164,22 +2159,62 @@ fn mark_full_rescan_obligations(roots: &[String], reason: &str) {
 /// Forward paths without blocking notify's callback thread. If even one path
 /// cannot enter the bounded channel, exact event fidelity has been lost: stop
 /// forwarding that event and durably require a covering scan for every active
-/// root before returning.
+/// root before returning. Paths under a build or VCS folder are never indexed,
+/// so they take no place in the channel: a build alone used to fill it.
 fn forward_notify_paths_with<F>(
     paths: Vec<PathBuf>,
     tx: &tokio::sync::mpsc::Sender<PathBuf>,
     roots: &[String],
-    mut mark: F,
+    mark: F,
 ) -> std::result::Result<(), usize>
 where
-    F: FnMut(&str) -> bool,
+    F: FnOnce(&[String]) -> usize,
 {
     for path in paths {
-        if tx.try_send(path).is_err() {
-            return Err(mark_full_rescan_obligations_with(roots, &mut mark));
+        if !path_has_ignored_component(&path) && tx.try_send(path).is_err() {
+            return Err(mark(roots));
         }
     }
     Ok(())
+}
+
+/// The path that came and those already waiting behind it, as many as
+/// [`EVENT_BATCH_MAX`], so that one write of the ledger records them all.
+fn waiting_paths(first: PathBuf, rx: &mut tokio::sync::mpsc::Receiver<PathBuf>) -> Vec<PathBuf> {
+    let mut paths = vec![first];
+    while paths.len() < EVENT_BATCH_MAX {
+        match rx.try_recv() {
+            Ok(path) => paths.push(path),
+            Err(_) => break,
+        }
+    }
+    paths
+}
+
+/// The changed paths each watched checkout has to record, each path once. The
+/// others are left out: outside every checkout, or in a folder no index holds.
+fn changed_by_target(
+    paths: Vec<PathBuf>,
+    targets: &[WatchTarget],
+) -> Vec<(&WatchTarget, Vec<PathBuf>)> {
+    let mut seen = HashSet::new();
+    let mut changed: Vec<(&WatchTarget, Vec<PathBuf>)> = Vec::new();
+    for path in paths {
+        if path_has_ignored_component(&path) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let Some(target) = resolve_target_for_path(&path, targets) else {
+            continue;
+        };
+        if path_is_pruned_for_target(&path, target) {
+            continue;
+        }
+        match changed.iter_mut().find(|(of, _)| std::ptr::eq(*of, target)) {
+            Some((_, paths)) => paths.push(path),
+            None => changed.push((target, vec![path])),
+        }
+    }
+    changed
 }
 
 /// The roots to scan in full because `event` says the system lost changes: its
@@ -2332,9 +2367,12 @@ pub async fn run_watch() -> Result<()> {
         match res {
             Ok(event) if !event_may_change_content(&event.kind) => {}
             Ok(event) => {
-                if let Err(marked) = forward_notify_paths_with(event.paths, &tx, &roots, |root| {
-                    dirty_drain::mark_watch_force_full(root)
-                }) {
+                if let Err(marked) = forward_notify_paths_with(
+                    event.paths,
+                    &tx,
+                    &roots,
+                    dirty_drain::mark_watch_roots_force_full,
+                ) {
                     tracing::warn!(
                         targets = roots.len(),
                         persisted = marked,
@@ -2412,30 +2450,34 @@ pub async fn run_watch() -> Result<()> {
         tokio::select! {
             maybe_path = rx.recv() => {
                 let Some(path) = maybe_path else { break; };
-                if path_has_ignored_component(&path) {
+                let changed = changed_by_target(waiting_paths(path, &mut rx), &targets);
+                if changed.is_empty() {
                     continue;
                 }
-                if let Some(target) = resolve_target_for_path(&path, &targets) {
-                    if path_is_pruned_for_target(&path, target) {
-                        continue;
-                    }
-                    // Recording the change writes into ~/.contextstream; a
-                    // write while the home is being removed would re-create it.
-                    if let Some(loss) = liveness.state_dir_loss() {
-                        tracing::info!("watch: {}; stopping", loss.describe());
-                        break;
-                    }
-                    let path_string = path.to_string_lossy().into_owned();
-                    let requires_full_repair = dirty_drain::record_dirty_paths(
-                        &target.folder_path,
-                        std::slice::from_ref(&path_string),
-                    )
-                    .is_empty();
+                // Recording the changes writes into ~/.contextstream; a
+                // write while the home is being removed would re-create it.
+                if let Some(loss) = liveness.state_dir_loss() {
+                    tracing::info!("watch: {}; stopping", loss.describe());
+                    break;
+                }
+                for (target, paths) in changed {
+                    let path_strings: Vec<String> = paths
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    let versions =
+                        dirty_drain::record_dirty_paths(&target.folder_path, &path_strings);
+                    let lost = path_strings
+                        .iter()
+                        .filter(|path| !versions.contains_key(*path))
+                        .count();
+                    let requires_full_repair = lost > 0;
                     if requires_full_repair {
                         let persisted = dirty_drain::mark_watch_force_full(&target.folder_path);
                         tracing::warn!(
                             project_id = %target.project_id,
-                            path_chars = path.as_os_str().len(),
+                            paths = paths.len(),
+                            lost,
                             persisted,
                             "watch: could not retain an exact dirty version; requiring a full rescan"
                         );
@@ -2453,11 +2495,14 @@ pub async fn run_watch() -> Result<()> {
                     entry.force_full |= requires_full_repair;
                     // Bound memory if a single window goes wild; the bulk-scan
                     // fallback (changed.len() > WATCH_TARGETED_MAX) covers it.
-                    if entry.changed.len() <= WATCH_TARGETED_MAX {
-                        entry.changed.insert(path);
-                        entry.force_full |= entry.changed.len() > WATCH_TARGETED_MAX;
-                    } else {
-                        entry.force_full = true;
+                    for path in paths {
+                        if entry.changed.len() <= WATCH_TARGETED_MAX {
+                            entry.changed.insert(path);
+                            entry.force_full |= entry.changed.len() > WATCH_TARGETED_MAX;
+                        } else {
+                            entry.force_full = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -3347,14 +3392,67 @@ mod tests {
         let mut marked_roots = Vec::new();
 
         let persisted =
-            forward_notify_paths_with(vec![PathBuf::from("overflowed.rs")], &tx, &roots, |root| {
-                marked_roots.push(root.to_string());
-                true
+            forward_notify_paths_with(vec![PathBuf::from("overflowed.rs")], &tx, &roots, |roots| {
+                marked_roots.extend_from_slice(roots);
+                roots.len()
             })
             .expect_err("a saturated channel must require durable full rescans");
 
         assert_eq!(persisted, roots.len());
         assert_eq!(marked_roots, roots);
+
+        let ignored = vec![PathBuf::from("/repo/a/node_modules/x/index.js")];
+        forward_notify_paths_with(ignored, &tx, &roots, |_| panic!("nothing was lost"))
+            .expect("a file no index holds takes no place in a full channel");
+    }
+
+    #[test]
+    fn waiting_events_are_recorded_together_and_each_path_once() {
+        let target = |folder: &str| WatchTarget {
+            folder_path: folder.to_string(),
+            project_id: pid_a(),
+            workspace_id: Some(ws()),
+        };
+        let targets = vec![target("/repo/a"), target("/repo/b")];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(EVENT_CHANNEL_CAP);
+        for path in [
+            "/repo/b/one.rs",
+            "/repo/a/two.rs",
+            "/repo/a/two.rs",
+            "/repo/a/node_modules/x/index.js",
+            "/elsewhere/three.rs",
+            "/repo/a/four.rs",
+        ] {
+            tx.try_send(PathBuf::from(path)).unwrap();
+        }
+        let first = rx.try_recv().unwrap();
+        let paths = waiting_paths(first, &mut rx);
+        assert_eq!(paths.len(), 6);
+        let changed: Vec<_> = changed_by_target(paths, &targets)
+            .into_iter()
+            .map(|(target, paths)| (target.folder_path.as_str(), paths))
+            .collect();
+        assert_eq!(
+            changed,
+            vec![
+                ("/repo/b", vec![PathBuf::from("/repo/b/one.rs")]),
+                (
+                    "/repo/a",
+                    vec![
+                        PathBuf::from("/repo/a/two.rs"),
+                        PathBuf::from("/repo/a/four.rs")
+                    ]
+                ),
+            ]
+        );
+
+        for n in 0..EVENT_BATCH_MAX + 1 {
+            tx.try_send(PathBuf::from(format!("/repo/a/{n}.rs")))
+                .unwrap();
+        }
+        let first = rx.try_recv().unwrap();
+        assert_eq!(waiting_paths(first, &mut rx).len(), EVENT_BATCH_MAX);
+        assert!(rx.try_recv().is_ok(), "the rest waits for the next round");
     }
 
     /// The kernel's queue ran over: notify reports a rescan, on Linux without a

@@ -15,6 +15,7 @@
   - What is known belongs to one credential, and another one never sees it. A key or a sign-in that was revoked is refused by the very next call.
   - A project that was deleted or moved is asked for again as soon as the API refuses it. A note, doc or task for it is never written to another project instead.
 - **Memory search puts a document first only when your question names it.** Every search also compares the question with the titles of the newest documents, and two or three common words were enough to place a document before the closest memory. The question now has to name at least half of the title's words, or the title more than half of the question's. A document that shares fewer comes after the closest memories, and only where you have so few documents that all of them are compared. The two lists of documents that a search reads are asked for side by side.
+- **The watcher writes to your disk only when something changed.** When many files change at once, as in a build or a branch switch, the system drops some of the watcher's file events, and it then marks every folder it watches for a full scan. It saved its whole list of changes once per folder each time, also when all of them were marked already, and once per changed file. On a machine with 47 watched folders that came to 275 GB in five hours. It now saves once for all folders and all waiting files, and files in folders such as `target` and `node_modules` take no place in its queue.
 
 ## 1.0.213
 

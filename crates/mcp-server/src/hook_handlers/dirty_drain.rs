@@ -1467,16 +1467,39 @@ pub(crate) fn begin_watch_full_scan(root: &str) -> WatchDirtySnapshot {
 /// Persist a root-only covering obligation. This is used when an exact path
 /// cannot be retained (notify overflow, retention/cap eviction, or repair).
 pub(crate) fn mark_watch_force_full(root: &str) -> bool {
-    if root.trim().is_empty() {
-        return false;
+    mark_watch_roots_force_full(&[root]) == 1
+}
+
+/// [`mark_watch_force_full`] for many roots, in one access of the ledger.
+/// Returns how many carry the obligation now.
+///
+/// The watcher asks this for every root it has each time file events are lost,
+/// many times a second on a busy machine. The ledger holds the changes of all
+/// checkouts and is synced to disk, so it is written once for all of them, and
+/// not at all when each root is marked already.
+pub(crate) fn mark_watch_roots_force_full<R: AsRef<str>>(roots: &[R]) -> usize {
+    dirty_ledger_path().map_or(0, |path| mark_watch_roots_force_full_at_path(&path, roots))
+}
+
+fn mark_watch_roots_force_full_at_path<R: AsRef<str>>(state_path: &Path, roots: &[R]) -> usize {
+    let roots: Vec<&str> = roots
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|root| !root.trim().is_empty())
+        .collect();
+    if roots.is_empty() {
+        return 0;
     }
-    with_locked_dirty_ledger(|ledger| {
-        let _ = ensure_watch_root_entry(ledger, root);
-        let _ = ensure_watch_root_generation(ledger, root);
-        set_watch_force_full(ledger, root, true);
-        (true, true)
+    with_locked_dirty_ledger_at_path(state_path, |ledger| {
+        let mut changed = false;
+        for root in &roots {
+            changed |= ensure_watch_root_entry(ledger, root);
+            changed |= ensure_watch_root_generation(ledger, root);
+            changed |= set_watch_force_full(ledger, root, true);
+        }
+        (roots.len(), changed)
     })
-    .unwrap_or(false)
+    .unwrap_or(0)
 }
 
 /// Collapse legacy cwd-keyed fragments into the canonical checkout root. Any
@@ -2513,15 +2536,16 @@ fn remove_drained_path_versions(
     });
 }
 
-fn set_watch_force_full(data: &mut Value, root: &str, force_full: bool) {
-    if let Some(entry) = data
-        .get_mut("workspaces")
+/// Returns whether that changed the ledger.
+fn set_watch_force_full(data: &mut Value, root: &str, force_full: bool) -> bool {
+    data.get_mut("workspaces")
         .and_then(Value::as_object_mut)
         .and_then(|workspaces| workspaces.get_mut(root))
         .and_then(Value::as_object_mut)
-    {
-        entry.insert("force_full".to_string(), Value::Bool(force_full));
-    }
+        .is_some_and(|entry| {
+            entry.insert("force_full".to_string(), Value::Bool(force_full))
+                != Some(Value::Bool(force_full))
+        })
 }
 
 fn reset_full_scan_epoch(data: &mut Value, root: &str) {
@@ -4473,6 +4497,38 @@ mod tests {
             return;
         }
         panic!("the recording never waited out a ledger held for 100 ms");
+    }
+
+    /// Lost file events mark every root, again and again while a build runs.
+    /// Each mark wrote and synced the whole ledger, also of a marked root.
+    #[test]
+    fn marking_roots_for_a_full_scan_writes_only_what_is_not_marked_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        let marked = |root: &str| {
+            let saved: Value =
+                serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+            let entry = &saved["workspaces"][root];
+            assert!(entry["generation"].is_string());
+            entry["force_full"] == true
+        };
+        let roots = ["/repo/a", "", "/repo/b"];
+        assert_eq!(mark_watch_roots_force_full_at_path(&ledger, &roots), 2);
+        assert!(marked("/repo/a") && marked("/repo/b"));
+
+        // A write would put the ledger back in the form it is saved in.
+        let mut saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        let compact = serde_json::to_string(&saved).unwrap();
+        std::fs::write(&ledger, &compact).unwrap();
+        assert_eq!(mark_watch_roots_force_full_at_path(&ledger, &roots), 2);
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), compact);
+
+        // A scan that is through takes the mark away: the next loss sets it.
+        assert!(set_watch_force_full(&mut saved, "/repo/a", false));
+        std::fs::write(&ledger, saved.to_string()).unwrap();
+        assert_eq!(mark_watch_roots_force_full_at_path(&ledger, &roots), 2);
+        assert!(marked("/repo/a") && marked("/repo/b"));
     }
 
     #[tokio::test]

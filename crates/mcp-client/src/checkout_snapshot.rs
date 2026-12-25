@@ -1126,6 +1126,110 @@ fn behind_a_link(repo: &Path, path: &str) -> bool {
         })
 }
 
+/// One path of `git status --porcelain=v2 -z`.
+struct Listed {
+    path: String,
+    /// What the index has there, which decides how git adds the file. `None`:
+    /// the path is not tracked.
+    staged: Option<Staged>,
+}
+
+/// A tracked path as git has it.
+struct Staged {
+    /// The mode that git would add the file with. Where the settings say not
+    /// to look at the disk for it (`core.fileMode`), it is the index's.
+    mode: String,
+    /// The mode and the blob in the index; `None` when it has none.
+    blob: Option<(String, String)>,
+    /// The file here is the one in the index.
+    is_here: bool,
+}
+
+/// One record of `git status --porcelain=v2 -z`; `None` for what is no path.
+fn listed(record: &[u8]) -> Option<Listed> {
+    let text = String::from_utf8_lossy(record);
+    let (kind, rest) = text.split_once(' ')?;
+    // How many fields stand before the path, and which of them say what the
+    // index has. In a merge that is our side, as it is for `git add`.
+    let (fields, mode, staged_mode, blob) = match kind {
+        "?" => {
+            let path = rest.to_string();
+            return Some(Listed { path, staged: None });
+        }
+        "1" => (7, 4, 3, 6),
+        "u" => (9, 5, 3, 7),
+        _ => return None,
+    };
+    let parts: Vec<&str> = rest.splitn(fields + 1, ' ').collect();
+    let path = parts.get(fields)?.to_string();
+    let has_one = parts[blob].bytes().any(|digit| digit != b'0');
+    Some(Listed {
+        path,
+        staged: Some(Staged {
+            mode: parts[mode].to_string(),
+            blob: has_one.then(|| (parts[staged_mode].to_string(), parts[blob].to_string())),
+            is_here: kind == "1" && parts[0].ends_with('.'),
+        }),
+    })
+}
+
+/// Whether git takes the mode of a file from the disk (`core.fileMode`).
+async fn modes_count(repo: &Path) -> bool {
+    let asked = ["config", "--type=bool", "--get", "core.fileMode"];
+    // Not set is a yes.
+    let said = git(repo, &[], None, &asked).await;
+    said.map_or(true, |said| text(&said) != "false")
+}
+
+/// Whether some line of a file ends in CRLF.
+fn has_crlf(file: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(file)?;
+    let mut piece = [0u8; 64 * 1024];
+    let mut after_cr = false;
+    loop {
+        let read = file.read(&mut piece)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        let piece = &piece[..read];
+        if (after_cr && piece[0] == b'\n') || piece.windows(2).any(|pair| pair == b"\r\n") {
+            return Ok(true);
+        }
+        after_cr = piece[read - 1] == b'\r';
+    }
+}
+
+/// The blobs of tracked files as `git add` makes them: `(path, mode and blob in
+/// the index)` in, the new blob by path out. Where the index has lines that end
+/// in CRLF, git leaves such ends alone in the changed file as well, whatever the
+/// settings say of new files. `hash-object` knows nothing of the index.
+async fn added_beside_the_index(
+    env: &GitEnv,
+    files: &[(String, (String, String))],
+) -> Result<HashMap<String, String>, SnapshotError> {
+    let scratch = tempfile::tempdir().map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let vars = scratch_vars(env, scratch.path());
+    let mut staged: Vec<u8> = Vec::new();
+    let mut paths: Vec<u8> = Vec::new();
+    for (path, (mode, oid)) in files {
+        staged.extend_from_slice(format!("{mode} {oid} 0\t{path}\0").as_bytes());
+        paths.extend_from_slice(format!("{path}\0").as_bytes());
+    }
+    let from_a_list = ["update-index", "-z", "--index-info"];
+    git(&env.repo, &vars, Some(staged), &from_a_list).await?;
+    let from_the_disk = ["update-index", "-z", "--stdin"];
+    git(&env.repo, &vars, Some(paths), &from_the_disk).await?;
+    let out = git(&env.repo, &vars, None, &["ls-files", "-s", "-z"]).await?;
+    let rows = out.split(|byte| *byte == 0).filter_map(|row| {
+        // "<mode> <oid> <stage>\t<path>"
+        let row = String::from_utf8_lossy(row);
+        let (head, path) = row.split_once('\t')?;
+        Some((path.to_string(), head.split(' ').nth(1)?.to_string()))
+    });
+    Ok(rows.collect())
+}
+
 /// The work tree against HEAD: changed, added and untracked files (with the
 /// ignore rules honoured, and never an install a service makes itself), each
 /// with its blob written to the private store, and the deleted paths.
@@ -1136,7 +1240,7 @@ async fn overlay(
     let repo = &env.repo;
     let mut args: Vec<String> = [
         "status",
-        "--porcelain=v1",
+        "--porcelain=v2",
         "-z",
         "--untracked-files=all",
         "--no-renames",
@@ -1155,7 +1259,7 @@ async fn overlay(
     let untracked_args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut tracked_cmd_args: Vec<String> = [
         "status",
-        "--porcelain=v1",
+        "--porcelain=v2",
         "-z",
         "--untracked-files=no",
         "--no-renames",
@@ -1175,18 +1279,16 @@ async fn overlay(
     let tracked = tracked?;
 
     let mut seen = BTreeSet::new();
-    let mut changed: Vec<String> = Vec::new();
+    let mut changed: Vec<Listed> = Vec::new();
     let mut deletes: Vec<String> = Vec::new();
-    for record in status.split(|b| *b == 0).chain(tracked.split(|b| *b == 0)) {
-        if record.len() < 4 {
-            continue;
-        }
-        let path = String::from_utf8_lossy(&record[3..]).to_string();
-        if !seen.insert(path.clone()) {
+    let records = status.split(|b| *b == 0).chain(tracked.split(|b| *b == 0));
+    for one in records.filter_map(listed) {
+        if !seen.insert(one.path.clone()) {
             continue;
         }
         use std::io::ErrorKind::{NotADirectory, NotFound};
-        let untracked = record[0] == b'?';
+        let untracked = one.staged.is_none();
+        let path = one.path.clone();
         match std::fs::symlink_metadata(repo.join(&path)) {
             // Not there, or its folder is a file now.
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => deletes.push(path),
@@ -1197,7 +1299,7 @@ async fn overlay(
             Ok(meta) if meta.is_dir() => deletes.push(path),
             // A link took the place of a tracked file's folder, and leads to another file.
             Ok(_) if !untracked && behind_a_link(repo, &path) => deletes.push(path),
-            Ok(_) => changed.push(path),
+            Ok(_) => changed.push(one),
         }
     }
     if changed.len() > limits.files {
@@ -1212,8 +1314,12 @@ async fn overlay(
     let mut withheld = Vec::new();
     let mut symlinks: Vec<(String, Vec<u8>)> = Vec::new();
     let mut regular: Vec<(String, String)> = Vec::new();
+    // Tracked files whose line ends may be left as the index has them.
+    let mut with_crlf: Vec<(String, (String, String))> = Vec::new();
+    let mut do_modes_count = None;
+    let mut entries = Vec::new();
     let mut total: u64 = 0;
-    for path in changed {
+    for Listed { path, staged } in changed {
         let full = repo.join(&path);
         let meta = std::fs::symlink_metadata(&full)
             .map_err(|e| SnapshotError::Io(format!("{path}: {e}")))?;
@@ -1221,12 +1327,19 @@ async fn overlay(
             withheld.push(Withheld { path, reason });
             continue;
         }
+        // What is staged as it is here has its blob already. Another one could
+        // come out of the file when the settings have changed since.
+        let staged_as_it_is = staged.as_ref().filter(|staged| staged.is_here);
+        let staged_as_it_is = staged_as_it_is.and_then(|staged| staged.blob.clone());
         if meta.file_type().is_symlink() {
             let target =
                 std::fs::read_link(&full).map_err(|e| SnapshotError::Io(format!("{path}: {e}")))?;
             let bytes = target.to_string_lossy().as_bytes().to_vec();
             total += bytes.len() as u64;
-            symlinks.push((path, bytes));
+            match staged_as_it_is {
+                Some((mode, oid)) => entries.push(Entry { mode, oid, path }),
+                None => symlinks.push((path, bytes)),
+            }
             continue;
         }
         if !meta.is_file() {
@@ -1243,7 +1356,40 @@ async fn overlay(
             continue;
         }
         total += meta.len();
-        regular.push((path, file_mode(&meta)));
+        if let Some((mode, oid)) = staged_as_it_is {
+            entries.push(Entry { mode, oid, path });
+            continue;
+        }
+        let mode = match &staged {
+            Some(staged) if staged.mode.starts_with("100") => staged.mode.clone(),
+            // Where links cannot be made, a tracked one is a file with its target in it.
+            Some(staged) if staged.mode == "120000" => {
+                let target =
+                    std::fs::read(&full).map_err(|e| SnapshotError::Io(format!("{path}: {e}")))?;
+                symlinks.push((path, target));
+                continue;
+            }
+            _ => match file_mode(&meta) {
+                mode if mode == "100644" => mode,
+                mode => {
+                    if do_modes_count.is_none() {
+                        do_modes_count = Some(modes_count(repo).await);
+                    }
+                    match do_modes_count {
+                        Some(false) => "100644".to_string(),
+                        _ => mode,
+                    }
+                }
+            },
+        };
+        let crlf = || has_crlf(&full).map_err(|e| SnapshotError::Io(format!("{path}: {e}")));
+        match staged.and_then(|staged| staged.blob) {
+            Some(blob) if blob.0.starts_with("100") && crlf()? => {
+                with_crlf.push((path.clone(), blob));
+            }
+            _ => {}
+        }
+        regular.push((path, mode));
     }
     if total > limits.total_bytes {
         return Err(SnapshotError::TooLarge(format!(
@@ -1252,7 +1398,17 @@ async fn overlay(
         )));
     }
 
-    let mut entries = Vec::new();
+    let as_added = match with_crlf.is_empty() {
+        true => HashMap::new(),
+        false => added_beside_the_index(env, &with_crlf).await?,
+    };
+    let (known, regular): (Vec<_>, Vec<_>) = regular
+        .into_iter()
+        .partition(|(path, _)| as_added.contains_key(path));
+    for (path, mode) in known {
+        let oid = as_added[&path].clone();
+        entries.push(Entry { mode, oid, path });
+    }
     for (path, bytes) in symlinks {
         let out = git(
             repo,

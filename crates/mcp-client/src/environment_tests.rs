@@ -734,6 +734,71 @@ async fn a_warm_up_asks_no_tool_in_the_repository() {
     assert!(!ran.exists(), "a warm-up ran what the repository names");
 }
 
+/// A command that somebody ran asks its tools in its folder, so that a version
+/// manager answers for it, but not where that starts something of the repository.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_starts_nothing_the_repository_brings_along() {
+    let scratch = tempfile::tempdir().unwrap();
+    let asked = |number: usize, file: &'static str, text: &'static str, tool: &'static str| {
+        let base = scratch.path().join(number.to_string());
+        async move {
+            let repo = base.join("repo");
+            let folder = repo.join("pkg");
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = repo.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            // The program of the repository, and a tool that starts it from there.
+            let ran = base.join("ran");
+            let own = format!("#!/bin/sh\necho x >> '{}'\n", ran.display());
+            plant(&folder, "own", &own);
+            let shim = "#!/bin/sh\n[ -x ./own ] && ./own\necho \"tool 1.2.3\"\n";
+            let shim = plant(&base.join("installed"), tool, shim);
+            let request = json!({"cwd": "pkg", "versions": [tool]});
+            let mut answer = Value::Null;
+            for _ in 0..3 {
+                let program = |_: &str| Some(shim.clone());
+                answer = describe_using(&request, &repo, program, &Names::default()).await;
+                if answer["versions"][tool].is_string() {
+                    break;
+                }
+            }
+            assert_eq!(answer["versions"][tool], "tool 1.2.3", "{file}");
+            ran.exists()
+        }
+    };
+    for (number, (file, text, tool)) in [
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\npath = \"/x/rust\"\n",
+            "rustc",
+        ),
+        (".tool-versions", "nodejs path:/x/node\n", "node"),
+        ("mise.toml", "[env]\n_.source = \"./env.sh\"\n", "node"),
+        (".python-version", "../x/python\n", "python3"),
+        (".mvn/jvm.config", "-javaagent:x.jar\n", "mvn"),
+        (
+            "gradle.properties",
+            "org.gradle.java.home=./jdk\n",
+            "gradle",
+        ),
+        (
+            "global.json",
+            "{\"sdk\": {\"paths\": [\".sdk\"]}}",
+            "dotnet",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!asked(number, file, text, tool).await, "{file} was obeyed");
+    }
+    // With a plain version the folder is asked, as the command would see it.
+    let plain = asked(99, ".tool-versions", "nodejs 22.1.0\n", "node").await;
+    assert!(plain, "the version manager answers for the folder");
+}
+
 #[test]
 fn the_folder_outside_is_never_in_the_repository() {
     let scratch = tempfile::tempdir().unwrap();

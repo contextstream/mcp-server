@@ -136,6 +136,7 @@ fn a_file_that_holds_more_is_not_given() {
             "mise.toml",
             "[tools]\nnode = \"22\"\n[env]\nPATH = \"bin\"\n",
         ),
+        ("mise.toml", "[tools]\nnode = \"22\"\n[env]\n"),
         (
             "mise.toml",
             "[env]\nLD_PRELOAD = \"x\"\n[tools]\nnode = \"22\"\n",

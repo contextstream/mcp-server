@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.212
 
 - **Long answers reach your agent on the hosted server.** Claude Code, VS Code and Codex show their model an answer's structured part whenever there is one. For a long list or record that part is often larger than the client accepts, so the agent got an error or a file in place of the answer. What `memory`, `session`, `entity` and `coordination` read and save now goes to coding agents as text alone, as the local server has always sent it. What only the structured part said is now in the text, on both servers; the entries below name it.
   - An answer of another tool goes out as text alone too when its structured part is larger than 40 KB and the text has something to say. A line in the answer says so.

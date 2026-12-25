@@ -1707,6 +1707,48 @@ async fn a_stateless_client_that_names_its_connection_is_one_session_per_connect
     assert_ne!(by_transport, other_key);
 }
 
+/// Each request of a client on the stateless contract starts with an empty
+/// state, so a report could only name its connection's token as the session
+/// it came from, and nobody knows an agent by that.
+#[tokio::test]
+async fn on_the_hosted_gateway_a_report_names_the_session_its_connection_checked_in_as() {
+    use super::super::scope::{checked_in_as, current_session_id, known_session_id};
+
+    const ONE: &str = "5e55101100000000000000000000000a";
+    const OTHER: &str = "5e55101100000000000000000000000b";
+    let fixture = Fixture::new();
+    let named = |token: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let step = json!({"step": "Running the tests"});
+            let sent = hosted_report(fixture, Some(token), None, step).await;
+            sent.report.get("session_id").cloned()
+        }
+    };
+    // A connection that has not said which session it is names none.
+    assert_eq!(named(ONE).await, None);
+    hosted(Some("key-1"), Some(ONE), || async { checked_in_as("cs-1") }).await;
+    assert_eq!(named(ONE).await, Some(json!("cs-1")));
+    // A message still goes out under the token: the gateway asks for the
+    // answers to it under that.
+    let sender = hosted(Some("key-1"), Some(ONE), || current_session_id(None)).await;
+    assert_eq!(sender.as_deref(), Some(ONE));
+    // Another connection is another session, and the same token under another
+    // key is another caller's.
+    assert_eq!(named(OTHER).await, None);
+    let stranger = hosted(Some("key-2"), Some(ONE), || known_session_id(None)).await;
+    assert_eq!(stranger, None);
+    // The client went on with a new session on the same connection.
+    hosted(Some("key-1"), Some(ONE), || async { checked_in_as("cs-2") }).await;
+    assert_eq!(named(ONE).await, Some(json!("cs-2")));
+    // What is no id, and a caller without a connection, change nothing.
+    hosted(Some("key-1"), Some(ONE), || async { checked_in_as("  ") }).await;
+    hosted(Some("key-1"), None, || async { checked_in_as("cs-3") }).await;
+    assert_eq!(named(ONE).await, Some(json!("cs-2")));
+    let by_key = hosted(Some("key-1"), None, || known_session_id(None)).await;
+    assert_eq!(by_key, None);
+}
+
 #[test]
 fn only_a_session_part_that_is_one_session_has_one_open_run() {
     assert!(is_one_session("3f2b0c9a4d5e4f6a8b7c6d5e4f3a2b1c", false));

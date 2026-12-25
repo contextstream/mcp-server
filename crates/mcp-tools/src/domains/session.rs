@@ -8189,6 +8189,7 @@ fn spawn_coordination_check_in(
     saved_title: Option<String>,
     saved_role: Option<String>,
 ) {
+    super::scope::checked_in_as(&session_id);
     let identity = mcp_client::agent_handle::resolve_caller_identity(
         is_http,
         folder,

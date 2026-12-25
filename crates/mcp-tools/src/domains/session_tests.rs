@@ -8793,6 +8793,74 @@ mod init_scope_resolution_tests {
         assert!(bodies[0].get("current_activity").is_none(), "{}", bodies[0]);
     }
 
+    /// The requests of a client on the stateless contract share nothing but
+    /// their connection: what it calls after `init` or `context` belongs to
+    /// the session these named.
+    #[tokio::test]
+    async fn a_hosted_connection_is_the_session_its_init_or_context_named() {
+        const CONNECTION: &str = "5e55101100000000000000000000000c";
+        async fn on_the_connection<T, F, Fut>(work: F) -> T
+        where
+            F: FnOnce() -> Fut,
+            Fut: std::future::Future<Output = T>,
+        {
+            mcp_client::run_with_caller_cache_identity("a caller".to_string(), || {
+                mcp_client::client_session::run_with(CONNECTION.to_string(), work)
+            })
+            .await
+        }
+        let named = || on_the_connection(|| crate::domains::scope::known_session_id(None));
+
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let mock = ScopeMock::spawn(move |line, body| {
+            if line.starts_with("POST /api/v1/session/init") {
+                let mut answer = init_answer(workspace_id, project_id, "shop");
+                answer["session_id"] = body["session_id"].clone();
+                (200, answer)
+            } else if line.starts_with("POST /api/v1/coordination/check-in") {
+                (200, json!({"ok": true}))
+            } else {
+                (404, json!({"error": "not found"}))
+            }
+        })
+        .await;
+        let scope = json!({"workspace_id": workspace_id, "project_id": project_id});
+        let with = |more: Value| {
+            let mut call = scope.clone();
+            for (key, value) in more.as_object().expect("arguments") {
+                call[key] = value.clone();
+            }
+            call
+        };
+        let start = |session: &str| {
+            let (client, manager) = mock.client_and_session();
+            let input = with(json!({"session_id": session, "auto_update": false}));
+            async move { InitTool::new(client, manager).execute(input).await }
+        };
+        assert_eq!(named().await, None);
+        on_the_connection(|| run_unseen_start(start("by-itself")))
+            .await
+            .expect("init");
+        assert_eq!(named().await, None, "nobody asked for that start");
+        on_the_connection(|| start("by-the-agent"))
+            .await
+            .expect("init");
+        assert_eq!(named().await.as_deref(), Some("by-the-agent"));
+
+        let (client, manager) = mock.client_and_session();
+        let index_keeper = create_mock_index_keeper_from(&client, &manager);
+        let tool = ContextTool::new(
+            client,
+            manager,
+            index_keeper,
+            mcp_types::atlas_layer::noop_layer(),
+        );
+        let turn = with(json!({"user_message": "Rename the cart", "session_id": "the-next-one"}));
+        // What it answers is not the point: this API has no context to give.
+        let _ = on_the_connection(|| tool.execute(turn)).await;
+        assert_eq!(named().await.as_deref(), Some("the-next-one"));
+    }
+
     /// `context` finds a scope it does not know with a quick start. Without a
     /// session id the API made up a session for that one call and named it by
     /// the person's words: an agent on the Hub that nobody had started.

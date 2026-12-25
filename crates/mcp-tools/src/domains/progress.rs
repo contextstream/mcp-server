@@ -335,7 +335,7 @@ impl ProgressTool {
             workspace_id,
             project_id,
             session: session_part(is_http),
-            session_id: super::scope::current_session_id(Some(&self.session)).await,
+            session_id: super::scope::known_session_id(Some(&self.session)).await,
             agent: self.agent(is_http).await,
             heartbeat_s: heartbeat.seconds(),
         };

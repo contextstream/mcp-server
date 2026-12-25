@@ -2,7 +2,10 @@ use mcp_client::{get_task_auth_override, ContextStreamClient};
 use mcp_session::{auto_init::resolve_workspace, SessionManager};
 use mcp_types::{api::SearchResponse, Error, ErrorCode, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -45,8 +48,27 @@ fn parse_scope_uuid(
 }
 
 /// The ContextStream session this server's calls belong to: the one the API
-/// gave at `init`, else the one the transport keeps.
+/// gave at `init`, else the one the transport keeps, else the token of the
+/// connection. A token is no session, but the hosted gateway asks for the
+/// messages of a connection under it, so an answer to what was sent with it
+/// comes back there.
 pub(crate) async fn current_session_id(session: Option<&SessionManager>) -> Option<String> {
+    session_id_given(session)
+        .await
+        .or_else(mcp_client::client_session::current)
+}
+
+/// The ContextStream session the caller's work belongs to, for what is shown
+/// as that session's own: as [`current_session_id`], but never a token. In
+/// its place stands the session the connection checked in as
+/// ([`checked_in_as`]), and before it did, nothing.
+pub(crate) async fn known_session_id(session: Option<&SessionManager>) -> Option<String> {
+    session_id_given(session)
+        .await
+        .or_else(session_of_this_connection)
+}
+
+async fn session_id_given(session: Option<&SessionManager>) -> Option<String> {
     if let Some(session) = session {
         let state = session.state().await;
         if let Some(id) = state
@@ -57,7 +79,92 @@ pub(crate) async fn current_session_id(session: Option<&SessionManager>) -> Opti
             return Some(id);
         }
     }
-    mcp_client::get_task_mcp_session_id().or_else(mcp_client::client_session::current)
+    mcp_client::get_task_mcp_session_id()
+}
+
+/// Most connections [`CONNECTIONS`] keeps, and for how long after the last
+/// check-in.
+const MOST_CONNECTIONS: usize = 10_000;
+const CONNECTION_KEPT_FOR: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// The session each connection to the hosted gateway checked in as, by what
+/// stands for the connection ([`connection`]).
+///
+/// A client on the stateless MCP contract (Claude Code) has no session with
+/// the gateway: every request starts with an empty state, and all it says of
+/// where it comes from is its connection's token. `init` and `context` are
+/// told the session's id, and what the same connection calls next belongs to
+/// that session. Without this a `progress` report could not say whose it is,
+/// and the Agent Hub showed the run beside its agent's card. It is this
+/// process's memory alone: after a restart the next `context` fills it again.
+///
+/// A subagent shares its parent's connection. One that calls `init` itself
+/// has it until the parent's next `context`, which every turn begins with.
+static CONNECTIONS: LazyLock<Mutex<HashMap<String, CheckedIn>>> = LazyLock::new(Mutex::default);
+
+struct CheckedIn {
+    session_id: String,
+    at: Instant,
+}
+
+/// What stands for the connection the request in hand came on, when its token
+/// is all the request names: the session part a run key starts with, a digest
+/// of the caller and the token. A token alone names nothing, so no caller
+/// reads or names a session of another.
+fn connection() -> Option<String> {
+    if mcp_client::get_task_mcp_session_id().is_some_and(|id| !id.trim().is_empty()) {
+        return None;
+    }
+    mcp_client::client_session::current()?;
+    Some(super::progress::session_part(true)).filter(|part| part.starts_with("s-"))
+}
+
+/// The connection of the request in hand checked in as `session_id`.
+pub(crate) fn checked_in_as(session_id: &str) {
+    let session_id = session_id.trim();
+    let Some(connection) = connection() else {
+        return;
+    };
+    if session_id.is_empty() || session_id.len() > 255 {
+        return;
+    }
+    let mut connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    make_room(&mut connections, &connection, MOST_CONNECTIONS);
+    connections.insert(
+        connection,
+        CheckedIn {
+            session_id: session_id.to_string(),
+            at: Instant::now(),
+        },
+    );
+}
+
+/// Once `connections` is full, `connection` takes the place of those kept too
+/// long, else of the one that checked in longest ago.
+fn make_room(connections: &mut HashMap<String, CheckedIn>, connection: &str, most: usize) {
+    if connections.len() < most || connections.contains_key(connection) {
+        return;
+    }
+    connections.retain(|_, known| known.at.elapsed() < CONNECTION_KEPT_FOR);
+    if connections.len() >= most {
+        let oldest = connections
+            .iter()
+            .min_by_key(|(_, known)| known.at)
+            .map(|(connection, _)| connection.clone());
+        if let Some(oldest) = oldest {
+            connections.remove(&oldest);
+        }
+    }
+}
+
+fn session_of_this_connection() -> Option<String> {
+    let connection = connection()?;
+    CONNECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&connection)
+        .filter(|known| known.at.elapsed() < CONNECTION_KEPT_FOR)
+        .map(|known| known.session_id.clone())
 }
 
 /// The project a read names, by its id or its name, in the workspace the call
@@ -2291,6 +2398,30 @@ mod tests {
             read_scope_defaults(&client, Some(&session)).await,
             (None, None)
         );
+    }
+
+    #[test]
+    fn the_connection_that_checked_in_longest_ago_makes_room() {
+        let start = Instant::now();
+        let mut connections: HashMap<String, CheckedIn> = (0..3u64)
+            .map(|n| {
+                let known = CheckedIn {
+                    session_id: format!("cs-{n}"),
+                    at: start + Duration::from_millis(n),
+                };
+                (format!("s-{n}"), known)
+            })
+            .collect();
+        let names = |connections: &HashMap<String, CheckedIn>| {
+            let mut names: Vec<String> = connections.keys().cloned().collect();
+            names.sort();
+            names
+        };
+        make_room(&mut connections, "s-new", 4);
+        make_room(&mut connections, "s-1", 3);
+        assert_eq!(names(&connections), ["s-0", "s-1", "s-2"]);
+        make_room(&mut connections, "s-new", 3);
+        assert_eq!(names(&connections), ["s-1", "s-2"]);
     }
 
     #[tokio::test]

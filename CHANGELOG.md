@@ -4,6 +4,8 @@
 
 - **Two calls less on every turn for an account in a team.** `init`, `context` and `session(action="ground")` asked for the team's priorities and searched the topics of teammates' transcripts, the second with your message. The API has neither route: both always answered "not found" and showed nothing. They are no longer asked. `memory(action="team_transcript_topics")` is unchanged.
 - **The privacy document names the searches with your message.** `docs/data-handling.md` lists the three searches that `context` starts with it, and that these do not say whether transcripts are off. A test now lists every call that carries your message, so a new one cannot be added unnoticed.
+- **A run stands on its agent's card.** With Claude Code on the hosted server, the work an agent reported with `progress` stood in the Agent Hub beside the agent, as a second one. The report could only name its connection. It now names the session that connection gave with `init` or `context`.
+- **An answer in a person's own words reads as one.** Agent Hub lets people type an answer to a question that offers choices. The agent was told that they ask for more before they decide. It now reads that they took none of the choices and that their note says what they want.
 
 ## 1.0.213
 

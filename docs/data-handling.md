@@ -625,7 +625,9 @@ it connects and adds the headers it prints to the entry's own.
   names takes the key's place (of the whole token, when it names none), so two people who send the same value are
   two sessions. The token, the account id and the key are never part of a report and are not kept. A folder a
   hosted session named (`agent-<name>`) names its agent only under a key: when you are signed in, the agent is
-  named by the header above or by the session, never by the folder.
+  named by the header above or by the session, never by the folder. Under the same digest the hosted server keeps in
+  its memory which ContextStream session `init` or `context` was last called for on that connection, for twelve hours
+  or until it restarts, so that a live progress report names the session it comes from.
 - **Local state:** Claude Code names the session's own process to the command (`CLAUDE_CODE_MESSAGING_SOCKET`). The
   id made for that process is kept in `~/.contextstream/mcp-connections/`, one file of 32 characters per session
   process, removed a week after its last use, so a session that reconnects keeps its agent. Where the process is not

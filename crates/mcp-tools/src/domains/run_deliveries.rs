@@ -193,7 +193,12 @@ fn said(answer: &Answer) -> Option<&str> {
     answer.said.as_deref().or_else(|| {
         Some(match answer.outcome? {
             "cannot" => "they cannot do or decide this",
-            "send_back" => "sent back: they ask for more before they decide",
+            // Words of their own where the question offered choices: an
+            // answer, or what they need to know before they give one.
+            "send_back" if answer.note.is_some() => {
+                "none of the choices; their note says what they want"
+            }
+            "send_back" => "none of the choices",
             "dismiss" => "dismissed",
             other => other,
         })
@@ -2206,8 +2211,12 @@ mod tests {
         let value = block(json!({"outcome": "value", "value": 42, "note": "no more\nthan that"}));
         assert!(value.starts_with("[PERSON ANSWER] A person answered your question."));
         assert!(value.contains("\n> Their answer: 42\n> Their note: no more\n> than that\n"));
+        let own_words = block(json!({"outcome": "send_back", "note": "Ship it on Monday"}));
+        assert!(own_words.contains(
+            "\n> Their answer: none of the choices; their note says what they want\n> Their note: Ship it on Monday\n"
+        ));
         assert!(block(json!({"outcome": "send_back"}))
-            .contains("\n> Their answer: sent back: they ask for more before they decide\n"));
+            .contains("\n> Their answer: none of the choices\n"));
         assert!(block(json!({"outcome": "cannot"}))
             .contains("\n> Their answer: they cannot do or decide this\n"));
         // Nothing to show is said, not left out.

@@ -109,23 +109,6 @@ impl AccountContextSnapshot {
     }
 }
 
-/// One urgent team item for context surfacing.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct TeamPriorityItem {
-    pub kind: String,
-    pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_name: Option<String>,
-}
-
 /// Metadata-only transcript topic signal (no transcript body).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TranscriptTopicSignal {

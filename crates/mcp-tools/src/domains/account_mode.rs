@@ -3,7 +3,6 @@
 use mcp_session::SessionManager;
 use mcp_types::{
     AccountContextSnapshot, AccountContextSource, AccountModePreference, ExecutionMode,
-    TeamPriorityItem, TranscriptTopicSignal,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -323,57 +322,6 @@ pub fn format_account_context_block(
         lines.push(format!("mode_note={}", note));
     }
 
-    lines.join("\n")
-}
-
-pub fn format_team_priority_block(items: &[TeamPriorityItem], compact: bool) -> String {
-    if items.is_empty() {
-        return String::new();
-    }
-    let limit = if compact { 5 } else { 10 };
-    let mut lines = vec!["[TEAM_PRIORITY]".to_string()];
-    for item in items.iter().take(limit) {
-        let priority = item
-            .priority
-            .as_deref()
-            .map(|p| format!(" priority={}", p))
-            .unwrap_or_default();
-        let status = item
-            .status
-            .as_deref()
-            .map(|s| format!(" status={}", s))
-            .unwrap_or_default();
-        lines.push(format!(
-            "- {}: {}{}{}",
-            item.kind, item.title, priority, status
-        ));
-    }
-    lines.join("\n")
-}
-
-pub fn format_transcript_topic_block(signals: &[TranscriptTopicSignal], compact: bool) -> String {
-    if signals.is_empty() {
-        return String::new();
-    }
-    let limit = if compact { 3 } else { 8 };
-    let mut lines = vec![
-        "[TRANSCRIPT_TOPIC_SIGNALS] metadata-only — transcript content is never shared".to_string(),
-    ];
-    for signal in signals.iter().take(limit) {
-        let confidence = signal
-            .confidence
-            .map(|c| format!(" confidence={:.2}", c))
-            .unwrap_or_default();
-        let when = signal
-            .last_discussed_at
-            .as_deref()
-            .map(|d| format!(" last={}", d))
-            .unwrap_or_default();
-        lines.push(format!(
-            "- topic=\"{}\"{}{}",
-            signal.topic, confidence, when
-        ));
-    }
     lines.join("\n")
 }
 

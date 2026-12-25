@@ -29,7 +29,7 @@ pub use acceleration_layer::{
 };
 pub use account_mode::{
     AccountContextSnapshot, AccountContextSource, AccountModePreference, ExecutionMode,
-    TeamDiscussion, TeamPriorityItem, TranscriptTopicSignal,
+    TeamDiscussion, TranscriptTopicSignal,
 };
 pub use agentic::{ComplianceEventRecorded, ComplianceEventRequest, RUNTIME_CONTEXTSTREAM_MCP};
 pub use answer::*;

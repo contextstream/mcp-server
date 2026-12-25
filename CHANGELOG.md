@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Two calls less on every turn for an account in a team.** `init`, `context` and `session(action="ground")` asked for the team's priorities and searched the topics of teammates' transcripts, the second with your message. The API has neither route: both always answered "not found" and showed nothing. They are no longer asked. `memory(action="team_transcript_topics")` is unchanged.
+- **The privacy document names the searches with your message.** `docs/data-handling.md` lists the three searches that `context` starts with it, and that these do not say whether transcripts are off. A test now lists every call that carries your message, so a new one cannot be added unnoticed.
+
 ## 1.0.213
 
 - **A session stays one agent after its context is compacted.** `init` and `context` now send your editor's session id beside the ContextStream one, so other agents and the Agent Hub no longer see a second agent for the same session. A server that has only started does not count as an agent.

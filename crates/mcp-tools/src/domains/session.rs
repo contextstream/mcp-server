@@ -73,8 +73,7 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::domains::account_mode::{
-    format_account_context_block, format_team_priority_block, format_transcript_topic_block,
-    parse_account_mode_override, refresh_account_execution_state,
+    format_account_context_block, parse_account_mode_override, refresh_account_execution_state,
 };
 use crate::domains::grounding::looks_like_historical_status_claim;
 use crate::domains::lookup::{
@@ -1621,8 +1620,6 @@ async fn build_account_mode_surfaces(
     client: &ContextStreamClient,
     session: &SessionManager,
     tool_override: Option<&str>,
-    user_message: Option<&str>,
-    compact: bool,
 ) -> String {
     let config = client.config().await;
     let account_ctx = client.get_account_context().await.ok().flatten();
@@ -1635,43 +1632,13 @@ async fn build_account_mode_surfaces(
     .await;
 
     let state = session.state().await;
-    let mut blocks = vec![format_account_context_block(
+    format_account_context_block(
         account_ctx.as_ref(),
         resolution.execution_mode,
         resolution.preference,
         state.team_context_degraded,
         resolution.note.as_deref(),
-    )];
-
-    if session.team_features_enabled().await {
-        let priorities = client.get_team_priorities(Some(10));
-        let transcript_signals = async {
-            if let Some(message) = user_message.filter(|message| !message.trim().is_empty()) {
-                client
-                    .search_transcript_topic_signals(message, Some(5))
-                    .await
-                    .ok()
-            } else {
-                None
-            }
-        };
-        let (priorities, transcript_signals) = tokio::join!(priorities, transcript_signals);
-
-        if let Ok(items) = priorities {
-            let block = format_team_priority_block(&items, compact);
-            if !block.is_empty() {
-                blocks.push(block);
-            }
-        }
-        if let Some(signals) = transcript_signals {
-            let block = format_transcript_topic_block(&signals, compact);
-            if !block.is_empty() {
-                blocks.push(block);
-            }
-        }
-    }
-
-    blocks.join("\n\n")
+    )
 }
 
 const AUTO_UPDATE_TIMEOUT_SECS: u64 = 300;
@@ -3656,8 +3623,6 @@ impl ToolHandler for InitTool {
                 &self.client,
                 self.session.as_ref(),
                 input.account_mode.as_deref(),
-                input.context_hint.as_deref(),
-                concise_text,
             ),
         );
 
@@ -10596,8 +10561,6 @@ impl ToolHandler for ContextTool {
                 &self.client,
                 self.session.as_ref(),
                 input.account_mode.as_deref(),
-                Some(&user_message_for_relevance),
-                true,
             )
             .await;
             if !account_block.is_empty() {
@@ -10942,8 +10905,6 @@ impl ToolHandler for ContextTool {
                 &self.client,
                 self.session.as_ref(),
                 input.account_mode.as_deref(),
-                Some(&user_message_for_relevance),
-                false,
             )
             .await;
             if !account_block.is_empty() {
@@ -18750,13 +18711,7 @@ async fn execute_session_ground(
             Some(5),
         ),
         client.media_list(scope.workspace_id, scope.project_id, None, Some(5)),
-        build_account_mode_surfaces(
-            client,
-            session.as_ref(),
-            input.account_mode.as_deref(),
-            Some(user_message),
-            false,
-        ),
+        build_account_mode_surfaces(client, session.as_ref(), input.account_mode.as_deref()),
     )
     .await;
     let GroundingRemoteReads {

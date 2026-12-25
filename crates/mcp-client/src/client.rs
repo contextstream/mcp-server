@@ -9,8 +9,7 @@ use mcp_types::{
     api::*,
     config::ToolSurfaceProfile,
     AccountContextSnapshot, AccountContextSource, AuthOverride, Config, ConfigOverride, Error,
-    ErrorCode, Result, SessionKey, TeamDiscussion, TeamPriorityItem, TrafficClass,
-    TranscriptTopicSignal,
+    ErrorCode, Result, SessionKey, TeamDiscussion, TrafficClass, TranscriptTopicSignal,
 };
 use reqwest::{Client, Response};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -7102,21 +7101,6 @@ impl ContextStreamClient {
                     self.cache_response(cache_key, encoded, ttl::ACCOUNT_CONTEXT);
                 }
                 Ok(fallback)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// Aggregated urgent team items for context surfacing.
-    pub async fn get_team_priorities(&self, limit: Option<i64>) -> Result<Vec<TeamPriorityItem>> {
-        let limit = limit.unwrap_or(10).clamp(1, 50);
-        match self
-            .get::<serde_json::Value>(&format!("/team/priority?limit={}", limit))
-            .await
-        {
-            Ok(value) => Ok(parse_team_priority_items(&value)),
-            Err(Error::Http { status: 404, .. }) | Err(Error::Http { status: 501, .. }) => {
-                Ok(Vec::new())
             }
             Err(err) => Err(err),
         }
@@ -28592,48 +28576,6 @@ fn parse_account_context_value(
             .to_string(),
         source,
     }
-}
-
-fn parse_team_priority_items(value: &serde_json::Value) -> Vec<TeamPriorityItem> {
-    let items = value
-        .get("items")
-        .or_else(|| value.get("priorities"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    items
-        .into_iter()
-        .filter_map(|item| {
-            Some(TeamPriorityItem {
-                kind: item.get("kind")?.as_str()?.to_string(),
-                title: item
-                    .get("title")
-                    .or_else(|| item.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("untitled")
-                    .to_string(),
-                priority: item
-                    .get("priority")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                status: item
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                id: item.get("id").and_then(|v| v.as_str()).map(str::to_string),
-                due_at: item
-                    .get("due_at")
-                    .or_else(|| item.get("due_date"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                workspace_name: item
-                    .get("workspace_name")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-            })
-        })
-        .collect()
 }
 
 fn parse_transcript_topic_signals(value: &serde_json::Value) -> Vec<TranscriptTopicSignal> {

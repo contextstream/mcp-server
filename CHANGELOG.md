@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A check that you stop ends at once.** When a remote check was stopped, with Ctrl-C or by its caller's timeout, it could run for two more seconds on the remote host, and those were billed. The host now hears of the stop right away, and the command ends two seconds sooner on your machine too.
+
 ## 1.0.212
 
 - **Long answers reach your agent on the hosted server.** Claude Code, VS Code and Codex show their model an answer's structured part whenever there is one. For a long list or record that part is often larger than the client accepts, so the agent got an error or a file in place of the answer. What `memory`, `session`, `entity` and `coordination` read and save now goes to coding agents as text alone, as the local server has always sent it. What only the structured part said is now in the text, on both servers; the entries below name it.

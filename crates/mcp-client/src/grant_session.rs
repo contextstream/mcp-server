@@ -694,7 +694,10 @@ async fn carry(
     mut said: oneshot::Receiver<bool>,
 ) -> Ending {
     let stream = kept.last;
-    let (far_sink, mut far_stream) = far.split();
+    let (far_sink, far_stream) = far.split();
+    // Held until the call closes its side. The call's own socket ends once both halves of this
+    // end of it are gone, and a call that is stopped waits for that before it says it is over.
+    let mut far_stream = Some(far_stream);
     let (down, down_rx) = unbounded_channel();
     let (taken_tx, mut taken) = unbounded_channel();
     tokio::spawn(write_down(far_sink, down_rx, taken_tx));
@@ -702,7 +705,6 @@ async fn carry(
     let mut credit = WINDOW;
     let mut waiting: VecDeque<Vec<u8>> = VecDeque::new();
     let mut opened = false;
-    let mut call_closed = false;
     let mut writer_gone = false;
     let mut heard = false;
     let mut until: Option<tokio::time::Instant> = None;
@@ -754,14 +756,19 @@ async fn carry(
             }
         };
         tokio::select! {
-            message = far_stream.next(), if !call_closed && waiting.is_empty() => match message {
+            message = async {
+                match far_stream.as_mut() {
+                    Some(far_stream) => far_stream.next().await,
+                    None => None,
+                }
+            }, if far_stream.is_some() && waiting.is_empty() => match message {
                 Some(Ok(Message::Binary(bytes))) => {
                     waiting.extend(bytes.chunks(RECORD_MAX).map(<[u8]>::to_vec));
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 // The call closed its side, or went away.
                 _ => {
-                    call_closed = true;
+                    far_stream = None;
                     let _ = down.send(Down::Stop);
                 }
             },

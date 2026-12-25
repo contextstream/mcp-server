@@ -4046,6 +4046,8 @@ mod session_grant {
         Refuse,
         /// Output, then a result that says nothing ran (exit 2), and the stream's end.
         OutputThenDeclined,
+        /// A run that goes on until it is cancelled: its first line, and nothing after it.
+        FirstLine,
     }
 
     /// What the stand-in service saw.
@@ -4059,6 +4061,8 @@ mod session_grant {
         runs: Vec<Value>,
         /// How the client ended each session: the code of its closing frame, or none.
         session_ends: Vec<Option<u16>>,
+        /// When a stream was cancelled.
+        cancelled: Vec<Instant>,
     }
 
     impl ServiceSeen {
@@ -4141,6 +4145,11 @@ mod session_grant {
                     buffer.push(&bytes[9..]);
                 }
                 2 if stream == open => buffer.push(&bytes[9..]),
+                3 => {
+                    seen.lock().unwrap().cancelled.push(Instant::now());
+                    let _ = socket.send(record(4, stream, &[])).await;
+                    continue;
+                }
                 _ => continue,
             }
             while let Some(frame) = buffer.next_frame().unwrap() {
@@ -4183,6 +4192,10 @@ mod session_grant {
                     .concat();
                     let _ = socket.send(record(2, stream, &frames)).await;
                     let _ = socket.send(record(4, stream, &[])).await;
+                }
+                OnSession::FirstLine => {
+                    let frame = encode_frame(b'O', b"one\n");
+                    let _ = socket.send(record(2, stream, &frame)).await;
                 }
                 OnSession::Refuse => {
                     let refusal = json!({"type": "result", "ran": false, "exit": 2,
@@ -4415,6 +4428,41 @@ mod session_grant {
             assert!(fields.remove("id").is_some() && fields.remove("run_key").is_some());
         }
         assert_eq!(on_session, with_token);
+    }
+
+    /// What runs at the service is paid for until the service hears of the stop. The call's own
+    /// socket did not end while its stream was carried, so a call that was stopped waited its two
+    /// seconds for that end first, and the stream was cancelled only then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_that_is_stopped_on_a_session_is_cancelled_at_once() {
+        use std::os::unix::process::ExitStatusExt;
+        let scene = Scene::begin(one_grant(), vec![OnSession::FirstLine]).await;
+        scene.primed().await;
+        let mut child = scene
+            .cli
+            .run(&[])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        read_until(&mut stdout, "one\n").await;
+        wait_until_handled(child.id().unwrap(), 2).await;
+        let asked = Instant::now();
+        send_signal("INT", child.id().unwrap());
+        let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .expect("it ended")
+            .unwrap();
+        assert_eq!(status.signal(), Some(2), "{status:?}");
+        assert_eq!(scene.sessions().len(), 1);
+        let cancelled = scene.service.lock().unwrap().cancelled.clone();
+        assert_eq!(cancelled.len(), 1);
+        let after = cancelled[0] - asked;
+        assert!(after < Duration::from_millis(1500), "{after:?} after it");
+        // Its stream had its end, so the session was as good as after any call, and was closed.
+        assert_eq!(scene.sessions_ended(1).await, [Some(1000)]);
     }
 
     #[tokio::test]

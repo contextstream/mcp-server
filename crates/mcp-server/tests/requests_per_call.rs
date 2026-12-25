@@ -9,6 +9,8 @@
 //! - `context` and `init` learn the account beside their other requests, not
 //!   after them.
 //! - A code search looks nothing up in the graph for the files it found.
+//! - A recall's evidence is read while the recall still runs, as is all else
+//!   that `ground` reads.
 //! - A project the API refuses is kept no longer: the next call asks for it.
 //! - A write that relied on a kept project goes where the same write goes in a
 //!   process that keeps nothing, or the API refuses it and it is written
@@ -85,7 +87,8 @@ struct Log {
     without_project: HashSet<String>,
     /// Credentials the API no longer takes.
     revoked: HashSet<String>,
-    /// Whether a search finds [`FILES`].
+    /// Whether there is something to find: a decision, a doc and, for a search,
+    /// [`FILES`].
     found: bool,
     /// The answer to the first call waits until the others were asked.
     hold: Option<(&'static str, Vec<&'static str>)>,
@@ -312,6 +315,10 @@ fn answer(log: &Log, asked: &Asked) -> (u16, Value) {
                 "team_name": account_of(&asked.credential),
             },
         }),
+        "GET /docs" if log.found => json!([{"id": RECORD_ID, "title": "The cart"}]),
+        "GET /memory/decisions" if log.found => {
+            json!([{"id": RECORD_ID, "source": "event", "summary": "Rename the cart"}])
+        }
         "GET /docs" | "GET /memory/decisions" | "GET /lessons" => json!([]),
         call if log.found && call.starts_with("POST /search/") => {
             let rows = FILES.map(|file| {
@@ -322,6 +329,13 @@ fn answer(log: &Log, asked: &Asked) -> (u16, Value) {
             });
             json!({"results": rows, "total": FILES.len()})
         }
+        "POST /session/recall/evidence" => json!({
+            "evidence_contract": "supplemental_primary_v1",
+            "query": asked.body["query"],
+            "workspace_id": asked.body["workspace_id"],
+            "project_id": asked.body["project_id"],
+            "degraded": false, "errors": [], "results": [],
+        }),
         call if call.starts_with("GET /projects/") => {
             let id = call.trim_start_matches("GET /projects/");
             project(id.split('/').next().unwrap_or(id), WORKSPACE_ID)
@@ -744,6 +758,56 @@ fn a_code_search_looks_nothing_up_for_the_files_it_found() {
                 [format!("POST /search/{route}")],
                 "{protocol:?} {mode}"
             );
+        }
+    }
+}
+
+/// A recall's decisions and docs were looked up beside it, but their evidence
+/// was asked for only once the recall had been answered, and `ground` read other
+/// agents' messages and the feeds after that, one after the other. None of them
+/// needs the recall. The API here holds the recall until they were asked.
+#[test]
+fn a_recall_reads_its_evidence_while_it_runs() {
+    const RECALL: &str = "POST /session/recall";
+    const EVIDENCE: &str = "POST /session/recall/evidence";
+    let said = "how do we rename the cart?";
+    for protocol in [Protocol::Sessions, Protocol::Stateless] {
+        for (tool, arguments, beside) in [
+            (
+                "session",
+                json!({"action": "recall", "query": said}),
+                vec![EVIDENCE],
+            ),
+            (
+                "session",
+                json!({"action": "ground", "user_message": said}),
+                vec![EVIDENCE, "GET /coordination/inbox", "GET /feeds/ground"],
+            ),
+            (
+                "context",
+                json!({"user_message": said, "mode": "standard"}),
+                vec![EVIDENCE],
+            ),
+        ] {
+            let (machine, api) = (Machine::new(), Api::start());
+            {
+                let mut log = api.log();
+                log.found = true;
+                log.hold = Some((RECALL, beside.clone()));
+            }
+            let arguments = in_the_project(arguments);
+            Server::start(&machine, &api, protocol).ok(tool, &arguments);
+            let order = api.log().order.clone();
+            let at = |event: String| order.iter().position(|seen| *seen == event);
+            let answered = at(format!("answered {RECALL}"));
+            for call in beside {
+                let asked = at(format!("asked {call}"));
+                assert!(
+                    asked.is_some() && answered.is_some() && asked < answered,
+                    "{protocol:?} {tool} {arguments}: {call}: {order:#?}"
+                );
+                assert_eq!(api.count(call), 1, "{protocol:?} {tool}: {order:#?}");
+            }
         }
     }
 }

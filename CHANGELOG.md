@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A recall no longer waits for its evidence at the end.** `session(action="recall")`, `session(action="ground")` and a full `context` look for decisions and documents beside the recall, and then ask the API for the passages of them that you may see. That last request waited for the recall, though it needs nothing from it. It now goes out as soon as the decisions and documents are known. `ground` also read other agents' messages, your feeds and the last commits one after the other at the end; they are read beside the recall now. An answer holds what it held before, in the same order.
+
 ## 1.0.216
 
 - **`graph` answers about a file when you send its path.** `graph(action="dependencies")` with a path and no `target_type` asked for a function of that name, found nothing, and called the file "likely low-risk" to edit. A path is now asked for as a file. `impact` and `usages` did the same with paths that begin with a capital letter, such as `App.tsx`. When the graph holds no link for a target, the answer now says that this does not show that nothing uses it.

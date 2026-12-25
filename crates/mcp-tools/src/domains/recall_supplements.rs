@@ -176,7 +176,7 @@ fn checked_linked_results(
     checked
 }
 
-pub(super) fn mark_unavailable(recall: &mut Value) {
+fn mark_unavailable(recall: &mut Value) {
     if let Some(object) = recall.as_object_mut() {
         object.remove("supplemental_linked_results");
         object.insert("supplemental_results".into(), json!([]));
@@ -239,50 +239,97 @@ pub(super) fn display_views(recall: &Value) -> (Vec<Value>, Vec<Value>) {
     (decisions, docs)
 }
 
-pub(super) async fn attach(
+/// What the evidence check answered for the decisions and docs that discovery
+/// found, before it is part of a recall.
+#[derive(Debug, Default)]
+pub(super) struct Evidence {
+    /// What was asked about, docs first.
+    sources: Vec<Value>,
+    results: Vec<Value>,
+    linked: Vec<Value>,
+}
+
+impl Evidence {
+    /// Leave out all but the first `most` docs, as if no other had been asked about.
+    pub(super) fn keep_docs(&mut self, most: usize) {
+        let left_out: Vec<Value> = self
+            .sources
+            .iter()
+            .filter(|source| source["kind"] == "doc")
+            .skip(most)
+            .map(|source| source["id"].clone())
+            .collect();
+        let stays = |kind: &Value, id: &Value| kind != "doc" || !left_out.contains(id);
+        self.sources
+            .retain(|source| stays(&source["kind"], &source["id"]));
+        for results in [&mut self.results, &mut self.linked] {
+            results.retain(|result| stays(&result["source_kind"], &result["id"]));
+        }
+    }
+}
+
+/// Read the evidence for the decisions and docs that discovery found. It needs
+/// their ids alone, so it does not wait for the recall it goes with.
+///
+/// `None`: it could not be read in time, or the answer cannot be trusted.
+pub(super) async fn fetch(
     client: &ContextStreamClient,
     workspace: Option<Uuid>,
     project: Option<Uuid>,
     query: &str,
     decisions: &[Value],
     docs: &[Value],
-    recall: &mut Value,
-) {
-    let attempt =
-        async {
-            let workspace = workspace.ok_or_else(invalid)?;
-            let sources = source_ids(decisions, docs)?;
-            if sources.is_empty() {
-                return Ok((Vec::new(), Vec::new(), sources));
-            }
-            // Never cache this response: docs do not carry memory cache revisions.
-            let value: Value = client.post("/session/recall/evidence", json!({
-            "query":query,"workspace_id":workspace,"project_id":project,"sources":sources
-        })).await?;
-            let linked = value.get("linked_results").cloned();
-            let results = checked_results(value, workspace, project, query, &sources)?;
-            let linked = checked_linked_results(
-                linked.as_ref(),
-                workspace,
-                project,
-                query,
-                &sources,
-                &results,
-            );
-            Ok::<_, Error>((results, linked, sources))
-        };
-    match tokio::time::timeout(Duration::from_millis(1800), attempt).await {
-        Ok(Ok((results, linked, sources))) => {
-            if let Some(object) = recall.as_object_mut() {
-                if !linked.is_empty() {
-                    object.insert("supplemental_linked_results".into(), json!(linked));
-                }
-                object.insert("supplemental_results".into(), json!(results));
-                object.insert("supplemental_source_ids".into(), json!(sources));
-                object.insert("supplemental_status".into(), json!("available"));
-            }
+) -> Option<Evidence> {
+    let attempt = async {
+        let workspace = workspace.ok_or_else(invalid)?;
+        let sources = source_ids(decisions, docs)?;
+        if sources.is_empty() {
+            return Ok(Evidence::default());
         }
-        _ => mark_unavailable(recall),
+        // Never cache this response: docs do not carry memory cache revisions.
+        let value: Value = client
+            .post(
+                "/session/recall/evidence",
+                json!({
+                    "query": query, "workspace_id": workspace, "project_id": project,
+                    "sources": sources,
+                }),
+            )
+            .await?;
+        let linked = value.get("linked_results").cloned();
+        let results = checked_results(value, workspace, project, query, &sources)?;
+        let linked = checked_linked_results(
+            linked.as_ref(),
+            workspace,
+            project,
+            query,
+            &sources,
+            &results,
+        );
+        Ok::<_, Error>(Evidence {
+            sources,
+            results,
+            linked,
+        })
+    };
+    tokio::time::timeout(Duration::from_millis(1800), attempt)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Put the evidence into a recall. Without any, the recall says that it is unavailable.
+pub(super) fn attach(recall: &mut Value, evidence: Option<Evidence>) {
+    let Some(evidence) = evidence else {
+        return mark_unavailable(recall);
+    };
+    if let Some(object) = recall.as_object_mut() {
+        if !evidence.linked.is_empty() {
+            object.insert("supplemental_linked_results".into(), json!(evidence.linked));
+        }
+        object.insert("supplemental_results".into(), json!(evidence.results));
+        object.insert("supplemental_source_ids".into(), json!(evidence.sources));
+        object.insert("supplemental_status".into(), json!("available"));
     }
 }
 
@@ -454,6 +501,53 @@ mod tests {
         assert!(display_views(&recall).1.is_empty());
     }
 
+    #[test]
+    fn docs_that_are_left_out_leave_nothing_of_them_behind() {
+        let id = |n: u128| json!(Uuid::from_u128(n));
+        // Doc 4 is a linked workspace's. Decision 9 has the id of doc 9, which is left out.
+        let result = |kind: &str, n: u128| json!({"source_kind": kind, "id": id(n)});
+        let evidence = || Evidence {
+            sources: [("doc", 1), ("doc", 4), ("doc", 2), ("doc", 9), ("event", 9)]
+                .map(|(kind, n)| json!({"kind": kind, "id": id(n)}))
+                .into(),
+            results: vec![
+                result("doc", 1),
+                result("doc", 2),
+                result("doc", 9),
+                result("event", 9),
+            ],
+            linked: vec![result("doc", 4)],
+        };
+        for (most, docs, linked) in [
+            (5, vec![1, 2, 9], vec![4]),
+            (3, vec![1, 2], vec![4]),
+            (1, vec![1], vec![]),
+        ] {
+            let mut kept = evidence();
+            kept.keep_docs(most);
+            let mut recall = json!({"results": []});
+            attach(&mut recall, Some(kept));
+            let ids = |field: &str| -> Vec<Value> {
+                recall[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|result| result["id"].clone())
+                    .collect()
+            };
+            let mut wanted: Vec<Value> = docs.iter().map(|n| id(*n)).collect();
+            wanted.push(id(9));
+            assert_eq!(ids("supplemental_results"), wanted, "{most} docs");
+            let linked: Vec<Value> = linked.iter().map(|n| id(*n)).collect();
+            assert_eq!(ids("supplemental_linked_results"), linked, "{most} docs");
+            assert_eq!(
+                recall["supplemental_source_ids"].as_array().unwrap().len(),
+                most.min(4) + 1,
+                "{most} docs"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn repeated_calls_reauthorize_and_never_replay_revoked_document_bytes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -505,16 +599,9 @@ mod tests {
         let client = ContextStreamClient::new(config);
         for turn in 0..3 {
             let mut recall = json!({"results":[]});
-            attach(
-                &client,
-                Some(ws),
-                None,
-                "graphics",
-                &[],
-                &[json!({"id":id,"content":"stale discovery bytes"})],
-                &mut recall,
-            )
-            .await;
+            let found = [json!({"id":id,"content":"stale discovery bytes"})];
+            let evidence = fetch(&client, Some(ws), None, "graphics", &[], &found).await;
+            attach(&mut recall, evidence);
             assert_eq!(recall["supplemental_status"], "available");
             let (_, docs) = display_views(&recall);
             if turn == 2 {

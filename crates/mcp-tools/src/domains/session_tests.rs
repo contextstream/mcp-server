@@ -3151,12 +3151,17 @@ mod repeated_action_surfacing_tests {
 mod recall_augmentation_tests {
     use super::{
         dedupe_recall_project_results, format_recall_augmented_text, join_grounding_remote_reads,
-        join_recall_with_augmentations, search_recall_augmentations, SearchResult,
+        join_recall_with_evidence, read_recall_evidence, recall_supplements::Evidence,
+        SearchResult, SessionRecallTool,
     };
+    use crate::registry::ToolHandler;
     use crate::testing::TestFixtures;
     use mcp_client::ContextStreamClient;
-    use serde_json::json;
-    use std::sync::Arc;
+    use mcp_types::{Error, Result};
+    use serde_json::{json, Value};
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Barrier;
     use uuid::Uuid;
@@ -3166,185 +3171,234 @@ mod recall_augmentation_tests {
         value
     }
 
-    async fn spawn_concurrent_recall_server(
-        expected_requests: usize,
-    ) -> (ContextStreamClient, tokio::task::JoinHandle<Vec<String>>) {
+    /// Work that waits for something that never comes waits forever. The bound
+    /// only catches that; a busy host takes far less.
+    async fn soon<T>(work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), work)
+            .await
+            .expect("waits for what never comes")
+    }
+
+    /// A stand-in for the API. `answer` gets a request's path and body, and the
+    /// request is open until it is done. The client comes with the log of what
+    /// was asked and answered, in that order.
+    async fn api<F, Answer>(answer: F) -> (ContextStreamClient, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(String, Value) -> Answer + Clone + Send + 'static,
+        Answer: Future<Output = (u16, Value)> + Send + 'static,
+    {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind recall augmentation server");
-        let addr = listener.local_addr().expect("recall augmentation address");
-        let all_requests_arrived = Arc::new(Barrier::new(expected_requests));
-        let server = tokio::spawn(async move {
-            let mut handlers = Vec::new();
-            for _ in 0..expected_requests {
-                let (mut stream, _) = listener
-                    .accept()
-                    .await
-                    .expect("accept augmentation request");
-                let barrier = all_requests_arrived.clone();
-                handlers.push(tokio::spawn(async move {
-                    let mut request = vec![0u8; 16 * 1024];
-                    let read = stream.read(&mut request).await.expect("read augmentation request");
-                    let request = String::from_utf8_lossy(&request[..read]);
-                    let request_line = request.lines().next().unwrap_or_default().to_string();
-
-                    // Neither request can complete until both have arrived. A serial
-                    // implementation therefore times out instead of passing this test.
-                    barrier.wait().await;
-
-                    let body = if request_line.contains("/memory/decisions?") {
-                        r#"[{"summary":"Keep the typed recall contract"}]"#
-                    } else if request_line.contains("/docs?") {
-                        r#"{"items":[{"title":"Recall latency runbook"}]}"#
-                    } else if request_line.contains("/session/recall") {
-                        r#"{"results":[{"title":"Previous recall result"}]}"#
-                    } else {
-                        panic!("unexpected augmentation request: {request_line}");
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let kept = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (answer, log) = (answer.clone(), kept.clone());
+                tokio::spawn(async move {
+                    let (mut request, mut chunk) = (Vec::new(), [0_u8; 8192]);
+                    let (path, body) = loop {
+                        let read = stream.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                        let text = String::from_utf8_lossy(&request);
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, length)| length.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            let target = head.split(' ').nth(1).unwrap_or_default();
+                            let path = target.split('?').next().unwrap_or_default();
+                            let path = path.trim_start_matches("/api/v1").to_string();
+                            break (path, serde_json::from_str(body).unwrap_or(Value::Null));
+                        }
                     };
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    stream
-                        .write_all(response.as_bytes())
-                        .await
-                        .expect("write augmentation response");
-                    request_line
-                }));
+                    log.lock().unwrap().push(format!("asked {path}"));
+                    let (status, body) = answer(path.clone(), body).await;
+                    log.lock().unwrap().push(format!("answered {path}"));
+                    let body = body.to_string();
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} Any\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
             }
-
-            let mut request_lines = Vec::new();
-            for handler in handlers {
-                request_lines.push(handler.await.expect("join augmentation handler"));
-            }
-            request_lines
         });
-
         let mut config = TestFixtures::test_config();
-        config.api_url = format!("http://{addr}");
-        (ContextStreamClient::new(config), server)
+        config.api_url = format!("http://{address}");
+        (ContextStreamClient::new(config), log)
     }
 
-    #[tokio::test]
-    async fn decision_and_doc_augmentations_start_concurrently() {
-        let (client, server) = spawn_concurrent_recall_server(2).await;
-        // Requests sent one after the other wait for each other forever; the
-        // bound only catches that, and a busy host takes far less.
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            search_recall_augmentations(
-                &client,
-                Some(Uuid::new_v4()),
-                Some(Uuid::new_v4()),
-                "recall latency",
-                5,
-                3,
-                true,
-                true,
-            ),
-        )
-        .await
-        .expect("concurrent augmentations should not deadlock");
+    const RECALL: &str = "/session/recall";
+    const EVIDENCE: &str = "/session/recall/evidence";
+    const DECISIONS: &str = "/memory/decisions";
+    const DOCS: &str = "/docs";
 
-        let decisions = result.0.expect("decision augmentation");
-        let docs = result.1.expect("doc augmentation");
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(docs.len(), 1);
-
-        let request_lines = server.await.expect("join augmentation server");
-        assert!(request_lines
-            .iter()
-            .any(|line| line.contains("/memory/decisions?")));
-        assert!(request_lines.iter().any(|line| line.contains("/docs?")));
-    }
-
-    #[tokio::test]
-    async fn primary_recall_and_augmentations_start_concurrently() {
-        let all_branches_started = Arc::new(Barrier::new(3));
-        // Branches polled one after the other wait at the barrier forever;
-        // the bound only catches that, and a busy host takes far less.
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            join_recall_with_augmentations(
-                wait_at_barrier(
-                    all_branches_started.clone(),
-                    Ok::<_, mcp_types::Error>(json!({"results": [{"title": "Recall"}]})),
-                ),
-                wait_at_barrier(
-                    all_branches_started.clone(),
-                    Ok::<_, mcp_types::Error>(vec![json!({"summary": "Decision"})]),
-                ),
-                wait_at_barrier(
-                    all_branches_started,
-                    Ok::<_, mcp_types::Error>(vec![json!({"title": "Doc"})]),
-                ),
-            ),
-        )
-        .await
-        .expect("primary recall and augmentations should be polled together")
-        .expect("healthy recall branches");
-
-        assert_eq!(result.0["results"].as_array().map(Vec::len), Some(1));
-        assert_eq!(result.1.len(), 1);
-        assert_eq!(result.2.expect("docs").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn primary_recall_failure_cancels_pending_augmentations() {
-        // Waiting for the augmentations is waiting forever; the bound only
-        // catches that, and a busy host takes far less.
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            join_recall_with_augmentations(
-                std::future::ready(Err(mcp_types::Error::Network(
-                    "primary recall down".to_string(),
-                ))),
-                std::future::pending::<mcp_types::Result<Vec<serde_json::Value>>>(),
-                std::future::pending::<mcp_types::Result<Vec<serde_json::Value>>>(),
-            ),
-        )
-        .await
-        .expect("primary failure must not wait for optional augmentations")
-        .expect_err("primary failure should remain fatal");
-
-        assert!(result.to_string().contains("primary recall down"));
-    }
-
-    #[tokio::test]
-    async fn decision_failure_cancels_pending_best_effort_docs() {
-        // Waiting for the docs is waiting forever; the bound only catches
-        // that, and a busy host takes far less.
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            join_recall_with_augmentations(
-                std::future::ready(Ok::<_, mcp_types::Error>(json!({"results": []}))),
-                std::future::ready(Err(mcp_types::Error::Network("decisions down".to_string()))),
-                std::future::pending::<mcp_types::Result<Vec<serde_json::Value>>>(),
-            ),
-        )
-        .await
-        .expect("decision failure must not wait for best-effort docs")
-        .expect_err("decision failure should remain fatal");
-
-        assert!(result.to_string().contains("decisions down"));
-    }
-
-    #[tokio::test]
-    async fn primary_error_keeps_precedence_over_an_earlier_decision_error() {
-        let primary = async {
-            tokio::task::yield_now().await;
-            Err(mcp_types::Error::Network("primary wins".to_string()))
+    /// What the API answers when all is well: one decision, five docs, `rows` of
+    /// memory, and that each source it is asked about is gone by now.
+    fn found(path: &str, body: &Value, rows: usize) -> (u16, Value) {
+        let id = |n: usize| Uuid::from_u128(n as u128 + 1);
+        let answer = match path {
+            DECISIONS => json!([{"id": id(9), "source": "event", "summary": "Keep the cart"}]),
+            DOCS => (0..5)
+                .map(|n| json!({"id": id(n), "title": "Cart runbook"}))
+                .collect(),
+            RECALL => json!({"results": vec![json!({"title": "An earlier cart"}); rows]}),
+            EVIDENCE => json!({
+                "evidence_contract": "supplemental_primary_v1", "query": body["query"],
+                "workspace_id": body["workspace_id"], "project_id": body["project_id"],
+                "degraded": false, "errors": [], "results": [],
+            }),
+            // The project and whatever else a call looks at first.
+            _ => json!({
+                "id": path.rsplit('/').next(), "name": "cart",
+                "workspace_id": TestFixtures::workspace_id(),
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            }),
         };
-        let result = join_recall_with_augmentations(
-            primary,
-            std::future::ready(Err(mcp_types::Error::Network("decision loses".to_string()))),
-            std::future::pending::<mcp_types::Result<Vec<serde_json::Value>>>(),
-        )
-        .await
-        .expect_err("primary failure should remain fatal");
+        (200, answer)
+    }
 
-        assert!(result.to_string().contains("primary wins"));
+    async fn evidence(client: &ContextStreamClient) -> Result<Option<Evidence>> {
+        let (workspace, project) = (Some(Uuid::from_u128(71)), Some(Uuid::from_u128(72)));
+        soon(read_recall_evidence(
+            client, workspace, project, "the cart", true, true,
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn decisions_and_docs_are_looked_for_together_and_then_read() {
+        // Neither list is answered until both have been asked for.
+        let both = Arc::new(Barrier::new(2));
+        let (client, log) = api(move |path, body| {
+            let both = both.clone();
+            async move {
+                if path == DECISIONS || path == DOCS {
+                    both.wait().await;
+                }
+                found(&path, &body, 0)
+            }
+        })
+        .await;
+        assert!(evidence(&client).await.expect("evidence").is_some());
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log[4..],
+            ["asked", "answered"].map(|did| format!("{did} {EVIDENCE}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_decisions_are_an_error_that_waits_for_no_docs() {
+        let (client, log) = api(|path, body| async move {
+            match path.as_str() {
+                DECISIONS => (400, json!({"success": false, "error": {"message": "no"}})),
+                DOCS => std::future::pending().await,
+                _ => found(&path, &body, 0),
+            }
+        })
+        .await;
+        evidence(&client).await.expect_err("the decisions' error");
+        assert!(!log.lock().unwrap().contains(&format!("asked {EVIDENCE}")));
+    }
+
+    #[tokio::test]
+    async fn without_docs_there_is_no_evidence_and_none_is_asked_for() {
+        let (client, log) = api(|path, body| async move {
+            match path.as_str() {
+                DOCS => (400, json!({"success": false, "error": {"message": "no"}})),
+                _ => found(&path, &body, 0),
+            }
+        })
+        .await;
+        assert!(evidence(&client).await.expect("best-effort").is_none());
+        assert!(!log.lock().unwrap().contains(&format!("asked {EVIDENCE}")));
+    }
+
+    /// The API here answers the recall only once it has been asked for the
+    /// evidence. The recall's rows then decide how many docs are shown: three
+    /// beside rows of memory, as if the others had not been asked about, else five.
+    #[tokio::test]
+    async fn a_recall_reads_the_evidence_while_it_runs() {
+        for (rows, docs) in [(2, 3), (0, 5)] {
+            let asked = Arc::new(Barrier::new(2));
+            let (client, log) = api(move |path, body| {
+                let asked = asked.clone();
+                async move {
+                    if path == RECALL || path == EVIDENCE {
+                        asked.wait().await;
+                    }
+                    found(&path, &body, rows)
+                }
+            })
+            .await;
+            let answer = soon(SessionRecallTool::new(client).execute(json!({
+                "query": "the cart", "include_related": false,
+                "workspace_id": TestFixtures::workspace_id(),
+                "project_id": TestFixtures::project_id(),
+            })))
+            .await
+            .expect("recall");
+            let answer = answer.structured_content.expect("structured");
+            assert_eq!(answer["supplemental_status"], "available");
+            assert_eq!(answer["results"].as_array().map(Vec::len), Some(rows));
+            let kinds: Vec<&Value> = answer["supplemental_source_ids"]
+                .as_array()
+                .expect("sources")
+                .iter()
+                .map(|source| &source["kind"])
+                .collect();
+            assert_eq!(kinds.len(), docs + 1, "{rows} rows: {kinds:?}");
+            assert_eq!(kinds.iter().filter(|kind| **kind == "doc").count(), docs);
+            let log = log.lock().unwrap();
+            let evidence = format!("asked {EVIDENCE}");
+            assert_eq!(log.iter().filter(|line| **line == evidence).count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_recall_waits_for_no_evidence() {
+        let failed = soon(join_recall_with_evidence(
+            std::future::ready(Err(Error::Network("primary recall down".into()))),
+            std::future::pending::<Result<()>>(),
+        ))
+        .await
+        .expect_err("a failed recall is fatal");
+        assert!(failed.to_string().contains("primary recall down"));
+    }
+
+    #[tokio::test]
+    async fn the_recalls_error_goes_before_an_earlier_one() {
+        for (recall, wanted) in [
+            (Err(Error::Network("primary wins".into())), "primary wins"),
+            (Ok(json!({"results": []})), "decisions down"),
+        ] {
+            let recall = async {
+                tokio::task::yield_now().await;
+                recall
+            };
+            let failed = soon(join_recall_with_evidence(
+                recall,
+                std::future::ready(Err::<(), _>(Error::Network("decisions down".into()))),
+            ))
+            .await
+            .expect_err("both errors are fatal");
+            assert!(failed.to_string().contains(wanted), "{failed}");
+        }
     }
 
     #[tokio::test]
@@ -3361,10 +3415,7 @@ mod recall_augmentation_tests {
                 ),
                 wait_at_barrier(
                     all_branches_started.clone(),
-                    (
-                        Ok::<_, mcp_types::Error>(vec![json!({"summary": "Decision"})]),
-                        Ok::<_, mcp_types::Error>(vec![json!({"title": "Doc"})]),
-                    ),
+                    Ok::<_, mcp_types::Error>(Some(Evidence::default())),
                 ),
                 wait_at_barrier(
                     all_branches_started.clone(),
@@ -3388,8 +3439,7 @@ mod recall_augmentation_tests {
         .expect("all independent grounding reads should be polled together");
 
         assert_eq!(result.recall["results"].as_array().map(Vec::len), Some(1));
-        assert_eq!(result.decisions.len(), 1);
-        assert_eq!(result.docs.len(), 1);
+        assert_eq!(result.recall["supplemental_status"], "available");
         assert_eq!(result.lessons["items"].as_array().map(Vec::len), Some(1));
         assert_eq!(result.skills["items"].as_array().map(Vec::len), Some(1));
         assert_eq!(result.recent_media.as_array().map(Vec::len), Some(1));
@@ -3400,10 +3450,7 @@ mod recall_augmentation_tests {
     async fn grounding_remote_read_failures_preserve_best_effort_shapes() {
         let result = join_grounding_remote_reads(
             std::future::ready(Err(mcp_types::Error::Network("recall down".to_string()))),
-            std::future::ready((
-                Err(mcp_types::Error::Network("decisions down".to_string())),
-                Err(mcp_types::Error::Network("docs down".to_string())),
-            )),
+            std::future::ready(Err(mcp_types::Error::Network("decisions down".to_string()))),
             std::future::ready(Err(mcp_types::Error::Network("lessons down".to_string()))),
             std::future::ready(Err(mcp_types::Error::Network("skills down".to_string()))),
             std::future::ready(Err(mcp_types::Error::Network("media down".to_string()))),
@@ -3414,8 +3461,6 @@ mod recall_augmentation_tests {
         assert_eq!(result.recall["supplemental_status"], "unavailable");
         assert_eq!(result.recall["degraded"], true);
         assert!(result.recall.get("results").is_none());
-        assert!(result.decisions.is_empty());
-        assert!(result.docs.is_empty());
         assert_eq!(result.lessons, json!({}));
         assert_eq!(result.skills, json!({}));
         assert_eq!(result.recent_media, json!([]));

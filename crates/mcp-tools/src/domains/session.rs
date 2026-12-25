@@ -8516,35 +8516,19 @@ async fn proactive_grounding_recall(
     // Atlas may reuse core recall, but never supplemental display bytes. Both
     // cold and warm paths do fresh typed discovery and primary authorization.
     let collect = async {
-        let (primary, (decisions, docs)) = tokio::join!(
-            primary,
-            search_recall_augmentations(
-                client,
-                workspace_id,
-                project_id,
-                user_message,
-                5,
-                5,
-                true,
-                true
-            )
-        );
-        let mut value = primary?;
-        match (decisions, docs) {
-            (Ok(decisions), Ok(docs)) => {
-                recall_supplements::attach(
-                    client,
-                    workspace_id,
-                    project_id,
-                    user_message,
-                    &decisions,
-                    &docs,
-                    &mut value,
-                )
+        let primary = async {
+            primary
                 .await
-            }
-            _ => recall_supplements::mark_unavailable(&mut value),
-        }
+                .ok_or_else(|| Error::Network("primary recall unavailable".into()))
+        };
+        // Without its evidence the recall still counts, and says so.
+        let evidence = async {
+            let evidence =
+                read_recall_evidence(client, workspace_id, project_id, user_message, true, true);
+            Ok(evidence.await.unwrap_or_default())
+        };
+        let (mut value, evidence) = join_recall_with_evidence(primary, evidence).await.ok()?;
+        recall_supplements::attach(&mut value, evidence);
         Some(value)
     };
     match tokio::time::timeout(grounding_timeout(), collect).await {
@@ -12023,96 +12007,62 @@ async fn search_recall_decisions(
         .unwrap_or_default())
 }
 
-/// Fetch the independent decision and doc recall augmentations concurrently.
+/// Look for decisions and docs side by side, at most five of each, and read
+/// their evidence as soon as both are known. None of it needs the recall.
 ///
-/// Keep each result separate so callers retain their existing degradation
-/// contract: `session(recall)` treats decision failures as fatal while docs are
-/// best-effort, and `session(ground)` treats both as best-effort.
-async fn search_recall_augmentations(
+/// An error is the decisions', and is not held up by the docs: `session(recall)`
+/// passes it on. `None` means that the docs or the evidence could not be read.
+async fn read_recall_evidence(
     client: &ContextStreamClient,
     workspace_id: Option<Uuid>,
     project_id: Option<Uuid>,
     query: &str,
-    decision_limit: usize,
-    doc_limit: usize,
     include_decisions: bool,
     include_docs: bool,
-) -> (Result<Vec<Value>>, Result<Vec<Value>>) {
-    let decision_search = async {
+) -> Result<Option<recall_supplements::Evidence>> {
+    let decisions = async {
         if include_decisions {
-            search_recall_decisions(client, workspace_id, project_id, query, decision_limit).await
+            search_recall_decisions(client, workspace_id, project_id, query, 5).await
         } else {
             Ok(Vec::new())
         }
     };
-    let doc_search = async {
-        if include_docs {
-            search_recall_docs(client, workspace_id, project_id, query, doc_limit).await
+    let docs = async {
+        Ok(if include_docs {
+            search_recall_docs(client, workspace_id, project_id, query, 5).await
         } else {
             Ok(Vec::new())
+        })
+    };
+    let (decisions, docs) = tokio::try_join!(decisions, docs)?;
+    let docs = match docs {
+        Ok(docs) => docs,
+        Err(err) => {
+            tracing::debug!("recall doc augmentation failed: {}", err);
+            return Ok(None);
         }
     };
-
-    tokio::join!(decision_search, doc_search)
+    Ok(recall_supplements::fetch(client, workspace_id, project_id, query, &decisions, &docs).await)
 }
 
-/// Poll primary recall, decisions, and docs concurrently without letting a
-/// best-effort docs request extend a fatal recall/decision failure tail.
-/// Primary errors retain precedence, matching the former sequential order.
-async fn join_recall_with_augmentations<RecallFut, DecisionFut, DocFut>(
-    recall: RecallFut,
-    decisions: DecisionFut,
-    docs: DocFut,
-) -> Result<(Value, Vec<Value>, Result<Vec<Value>>)>
-where
-    RecallFut: std::future::Future<Output = Result<Value>>,
-    DecisionFut: std::future::Future<Output = Result<Vec<Value>>>,
-    DocFut: std::future::Future<Output = Result<Vec<Value>>>,
-{
+/// Run the primary recall beside the read of its evidence.
+///
+/// A failed recall ends both at once, and its error goes before the other's.
+/// Another error ends the call as soon as the recall is known.
+async fn join_recall_with_evidence<T>(
+    recall: impl std::future::Future<Output = Result<Value>>,
+    evidence: impl std::future::Future<Output = Result<T>>,
+) -> Result<(Value, T)> {
     tokio::pin!(recall);
-    tokio::pin!(decisions);
-    tokio::pin!(docs);
-
-    let mut recall_value = None;
-    let mut decision_values = None;
-    let mut decision_error = None;
-    let mut doc_result = None;
-
-    loop {
-        if recall_value.is_some() && decision_values.is_some() && doc_result.is_some() {
-            return Ok((
-                recall_value.take().expect("checked recall result"),
-                decision_values.take().expect("checked decision result"),
-                doc_result.take().expect("checked doc result"),
-            ));
+    tokio::pin!(evidence);
+    tokio::select! {
+        recall = &mut recall => {
+            let recall = recall?;
+            Ok((recall, evidence.await?))
         }
-
-        tokio::select! {
-            result = &mut recall, if recall_value.is_none() => {
-                match result {
-                    Ok(value) => {
-                        if let Some(err) = decision_error.take() {
-                            return Err(err);
-                        }
-                        recall_value = Some(value);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            result = &mut decisions, if decision_values.is_none() && decision_error.is_none() => {
-                match result {
-                    Ok(values) => decision_values = Some(values),
-                    Err(err) => {
-                        if recall_value.is_some() {
-                            return Err(err);
-                        }
-                        decision_error = Some(err);
-                    }
-                }
-            }
-            result = &mut docs, if doc_result.is_none() && decision_error.is_none() => {
-                doc_result = Some(result);
-            }
+        evidence = &mut evidence => {
+            let recall = recall.await?;
+            Ok((recall, evidence?))
         }
     }
 }
@@ -12120,8 +12070,6 @@ where
 #[derive(Debug)]
 struct GroundingRemoteReads {
     recall: Value,
-    decisions: Vec<Value>,
-    docs: Vec<Value>,
     lessons: Value,
     skills: Value,
     recent_media: Value,
@@ -12132,14 +12080,14 @@ struct GroundingRemoteReads {
 /// the action's existing best-effort fallback shape for every branch.
 async fn join_grounding_remote_reads<
     RecallFut,
-    AugmentFut,
+    EvidenceFut,
     LessonsFut,
     SkillsFut,
     MediaFut,
     AccountFut,
 >(
     recall: RecallFut,
-    augmentations: AugmentFut,
+    evidence: EvidenceFut,
     lessons: LessonsFut,
     skills: SkillsFut,
     recent_media: MediaFut,
@@ -12147,15 +12095,15 @@ async fn join_grounding_remote_reads<
 ) -> GroundingRemoteReads
 where
     RecallFut: std::future::Future<Output = Result<Value>>,
-    AugmentFut: std::future::Future<Output = (Result<Vec<Value>>, Result<Vec<Value>>)>,
+    EvidenceFut: std::future::Future<Output = Result<Option<recall_supplements::Evidence>>>,
     LessonsFut: std::future::Future<Output = Result<Value>>,
     SkillsFut: std::future::Future<Output = Result<Value>>,
     MediaFut: std::future::Future<Output = Result<Value>>,
     AccountFut: std::future::Future<Output = String>,
 {
-    let (recall, (decisions, docs), lessons, skills, recent_media, account_block) = tokio::join!(
+    let (recall, evidence, lessons, skills, recent_media, account_block) = tokio::join!(
         recall,
-        augmentations,
+        evidence,
         lessons,
         skills,
         recent_media,
@@ -12166,17 +12114,11 @@ where
         tracing::debug!("session ground: recall failed: {}", err);
         serde_json::json!({})
     });
-    if decisions.is_err() || docs.is_err() {
-        recall_supplements::mark_unavailable(&mut recall);
-    }
-    let decisions = decisions.unwrap_or_else(|err| {
+    let evidence = evidence.unwrap_or_else(|err| {
         tracing::debug!("session ground: decision augmentation failed: {}", err);
-        Vec::new()
+        None
     });
-    let docs = docs.unwrap_or_else(|err| {
-        tracing::debug!("session ground: doc augmentation failed: {}", err);
-        Vec::new()
-    });
+    recall_supplements::attach(&mut recall, evidence);
     let lessons = lessons.unwrap_or_else(|err| {
         tracing::debug!("session ground: lessons failed: {}", err);
         serde_json::json!({})
@@ -12202,8 +12144,6 @@ where
 
     GroundingRemoteReads {
         recall,
-        decisions,
-        docs,
         lessons,
         skills,
         recent_media,
@@ -13532,37 +13472,22 @@ impl ToolHandler for SessionRecallTool {
             }
         };
 
-        // Primary recall, decisions, and docs are independent remote reads. Start
-        // all three together so edge regions pay the slowest round trip once,
-        // rather than the sum of three cross-region waits. Request at most five
-        // docs up front; once primary recall completes we preserve the existing
-        // three-doc output cap for non-empty recall results.
-        let decision_search = async {
-            if input.include_decisions.unwrap_or(true) {
-                search_recall_decisions(
-                    &self.client,
-                    scope.workspace_id,
-                    scope.project_id,
-                    &input.query,
-                    5,
-                )
-                .await
-            } else {
-                Ok(Vec::new())
-            }
-        };
-        let doc_search = search_recall_docs(
+        // The recall, and the lists of decisions and docs with their evidence,
+        // are independent remote reads. Start them together, so that edge
+        // regions pay the slower of the two rather than the sum of their round
+        // trips. Docs (runbooks/ADRs/specs) are first-class recall results: for
+        // ops queries the runbook is usually THE answer. They are best-effort:
+        // a doc-search failure must not fail recall.
+        let evidence = read_recall_evidence(
             &self.client,
             scope.workspace_id,
             scope.project_id,
             &input.query,
-            5,
+            input.include_decisions.unwrap_or(true),
+            true,
         );
-        let (result, decision_matches, doc_matches) =
-            join_recall_with_augmentations(primary_recall, decision_search, doc_search).await?;
-
-        let mut result = result;
-        let supplemental_discovery_failed = doc_matches.is_err();
+        let (mut result, mut evidence) =
+            join_recall_with_evidence(primary_recall, evidence).await?;
         crate::domains::display_title::normalize_recall_payload(&mut result);
 
         let count = result
@@ -13570,34 +13495,11 @@ impl ToolHandler for SessionRecallTool {
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        // Docs (runbooks/ADRs/specs) are first-class recall results: for ops
-        // queries the runbook is usually THE answer. Previously docs were
-        // only consulted when memory recall returned nothing AND no decision
-        // matched, which buried them under lexical code matches. Best-effort:
-        // a doc-search failure must not fail recall.
-        let mut doc_matches = match doc_matches {
-            Ok(matches) => matches,
-            Err(err) => {
-                tracing::debug!("session recall doc augmentation failed: {}", err);
-                Vec::new()
-            }
-        };
-        if count > 0 {
-            doc_matches.truncate(3);
+        // Beside rows of memory at most three docs are shown, else all five.
+        if let Some(evidence) = evidence.as_mut().filter(|_| count > 0) {
+            evidence.keep_docs(3);
         }
-        recall_supplements::attach(
-            &self.client,
-            scope.workspace_id,
-            scope.project_id,
-            &input.query,
-            &decision_matches,
-            &doc_matches,
-            &mut result,
-        )
-        .await;
-        if supplemental_discovery_failed {
-            recall_supplements::mark_unavailable(&mut result);
-        }
+        recall_supplements::attach(&mut result, evidence);
         let (decision_matches, doc_matches) = recall_supplements::display_views(&result);
         let project_matches = if !recall_checkout_scope_unroutable
             && input.include_related.unwrap_or(true)
@@ -18752,6 +18654,62 @@ async fn execute_session_ground(
     let include_decisions = input.include_decisions.unwrap_or(true);
     let include_docs = input.include_related.unwrap_or(true);
 
+    let session_state = session.state().await;
+    let fp = session_state.folder_path.clone();
+    let session_id = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or(session_state.session_id.clone());
+    let ground_is_http = client.config().await.is_http_transport;
+    let ground_identity = mcp_client::agent_handle::resolve_caller_identity(
+        ground_is_http,
+        session_state.folder_path.as_deref(),
+        if ground_is_http {
+            None
+        } else {
+            ContextStreamClient::local_machine_id()
+        },
+    );
+    let recent_changes = async {
+        match fp.as_deref() {
+            Some(folder) => proactive_recent_changes(folder).await,
+            None => None,
+        }
+    };
+    let inbox = client.coordination_inbox_v3(mcp_client::CoordinationInboxParams {
+        workspace_id: scope.workspace_id,
+        project_id: scope.project_id,
+        agent_id: session_state.coordination_agent_id.clone(),
+        session_id: session_id.clone(),
+        device_id: ground_identity.device_id,
+        limit: Some(5),
+        ..Default::default()
+    });
+    // Context Feeds grounding. Fail-open: a disabled feature gate, an error,
+    // or a slow backend simply yields no [FEED] lines.
+    let feed_items = async {
+        let Some(workspace_id) = scope.workspace_id else {
+            return Vec::new();
+        };
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(FEED_GROUNDING_TIMEOUT_MS),
+            client.feed_ground(
+                workspace_id,
+                scope.project_id,
+                Some(crate::domains::feed::GROUNDING_MAX_ITEMS as u16),
+                Some(user_message),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(payload)) => crate::domains::feed::grounding_items(&payload),
+            _ => Vec::new(),
+        }
+    };
+
     let remote_reads = join_grounding_remote_reads(
         client.session_recall(SessionRecallParams {
             query: user_message.to_string(),
@@ -18760,13 +18718,11 @@ async fn execute_session_ground(
             include_related: Some(true),
             include_decisions: Some(true),
         }),
-        search_recall_augmentations(
+        read_recall_evidence(
             client,
             scope.workspace_id,
             scope.project_id,
             user_message,
-            5,
-            5,
             include_decisions,
             include_docs,
         ),
@@ -18783,51 +18739,19 @@ async fn execute_session_ground(
         ),
         client.media_list(scope.workspace_id, scope.project_id, None, Some(5)),
         build_account_mode_surfaces(client, session.as_ref(), input.account_mode.as_deref()),
-    )
-    .await;
+    );
+    // No read needs another's answer, so the call takes as long as the slowest.
+    let (remote_reads, git_note, inbox, feed_items) =
+        tokio::join!(remote_reads, recent_changes, inbox, feed_items);
     let GroundingRemoteReads {
         recall: mut recall_val,
-        decisions,
-        docs,
         lessons,
         skills,
         recent_media,
         account_block,
     } = remote_reads;
 
-    let supplemental_discovery_failed = recall_val
-        .get("supplemental_status")
-        .and_then(Value::as_str)
-        == Some("unavailable");
-    recall_supplements::attach(
-        client,
-        scope.workspace_id,
-        scope.project_id,
-        user_message,
-        &decisions,
-        &docs,
-        &mut recall_val,
-    )
-    .await;
-    if supplemental_discovery_failed {
-        recall_supplements::mark_unavailable(&mut recall_val);
-    }
     let (decisions, docs) = recall_supplements::display_views(&recall_val);
-
-    let session_state = session.state().await;
-    let fp = session_state.folder_path.clone();
-    let git_note = if let Some(ref p) = fp {
-        proactive_recent_changes(p).await
-    } else {
-        None
-    };
-    let session_id = input
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or(session_state.session_id.clone());
 
     let grounding_recall = crate::domains::grounding::recall_with_rollout(
         recall_val.clone(),
@@ -18843,28 +18767,7 @@ async fn execute_session_ground(
     if grounding_recall.status == "unavailable" {
         text.push_str("[GROUNDING_UNAVAILABLE] Prior-work retrieval was unavailable; do not interpret this as no prior work.\n\n");
     }
-    let ground_is_http = client.config().await.is_http_transport;
-    let ground_identity = mcp_client::agent_handle::resolve_caller_identity(
-        ground_is_http,
-        session_state.folder_path.as_deref(),
-        if ground_is_http {
-            None
-        } else {
-            ContextStreamClient::local_machine_id()
-        },
-    );
-    if let Ok(inbox) = client
-        .coordination_inbox_v3(mcp_client::CoordinationInboxParams {
-            workspace_id: scope.workspace_id,
-            project_id: scope.project_id,
-            agent_id: session_state.coordination_agent_id.clone(),
-            session_id: session_id.clone(),
-            device_id: ground_identity.device_id,
-            limit: Some(5),
-            ..Default::default()
-        })
-        .await
-    {
+    if let Ok(inbox) = inbox {
         let block = crate::domains::coordination::format_coordination_notices(
             &inbox,
             scope.project_id,
@@ -18902,25 +18805,6 @@ async fn execute_session_ground(
         text.push_str(&lessons_partial);
         text.push('\n');
     }
-    // Context Feeds grounding. Fail-open: a disabled feature gate, an error,
-    // or a slow backend simply yields no [FEED] lines.
-    let feed_items = match scope.workspace_id {
-        Some(workspace_id) => match tokio::time::timeout(
-            std::time::Duration::from_millis(FEED_GROUNDING_TIMEOUT_MS),
-            client.feed_ground(
-                workspace_id,
-                scope.project_id,
-                Some(crate::domains::feed::GROUNDING_MAX_ITEMS as u16),
-                Some(user_message),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(payload)) => crate::domains::feed::grounding_items(&payload),
-            _ => Vec::new(),
-        },
-        None => Vec::new(),
-    };
     if !feed_items.is_empty() {
         text.push_str(&crate::domains::feed::format_feed_grounding(&feed_items));
         text.push('\n');

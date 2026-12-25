@@ -11018,6 +11018,9 @@ mod initialize_key_tests {
     use super::*;
     use crate::server::build_registry;
     use http_body_util::BodyExt;
+    use mcp_types::acceleration_layer::{
+        AccelerationSignalError, AccelerationSignalEvent, McpAccelerationLayer, SignalProvider,
+    };
     use mcp_types::config::Config;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11066,9 +11069,21 @@ mod initialize_key_tests {
 
     /// [`hosted_gateway_with`], serving `slots` requests at once.
     fn hosted_gateway_of(config: Config, slots: usize) -> (axum::Router, Arc<SessionManager>) {
+        hosted_gateway_reporting(config, slots, None)
+    }
+
+    /// [`hosted_gateway_of`], with what it reports its calls to.
+    fn hosted_gateway_reporting(
+        config: Config,
+        slots: usize,
+        reports: Option<Arc<dyn McpAccelerationLayer>>,
+    ) -> (axum::Router, Arc<SessionManager>) {
         let client = ContextStreamClient::new(config.clone());
         let session = Arc::new(SessionManager::new(client.clone(), config.clone()));
-        let registry = build_registry(&config, client.clone(), session.clone());
+        let mut registry = build_registry(&config, client.clone(), session.clone());
+        if let Some(reports) = reports {
+            registry.set_acceleration_layer(reports);
+        }
         let router = create_router(HttpState {
             registry: Arc::new(registry),
             client: client.clone(),
@@ -11802,6 +11817,11 @@ mod initialize_key_tests {
         }
 
         async fn start(&self) -> (axum::Router, Arc<SessionManager>) {
+            hosted_gateway_of(self.serve().await, 40)
+        }
+
+        /// Serves the API: the configuration of a gateway in front of it.
+        async fn serve(&self) -> Config {
             let api = self.clone();
             let app = axum::Router::new().fallback(move |request: Request<Body>| {
                 let api = api.clone();
@@ -11810,15 +11830,14 @@ mod initialize_key_tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let api_url = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
-            let config = Config {
+            Config {
                 api_url,
                 is_http_transport: true,
                 // As the hosted gateway: without it `search` asks for a key
                 // of the process.
                 allow_header_auth: true,
                 ..Config::default()
-            };
-            hosted_gateway_of(config, 40)
+            }
         }
 
         async fn answer(&self, request: Request<Body>) -> Response {
@@ -11995,6 +12014,10 @@ mod initialize_key_tests {
             .header("accept", "application/json, text/event-stream");
         if !session_id.is_empty() {
             request = request.header("mcp-session-id", session_id);
+        }
+        // The transport reports a call of the workspace its headers name.
+        if let Some(workspace) = body["params"]["arguments"]["workspace_id"].as_str() {
+            request = request.header("x-contextstream-workspace-id", workspace);
         }
         request = match token.contains('.') {
             true => request.header("authorization", bearer(token)),
@@ -12644,11 +12667,91 @@ mod initialize_key_tests {
             assert!(api.is_in(&router, &renewed, "s", workspace).await);
         }
         assert_eq!(api.checks_of(&renewed), 1, "asked once whose it is");
-        assert_eq!(api.checks_of(&first), 1, "asked once whose it is");
+        // Its `init` read the account as well.
+        assert_eq!(api.checks_of(&first), 1 + 1, "asked once whose it is");
         // Another session of the same account is its own.
         let other = token_of(person, "other-session");
         api.say(&other, Says::Account(person));
         assert!(!api.is_in(&router, &other, "another", workspace).await);
+    }
+
+    /// Keeps what the gateway reports of its calls.
+    struct Reports(tokio::sync::mpsc::UnboundedSender<AccelerationSignalEvent>);
+
+    #[async_trait::async_trait]
+    impl SignalProvider for Reports {
+        async fn emit(
+            &self,
+            event: AccelerationSignalEvent,
+        ) -> std::result::Result<(), AccelerationSignalError> {
+            let sent = self.0.send(event);
+            sent.map_err(|error| AccelerationSignalError::Unavailable(error.to_string()))
+        }
+    }
+
+    struct ReportingLayer(Arc<Reports>);
+
+    impl McpAccelerationLayer for ReportingLayer {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn has_connection(&self) -> bool {
+            true
+        }
+
+        fn signals(&self) -> Option<Arc<dyn SignalProvider>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// The account of a call is read once a minute for the credential it came
+    /// with, and never answers for another: not for the other person on the
+    /// same process, not for a token that replaced the first, not for one
+    /// person's credential on the other's session, and not in the next
+    /// process.
+    #[tokio::test]
+    async fn a_call_is_reported_under_the_account_of_its_own_credential() {
+        let api = Accounts::default();
+        let [ada, bo, workspace] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let (first, renewed) = (token_of(ada, "first"), token_of(ada, "renewed"));
+        let (other, key) = (
+            token_of(bo, "other"),
+            format!("cbiq_{}", Uuid::new_v4().simple()),
+        );
+        for (credential, account) in [(&first, ada), (&renewed, ada), (&other, bo), (&key, bo)] {
+            api.say(credential, Says::Account(account));
+        }
+        for process in ["the first process", "the next process"] {
+            let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
+            let layer = Arc::new(ReportingLayer(Arc::new(Reports(sender))));
+            let (router, _) = hosted_gateway_reporting(api.serve().await, 40, Some(layer));
+            for (credential, session, account) in [
+                (&first, "of-ada", ada),
+                (&other, "of-bo", bo),
+                (&first, "of-ada", ada),
+                (&renewed, "of-ada", ada),
+                (&other, "of-ada", bo),
+                (&key, "of-ada", bo),
+                (&first, "of-ada", ada),
+            ] {
+                let decisions = json!({"action": "decisions", "workspace_id": workspace});
+                call_tool(&router, credential, session, "memory", decisions).await;
+                // The tool reports its answer, the transport the call.
+                for _ in 0..2 {
+                    let report = tokio::time::timeout(Duration::from_secs(60), reports.recv());
+                    let report = report.await.expect("a report in time").expect("a report");
+                    assert_eq!(
+                        report.actor_user_id,
+                        Some(account),
+                        "{process}, {credential} in {session}: {:?}; asked: {:#?}",
+                        report.kind,
+                        api.asked.lock().unwrap()
+                    );
+                }
+            }
+            assert!(reports.try_recv().is_err(), "{process}: one more report");
+        }
     }
 
     #[tokio::test]

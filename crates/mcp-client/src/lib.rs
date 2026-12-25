@@ -63,14 +63,14 @@ pub use client::TaskListFilters;
 pub use client::GRAPH_USAGES_MAX_LIMIT;
 pub use client::MEDIA_INDEX_MAX_BYTES;
 pub use client::{
-    answer_reads_linked_workspaces, get_task_auth_override, get_task_caller_cache_identity,
-    get_task_config_override, get_task_edge_geography, get_task_installation_id,
-    get_task_mcp_session_id, get_task_model_id, get_task_session_key,
-    get_task_tool_surface_profile, knowledge_link_generation, memory_write_generation,
-    note_knowledge_link_change_for_test, run_capturing_tenant_home, run_counting_api_calls,
-    run_with_auth_override, run_with_caller_cache_identity, run_with_capsule_scope,
-    run_with_config_override, run_with_edge_geography, run_with_installation_id,
-    run_with_mcp_session_id, run_with_model_id, run_with_session_key,
+    answer_reads_linked_workspaces, current_answer_cache_identity, current_client_cache_identity,
+    get_task_auth_override, get_task_caller_cache_identity, get_task_config_override,
+    get_task_edge_geography, get_task_installation_id, get_task_mcp_session_id, get_task_model_id,
+    get_task_session_key, get_task_tool_surface_profile, knowledge_link_generation,
+    memory_write_generation, note_knowledge_link_change_for_test, run_capturing_tenant_home,
+    run_counting_api_calls, run_with_auth_override, run_with_caller_cache_identity,
+    run_with_capsule_scope, run_with_config_override, run_with_edge_geography,
+    run_with_installation_id, run_with_mcp_session_id, run_with_model_id, run_with_session_key,
     run_with_tool_surface_profile, spawn_with_task_context, ApiCallStats, CapturedTenantHome,
     TaskContextSnapshot, TENANT_HOME_SCOPE_HEADER,
 };

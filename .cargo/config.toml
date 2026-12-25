@@ -1,0 +1,8 @@
+# Set for what cargo runs, unless the environment says otherwise.
+[env]
+# A test runs in a thread of its own, with 2 MiB of stack by default. A tool
+# call can need that much in an unoptimized build, and a thread that runs out
+# ends the whole test program. The server's own threads have as much as this
+# (`WORKER_STACK_BYTES` in crates/mcp-server/src/main.rs). An optimized build
+# needs a few hundred kilobytes.
+RUST_MIN_STACK = "8388608"

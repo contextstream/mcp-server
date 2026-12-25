@@ -35,7 +35,6 @@ use mcp_types::{
     },
     atlas_layer::{AtlasFederationScope, AtlasLayer, AtlasWarmCacheKind, CachedBundle},
 };
-use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::debug;
 use uuid::Uuid;
@@ -44,13 +43,13 @@ use uuid::Uuid;
 /// context material.
 ///
 /// Both HTTP and stdio transports install an explicit task-local
-/// [`mcp_types::SessionKey`]. Authenticated HTTP resolves to `Authenticated`,
-/// anonymous HTTP resolves to `Bypass`, and the explicit stdio marker gets a
-/// distinct local-only cache lane. Missing task-local identity fails closed.
+/// [`mcp_types::SessionKey`]. Authenticated HTTP resolves to `Authenticated`.
+/// Anonymous HTTP and a missing task-local identity fail closed, and local
+/// stdio keeps no answer either: each call there makes the request it is about
+/// ([`mcp_client::current_answer_cache_identity`] says why).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallerCacheScope {
     Authenticated(String),
-    LocalStdio,
     Bypass,
 }
 
@@ -61,49 +60,22 @@ impl CallerCacheScope {
     pub fn cache_identity(&self) -> Option<&str> {
         match self {
             Self::Authenticated(identity) => Some(identity.as_str()),
-            Self::LocalStdio => Some(local_stdio_cache_identity()),
             Self::Bypass => None,
         }
     }
 }
 
-/// Local stdio is single-user only within one process. A process nonce keeps
-/// that fast lane warm for repeated calls without letting two independent
-/// local MCP processes collide in a distributed cache.
-fn local_stdio_cache_identity() -> &'static str {
-    static IDENTITY: OnceLock<String> = OnceLock::new();
-    IDENTITY
-        .get_or_init(|| format!("l:stdio:{}", Uuid::new_v4().simple()))
-        .as_str()
-}
-
-fn caller_cache_scope_for_session_key(
-    session_key: Option<mcp_types::SessionKey>,
-) -> CallerCacheScope {
-    match session_key {
-        None => CallerCacheScope::Bypass,
-        Some(mcp_types::SessionKey::Local) => CallerCacheScope::LocalStdio,
-        Some(mcp_types::SessionKey::AnonymousHttp(_)) => CallerCacheScope::Bypass,
-        Some(key) => key
-            .atlas_user_scope_token()
-            .map(CallerCacheScope::Authenticated)
-            .unwrap_or(CallerCacheScope::Bypass),
-    }
-}
-
 /// Resolve the cache policy for the current tool invocation.
 pub fn current_caller_cache_scope() -> CallerCacheScope {
-    if let Some(identity) = mcp_client::get_task_caller_cache_identity() {
-        return CallerCacheScope::Authenticated(identity);
-    }
-    caller_cache_scope_for_session_key(mcp_client::get_task_session_key())
+    mcp_client::current_answer_cache_identity()
+        .map(CallerCacheScope::Authenticated)
+        .unwrap_or(CallerCacheScope::Bypass)
 }
 
 /// Resolve the current task's per-caller scope token from the
-/// task-local `SessionKey` set by the transport. Anonymous HTTP and missing
-/// task-local state return `None` and must bypass caller-sensitive caches.
-/// Explicit local stdio receives a process-isolated identity so it remains
-/// cacheable without colliding with another process.
+/// task-local `SessionKey` set by the transport. Anonymous HTTP, local stdio
+/// and missing task-local state return `None` and must bypass caller-sensitive
+/// caches.
 ///
 /// Tool handlers call this to derive the `user_scope` argument
 /// they hand to `scope_hash_for_*` and to `AtlasFederationScope`
@@ -116,8 +88,8 @@ pub fn current_user_scope_token() -> Option<String> {
 }
 
 /// Whether this invocation may touch any process-shared or distributed warm
-/// cache. Anonymous HTTP and missing task-local identity fail closed even when
-/// a caller accidentally supplies a workspace-only scope hash.
+/// cache. Anonymous HTTP, local stdio and missing task-local identity fail
+/// closed even when a caller accidentally supplies a workspace-only scope hash.
 fn caller_cache_access_allowed() -> bool {
     current_caller_cache_scope().cache_identity().is_some()
 }
@@ -1815,37 +1787,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_scope_distinguishes_explicit_stdio_from_anonymous_http() {
+    async fn answers_are_kept_for_no_missing_anonymous_or_stdio_caller() {
+        assert_eq!(current_caller_cache_scope(), CallerCacheScope::Bypass);
         assert!(
             !caller_cache_access_allowed(),
             "missing task-local identity must fail closed"
         );
 
-        let (stdio, stdio_allowed) =
-            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
+        for key in [
+            mcp_types::SessionKey::for_anonymous_http("mcp-session-a"),
+            // One person, but each call makes the request it is about.
+            mcp_types::SessionKey::Local,
+            mcp_types::SessionKey::for_local_call("one-call"),
+        ] {
+            let (scope, allowed) = mcp_client::run_with_session_key(key.clone(), || async {
                 (current_caller_cache_scope(), caller_cache_access_allowed())
             })
             .await;
-        assert_eq!(stdio, CallerCacheScope::LocalStdio);
-        assert!(stdio_allowed);
-        let identity = stdio.cache_identity().expect("stdio cache identity");
-        assert!(identity.starts_with("l:stdio:"));
-        assert_eq!(stdio.cache_identity(), Some(identity));
-
-        let (anonymous_http, anonymous_allowed) = mcp_client::run_with_session_key(
-            mcp_types::SessionKey::for_anonymous_http("mcp-session-a"),
-            || async { (current_caller_cache_scope(), caller_cache_access_allowed()) },
-        )
-        .await;
-        assert_eq!(anonymous_http, CallerCacheScope::Bypass);
-        assert_eq!(anonymous_http.cache_identity(), None);
-        assert!(!anonymous_allowed);
-
-        assert_eq!(
-            caller_cache_scope_for_session_key(None),
-            CallerCacheScope::Bypass,
-            "missing task-local identity must not be mistaken for stdio"
-        );
+            assert_eq!(scope, CallerCacheScope::Bypass, "{key:?}");
+            assert_eq!(scope.cache_identity(), None, "{key:?}");
+            assert!(!allowed, "{key:?}");
+        }
     }
 
     #[tokio::test]
@@ -1883,16 +1845,14 @@ mod tests {
         assert_eq!(scope.cache_identity(), Some("csuc:v2:j:stable-caller"));
     }
 
-    #[test]
-    fn cache_scope_partitions_authenticated_callers_without_raw_secrets() {
+    #[tokio::test]
+    async fn cache_scope_partitions_authenticated_callers_without_raw_secrets() {
         let jwt_secret = "jwt-secret-that-must-not-enter-cache-keys";
         let api_secret = "api-secret-that-must-not-enter-cache-keys";
-        let jwt = caller_cache_scope_for_session_key(Some(mcp_types::SessionKey::Jwt(
-            jwt_secret.to_string(),
-        )));
-        let api_key = caller_cache_scope_for_session_key(Some(mcp_types::SessionKey::ApiKey(
-            api_secret.to_string(),
-        )));
+        let scope_of =
+            |key| mcp_client::run_with_session_key(key, || async { current_caller_cache_scope() });
+        let jwt = scope_of(mcp_types::SessionKey::Jwt(jwt_secret.to_string())).await;
+        let api_key = scope_of(mcp_types::SessionKey::ApiKey(api_secret.to_string())).await;
 
         let jwt_identity = jwt.cache_identity().expect("JWT cache identity");
         let api_identity = api_key.cache_identity().expect("API-key cache identity");

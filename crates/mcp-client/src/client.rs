@@ -2096,36 +2096,87 @@ pub fn get_task_caller_cache_identity() -> Option<String> {
 ///
 /// Returns `None` when a transport marker was never installed or was lost
 /// across a detached task. Caller-sensitive caches must treat that as bypass;
-/// stdio explicitly installs `SessionKey::Local` around its request loop.
+/// stdio explicitly installs `SessionKey::Local` around its request loop and
+/// the task that runs its tool calls, and a `SessionKey::LocalCall` around a
+/// call without a session.
 pub fn get_task_session_key() -> Option<SessionKey> {
     TASK_SESSION_KEY.try_with(|k: &SessionKey| k.clone()).ok()
 }
 
-/// Resolve the current caller identity for response caches owned by this
-/// shared client. Missing task-local state and anonymous HTTP both fail closed;
-/// only the transport-installed `SessionKey::Local` marker opens the stdio
-/// fast lane.
-fn current_client_cache_identity() -> Option<String> {
+/// Who the current call comes from, for what is kept about a caller for a
+/// while: the project and the workspace the calls are about, the account.
+/// Missing task-local state and anonymous HTTP both fail closed; on stdio only
+/// the markers the transport installs ([`SessionKey::is_local_stdio`]) say that
+/// it is the one person of this process.
+///
+/// A bearer token that only the API can verify stands for itself alone: what
+/// the API said to it is kept for the whole token, and what the token says of
+/// itself is not looked at.
+///
+/// What a call found is an answer: see [`current_answer_cache_identity`].
+pub fn current_client_cache_identity() -> Option<String> {
     if let Some(identity) = get_task_caller_cache_identity() {
         return Some(identity);
     }
-    client_cache_identity_for_session_key(get_task_session_key())
+    client_cache_identity_for_session_key(get_task_session_key()).or_else(|| {
+        let token = unverified_bearer()?;
+        let changes = generation_of(&BEARER_CHANGES, &token);
+        Some(format!("bearer:{token}:{changes}"))
+    })
 }
+
+/// Under which identity an answer may be kept for the current caller: what a
+/// search, a recall, a list or a status read found.
+///
+/// A gateway answers a question that comes again within seconds from what it
+/// kept, for a caller it knows. A process on the person's own machine makes the
+/// request each call is about: agents hardly ever repeat a question that soon,
+/// other processes on the machine write to the same memory, and a revoked key
+/// must be refused by the very next call. So must a bearer token that only the
+/// API can verify.
+pub fn current_answer_cache_identity() -> Option<String> {
+    if let Some(identity) = get_task_caller_cache_identity() {
+        return Some(identity);
+    }
+    match get_task_session_key() {
+        Some(key) if key.is_local_stdio() => None,
+        key => client_cache_identity_for_session_key(key),
+    }
+}
+
+/// The bearer token of a request whose caller this process cannot name, as a
+/// digest. Not for a request that brings a review credential as well: that one
+/// opens more than the token does.
+fn unverified_bearer() -> Option<String> {
+    if get_task_caller_cache_identity().is_some() {
+        return None;
+    }
+    let auth = get_task_auth_override()?;
+    if auth.api_key.is_some() || auth.capsule_credential.is_some() {
+        return None;
+    }
+    SessionKey::Jwt(auth.jwt?).atlas_user_scope_token()
+}
+
+/// How often a caller with a bearer token that only the API can verify changed
+/// something that is kept of it. A part of its identity, so a change ends what
+/// is kept for this token and nobody else's.
+static BEARER_CHANGES: OnceLock<Mutex<CallerGenerations>> = OnceLock::new();
 
 /// How many memory writes each caller has made in this process (#464).
 /// Result caches above the client put it in their keys, so an answer read
 /// before a caller's write is never replayed to that caller after it.
-static MEMORY_WRITE_GENERATIONS: OnceLock<Mutex<MemoryWriteGenerations>> = OnceLock::new();
+static MEMORY_WRITE_GENERATIONS: OnceLock<Mutex<CallerGenerations>> = OnceLock::new();
 
 /// Bounded: when it holds `MAX_CALLERS` callers it starts a new epoch, which
 /// changes every caller's generation (a cache miss, never a stale hit).
 #[derive(Default)]
-struct MemoryWriteGenerations {
+struct CallerGenerations {
     epoch: u64,
     by_caller: std::collections::HashMap<String, u64>,
 }
 
-impl MemoryWriteGenerations {
+impl CallerGenerations {
     const MAX_CALLERS: usize = 4096;
 
     fn bump(&mut self, caller: String) {
@@ -2145,15 +2196,22 @@ impl MemoryWriteGenerations {
     }
 }
 
-fn bump_memory_write_generation() {
-    let Some(caller) = current_client_cache_identity() else {
-        return;
-    };
-    if let Ok(mut generations) = MEMORY_WRITE_GENERATIONS
-        .get_or_init(Default::default)
-        .lock()
-    {
+fn bump_generation(of: &OnceLock<Mutex<CallerGenerations>>, caller: String) {
+    if let Ok(mut generations) = of.get_or_init(Default::default).lock() {
         generations.bump(caller);
+    }
+}
+
+fn generation_of(of: &OnceLock<Mutex<CallerGenerations>>, caller: &str) -> String {
+    of.get_or_init(Default::default)
+        .lock()
+        .map(|generations| generations.get(caller))
+        .unwrap_or_default()
+}
+
+fn bump_memory_write_generation() {
+    if let Some(caller) = current_client_cache_identity() {
+        bump_generation(&MEMORY_WRITE_GENERATIONS, caller);
     }
 }
 
@@ -2213,17 +2271,13 @@ pub fn answer_reads_linked_workspaces(answer: &serde_json::Value) -> bool {
 /// (#464). It changes after every memory write this caller makes.
 pub fn memory_write_generation() -> String {
     let caller = current_client_cache_identity().unwrap_or_default();
-    MEMORY_WRITE_GENERATIONS
-        .get_or_init(Default::default)
-        .lock()
-        .map(|generations| generations.get(&caller))
-        .unwrap_or_default()
+    generation_of(&MEMORY_WRITE_GENERATIONS, &caller)
 }
 
 fn client_cache_identity_for_session_key(session_key: Option<SessionKey>) -> Option<String> {
     match session_key {
         None | Some(SessionKey::AnonymousHttp(_)) => None,
-        Some(SessionKey::Local) => Some(local_stdio_cache_identity().to_string()),
+        Some(key) if key.is_local_stdio() => Some(local_stdio_cache_identity().to_string()),
         Some(key) => key.atlas_user_scope_token(),
     }
 }
@@ -2695,6 +2749,8 @@ struct PreparedRequest {
     /// A POST, PUT or PATCH to a memory event or decision route: with a body, it
     /// carries captured text (see [`carries_capture`]).
     capture_route: bool,
+    /// The workspace the request is sent for (`X-Workspace-Id`).
+    workspace: Option<Uuid>,
 }
 
 /// ContextStream API client.
@@ -2751,6 +2807,10 @@ const PROJECT_OVERVIEW_CACHE_PREFIX: &str = "project_overview:";
 /// (#453): it was kept for `ttl::PROJECT`, five minutes. This process's own
 /// memory and doc writes drop it at once; this bounds the rest.
 const PROJECT_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(15);
+/// How long a kept project may answer that it is not in a workspace: long
+/// enough for the several looks of one tool call. That it is in one is kept for
+/// `ttl::PROJECT` (see [`ContextStreamClient::get_project_for_workspace`]).
+const PROJECT_ELSEWHERE_FOR: Duration = Duration::from_secs(10);
 const PROJECT_AGENT_MAP_CACHE_PREFIX: &str = "project_agent_map:";
 const PROJECT_INDEX_STATUS_CACHE_PREFIX: &str = "project_index_status:";
 const MEMORY_SEARCH_CACHE_PREFIX: &str = "memory_search:";
@@ -5802,6 +5862,13 @@ impl ContextStreamClient {
         // Cache invalidation is itself a cache mutation. Missing task-local
         // identity and anonymous HTTP must not be able to evict another
         // caller's warm entries, even when the upstream write later fails.
+        // Nor may a token that this process cannot verify: it ends what is
+        // kept for itself, by a new identity. What is past its time goes too,
+        // as it does below.
+        if let Some(token) = unverified_bearer() {
+            bump_generation(&BEARER_CHANGES, token);
+            return self.cache.cleanup();
+        }
         if current_client_cache_identity().is_none() {
             return;
         }
@@ -5901,6 +5968,7 @@ impl ContextStreamClient {
             .or_else(get_task_auth_override);
         let effective_auth = auth.as_ref();
         let review_cred_only = is_review_credential_only_request(effective_auth, &config);
+        let mut workspace = None;
 
         // Build URL (enforcing strict path + method + parsed URL allowlist before send in review-credential mode)
         let api_path = if review_cred_only {
@@ -5953,13 +6021,13 @@ impl ContextStreamClient {
             }
 
             // Add workspace ID header (matches TypeScript: authOverride, options, body, path, default)
-            let workspace_id: Option<Uuid> = header_auth
+            workspace = header_auth
                 .and_then(|a| a.workspace_id)
                 .or(options.workspace_id)
                 .or(body_workspace)
                 .or(infer_workspace_id_from_path(&api_path))
                 .or(config.default_workspace_id);
-            if let Some(id) = workspace_id {
+            if let Some(id) = workspace {
                 req = req.header("X-Workspace-Id", id.to_string());
             }
 
@@ -6027,7 +6095,46 @@ impl ContextStreamClient {
             resend_unsafe,
             review_cred_only,
             capture_route,
+            workspace,
         })
+    }
+
+    /// Drop what was kept of the projects and workspaces a request names, when
+    /// the API refuses the request.
+    ///
+    /// A kept project answers "is it there, whose is it?" for minutes without
+    /// a request. A refusal of a request that names it (deleted, moved to
+    /// another workspace, no longer the caller's to open) is newer than what
+    /// is kept, and so the next question about it goes to the API. Otherwise a
+    /// caller that asks "which project is it then?" is given the refused one
+    /// again.
+    fn forget_refused_scope<B: Serialize>(
+        &self,
+        error: &Error,
+        api_path: &str,
+        workspace: Option<Uuid>,
+        body: Option<&B>,
+    ) {
+        if !refuses_what_it_names(error) {
+            return;
+        }
+        let Some(caller) = current_client_cache_identity() else {
+            return;
+        };
+        let mut named = ScopeNamed::default();
+        named.in_path(api_path);
+        if let Some(body) = body.and_then(|body| serde_json::to_value(body).ok()) {
+            named.in_body(&body, 0);
+        }
+        named.workspaces.extend(workspace);
+        for project in named.projects {
+            self.cache
+                .remove(&Self::project_cache_key(&caller, project));
+        }
+        for workspace in named.workspaces {
+            self.cache
+                .remove(&Self::workspace_cache_key(&caller, workspace));
+        }
     }
 
     async fn send_prepared_request<T: DeserializeOwned, B: Serialize>(
@@ -6046,6 +6153,7 @@ impl ContextStreamClient {
             resend_unsafe,
             review_cred_only,
             capture_route,
+            workspace,
         } = request;
         // A request is logged by its path without the query string, and its
         // body by its size: a GET's query string and a body carry what
@@ -6242,6 +6350,7 @@ impl ContextStreamClient {
                 route,
                 api_error_for_log(&error, status, carried)
             );
+            self.forget_refused_scope(&error, &api_path, workspace, body.as_ref());
 
             // A resend whose first attempt is still running is answered 409
             // after a short wait: ask again with the same key, and if it is
@@ -6988,8 +7097,8 @@ impl ContextStreamClient {
         }))
     }
 
-    /// Fetch account context (team vs personal capabilities). Falls back to heuristics when the
-    /// dedicated endpoint is unavailable.
+    /// The signed-in account (team vs personal capabilities), kept for a
+    /// minute for the credential it was read with.
     pub async fn get_account_context(&self) -> Result<Option<AccountContextSnapshot>> {
         let cache_key =
             current_client_cache_identity().map(|caller| Self::account_context_cache_key(&caller));
@@ -7002,27 +7111,29 @@ impl ContextStreamClient {
                 .map_err(Error::Serialization);
         }
 
-        match self.get::<serde_json::Value>("/account/context").await {
-            Ok(value) => {
-                let snapshot = parse_account_context_value(&value, AccountContextSource::Api);
-                if let Ok(encoded) = serde_json::to_value(&snapshot) {
-                    self.cache_response(cache_key, encoded, ttl::ACCOUNT_CONTEXT);
-                }
-                Ok(Some(snapshot))
-            }
-            Err(Error::Http { status: 404, .. }) | Err(Error::Http { status: 501, .. }) => {
-                let fallback = self.build_account_context_fallback().await?;
-                if let Ok(encoded) = serde_json::to_value(&fallback) {
-                    self.cache_response(cache_key, encoded, ttl::ACCOUNT_CONTEXT);
-                }
-                Ok(Some(fallback))
-            }
-            Err(err) => Err(err),
+        let snapshot = self.read_account_context().await?;
+        if let Ok(encoded) = serde_json::to_value(&snapshot) {
+            self.cache_response(cache_key, encoded, ttl::ACCOUNT_CONTEXT);
         }
+        Ok(Some(snapshot))
     }
 
-    async fn build_account_context_fallback(&self) -> Result<AccountContextSnapshot> {
-        let me: serde_json::Value = self.get("/auth/me").await.unwrap_or_default();
+    /// The account out of what the API says about the caller: the account
+    /// itself where it is named, else who the caller is and their plan.
+    /// `GET /account/context` is not asked: the API has no such route, and
+    /// every reading of the account began with waiting for its 404.
+    async fn read_account_context(&self) -> Result<AccountContextSnapshot> {
+        let me: serde_json::Value = match self.get("/auth/me").await {
+            Ok(me) => me,
+            // The API does not say who this credential is: the plan is asked
+            // for below.
+            Err(Error::Http { status, .. }) if (400..500).contains(&status) => {
+                serde_json::Value::Null
+            }
+            // The API was not reached or could not answer. That is not an
+            // account without a team: nothing is known, and nothing is kept.
+            Err(error) => return Err(error),
+        };
         if let Some(ctx) = me.get("account_context") {
             return Ok(parse_account_context_value(
                 ctx,
@@ -7095,7 +7206,7 @@ impl ContextStreamClient {
                 AccountContextSource::Api,
             )),
             Err(Error::Http { status: 404, .. }) | Err(Error::Http { status: 501, .. }) => {
-                let mut fallback = self.build_account_context_fallback().await?;
+                let mut fallback = self.read_account_context().await?;
                 fallback.selected_context = selection.to_string();
                 if let Ok(encoded) = serde_json::to_value(&fallback) {
                     self.cache_response(cache_key, encoded, ttl::ACCOUNT_CONTEXT);
@@ -7739,7 +7850,10 @@ impl ContextStreamClient {
         if let Some(path) = path {
             body["path"] = serde_json::json!(path);
         }
-        self.post("/projects", body).await
+        let project = self.post("/projects", body).await;
+        // The kept list does not hold it. Nor may it when the answer was lost.
+        self.invalidate_custom_cache_prefix(PROJECT_CATALOG_CACHE_PREFIX);
+        project
     }
 
     /// Update a project.
@@ -7753,29 +7867,44 @@ impl ContextStreamClient {
             "name": name,
             "description": description,
         });
+        self.changing_projects(self.put(&format!("/projects/{}", id), body))
+            .await
+    }
+
+    /// Sends a change of projects. What is kept about projects ends before it,
+    /// and again when it is answered: a read beside it may have kept the old
+    /// copy once more.
+    async fn changing_projects<T>(
+        &self,
+        change: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
         self.invalidate_project_caches();
-        self.put(&format!("/projects/{}", id), body).await
+        let result = change.await;
+        self.invalidate_project_caches();
+        result
     }
 
     /// Delete a project.
     pub async fn delete_project(&self, id: Uuid) -> Result<serde_json::Value> {
-        self.invalidate_project_caches();
         // A delete that meets an upload still being taken in is refused for
         // a few seconds (409); it is asked again before the caller is told
         // (#474).
         let mut attempt = 0;
-        loop {
-            match self.delete(&format!("/projects/{}", id)).await {
-                Err(error)
-                    if attempt < PROJECT_DELETE_BUSY_RETRIES
-                        && project_is_taking_in_files(&error) =>
-                {
-                    attempt += 1;
-                    tokio::time::sleep(PROJECT_DELETE_BUSY_WAIT).await;
+        self.changing_projects(async {
+            loop {
+                match self.delete(&format!("/projects/{}", id)).await {
+                    Err(error)
+                        if attempt < PROJECT_DELETE_BUSY_RETRIES
+                            && project_is_taking_in_files(&error) =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(PROJECT_DELETE_BUSY_WAIT).await;
+                    }
+                    other => return other,
                 }
-                other => return other,
             }
-        }
+        })
+        .await
     }
 
     /// Merge a duplicate source project into a target project.
@@ -7787,8 +7916,7 @@ impl ContextStreamClient {
         let body = serde_json::json!({
             "source_project_id": source_project_id,
         });
-        self.invalidate_project_caches();
-        self.post(&format!("/projects/{}/merge", target_project_id), body)
+        self.changing_projects(self.post(&format!("/projects/{}/merge", target_project_id), body))
             .await
     }
 
@@ -8235,6 +8363,38 @@ impl ContextStreamClient {
         Ok(result)
     }
 
+    /// A project, for the question whether it is in `workspace_id`.
+    ///
+    /// A kept copy may say that it is: the API refuses what is asked of it
+    /// when that is no longer so. Nobody refuses a wrong no. A read would
+    /// leave the project out, and a write would go to the folder's project,
+    /// although the named one was moved here a minute ago. So a no from a
+    /// copy older than [`PROJECT_ELSEWHERE_FOR`] is asked of the API again.
+    pub async fn get_project_for_workspace(
+        &self,
+        id: Uuid,
+        workspace_id: Option<Uuid>,
+    ) -> Result<Project> {
+        let elsewhere = |project: &Project| matches!((workspace_id, project.workspace_id), (Some(asked), Some(owner)) if asked != owner);
+        let Some(kept) = self.cached_project(id) else {
+            return self.get_project(id).await;
+        };
+        if !elsewhere(&kept) {
+            return Ok(kept);
+        }
+        let key =
+            current_client_cache_identity().map(|caller| Self::project_cache_key(&caller, id));
+        let young = key.is_some_and(|key| {
+            self.cache
+                .get_stored_within(&key, PROJECT_ELSEWHERE_FOR)
+                .is_some()
+        });
+        if young {
+            return Ok(kept);
+        }
+        self.get_project_fresh(id).await
+    }
+
     /// Get a project directly from the API, bypassing the short-lived UX
     /// cache. Content writers and destructive operations must use this method
     /// immediately before mutation so a recent transfer or deletion cannot be
@@ -8291,9 +8451,21 @@ impl ContextStreamClient {
         }
     }
 
+    /// [`Self::prime_cached_project`] with a copy that was kept `age` ago, for
+    /// tests of what an older copy may still answer.
+    #[doc(hidden)]
+    pub fn prime_cached_project_from(&self, project: Project, age: Duration) {
+        let cache_key = current_client_cache_identity()
+            .map(|caller| Self::project_cache_key(&caller, project.id));
+        self.prime_cached_project(project);
+        if let Some(cache_key) = cache_key {
+            self.cache.backdate(&cache_key, age);
+        }
+    }
+
     /// Get project overview.
     pub async fn project_overview(&self, id: Uuid) -> Result<serde_json::Value> {
-        let cache_key = current_client_cache_identity()
+        let cache_key = current_answer_cache_identity()
             .map(|caller| Self::project_overview_cache_key(&caller, id));
         if let Some(cached) = self.cached_response(cache_key.as_ref()) {
             return Ok(cached);
@@ -8696,7 +8868,7 @@ impl ContextStreamClient {
         if let Some(cached) = self.cached_project_index_status_with_scope(id, scope.as_ref()) {
             return Ok(cached);
         }
-        let cache_key = current_client_cache_identity().map(|caller| {
+        let cache_key = current_answer_cache_identity().map(|caller| {
             Self::project_index_status_cache_key_for_checkout(&caller, id, scope.as_ref())
         });
         let result = self
@@ -8729,7 +8901,7 @@ impl ContextStreamClient {
         id: Uuid,
         scope: Option<&CheckoutRoutingScope>,
     ) -> Option<serde_json::Value> {
-        let cache_key = current_client_cache_identity()
+        let cache_key = current_answer_cache_identity()
             .map(|caller| Self::project_index_status_cache_key_for_checkout(&caller, id, scope));
         self.cached_response(cache_key.as_ref())
     }
@@ -17160,7 +17332,7 @@ impl ContextStreamClient {
         body: serde_json::Value,
     ) -> Result<SearchResponse> {
         let cacheable = Self::should_cache_search_response(&body);
-        let cache_key = current_client_cache_identity()
+        let cache_key = current_answer_cache_identity()
             .map(|caller| Self::search_cache_key(&caller, endpoint, &body));
         if cacheable {
             if let Some(cached) = self.cached_response(cache_key.as_ref()) {
@@ -17757,7 +17929,7 @@ impl ContextStreamClient {
         let config = self.config.read().await;
         let cache_body = params.clone().with_defaults(&config);
         drop(config);
-        let cache_key = current_client_cache_identity()
+        let cache_key = current_answer_cache_identity()
             .map(|caller| Self::session_recall_cache_key(&caller, &cache_body));
         if let Some(cached) = self.cached_response(cache_key.as_ref()) {
             return Ok(cached);
@@ -18710,7 +18882,7 @@ impl ContextStreamClient {
         let config = self.config.read().await;
         let body = params.with_defaults(&config);
         drop(config);
-        let cache_key = current_client_cache_identity()
+        let cache_key = current_answer_cache_identity()
             .map(|caller| Self::memory_search_cache_key(&caller, &body));
         if let Some(cached) = self.cached_response(cache_key.as_ref()) {
             return Ok(cached);
@@ -19542,7 +19714,7 @@ impl ContextStreamClient {
     /// Get a doc by ID.
     pub async fn get_doc(&self, doc_id: Uuid) -> Result<serde_json::Value> {
         let cache_key =
-            current_client_cache_identity().map(|caller| Self::doc_get_cache_key(&caller, doc_id));
+            current_answer_cache_identity().map(|caller| Self::doc_get_cache_key(&caller, doc_id));
         if let Some(cached) = self.cached_response(cache_key.as_ref()) {
             return Ok(cached);
         }
@@ -19672,7 +19844,7 @@ impl ContextStreamClient {
         drop(config);
 
         // A later page is not the cached first page (#411).
-        let cache_key = current_client_cache_identity()
+        let cache_key = current_answer_cache_identity()
             .filter(|_| list_offset().is_none())
             .map(|caller| {
                 Self::docs_list_cache_key(
@@ -20792,7 +20964,7 @@ impl ContextStreamClient {
         let ws_id = ws_id.ok_or_else(|| {
             Error::Validation("workspace_id is required for integration status".to_string())
         })?;
-        let cache_key = current_client_cache_identity()
+        let cache_key = current_answer_cache_identity()
             .map(|caller| Self::integration_status_cache_key(&caller, provider, ws_id));
         if let Some(cached) = self.cached_response(cache_key.as_ref()) {
             return Ok(cached);
@@ -28758,6 +28930,90 @@ pub fn infer_memory_query_node_type(query: &str) -> Option<String> {
     }
 }
 
+/// Whether the API refused a request for what it names: a project or a
+/// workspace that is gone, is not the caller's to open, or does not belong to
+/// the other. Not a route the API lacks, and not a refusal that says nothing
+/// of the scope (no credential, no credits, too many requests, a fault).
+fn refuses_what_it_names(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Http {
+            status: 400 | 403 | 404 | 409 | 422,
+            ..
+        }
+    ) && !error.is_route_not_found()
+}
+
+/// The projects and workspaces one request names.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ScopeNamed {
+    projects: std::collections::BTreeSet<Uuid>,
+    workspaces: std::collections::BTreeSet<Uuid>,
+}
+
+impl ScopeNamed {
+    /// How deep a body is read: `{"events": [{"project_id": …}]}`.
+    const DEPTH: usize = 4;
+
+    fn note(&mut self, name: &str, value: &str) {
+        let Ok(id) = Uuid::parse_str(value) else {
+            return;
+        };
+        if name.ends_with("project_id") || name.ends_with("project_ids") || name == "projects" {
+            self.projects.insert(id);
+        } else if name.ends_with("workspace_id")
+            || name.ends_with("workspace_ids")
+            || name == "workspaces"
+        {
+            self.workspaces.insert(id);
+        }
+    }
+
+    /// `/projects/<id>/…?workspace_id=<id>`
+    fn in_path(&mut self, api_path: &str) {
+        let (path, query) = api_path.split_once('?').unwrap_or((api_path, ""));
+        let mut segments = path.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            if let Some(next) = segments.peek() {
+                self.note(segment, next);
+            }
+        }
+        for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            self.note(name, value);
+        }
+    }
+
+    fn in_body(&mut self, body: &serde_json::Value, depth: usize) {
+        if depth > Self::DEPTH {
+            return;
+        }
+        match body {
+            serde_json::Value::Object(fields) => {
+                for (name, value) in fields {
+                    match value {
+                        serde_json::Value::String(value) => self.note(name, value),
+                        serde_json::Value::Array(values) => {
+                            for value in values {
+                                match value.as_str() {
+                                    Some(value) => self.note(name, value),
+                                    None => self.in_body(value, depth + 1),
+                                }
+                            }
+                        }
+                        value => self.in_body(value, depth + 1),
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    self.in_body(value, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn infer_workspace_id_from_body<B: Serialize>(body: &Option<B>) -> Option<Uuid> {
     let body = body.as_ref()?;
     let value = serde_json::to_value(body).ok()?;
@@ -32761,21 +33017,18 @@ mod tests {
                         let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                         let request_line = request.lines().next().unwrap_or_default().to_string();
                         requests.push(request_line.clone());
-                        let (status, body) =
-                            if request_line.starts_with("GET /api/v1/account/context ") {
-                                ("404 Not Found", "{}".to_string())
-                            } else if request_line.starts_with("GET /api/v1/auth/me ") {
-                                (
-                                    "200 OK",
-                                    serde_json::json!({
-                                        "id": Uuid::new_v4(),
-                                        "plan_name": "team"
-                                    })
-                                    .to_string(),
-                                )
-                            } else {
-                                ("500 Internal Server Error", "{}".to_string())
-                            };
+                        let (status, body) = if request_line.starts_with("GET /api/v1/auth/me ") {
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "id": Uuid::new_v4(),
+                                    "plan_name": "team"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            ("500 Internal Server Error", "{}".to_string())
+                        };
                         let response = format!(
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -32799,7 +33052,7 @@ mod tests {
             .get_account_context()
             .await
             .expect("account context")
-            .expect("fallback account context");
+            .expect("a known account");
         assert_eq!(context.effective_plan.as_deref(), Some("team"));
         assert_eq!(context.account_type, "team");
 
@@ -32809,12 +33062,297 @@ mod tests {
         let requests = server.await.expect("account-context server task");
         assert_eq!(
             requests,
-            vec![
-                "GET /api/v1/account/context HTTP/1.1",
-                "GET /api/v1/auth/me HTTP/1.1",
-            ],
-            "auth/me plan metadata must avoid an unnecessary /credits/balance request",
+            vec!["GET /api/v1/auth/me HTTP/1.1"],
+            "one request says who the account is: neither the route the API does not have \
+             (/account/context) nor /credits/balance is asked",
         );
+    }
+
+    fn a_project_in(id: Uuid, workspace_id: Uuid) -> Project {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "requests", "workspace_id": workspace_id,
+        }))
+        .expect("a project")
+    }
+
+    /// A bearer token that only the API can verify is a caller of its own:
+    /// facts are kept for the whole token and answers never.
+    #[tokio::test]
+    async fn an_unverified_token_is_a_caller_of_its_own_for_facts_alone() {
+        let kept_for = |token: &'static str, capsule: Option<&'static str>| {
+            as_unverified_token(token, capsule, || async {
+                (
+                    current_client_cache_identity(),
+                    current_answer_cache_identity(),
+                )
+            })
+        };
+        let (first, answers) = kept_for("one.raw.token", None).await;
+        assert_eq!(answers, None, "each call makes the request it is about");
+        let first = first.expect("facts are kept for the token");
+        assert!(!first.contains("one.raw.token"));
+        assert_eq!(kept_for("one.raw.token", None).await.0, Some(first.clone()));
+        let (another, _) = kept_for("another.raw.token", None).await;
+        assert!(another.is_some_and(|another| another != first));
+        // Never the identity of the caller a token claims to be, or of a key.
+        for known in [
+            SessionKey::Jwt("one.raw.token".to_string()),
+            SessionKey::ApiKey("one.raw.token".to_string()),
+        ] {
+            assert_ne!(known.atlas_user_scope_token(), Some(first.clone()));
+        }
+        // A review credential beside it opens more than the token does.
+        assert_eq!(
+            kept_for("one.raw.token", Some("capsule")).await,
+            (None, None)
+        );
+    }
+
+    async fn as_unverified_token<F, Fut, T>(token: &str, capsule: Option<&str>, call: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let auth = AuthOverride {
+            jwt: Some(token.to_string()),
+            capsule_credential: capsule.map(str::to_string),
+            ..AuthOverride::default()
+        };
+        run_with_session_key(
+            SessionKey::for_http_unverified_bearer(token, "a-session"),
+            || run_with_auth_override(auth, call),
+        )
+        .await
+    }
+
+    /// What such a caller changes ends what is kept for its token. It may be
+    /// anybody's, so it ends nothing that is kept for another.
+    #[tokio::test]
+    async fn a_change_under_an_unverified_token_ends_what_is_kept_for_it_alone() {
+        let client = ContextStreamClient::new(Config::default());
+        let id = Uuid::new_v4();
+        let keep = || async { client.prime_cached_project(a_project_in(id, Uuid::new_v4())) };
+        let kept = || async { client.cached_project(id).is_some() };
+        let known = || "a-gateway-caller".to_string();
+        run_with_caller_cache_identity(known(), keep).await;
+        for token in ["one.raw.token", "another.raw.token"] {
+            as_unverified_token(token, None, keep).await;
+            assert!(as_unverified_token(token, None, kept).await);
+        }
+        as_unverified_token("one.raw.token", None, || async {
+            client.invalidate_project_caches()
+        })
+        .await;
+        assert!(!as_unverified_token("one.raw.token", None, kept).await);
+        assert!(as_unverified_token("another.raw.token", None, kept).await);
+        assert!(run_with_caller_cache_identity(known(), kept).await);
+        // A new copy is kept as before.
+        as_unverified_token("one.raw.token", None, keep).await;
+        assert!(as_unverified_token("one.raw.token", None, kept).await);
+    }
+
+    #[tokio::test]
+    async fn a_read_beside_a_change_does_not_keep_the_old_project() {
+        let client = ContextStreamClient::new(Config::default());
+        let id = Uuid::new_v4();
+        run_with_session_key(SessionKey::Local, || async {
+            let changed = client
+                .changing_projects(async {
+                    client.prime_cached_project(a_project_in(id, Uuid::new_v4()));
+                    assert!(client.cached_project(id).is_some());
+                    Ok(())
+                })
+                .await;
+            assert!(changed.is_ok());
+            assert!(client.cached_project(id).is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_project_ends_the_kept_list() {
+        let (id, workspace_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let project = serde_json::to_string(&a_project_in(id, workspace_id)).expect("json");
+        let (client, _) = client_with_http_sequence(vec![("200 OK", project)]).await;
+        run_with_session_key(SessionKey::Local, || async {
+            let caller = current_client_cache_identity().expect("the local person");
+            let list = ContextStreamClient::project_catalog_cache_key(&caller, workspace_id);
+            client.cache_response(
+                Some(list.clone()),
+                serde_json::json!([]),
+                PROJECT_CATALOG_CACHE_TTL,
+            );
+            client
+                .create_project("requests", None, Some(workspace_id))
+                .await
+                .expect("created");
+            assert!(client.cached_response(Some(&list)).is_none());
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_request_names_its_projects_and_workspaces_in_path_query_and_body() {
+        let id = Uuid::from_u128;
+        let mut named = ScopeNamed::default();
+        named.in_path(&format!(
+            "/projects/{}/docs/{}?workspace_id={}&target_project_id={}&query=projects",
+            id(1),
+            id(2),
+            id(3),
+            id(4)
+        ));
+        named.in_body(
+            &serde_json::json!({
+                "project_id": id(5),
+                "session_id": id(6),
+                "project_ids": [id(7), id(8)],
+                "events": [{"project_id": id(9), "parent_id": id(10)}],
+                "scope": {"workspace_id": id(11)},
+                "title": "projects",
+            }),
+            0,
+        );
+        assert_eq!(named.projects, [1, 4, 5, 7, 8, 9].map(id).into());
+        assert_eq!(named.workspaces, [3, 11].map(id).into());
+    }
+
+    /// What the API refuses is newer than what is kept of the project the
+    /// request names: the next question about it goes to the API. A route the
+    /// API does not have, and a refusal that is not about what a request
+    /// names, say nothing of the project.
+    #[tokio::test]
+    async fn only_a_refusal_of_what_a_request_names_ends_what_is_kept_of_it() {
+        let [named, other, workspace] = [0x51, 0x52, 0x53].map(Uuid::from_u128);
+        for (status, code, ends) in [
+            ("400 Bad Request", "VALIDATION_ERROR", true),
+            ("403 Forbidden", "FORBIDDEN", true),
+            ("404 Not Found", "NOT_FOUND", true),
+            ("409 Conflict", "CONFLICT", true),
+            ("422 Unprocessable Entity", "VALIDATION_ERROR", true),
+            ("404 Not Found", "ROUTE_NOT_FOUND", false),
+            ("401 Unauthorized", "UNAUTHORIZED", false),
+            ("402 Payment Required", "INSUFFICIENT_CREDITS", false),
+            ("429 Too Many Requests", "RATE_LIMITED", false),
+            ("500 Internal Server Error", "INTERNAL_ERROR", false),
+        ] {
+            // The API names a route it does not have in a header.
+            let header = match code {
+                "ROUTE_NOT_FOUND" => "x-contextstream-error-code: ROUTE_NOT_FOUND\r\n",
+                _ => "",
+            };
+            let refusal = serde_json::json!({
+                "success": false, "error": {"code": code, "message": "no"},
+            });
+            let (mut client, _) =
+                client_with_http_sequence_headers(vec![(status, header, refusal.to_string())])
+                    .await;
+            client.retry_config.max_retries = 0;
+            run_with_session_key(SessionKey::Local, || async {
+                for id in [named, other] {
+                    client.prime_cached_project(a_project_in(id, workspace));
+                }
+                let asked: Result<serde_json::Value> = client
+                    .get(&format!("/memory/decisions?project_id={named}"))
+                    .await;
+                assert!(asked.is_err(), "{status} {code}");
+                let kept = client.cached_project(named).is_some();
+                assert_eq!(kept, !ends, "{status} {code}");
+                let kept = client.cached_project(other).is_some();
+                assert!(kept, "{status} {code}: the request does not name it");
+            })
+            .await;
+        }
+    }
+
+    /// A kept project says that it is in a workspace for as long as it is
+    /// kept. That it is elsewhere it says for some seconds only: it can have
+    /// been moved here since, and nobody refuses what follows from a wrong no.
+    #[tokio::test]
+    async fn a_project_kept_as_elsewhere_is_soon_asked_for_again() {
+        let [id, here, elsewhere] = [0x61, 0x62, 0x63].map(Uuid::from_u128);
+        let moved_here = serde_json::json!({
+            "success": true, "data": a_project_in(id, here),
+        });
+        let (client, server) =
+            client_with_http_sequence(vec![("200 OK", moved_here.to_string())]).await;
+        let a_while = PROJECT_ELSEWHERE_FOR + Duration::from_secs(1);
+        run_with_session_key(SessionKey::Local, || async {
+            let client = &client;
+            let workspace = |asked: Option<Uuid>| async move {
+                let project = client.get_project_for_workspace(id, asked).await;
+                project.expect("a project").workspace_id
+            };
+
+            client.prime_cached_project_from(a_project_in(id, here), a_while);
+            assert_eq!(workspace(Some(here)).await, Some(here));
+            client.prime_cached_project_from(a_project_in(id, elsewhere), a_while);
+            assert_eq!(
+                workspace(None).await,
+                Some(elsewhere),
+                "nothing to say no to"
+            );
+            client.prime_cached_project(a_project_in(id, elsewhere));
+            assert_eq!(
+                workspace(Some(here)).await,
+                Some(elsewhere),
+                "read just now"
+            );
+
+            client.prime_cached_project_from(a_project_in(id, elsewhere), a_while);
+            assert_eq!(workspace(Some(here)).await, Some(here), "asked again");
+            assert_eq!(workspace(Some(here)).await, Some(here), "and kept");
+        })
+        .await;
+        assert_eq!(server.await.expect("one request").len(), 1);
+    }
+
+    /// A credential the API gives no account for still has a plan. An API that
+    /// cannot answer leaves the account unknown: it is not an account without
+    /// a team, and it is asked again the next time.
+    #[tokio::test]
+    async fn an_account_that_cannot_be_read_is_unknown_and_asked_again() {
+        let refused = serde_json::json!({ "error": "forbidden" }).to_string();
+        let balance = serde_json::json!({
+            "plan": { "name": "Team" },
+        })
+        .to_string();
+        let me = serde_json::json!({ "id": Uuid::from_u128(7), "plan_name": "team" }).to_string();
+        let (client, server) = client_with_http_sequence(vec![
+            ("403 Forbidden", refused),
+            ("200 OK", balance),
+            ("503 Service Unavailable", "{}".to_string()),
+            ("200 OK", me),
+        ])
+        .await;
+        let mut client = client;
+        client.retry_config.max_retries = 0;
+
+        let read_as = |caller: &'static str| {
+            let client = client.clone();
+            run_with_caller_cache_identity(caller.to_string(), move || async move {
+                client.get_account_context().await
+            })
+        };
+        let by_plan = read_as("no-account-named")
+            .await
+            .expect("an account by its plan")
+            .expect("known");
+        assert_eq!(by_plan.user_id, None);
+        assert!(by_plan.team_features_available());
+
+        assert!(read_as("api-not-well").await.is_err());
+        let after = read_as("api-not-well")
+            .await
+            .expect("asked again")
+            .expect("known");
+        assert_eq!(after.user_id, Some(Uuid::from_u128(7)));
+        // Kept from here on, for this caller.
+        let kept = read_as("api-not-well").await.expect("kept").expect("known");
+        assert_eq!(kept.user_id, Some(Uuid::from_u128(7)));
+
+        let requests = server.await.expect("every request came");
+        assert_eq!(requests.len(), 4);
     }
 
     #[tokio::test]
@@ -39164,7 +39702,9 @@ mod tests {
         .await;
         let query = format!("degraded-cache-{}", Uuid::new_v4());
 
-        let (first, second) = run_with_session_key(SessionKey::Local, || async {
+        // A caller for whom a whole answer would be kept.
+        let caller = "a-gateway-caller".to_string();
+        let (first, second) = run_with_caller_cache_identity(caller, || async {
             let params = MemorySearchParams {
                 query,
                 ..MemorySearchParams::default()
@@ -39224,7 +39764,8 @@ mod tests {
         ])
         .await;
 
-        let (answers, generations) = run_with_session_key(SessionKey::Local, || async {
+        let caller = "a-gateway-caller".to_string();
+        let (answers, generations) = run_with_caller_cache_identity(caller, || async {
             let params = SearchParams {
                 query: format!("revoke_fn_{}", Uuid::new_v4()),
                 workspace_id: Some(workspace),
@@ -39322,18 +39863,18 @@ mod tests {
 
     #[test]
     fn write_generations_are_bounded_and_never_repeat_a_value() {
-        let mut generations = MemoryWriteGenerations::default();
+        let mut generations = CallerGenerations::default();
         generations.bump("a".to_string());
         assert_eq!(generations.get("a"), "0.1");
         assert_eq!(generations.get("b"), "0.0");
-        for i in 0..MemoryWriteGenerations::MAX_CALLERS {
+        for i in 0..CallerGenerations::MAX_CALLERS {
             generations.bump(format!("c{i}"));
         }
         // The cap started a new epoch, so no caller reads a value it read
         // before the reset.
         assert_eq!(generations.epoch, 1);
         assert_eq!(generations.get("a"), "1.0");
-        assert!(generations.by_caller.len() <= MemoryWriteGenerations::MAX_CALLERS);
+        assert!(generations.by_caller.len() <= CallerGenerations::MAX_CALLERS);
     }
 
     #[test]
@@ -43627,8 +44168,8 @@ mod caller_bound_response_cache_tests {
         // process recorded left the old counts cached for five minutes.
         let client = ContextStreamClient::new(Config::default());
         let project_id = Uuid::new_v4();
-        run_with_session_key(SessionKey::Local, || async {
-            let caller = current_client_cache_identity().expect("stdio caller is cacheable");
+        run_with_caller_cache_identity("a-gateway-caller".to_string(), || async {
+            let caller = current_answer_cache_identity().expect("the caller's identity");
             let key = ContextStreamClient::project_overview_cache_key(&caller, project_id);
             let writes: [fn(&ContextStreamClient); 2] = [
                 ContextStreamClient::invalidate_memory_read_caches,
@@ -43678,6 +44219,21 @@ mod caller_bound_response_cache_tests {
         .expect("explicit stdio marker remains cacheable");
         assert_eq!(local_first, local_second);
         assert!(local_first.starts_with("l:stdio:"));
+        // A call without a session comes from the same one person.
+        for key in [SessionKey::Local, SessionKey::for_local_call("one-call")] {
+            let (caller, answers) = run_with_session_key(key.clone(), || async {
+                (
+                    current_client_cache_identity(),
+                    current_answer_cache_identity(),
+                )
+            })
+            .await;
+            assert_eq!(caller.as_ref(), Some(&local_first), "{key:?}");
+            assert_eq!(
+                answers, None,
+                "{key:?}: each call makes the request it is about"
+            );
+        }
 
         let jwt = run_with_session_key(
             SessionKey::for_http_jwt("raw-jwt-subject", Some("raw-session-id")),
@@ -43692,6 +44248,12 @@ mod caller_bound_response_cache_tests {
         .await
         .expect("authenticated API-key caller is cacheable");
         assert_ne!(jwt, api_key);
+        let answers_of_a_key = run_with_session_key(
+            SessionKey::for_http_api_key("raw-api-key", Some("raw-session-id")),
+            || async { current_answer_cache_identity() },
+        )
+        .await;
+        assert_eq!(answers_of_a_key.as_ref(), Some(&api_key));
         for identity in [&jwt, &api_key] {
             assert!(!identity.contains("raw-jwt-subject"));
             assert!(!identity.contains("raw-api-key"));
@@ -43865,9 +44427,9 @@ mod caller_bound_response_cache_tests {
             "indexed_file_count": 42,
         });
 
-        run_with_session_key(SessionKey::Local, || async {
+        run_with_caller_cache_identity("a-gateway-caller".to_string(), || async {
             assert_eq!(client.cached_project_index_status(project_id), None);
-            let caller = current_client_cache_identity().expect("local caller identity");
+            let caller = current_answer_cache_identity().expect("the caller's identity");
             let key = ContextStreamClient::project_index_status_cache_key(&caller, project_id);
             client.cache_response(Some(key), value.clone(), Duration::from_secs(30));
             assert_eq!(

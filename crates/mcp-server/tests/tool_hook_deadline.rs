@@ -789,12 +789,15 @@ fn personal_account_api(delay: Duration) -> String {
                 }
                 let head = String::from_utf8_lossy(&head).to_string();
                 let path = head.split_whitespace().nth(1).unwrap_or_default();
-                let body = if path.contains("/account/context") {
+                let body = if path.contains("/auth/me") {
                     std::thread::sleep(delay);
                     let account = json!({
-                        "user_id": "44444444-4444-4444-8444-444444444444",
-                        "account_type": "personal",
-                        "has_team_membership": false,
+                        "id": "44444444-4444-4444-8444-444444444444",
+                        "account_context": {
+                            "user_id": "44444444-4444-4444-8444-444444444444",
+                            "account_type": "personal",
+                            "has_team_membership": false,
+                        },
                     });
                     let mut body = account.clone();
                     body["success"] = json!(true);

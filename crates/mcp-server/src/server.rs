@@ -1482,7 +1482,11 @@ async fn run_stdio_transport(
         })
     };
     let (tool_calls, queued_calls) = tokio::sync::mpsc::channel::<QueuedToolCall>(64);
-    let tool_call_task = tokio::spawn(run_stdio_tool_calls(
+    // A spawned task does not have the markers of the task that starts it.
+    // Without the stdio one (`SessionKey::Local`) every cache of a caller is
+    // bypassed: each tool call asked the API for its project, its workspace
+    // and its account again.
+    let tool_call_task = mcp_client::spawn_with_task_context(run_stdio_tool_calls(
         queued_calls,
         shared.clone(),
         switch.clone(),
@@ -2510,10 +2514,12 @@ async fn handle_request_message(
 
     let response = if stateless_request {
         // The outer stdio transport has a process-local bucket for legacy
-        // clients. Modern requests override it with a non-cacheable,
-        // request-unique bucket and discard that bucket after dispatch, so no
-        // tool can rely on hidden cross-request transport state.
-        let transient_key = SessionKey::for_anonymous_http(&format!(
+        // clients. Modern requests override it with a request-unique bucket
+        // and discard that bucket after dispatch, so no tool can rely on
+        // hidden cross-request transport state. The key still says that the
+        // call is this process's one person: without that, every call asked
+        // the API again for what the call before it had just read.
+        let transient_key = SessionKey::for_local_call(&format!(
             "stdio-stateless-request:{}",
             Uuid::new_v4().simple()
         ));

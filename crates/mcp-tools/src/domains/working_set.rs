@@ -59,9 +59,7 @@ fn related_cache() -> &'static Mutex<RelatedCache> {
 /// Partitioned per caller: the hosted gateway serves many users from one
 /// process, and a working set is personal.
 fn caller_identity() -> Option<String> {
-    super::atlas_warm_cache::current_caller_cache_scope()
-        .cache_identity()
-        .map(str::to_string)
+    mcp_client::current_client_cache_identity()
 }
 
 /// Remember the related projects of `primary` (an empty list too, so search

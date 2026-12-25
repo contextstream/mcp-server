@@ -10,6 +10,10 @@
 - **An answer in a person's own words reads as one.** Agent Hub lets people type an answer to a question that offers choices. The agent was told that they ask for more before they decide. It now reads that they took none of the choices and that their note says what they want.
 - **A repository with SHA-256 ids is not checked remotely any more.** Its last commit was taken for an empty one, so a remote check ran there on no files, and one that finds nothing to complain about passed. Such a check now runs on your machine.
 - **A remote check gets each changed file as a commit would have it.** Where the index has a file with CRLF line ends, `git add` leaves them, whatever `core.autocrlf` or `text=auto` say; a check was sent LF. Where git is told not to look at the mode of files (`core.fileMode=false`, as in Windows folders under WSL), every changed file was sent as one that can be run, and on Windows a changed script as one that cannot. A changed link on a disk without links was sent as a file. A test now compares the snapshots of random changes with what `git add -A` makes of them.
+- **A tool call no longer waits for what the one before it had just read.** On a local install, since 1.0.47, every call that named a project first asked the API for that project, and `init` and `context` ended with waits for your account. The server now knows a project for five minutes and your account for one. Together with the two calls above, a full `context` makes nine requests where 1.0.213 made thirteen, at most two of them one after the other where it was five, and took about half the time when we measured it. Searches, recalls and lists are asked for every time, as before.
+  - The hosted server now does the same for people who signed in through the browser. It already did for those with an API key.
+  - What is known belongs to one credential, and another one never sees it. A key or a sign-in that was revoked is refused by the very next call.
+  - A project that was deleted or moved is asked for again as soon as the API refuses it. A note, doc or task for it is never written to another project instead.
 
 ## 1.0.213
 

@@ -9,14 +9,17 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 struct CacheEntry<V> {
     value: V,
+    stored_at: Instant,
     expires_at: Instant,
 }
 
 impl<V> CacheEntry<V> {
     fn new(value: V, ttl: Duration) -> Self {
+        let now = Instant::now();
         Self {
             value,
-            expires_at: Instant::now() + ttl,
+            stored_at: now,
+            expires_at: now + ttl,
         }
     }
 
@@ -62,6 +65,22 @@ where
             return None;
         }
         Some(entry.value.clone())
+    }
+
+    /// Get a value that was stored less than `max_age` ago.
+    pub fn get_stored_within(&self, key: &K, max_age: Duration) -> Option<V> {
+        let entry = self.entries.get(key)?;
+        (!entry.is_expired() && entry.stored_at.elapsed() < max_age).then(|| entry.value.clone())
+    }
+
+    /// Make an entry `by` older than it is, for tests of what an older one
+    /// may still answer.
+    #[doc(hidden)]
+    pub fn backdate(&self, key: &K, by: Duration) {
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            entry.stored_at -= by;
+            entry.expires_at -= by;
+        }
     }
 
     /// Set a value with the default TTL.
@@ -206,6 +225,25 @@ mod tests {
         cache.set("key".to_string(), 42);
         std::thread::sleep(Duration::from_millis(10));
         assert_eq!(cache.get(&"key".to_string()), None);
+    }
+
+    #[test]
+    fn a_value_can_be_asked_for_by_its_age() {
+        let cache: Cache<String, i32> = Cache::new(Duration::from_secs(60));
+        let (key, ten_seconds) = ("key".to_string(), Duration::from_secs(10));
+        assert_eq!(cache.get_stored_within(&key, ten_seconds), None);
+
+        cache.set(key.clone(), 42);
+        assert_eq!(cache.get_stored_within(&key, ten_seconds), Some(42));
+        cache.backdate(&key, Duration::from_secs(11));
+        assert_eq!(cache.get_stored_within(&key, ten_seconds), None);
+        assert_eq!(cache.get(&key), Some(42));
+
+        // Past its time it is given to nobody.
+        cache.backdate(&key, Duration::from_secs(60));
+        let an_hour = Duration::from_secs(3_600);
+        assert_eq!(cache.get_stored_within(&key, an_hour), None);
+        assert_eq!(cache.get(&key), None);
     }
 
     #[test]

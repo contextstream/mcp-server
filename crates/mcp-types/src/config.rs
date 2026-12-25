@@ -794,6 +794,12 @@ pub enum SessionKey {
     /// This variant is only safe when explicitly installed by the stdio
     /// transport; absence of task-local state is not equivalent to local.
     Local,
+    /// One call of the local stdio server under a protocol revision without
+    /// sessions (MCP 2026-07-28). Its session state is its own and goes with
+    /// it, but it comes from the one person this process serves, so what is
+    /// known of that person's projects and account holds for it, as under
+    /// `Local`.
+    LocalCall(String),
 }
 
 impl AuthOverride {
@@ -829,8 +835,8 @@ impl SessionKey {
 
     /// Build the HTTP session partition for an account the API named for the
     /// caller's bearer token, whichever of its tokens that is. Must never be
-    /// built from what a token says of itself. Never cacheable, like the
-    /// partition of the token alone.
+    /// built from what a token says of itself. Names no caller to keep
+    /// anything for, like the partition of the token alone.
     pub fn for_http_api_account(account: Uuid, mcp_session_id: &str) -> Self {
         Self::AnonymousHttp(http_session_partition_digest(
             "api_account",
@@ -843,7 +849,8 @@ impl SessionKey {
     /// not verify (the API does, on every request sent with it). It is bound to
     /// the whole token: the subject it names is only a claim, and a session id
     /// is the caller's to choose, so neither may select another caller's
-    /// session. Never cacheable, like an anonymous one.
+    /// session. Names no caller to keep anything for, like an anonymous one:
+    /// what the API said to the token is kept for the token itself.
     pub fn for_http_unverified_bearer(token: &str, partition_id: &str) -> Self {
         Self::AnonymousHttp(http_session_partition_digest(
             "unverified_bearer",
@@ -882,14 +889,26 @@ impl SessionKey {
         ))
     }
 
+    /// Build the key of one stdio call without a session. Callers pass a
+    /// nonce made for that call. Only the stdio transport may install it.
+    pub fn for_local_call(nonce: &str) -> Self {
+        Self::LocalCall(http_session_partition_digest("local_call", nonce, None))
+    }
+
+    /// Whether the local stdio transport installed this key: its caller is
+    /// the one person the process serves.
+    pub fn is_local_stdio(&self) -> bool {
+        matches!(self, Self::Local | Self::LocalCall(_))
+    }
+
     /// Stable per-caller token suitable for inclusion in Atlas
     /// warm-cache `scope_hash` and Atlas Search `$eq` filters. Two
     /// calls from the SAME identity must return the same token; two
     /// calls from DIFFERENT identities must never collide.
     ///
-    /// Returns `None` for `Local` and `AnonymousHttp`. Local stdio gets a
-    /// separate per-process identity in the cache layer; anonymous HTTP must
-    /// bypass caches entirely.
+    /// Returns `None` for `Local`, `LocalCall` and `AnonymousHttp`. Local stdio
+    /// gets a separate per-process identity in the cache layer; anonymous HTTP
+    /// must bypass caches entirely.
     ///
     /// The `csuc:v2` migration namespace and length-framed, domain-separated
     /// SHA-256 input make the token stable across binaries while preventing
@@ -904,7 +923,10 @@ impl SessionKey {
                 "csuc:v2:k:{}",
                 framed_sha256("contextstream-atlas-user-scope-v2", &["api_key", identity])
             )),
-            Self::ReviewCredential(_) | Self::AnonymousHttp(_) | Self::Local => None,
+            Self::ReviewCredential(_)
+            | Self::AnonymousHttp(_)
+            | Self::Local
+            | Self::LocalCall(_) => None,
         }
     }
 }
@@ -1020,6 +1042,26 @@ mod session_key_tests {
             SessionKey::for_anonymous_http("request-1").atlas_user_scope_token(),
             None
         );
+    }
+
+    /// A stdio call without a session has session state of its own, and is
+    /// still a call of the one person this process serves. No other key is.
+    #[test]
+    fn a_local_call_is_a_session_of_its_own_of_the_local_person() {
+        let one = SessionKey::for_local_call("call-1");
+        assert_ne!(one, SessionKey::for_local_call("call-2"));
+        assert_ne!(one, SessionKey::Local);
+        for key in [one, SessionKey::Local] {
+            assert!(key.is_local_stdio(), "{key:?}");
+            assert_eq!(key.atlas_user_scope_token(), None, "{key:?}");
+        }
+        for key in [
+            SessionKey::for_anonymous_http("call-1"),
+            SessionKey::for_http_api_key("call-1", Some("session")),
+            SessionKey::for_http_jwt("call-1", None),
+        ] {
+            assert!(!key.is_local_stdio(), "{key:?}");
+        }
     }
 }
 

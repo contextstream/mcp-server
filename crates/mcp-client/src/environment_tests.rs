@@ -794,6 +794,10 @@ async fn a_command_starts_nothing_the_repository_brings_along() {
         ),
         ("mise.local.toml", "[tools]\nnode = \"22\"\n", "node"),
         (".python-version", "../x/python\n", "python3"),
+        (".perl-version", "../../x\n", "perl"),
+        (".java-options", "-Dx=y\n", "java"),
+        (".rbenv-vars", "X=y\n", "ruby"),
+        (".volta/hooks.json", "{}\n", "node"),
         (".mvn/jvm.config", "-javaagent:x.jar\n", "mvn"),
         (
             "gradle.properties",

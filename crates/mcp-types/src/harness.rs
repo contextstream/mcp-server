@@ -289,6 +289,45 @@ impl HarnessId {
         None
     }
 
+    /// Whether this client is a coding agent's: what a tool answers is read
+    /// by its model, and by nothing else. Such a client gets an answer whose
+    /// text says everything as that text alone, because some of them (Claude
+    /// Code, VS Code, Codex) hand the model an answer's structured part
+    /// whenever there is one and drop the text beside it.
+    ///
+    /// `false` for a chat gateway, whose widgets and connectors are fed by
+    /// the structured part, for Claude Desktop, and for our own command line.
+    pub const fn model_reads_tool_text(self) -> bool {
+        match self {
+            Self::ClaudeCode
+            | Self::Cursor
+            | Self::Windsurf
+            | Self::Copilot
+            | Self::Cline
+            | Self::KiloCode
+            | Self::RooCode
+            | Self::Codex
+            | Self::Aider
+            | Self::Antigravity
+            | Self::OpenCode
+            | Self::MuseCode
+            | Self::KimiCode
+            | Self::ZCode
+            | Self::QwenCode
+            | Self::GeminiCli
+            | Self::Zed
+            | Self::CopilotCli
+            | Self::FactoryDroid
+            | Self::Amp
+            | Self::Crush
+            | Self::ContextCode => true,
+            Self::ClaudeDesktop
+            | Self::ChatGptGateway
+            | Self::OpenAiResponses
+            | Self::ContextStreamCli => false,
+        }
+    }
+
     /// Capability profile for this harness.
     pub const fn profile(self) -> HarnessProfile {
         match self {

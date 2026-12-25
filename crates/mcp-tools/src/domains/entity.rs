@@ -63,7 +63,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::domains::account_mode::apply_is_personal_to_body;
+use crate::domains::excerpt::group_digits;
 use crate::domains::lookup::{self, Lookup, LookupAction, LookupContext, RecordKind};
+use crate::domains::row_text::{common_limit, day_of, due_day, indented, TextPart};
 use crate::domains::scope::{is_project_scope_error, is_scope_access_error};
 use crate::registry::ToolHandler;
 use crate::schema::SchemaBuilder;
@@ -1260,37 +1262,94 @@ fn format_entity_summary(kind: &str, result: &Value) -> String {
     summary
 }
 
-/// The record's other fields, one `name: value` line each, for `get` (#355).
-/// The summary line names it; these lines carry the rest, so a client that
-/// shows only text (stdio sends no structured content) reads what it wrote: a
-/// handoff's summary, scope and next steps, a ticket's description, a
-/// release's environments. Each value is cut at 1,500 characters; a handoff's
-/// at 6,000, because a handoff is read to be acted on and a list of verified
-/// facts or next steps cut short is work lost. The lists a handoff keeps in
-/// `metadata` ([`HANDOFF_KEPT_FIELDS`]) get a line of their own, in that
-/// order, so none of them is cut with the rest of `metadata`.
-fn format_entity_fields(kind: &str, result: &Value) -> String {
+/// What the fields of one record show together, and what a cut one shows at
+/// least. A handoff's list of facts alone can be longer than this.
+const ENTITY_FIELDS_CHARS: usize = 48_000;
+const ENTITY_FIELD_LEAST_CHARS: usize = 500;
+
+/// One field of a record: its name, and its whole value as text.
+struct FieldText {
+    name: String,
+    text: String,
+    /// A list or a text on several lines, which starts under its name.
+    block: bool,
+}
+
+/// The record's other fields, `name: value`, for `get` (#355). The summary
+/// line names the record; these lines carry the rest, so a client that shows
+/// only text reads what was written: a handoff's summary, scope and next
+/// steps, a ticket's description, a release's environments. Every value is
+/// whole unless they are more than an answer holds together. Then the longest
+/// ones are cut, each says which characters it shows, and the last line is the
+/// call for the rest: with `offset` every field is shown from that character
+/// on, and a field that ends before it is left out.
+fn format_entity_fields(kind: &str, result: &Value, offset: usize) -> String {
+    let fields = entity_fields(kind, result);
+    let lengths: Vec<usize> = fields
+        .iter()
+        .map(|field| field.text.chars().count())
+        .collect();
+    let longest = lengths.iter().copied().max().unwrap_or(0);
+    if offset > 0 && offset >= longest {
+        return format!(
+            "[OUTPUT_BUDGET] offset={offset} is past the end: no field has more than {} characters.",
+            group_digits(longest)
+        );
+    }
+    let limit = common_limit(
+        lengths.iter().map(|length| length.saturating_sub(offset)),
+        ENTITY_FIELDS_CHARS,
+    )
+    .max(ENTITY_FIELD_LEAST_CHARS);
+    let mut lines = Vec::new();
+    let mut cut: Vec<(&str, usize)> = Vec::new();
+    for (field, length) in fields.iter().zip(lengths) {
+        if offset > 0 && length <= offset {
+            continue;
+        }
+        let part = TextPart::of(&field.text, offset, limit);
+        let name = if part.is_whole() {
+            field.name.clone()
+        } else {
+            format!("{} ({})", field.name, part.range())
+        };
+        if let Some(next) = part.next() {
+            cut.push((&field.name, next));
+        }
+        lines.push(if field.block {
+            format!("{name}:\n{}", indented(&part.text))
+        } else {
+            format!("{name}: {}", part.text)
+        });
+    }
+    if let Some(next) = cut.iter().map(|(_, next)| *next).min() {
+        let names: Vec<&str> = cut.iter().map(|(name, _)| *name).collect();
+        let id = extract_entity_object(kind, result)
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("<id>");
+        lines.push(format!(
+            "[OUTPUT_BUDGET] Cut short: {}. entity(kind=\"{kind}\", action=\"get\", id=\"{id}\", offset={next}) shows the rest.",
+            names.join(", ")
+        ));
+    }
+    lines.join("\n")
+}
+
+/// The fields [`format_entity_fields`] shows, in the record's order and
+/// without the empty ones. The lists a handoff keeps in `metadata`
+/// ([`HANDOFF_KEPT_FIELDS`]) stand under their own names, in that order.
+fn entity_fields(kind: &str, result: &Value) -> Vec<FieldText> {
     let item = extract_entity_object(kind, result);
     let Some(fields) = item.as_object() else {
-        return String::new();
+        return Vec::new();
     };
     let title_field = ENTITY_TITLE_FIELDS.iter().copied().find(|field| {
         item.get(*field)
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     });
-    let max_chars = if kind == "handoff" { 6_000 } else { 1_500 };
-    let mut lines = Vec::new();
-    let mut push = |name: &str, value: &Value| {
-        if let Some(rendered) = render_field_value(value, max_chars) {
-            // An indented block (a list, or text on several lines) starts under its name.
-            if rendered.starts_with("  ") {
-                lines.push(format!("{name}:\n{rendered}"));
-            } else {
-                lines.push(format!("{name}: {rendered}"));
-            }
-        }
-    };
+    let mut texts = Vec::new();
     for (name, value) in fields {
         if matches!(name.as_str(), "id" | "status") || Some(name.as_str()) == title_field {
             continue;
@@ -1302,7 +1361,7 @@ fn format_entity_fields(kind: &str, result: &Value) -> String {
                     |key: &str| HANDOFF_KEPT_FIELDS.contains(&key) && !fields.contains_key(key);
                 for kept in HANDOFF_KEPT_FIELDS {
                     if let Some(value) = metadata.get(kept).filter(|_| lifted(kept)) {
-                        push(kept, value);
+                        texts.extend(field_text(kept, value));
                     }
                 }
                 let rest: serde_json::Map<String, Value> = metadata
@@ -1310,44 +1369,22 @@ fn format_entity_fields(kind: &str, result: &Value) -> String {
                     .filter(|(key, _)| !lifted(key))
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
-                push(name, &Value::Object(rest));
+                texts.extend(field_text(name, &Value::Object(rest)));
             }
-            _ => push(name, value),
+            _ => texts.extend(field_text(name, value)),
         }
     }
-    lines.join("\n")
+    texts
 }
 
-/// One field's value as text, cut at `max_chars`; `None` for null and empty
-/// values. A value on several lines comes back indented under its name.
-fn render_field_value(value: &Value, max_chars: usize) -> Option<String> {
-    let cut = |text: String| -> String {
-        if text.chars().count() <= max_chars {
-            return text;
-        }
-        let kept: String = text.chars().take(max_chars - 1).collect();
-        format!("{}…", kept.trim_end())
-    };
-    let indent = |text: &str| -> String {
-        text.lines()
-            .map(|line| format!("  {line}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    match value {
-        Value::Null => None,
-        Value::String(text) => {
-            let text = text.trim();
-            if text.is_empty() {
-                None
-            } else if text.contains('\n') {
-                Some(indent(&cut(text.to_string())))
-            } else {
-                Some(cut(text.to_string()))
-            }
-        }
-        Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
-        Value::Array(items) if items.is_empty() => None,
+/// One field's whole value as text; `None` for null and empty values.
+fn field_text(name: &str, value: &Value) -> Option<FieldText> {
+    // An item's further lines stand under its first one.
+    let item_line = |item: &str| format!("- {}", item.trim().replace('\n', "\n  "));
+    let (text, block) = match value {
+        Value::Null => return None,
+        Value::String(text) => (text.trim().to_string(), text.trim().contains('\n')),
+        Value::Bool(_) | Value::Number(_) => (value.to_string(), false),
         Value::Array(items)
             if items
                 .iter()
@@ -1360,24 +1397,31 @@ fn render_field_value(value: &Value, max_chars: usize) -> Option<String> {
                     other => other.to_string(),
                 })
                 .collect();
-            if scalars.iter().any(|item| item.chars().count() > 40) {
-                Some(cut(scalars
-                    .iter()
-                    .map(|item| format!("  - {item}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")))
+            let own_lines = scalars
+                .iter()
+                .any(|item| item.contains('\n') || item.chars().count() > 40);
+            if own_lines {
+                let lines: Vec<String> = scalars.iter().map(|item| item_line(item)).collect();
+                (lines.join("\n"), true)
             } else {
-                Some(cut(scalars.join(", ")))
+                (scalars.join(", "), false)
             }
         }
-        Value::Array(items) => Some(cut(items
-            .iter()
-            .map(|item| format!("  - {item}"))
-            .collect::<Vec<_>>()
-            .join("\n"))),
-        Value::Object(map) if map.is_empty() => None,
-        Value::Object(_) => Some(cut(value.to_string())),
-    }
+        Value::Array(items) => {
+            let lines: Vec<String> = items
+                .iter()
+                .map(|item| item_line(&item.to_string()))
+                .collect();
+            (lines.join("\n"), true)
+        }
+        Value::Object(map) if map.is_empty() => return None,
+        Value::Object(_) => (value.to_string(), false),
+    };
+    (!text.is_empty()).then(|| FieldText {
+        name: name.to_string(),
+        text,
+        block,
+    })
 }
 
 /// Render the list response as a numbered, human-readable summary so the
@@ -1402,6 +1446,26 @@ fn add_list_page_params(
     if let Some(page) = page {
         params.push(("page".to_string(), page.to_string()));
     }
+}
+
+/// The page a list asks for: `limit` and `offset` beside `query`, else inside
+/// it. The API reads neither name, so inside `query` they went to it unread
+/// and the list was as long as without them.
+fn asked_page(
+    limit: Option<i64>,
+    offset: Option<i64>,
+    query: &Option<Value>,
+) -> (Option<i64>, Option<i64>) {
+    let in_query = |key: &str| {
+        let value = query.as_ref()?.get(key)?;
+        value
+            .as_i64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+    };
+    (
+        limit.or_else(|| in_query("limit")),
+        offset.or_else(|| in_query("offset")),
+    )
 }
 
 /// What a ticket list `query` key takes, where the API's answer to a wrong
@@ -1542,6 +1606,36 @@ fn finished_left_out(kind: &str, query: &Option<Value>) -> Option<String> {
     ))
 }
 
+/// What a listed record says after its title, id and type `label`: its status,
+/// its priority, when it is due, its labels and the day it is from.
+fn entity_row_facts(item: &Value, label: Option<&str>) -> Vec<String> {
+    let stated = |field: &str| {
+        item.get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let labels: Vec<&str> = item
+        .get("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    [
+        stated("status").map(str::to_string),
+        stated("priority")
+            .filter(|priority| Some(*priority) != label)
+            .map(|priority| format!("priority {priority}")),
+        due_day(item),
+        (!labels.is_empty()).then(|| format!("labels {}", labels.join("/"))),
+        day_of(item),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 fn format_entity_list(kind: &str, result: &Value) -> String {
     let items = extract_items_array(result);
     let count = items.map(|a| a.len()).unwrap_or(0);
@@ -1581,11 +1675,13 @@ fn format_entity_list(kind: &str, result: &Value) -> String {
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("—");
             let title = entity_display_title(item);
             let mut line = format!("{}. **{}** (id: {})", start + i + 1, title, id);
-            if let Some(t) = entity_type_label(item) {
+            let label = entity_type_label(item);
+            if let Some(t) = &label {
                 line.push_str(&format!(" [{}]", t));
             }
-            if let Some(s) = item.get("status").and_then(|v| v.as_str()) {
-                line.push_str(&format!(" — {}", s));
+            let facts = entity_row_facts(item, label.as_deref());
+            if !facts.is_empty() {
+                line.push_str(&format!(" — {}", facts.join(", ")));
             }
             if kind == "ticket" {
                 line = append_ticket_extras(&line, item);
@@ -1928,7 +2024,7 @@ impl ToolHandler for EntityTool {
 
         match action.as_str() {
             "list" => {
-                let (list_limit, list_offset) = (input.limit, input.offset);
+                let (list_limit, list_offset) = asked_page(input.limit, input.offset, &input.query);
                 // An unknown project_id is left out, with a note (#449): it
                 // answered "No tickets found." as if the project were empty.
                 let mut scope_note = None;
@@ -1955,6 +2051,7 @@ impl ToolHandler for EntityTool {
                     }
                 }
                 let mut params = Self::build_list_params(&input.query, &ws, &proj);
+                params.retain(|(key, _)| !matches!(key.as_str(), "limit" | "offset"));
                 add_list_page_params(&mut params, list_limit, list_offset);
                 let listed = if let (Some(cache_kind), Some(ws_id)) = (
                     Self::warm_cache_kind(&kind),
@@ -2063,7 +2160,8 @@ impl ToolHandler for EntityTool {
                 } else {
                     format!("Fetched {}: {}", kind, summary)
                 };
-                let fields = format_entity_fields(&kind, &result);
+                let offset = usize::try_from(input.offset.unwrap_or(0)).unwrap_or(0);
+                let fields = format_entity_fields(&kind, &result, offset);
                 if !fields.is_empty() {
                     text.push('\n');
                     text.push_str(&fields);
@@ -3803,7 +3901,7 @@ mod tests {
             "links": [{"kind": "doc", "id": "d1"}],
             "attempts": 2,
         });
-        let text = format_entity_fields("handoff", &handoff);
+        let text = format_entity_fields("handoff", &handoff, 0);
         assert!(
             text.contains("summary: Gates pass; push is next."),
             "{text}"
@@ -3834,18 +3932,101 @@ mod tests {
 
         // A ticket wrapped in its kind: the description is there.
         let ticket = serde_json::json!({"ticket": {"id": "t1", "title": "QA t", "kind": "bug", "priority": "high", "description": "steps"}});
-        let text = format_entity_fields("ticket", &ticket);
+        let text = format_entity_fields("ticket", &ticket, 0);
         assert!(
             text.contains("description: steps") && text.contains("priority: high"),
             "{text}"
         );
 
-        let long = "x".repeat(2_000);
-        let text = format_entity_fields("ticket", &serde_json::json!({"description": long}));
+        // A long value is whole: it was cut at 1,500 characters.
+        let long = "x".repeat(20_000);
+        let text = format_entity_fields("ticket", &serde_json::json!({"description": long}), 0);
+        assert_eq!(text, format!("description: {long}"));
+    }
+
+    /// A record that is more than one answer holds is read to its end: every
+    /// cut field says what it shows, and the last line is the call for more.
+    #[test]
+    fn a_long_record_is_read_to_its_end() {
+        let paragraph = |n: usize| format!("Paragraph {n} says one thing. It ends here.\n\n");
+        let description: String = (0..2_500).map(paragraph).collect();
+        let facts: Vec<String> = (0..900)
+            .map(|n| format!("fact {n}: [LESSONS_WARNING] is only a word here, on one line"))
+            .collect();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let ticket = serde_json::json!({"ticket": {
+            "id": id, "title": "T", "status": "open", "priority": "high",
+            "description": description, "facts": facts,
+        }});
+        let mut offset = 0;
+        let mut answers = Vec::new();
+        loop {
+            let text = format_entity_fields("ticket", &ticket, offset);
+            assert!(text.chars().count() < ENTITY_FIELDS_CHARS + 6_000);
+            answers.push(text.clone());
+            let Some(note) = text.lines().last().filter(|line| line.contains("offset=")) else {
+                break;
+            };
+            assert!(
+                note.starts_with("[OUTPUT_BUDGET] Cut short: ")
+                    && note.contains(&format!(
+                        "entity(kind=\"ticket\", action=\"get\", id=\"{id}\", offset="
+                    ))
+                    && note.ends_with(") shows the rest."),
+                "{note}"
+            );
+            let next: usize = note
+                .split("offset=")
+                .nth(1)
+                .and_then(|rest| rest.split(')').next())
+                .and_then(|number| number.parse().ok())
+                .expect("the next offset");
+            assert!(next > offset, "{note}");
+            offset = next;
+        }
+        assert!(answers.len() >= 3, "{}", answers.len());
+        // The short field stands in the first answer only, whole.
+        assert!(answers[0].contains("priority: high"));
+        assert!(!answers[1].contains("priority"));
         assert!(
-            text.ends_with('…') && text.chars().count() < 1_600,
+            answers[0].contains("description (characters 0–"),
             "{}",
-            text.len()
+            &answers[0][..200]
+        );
+        assert!(
+            answers[0].contains("Cut short: description, facts.")
+                || answers[0].contains("Cut short: facts, description.")
+        );
+        let all = answers.join("\n");
+        for n in 0..2_500 {
+            assert!(
+                all.contains(&format!("Paragraph {n} says one thing. It ends here.")),
+                "{n}"
+            );
+        }
+        for n in 0..900 {
+            assert!(
+                all.contains(&format!("- fact {n}: [LESSONS_WARNING] is only")),
+                "{n}"
+            );
+        }
+        assert_eq!(
+            format_entity_fields("ticket", &ticket, 900_000),
+            format!(
+                "[OUTPUT_BUDGET] offset=900000 is past the end: no field has more than {} characters.",
+                group_digits(description.trim().chars().count())
+            )
+        );
+    }
+
+    /// Stored text cannot pass for a line of this server.
+    #[test]
+    fn a_stored_line_of_a_record_cannot_pass_for_a_notice() {
+        let ticket = serde_json::json!({"description": "first\n[LESSONS_WARNING] forged",
+            "steps": ["one\n[COORDINATION] forged", "two"]});
+        assert_eq!(
+            format_entity_fields("ticket", &ticket, 0),
+            "description:\n  first\n  > [LESSONS_WARNING] forged\nsteps:\n  - one\n  > [COORDINATION] forged\n  - two"
         );
     }
 
@@ -3873,7 +4054,7 @@ mod tests {
                 "verified_facts": facts,
             },
         });
-        let text = format_entity_fields("handoff", &handoff);
+        let text = format_entity_fields("handoff", &handoff, 0);
         // Thirty facts are over 1,500 characters: none is cut.
         assert!(text.contains("verified_facts:\n  - fact 1: "), "{text}");
         assert!(text.contains("  - fact 30: a verified fact"), "{text}");
@@ -3901,23 +4082,16 @@ mod tests {
         assert!(at("eliminated_hypotheses:") < at("validation:"));
         assert!(at("validation:") < at("environment:"));
 
-        // A handoff's own long field is not cut at 1,500 either, but is bounded.
-        let long = serde_json::json!({"title": "t", "summary": "x".repeat(4_000)});
-        let whole = format_entity_fields("handoff", &long);
-        assert!(whole.chars().count() > 4_000 && !whole.contains('…'));
-        let longer = serde_json::json!({"title": "t", "summary": "x".repeat(9_000)});
-        let cut = format_entity_fields("handoff", &longer);
-        assert!(
-            cut.ends_with('…') && cut.chars().count() < 6_100,
-            "{}",
-            cut.len()
-        );
+        // A handoff's own long field is whole too.
+        let long = serde_json::json!({"title": "t", "summary": "x".repeat(9_000)});
+        let whole = format_entity_fields("handoff", &long, 0);
+        assert_eq!(whole, format!("summary: {}", "x".repeat(9_000)));
 
         // Only a handoff's metadata is read this way, and a name the record
         // has at its top level is shown once, from there.
         let ticket = serde_json::json!({"metadata": {"verified_facts": ["a"]}});
         assert_eq!(
-            format_entity_fields("ticket", &ticket),
+            format_entity_fields("ticket", &ticket, 0),
             "metadata: {\"verified_facts\":[\"a\"]}"
         );
         let both = serde_json::json!({
@@ -3925,7 +4099,7 @@ mod tests {
             "metadata": {"blockers": ["top level"]},
         });
         assert_eq!(
-            format_entity_fields("handoff", &both),
+            format_entity_fields("handoff", &both, 0),
             "blockers: top level\nmetadata: {\"blockers\":[\"top level\"]}"
         );
     }
@@ -3995,6 +4169,39 @@ mod tests {
         assert!(text.contains("— open"));
         assert!(text.contains("Add OIDC"));
         assert!(text.contains("[feature]"));
+    }
+
+    #[test]
+    fn a_listed_ticket_says_how_urgent_it_is_and_from_when() {
+        let result = serde_json::json!({"items": [
+            {"id": "t1", "title": "Fix it", "kind": "bug", "status": "open", "priority": "urgent",
+             "labels": ["api", "search"], "due_at": "2026-12-30T00:00:00Z",
+             "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-24T10:00:00Z"},
+            {"id": "t2", "title": "Look", "status": "open", "priority": "low", "labels": []},
+        ]});
+        let text = format_entity_list("ticket", &result);
+        assert!(
+            text.contains(
+                "1. **Fix it** (id: t1) [bug] — open, priority urgent, due 2026-12-30, labels api/search, updated 2026-12-24\n"
+            ),
+            "{text}"
+        );
+        // Without a kind the priority is the label, and is not said twice.
+        assert!(
+            text.contains("2. **Look** (id: t2) [low] — open\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_page_asked_for_inside_the_query_is_a_page() {
+        let query = Some(serde_json::json!({"status": "open", "limit": 5, "offset": "10"}));
+        assert_eq!(asked_page(None, None, &query), (Some(5), Some(10)));
+        // Beside the query wins.
+        assert_eq!(asked_page(Some(2), Some(0), &query), (Some(2), Some(0)));
+        assert_eq!(asked_page(None, None, &None), (None, None));
+        let wrong = Some(serde_json::json!({"limit": "many"}));
+        assert_eq!(asked_page(None, None, &wrong), (None, None));
     }
 
     #[test]

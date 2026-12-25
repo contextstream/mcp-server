@@ -76,11 +76,11 @@ use crate::domains::account_mode::{
     format_account_context_block, format_team_priority_block, format_transcript_topic_block,
     parse_account_mode_override, refresh_account_execution_state,
 };
-use crate::domains::excerpt::{AnswerText, OneLine, ReadCall, Shown};
 use crate::domains::grounding::looks_like_historical_status_claim;
 use crate::domains::lookup::{
     self, Lookup, LookupAction, LookupCandidate, LookupContext, RecordKind,
 };
+use crate::domains::row_text::{common_limit, cut_line, day_of, Shares};
 use crate::domains::scope::{
     attach_scope_recovery_metadata, is_scope_access_error, recover_write_scope_after_project_error,
     resolve_read_scope, resolve_write_scope, ResolvedReadScope,
@@ -12359,25 +12359,90 @@ async fn search_recall_project_sources(
     Ok(dedupe_recall_project_results(results, limit))
 }
 
-/// A recalled row's text under its title line, and the line that says how
-/// much of it is shown when it is cut or left out. That line names no call
-/// for any recalled row: none has a reader that is shown to return the
-/// row's whole text from where a recall is answered.
-fn push_recall_text(text: &mut String, shown: Shown) {
-    if let Some(body) = shown.text {
-        text.push_str(&format!("   {body}\n"));
+/// The most characters of row texts in one recall: its memories and the
+/// decisions and docs it adds share them. (Project matches are apart.)
+const RECALL_TEXT_CHARS: usize = 14_000;
+/// Characters of one recalled row's text: the least it shows, whatever the
+/// rows before it took, and the most.
+const RECALL_ROW_CHARS: (usize, usize) = (240, 1_200);
+/// A text longer than this is printed once in a recall. A decision and the
+/// event it was taken down in often carry the same one.
+const RECALL_REPEATED_CHARS: usize = 120;
+
+/// The texts of a recall's rows: the room they share, and what the rows
+/// before showed.
+struct RecallTexts {
+    shares: Shares,
+    /// The id of a row and its whole text on one line.
+    shown: Vec<(String, String)>,
+}
+
+impl RecallTexts {
+    fn new(rows: usize) -> Self {
+        let (least, most) = RECALL_ROW_CHARS;
+        Self {
+            shares: Shares::new(RECALL_TEXT_CHARS, rows, least, most),
+            shown: Vec::new(),
+        }
     }
-    if let Some(marker) = shown.marker {
-        text.push_str(&format!("   {marker}\n"));
+
+    /// The line under the title of `row`, whose text is `text`.
+    fn show(&mut self, row: &Value, text: Option<&str>) -> String {
+        let text = one_line(text.unwrap_or_default());
+        if text.is_empty() {
+            self.shares.took(0);
+            return String::new();
+        }
+        let earlier = self.shown.iter().find_map(|(id, shown)| {
+            if shown.starts_with(text.as_str()) {
+                return Some((id.clone(), text.len()));
+            }
+            text.starts_with(shown.as_str())
+                .then(|| (id.clone(), shown.len()))
+        });
+        let line = match earlier {
+            Some((id, same)) if same == text.len() => {
+                self.shares.took(0);
+                format!("   The text is that of {id} above.\n")
+            }
+            // An event brings the first 1,024 bytes of its text, the note
+            // made of it all of the same text.
+            Some((id, same)) => format!(
+                "   The text of {id} above goes on: {}\n",
+                self.shares.line(&text[same..])
+            ),
+            None => format!("   {}\n", self.shares.line(&text)),
+        };
+        if let Some(id) = row_id(row) {
+            if text.chars().count() > RECALL_REPEATED_CHARS {
+                self.shown.push((one_line(id), text));
+            }
+        }
+        line
     }
 }
 
-/// A row's own `id`, for a row whose title line shows none.
-fn recall_row_id(row: &Value) -> Option<&str> {
-    row.get("id").and_then(Value::as_str)
+/// The id a recalled row's record is read by.
+fn row_id(row: &Value) -> Option<&str> {
+    row.get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
 }
 
-fn format_recall_doc_matches(docs: &[Value], answer: &mut AnswerText) -> String {
+/// ` (id: …)`, for a row that has one.
+fn row_id_note(row: &Value) -> String {
+    row_id(row).map_or_else(String::new, |id| format!(" (id: {})", one_line(id)))
+}
+
+/// ` (from Product)`, for a row of a linked workspace: it reads like this
+/// workspace's own otherwise (#486).
+fn row_origin_note(row: &Value) -> String {
+    super::linked_workspaces::linked_workspace_name(row)
+        .map_or_else(String::new, |name| format!(" (from {})", one_line(name)))
+}
+
+fn format_recall_doc_matches(docs: &[Value], texts: &mut RecallTexts) -> String {
     let mut text = format!("Found {} related docs:\n\n", docs.len());
 
     for (index, doc) in docs.iter().enumerate() {
@@ -12385,71 +12450,73 @@ fn format_recall_doc_matches(docs: &[Value], answer: &mut AnswerText) -> String 
             .get("title")
             .and_then(|value| value.as_str())
             .unwrap_or("Untitled");
-        // A doc of a linked workspace says where it came from, as decisions do (#486).
-        match super::linked_workspaces::linked_workspace_name(doc) {
-            Some(workspace) => text.push_str(&format!(
-                "{}. **{}** (from {})\n",
-                index + 1,
-                title,
-                workspace
-            )),
-            None => text.push_str(&format!("{}. **{}**\n", index + 1, title)),
-        }
-
-        if let Some(preview) = doc
-            .get("content_preview")
-            .or_else(|| doc.get("content"))
-            .or_else(|| doc.get("summary"))
-            .and_then(|value| value.as_str())
-        {
-            let shown = answer.show(
-                preview,
-                OneLine::LineFeedsAsSpaces,
-                ReadCall::None,
-                recall_row_id(doc),
-            );
-            push_recall_text(&mut text, shown);
-        }
-
+        let day = super::row_text::day_of(doc).map_or_else(String::new, |day| format!(" — {day}"));
+        text.push_str(&format!(
+            "{}. **{}**{}{}{day}\n",
+            index + 1,
+            one_line(title),
+            row_origin_note(doc),
+            row_id_note(doc)
+        ));
+        let body = ["content_preview", "content", "summary"]
+            .into_iter()
+            .find_map(|field| doc.get(field)?.as_str());
+        text.push_str(&texts.show(doc, body));
         text.push('\n');
     }
 
     text
 }
 
-fn format_recall_decision_matches(decisions: &[Value], answer: &mut AnswerText) -> String {
-    let mut text = format!("Found {} related decisions:\n\n", decisions.len());
+/// The decisions a recall adds. One that is among the recalled memories
+/// (`listed`) already stands above with its text.
+fn format_recall_decision_matches(
+    decisions: &[Value],
+    listed: &[Value],
+    texts: &mut RecallTexts,
+) -> String {
+    let is_listed = |decision: &Value| {
+        row_id(decision).is_some_and(|id| listed.iter().any(|row| row_id(row) == Some(id)))
+    };
+    let above = decisions
+        .iter()
+        .filter(|decision| is_listed(decision))
+        .count();
+    let mut text = format!("Found {} related decisions", decisions.len());
+    match above {
+        0 => text.push_str(":\n\n"),
+        all if all == decisions.len() => {
+            for _ in 0..all {
+                texts.shares.took(0);
+            }
+            text.push_str(", listed above.\n");
+            return text;
+        }
+        _ => text.push_str(&format!(", {above} of them above. The others:\n\n")),
+    }
 
-    for (index, decision) in decisions.iter().enumerate() {
+    let mut place = 0;
+    for decision in decisions {
+        if is_listed(decision) {
+            texts.shares.took(0);
+            continue;
+        }
+        place += 1;
         let title = decision
             .get("summary")
             .or_else(|| decision.get("title"))
             .and_then(|value| value.as_str())
             .unwrap_or("Untitled decision");
-        match super::linked_workspaces::linked_workspace_name(decision) {
-            Some(workspace) => text.push_str(&format!(
-                "{}. **{}** (from {})\n",
-                index + 1,
-                title,
-                workspace
-            )),
-            None => text.push_str(&format!("{}. **{}**\n", index + 1, title)),
-        }
-
-        if let Some(preview) = decision
-            .get("details")
-            .or_else(|| decision.get("content"))
-            .or_else(|| decision.get("description"))
-            .and_then(|value| value.as_str())
-        {
-            let shown = answer.show(
-                preview,
-                OneLine::LineFeedsAsSpaces,
-                ReadCall::None,
-                recall_row_id(decision),
-            );
-            push_recall_text(&mut text, shown);
-        }
+        text.push_str(&format!(
+            "{place}. **{}**{}{}\n",
+            one_line(title),
+            row_origin_note(decision),
+            row_id_note(decision)
+        ));
+        let body = ["details", "content", "description"]
+            .into_iter()
+            .find_map(|field| decision.get(field)?.as_str());
+        text.push_str(&texts.show(decision, body));
 
         if let Some(created_at) = decision.get("created_at").and_then(|value| value.as_str()) {
             text.push_str(&format!("   Created: {}\n", created_at));
@@ -12496,10 +12563,6 @@ fn format_recall_project_matches(results: &[Value]) -> String {
     text
 }
 
-/// Render the top recalled memory items (transcripts, snapshots, events) so
-/// the agent can act on them directly. Previously the text reported only a
-/// count ("Recalled 10 items") while displaying code matches in full, which
-/// made recall look code-centric even when memory had the better answer.
 fn recall_item_str<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| item.get(*key).and_then(Value::as_str))
@@ -12511,46 +12574,113 @@ fn recall_item_str<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
         })
 }
 
-fn format_recall_memory_items(items: &[Value], limit: usize, answer: &mut AnswerText) -> String {
+/// What reads a recalled memory whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecalledKind {
+    Node,
+    Event,
+    Transcript,
+    /// A row that does not say what it is.
+    Other,
+}
+
+impl RecalledKind {
+    fn of(item: &Value) -> Self {
+        let says = |keys: &[&str], kind: &str| {
+            keys.iter().any(|key| {
+                item.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|stated| stated.eq_ignore_ascii_case(kind))
+            })
+        };
+        let kinds = ["kind", "result_type"];
+        let transcript = item
+            .get("metadata")
+            .and_then(|metadata| metadata.get("transcript_id"));
+        if says(&kinds, "transcript") || transcript.is_some_and(Value::is_string) {
+            Self::Transcript
+        } else if says(&kinds, "knowledgenode") {
+            Self::Node
+        } else if says(&kinds, "event") {
+            Self::Event
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The recalled memories: every one with what it is, its title and id, when
+/// it is from, and its text. (Only a count used to stand here, then the
+/// first five, and a note without its text.)
+fn format_recall_memory_items(items: &[Value], texts: &mut RecallTexts) -> String {
     let mut text = String::new();
-    for (index, item) in items.iter().take(limit).enumerate() {
+    for (index, item) in items.iter().enumerate() {
         let title = recall_item_str(item, &["title"]).unwrap_or("Untitled");
-        let kind =
+        let stated =
             recall_item_str(item, &["kind", "event_type", "result_type"]).unwrap_or("memory");
         // Events are immutable timeline evidence, not the current knowledge
         // authority. Calling that out prevents an older plan/decision event
         // from being mistaken for the current decision nodes rendered below.
-        let label = if kind.eq_ignore_ascii_case("event") {
-            recall_item_str(item, &["event_type"])
-                .map(|event_type| format!("event/{event_type} · historical record"))
-                .unwrap_or_else(|| "event · historical record".to_string())
-        } else {
-            kind.to_string()
+        let label = match RecalledKind::of(item) {
+            RecalledKind::Event if stated.eq_ignore_ascii_case("event") => {
+                recall_item_str(item, &["event_type"])
+                    .map(|event_type| format!("event/{event_type} · historical record"))
+                    .unwrap_or_else(|| "event · historical record".to_string())
+            }
+            RecalledKind::Node => recall_item_str(item, &["node_type"])
+                .map_or_else(|| "node".to_string(), |kind| format!("node/{kind}")),
+            RecalledKind::Transcript => "transcript".to_string(),
+            RecalledKind::Event | RecalledKind::Other => stated.to_string(),
         };
         let label = super::linked_workspaces::label_with_workspace(&label, item);
-        text.push_str(&format!("{}. [{}] **{}**\n", index + 1, label, title));
+        text.push_str(&format!(
+            "{}. [{}] **{}**{}\n",
+            index + 1,
+            label,
+            one_line(title),
+            row_id_note(item)
+        ));
 
-        if let Some(when) = recall_item_str(item, &["occurred_at", "created_at"]) {
+        if let Some(when) = recall_item_str(item, &["occurred_at", "valid_from", "created_at"]) {
             text.push_str(&format!("   When: {}\n", when));
         }
 
-        if let Some(preview) = item
-            .get("content_preview")
-            .or_else(|| item.get("content"))
-            .and_then(|value| value.as_str())
-        {
-            let shown = answer.show(
-                preview,
-                OneLine::LineFeedsAsSpaces,
-                ReadCall::None,
-                recall_row_id(item),
-            );
-            push_recall_text(&mut text, shown);
-        }
-
+        let body = ["content_preview", "content"]
+            .into_iter()
+            .find_map(|field| item.get(field)?.as_str())
+            .or_else(|| recall_item_str(item, &["details"]));
+        text.push_str(&texts.show(item, body));
         text.push('\n');
     }
     text
+}
+
+/// The calls that read a recalled record whole, for the kinds listed.
+fn recall_read_calls(items: &[Value], decisions: &[Value], docs: &[Value]) -> Option<String> {
+    let lists = |kind: RecalledKind| {
+        items
+            .iter()
+            .any(|item| row_id(item).is_some() && RecalledKind::of(item) == kind)
+    };
+    // A decision that is still only an event says so.
+    let (events, nodes): (Vec<&Value>, Vec<&Value>) = decisions
+        .iter()
+        .filter(|decision| row_id(decision).is_some())
+        .partition(|decision| decision.get("source").and_then(Value::as_str) == Some("event"));
+    let mut calls = Vec::new();
+    if lists(RecalledKind::Node) || !nodes.is_empty() {
+        calls.push("memory(action=\"get_node\", node_id=\"<id>\") for a node or a decision");
+    }
+    if lists(RecalledKind::Event) || !events.is_empty() {
+        calls.push("memory(action=\"get_event\", event_id=\"<id>\") for an event");
+    }
+    if lists(RecalledKind::Transcript) {
+        calls.push("memory(action=\"get_transcript\", transcript_id=\"<id>\") for a transcript");
+    }
+    if docs.iter().any(|doc| row_id(doc).is_some()) {
+        calls.push("memory(action=\"get_doc\", doc_id=\"<id>\") for a doc");
+    }
+    (!calls.is_empty()).then(|| format!("Whole records: {}.", calls.join(", ")))
 }
 
 fn format_recall_augmented_text(
@@ -12561,40 +12691,69 @@ fn format_recall_augmented_text(
     project_matches: &[Value],
 ) -> String {
     let memory_count = memory_items.len();
-    let mut text = format!("Recalled {} items for query: {}", memory_count, query);
-    // One allowance of row text for the whole answer, spent in the order
-    // the rows are listed.
-    let mut answer = AnswerText::new();
+    // One allowance of row text for the whole answer: every row is listed
+    // and takes its share.
+    let mut texts = RecallTexts::new(memory_count + decisions.len() + docs.len());
+    let mut parts = vec![format!(
+        "Recalled {} items for query: {}",
+        memory_count, query
+    )];
 
+    if memory_items.iter().any(|item| {
+        recall_item_str(item, &["kind", "result_type"])
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("event"))
+    }) {
+        parts.push(
+            "Event entries are historical records; current decisions, when available, are listed separately."
+                .to_string(),
+        );
+    }
     if memory_count > 0 {
-        if memory_items.iter().any(|item| {
-            recall_item_str(item, &["kind", "result_type"])
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("event"))
-        }) {
-            text.push_str(
-                "\n\nEvent entries are historical records; current decisions, when available, are listed separately.",
-            );
-        }
-        text.push_str("\n\n");
-        text.push_str(&format_recall_memory_items(memory_items, 5, &mut answer));
+        parts.push(format_recall_memory_items(memory_items, &mut texts));
     }
-
     if !decisions.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&format_recall_decision_matches(decisions, &mut answer));
+        parts.push(format_recall_decision_matches(
+            decisions,
+            memory_items,
+            &mut texts,
+        ));
     }
-
     if !docs.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&format_recall_doc_matches(docs, &mut answer));
+        parts.push(format_recall_doc_matches(docs, &mut texts));
     }
-
     if !project_matches.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&format_recall_project_matches(project_matches));
+        parts.push(format_recall_project_matches(project_matches));
     }
+    parts.extend(recall_read_calls(memory_items, decisions, docs));
 
-    text
+    parts
+        .iter()
+        .map(|part| part.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A recall that is not complete says so: `[PARTIAL] …`. `None` for one the
+/// API calls complete.
+fn recall_partial_line(result: &Value) -> Option<String> {
+    if result.get("degraded").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    // The API's own word for the reason, never a free text.
+    let reason = result
+        .get("degraded_reason")
+        .and_then(Value::as_str)
+        .filter(|reason| {
+            !reason.is_empty()
+                && reason.len() <= 60
+                && reason
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        });
+    Some(format!(
+        "[PARTIAL] This recall is not complete{}: something missing here may still exist.",
+        reason.map_or_else(String::new, |reason| format!(" ({reason})"))
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13425,8 +13584,14 @@ impl ToolHandler for SessionRecallTool {
         if selection.selection_mode != "shadow" {
             text = crate::domains::grounding::format_grounding_block(&selection.hits, false);
         }
+        if let Some(partial) = recall_partial_line(&result) {
+            text = format!("{partial}\n\n{text}");
+        }
         if result.get("supplemental_status").and_then(Value::as_str) == Some("unavailable") {
             text = format!("[GROUNDING_UNAVAILABLE] Supplemental source validation was unavailable; do not interpret this as no prior documents or decisions.\n\n{text}");
+        }
+        if let Some(footer) = super::linked_workspaces::linked_footer(&result) {
+            text = format!("{}\n\n{footer}", text.trim_end());
         }
         if recall_checkout_scope_unroutable {
             text = format!(
@@ -14148,23 +14313,97 @@ fn extract_lesson_severity(item: &Value) -> String {
 }
 
 fn extract_lesson_prevention(item: &Value) -> Option<String> {
-    if let Some(prevention) = item.get("prevention").and_then(|v| v.as_str()) {
-        if !prevention.trim().is_empty() {
-            return Some(prevention.to_string());
+    lesson_part(item, "prevention", "Prevention")
+}
+
+/// One part of a lesson: its own `field`, the one in its metadata, or, for a
+/// lesson stored as an event, the section of its text under `heading`.
+fn lesson_part(item: &Value, field: &str, heading: &str) -> Option<String> {
+    let stated = |holder: &Value| {
+        let text = match holder.get(field)? {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => return None,
+        };
+        (!text.trim().is_empty()).then_some(text)
+    };
+    stated(item)
+        .or_else(|| stated(item.get("metadata")?))
+        .or_else(|| extract_markdown_section(item.get("content")?.as_str()?, heading))
+}
+
+/// The room for the texts of one page of lessons.
+const LESSON_PAGE_CHARS: usize = 18_000;
+
+/// The rows of a page of lessons that starts at `offset`: what prevents each,
+/// when it applies and what it cost. Texts that do not fit the page together
+/// are cut to one length, and the page says so.
+fn format_lesson_rows(lessons: &[Value], offset: usize) -> String {
+    let parts: Vec<Vec<(&str, String)>> = lessons
+        .iter()
+        .map(|lesson| {
+            let rule = extract_lesson_prevention(lesson).or_else(|| {
+                lesson
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            [
+                ("", rule),
+                ("When: ", lesson_part(lesson, "trigger", "Trigger")),
+                ("Impact: ", lesson_part(lesson, "impact", "Impact")),
+            ]
+            .into_iter()
+            .filter_map(|(name, text)| Some((name, one_line(&text?))))
+            .filter(|(_, text)| !text.is_empty())
+            .collect()
+        })
+        .collect();
+    let limit = common_limit(
+        parts.iter().flatten().map(|(_, text)| text.chars().count()),
+        LESSON_PAGE_CHARS,
+    );
+    let mut out = String::new();
+    for (index, (lesson, parts)) in lessons.iter().zip(&parts).enumerate() {
+        let id = lesson
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let mut labels = format!("id={id}");
+        if let Some(status) = lesson.get("status").and_then(Value::as_str) {
+            labels.push_str(&format!(" status={status}"));
         }
-    }
-    if let Some(prevention) = item
-        .get("metadata")
-        .and_then(|v| v.get("prevention"))
-        .and_then(|v| v.as_str())
-    {
-        if !prevention.trim().is_empty() {
-            return Some(prevention.to_string());
+        if let Some(category) = extract_lesson_category(lesson) {
+            labels.push_str(&format!(" category={category}"));
         }
+        if let Some(day) = super::row_text::day_of(lesson) {
+            labels.push_str(&format!(" — {day}"));
+        }
+        out.push_str(&format!(
+            "{}. [{}] {} {}\n",
+            offset + index + 1,
+            one_line(&extract_lesson_severity(lesson)).to_uppercase(),
+            one_line(&extract_lesson_title(lesson)),
+            one_line(&labels),
+        ));
+        for (name, text) in parts {
+            out.push_str(&format!("   {name}{}\n", cut_line(text, limit)));
+        }
+        if let Some(successor) = lesson.get("superseded_by").and_then(Value::as_str) {
+            out.push_str(&format!("   superseded_by={}\n", one_line(successor)));
+        }
+        out.push('\n');
     }
-    item.get("content")
-        .and_then(|v| v.as_str())
-        .and_then(|content| extract_markdown_section(content, "Prevention"))
+    if limit < usize::MAX {
+        out.push_str(
+            "[OUTPUT_BUDGET] Texts of this page are cut to fit: a smaller limit, or a query that names a lesson, shows them whole.\n",
+        );
+    }
+    out
 }
 
 fn extract_lesson_title(item: &Value) -> String {
@@ -14381,48 +14620,7 @@ fn render_typed_lessons_result(
                 items.len()
             ));
         }
-        for (index, lesson) in items.iter().enumerate() {
-            let title = extract_lesson_title(lesson);
-            let severity = extract_lesson_severity(lesson);
-            let id = lesson
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let mut labels = format!("id={id}");
-            if let Some(status) = lesson.get("status").and_then(Value::as_str) {
-                labels.push_str(&format!(" status={status}"));
-            }
-            if let Some(category) = extract_lesson_category(lesson) {
-                labels.push_str(&format!(" category={category}"));
-            }
-            let preview = extract_lesson_prevention(lesson)
-                .or_else(|| {
-                    lesson
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .map(|value| {
-                    let mut short = value.chars().take(1000).collect::<String>();
-                    if value.chars().count() > 1000 {
-                        short.push_str("...");
-                    }
-                    short.replace('\n', " ")
-                })
-                .unwrap_or_default();
-            text.push_str(&format!(
-                "{}. [{}] {} {}\n   {}\n",
-                offset + index + 1,
-                one_line(&severity).to_uppercase(),
-                one_line(&title),
-                one_line(&labels),
-                one_line(&preview)
-            ));
-            if let Some(successor) = lesson.get("superseded_by").and_then(Value::as_str) {
-                text.push_str(&format!("   superseded_by={successor}\n"));
-            }
-            text.push('\n');
-        }
+        text.push_str(&format_lesson_rows(&items, offset));
         if let Some(next_offset) = envelope.get("next_offset").and_then(Value::as_u64) {
             text.push_str(&format!(
                 "Next offset: {next_offset} (pass offset={next_offset} to continue).\n"
@@ -14663,33 +14861,7 @@ impl ToolHandler for SessionGetLessonsTool {
             // Render lessons
             if !lessons.is_empty() {
                 out.push_str(&format!("Found {} lessons.\n\n", lessons.len()));
-                for (i, lesson) in lessons.iter().enumerate() {
-                    let title = extract_lesson_title(lesson);
-                    let severity = extract_lesson_severity(lesson);
-                    let prevention = extract_lesson_prevention(lesson).or_else(|| {
-                        lesson
-                            .get("content")
-                            .and_then(|v| v.as_str())
-                            .map(|content| content.to_string())
-                    });
-                    let preview = prevention
-                        .map(|value| {
-                            let mut s = value.chars().take(1000).collect::<String>();
-                            if value.chars().count() > 1000 {
-                                s.push_str("...");
-                            }
-                            s
-                        })
-                        .unwrap_or_default()
-                        .replace('\n', " ");
-                    out.push_str(&format!(
-                        "{}. [{}] {}\n   {}\n\n",
-                        i + 1,
-                        one_line(&severity).to_uppercase(),
-                        one_line(&title),
-                        one_line(&preview)
-                    ));
-                }
+                out.push_str(&format_lesson_rows(&lessons, 0));
             }
 
             // Render cross-searched memory items
@@ -15037,12 +15209,18 @@ impl ToolHandler for SessionSummaryTool {
 
         let result = self.client.session_summary(params).await?;
 
-        let summary = result
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("No summary available.");
+        // The API answers with counts; a written summary goes first when it
+        // sends one.
+        let holds_counts = ["events_total", "events", "nodes_total", "nodes"]
+            .iter()
+            .any(|key| result.get(*key).is_some_and(Value::is_u64));
+        let summary = match result.get("summary").and_then(Value::as_str) {
+            Some(written) if !written.trim().is_empty() => written.to_string(),
+            _ if holds_counts => crate::domains::memory::format_memory_summary(&result),
+            _ => "No summary available.".to_string(),
+        };
 
-        Ok(ToolResult::with_structured(summary.to_string(), result))
+        Ok(ToolResult::with_structured(summary, result))
     }
 
     fn metadata(&self) -> &ToolMetadata {
@@ -16739,8 +16917,16 @@ fn format_plan_list_row(number: usize, plan: &Value) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("draft");
     let progress = plan.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let count = |field: &str| plan.get(field).and_then(Value::as_u64);
+    let tasks = count("task_count").map_or_else(String::new, |total| {
+        format!(
+            ", {} of {total} tasks complete",
+            count("completed_task_count").unwrap_or(0)
+        )
+    });
+    let day = super::row_text::day_of(plan).map_or_else(String::new, |day| format!(" — {day}"));
     format!(
-        "{}. {} [{}] ({:.1}%) — id: {}{}{}\n",
+        "{}. {} [{}] ({:.1}%{tasks}) — id: {}{day}{}{}\n",
         number,
         one_line(title),
         one_line(status),
@@ -17170,12 +17356,42 @@ fn format_task_item(task: &Value, index: usize) -> String {
         one_line(id)
     );
     if let Some(step_id) = task.get("plan_step_id").and_then(|v| v.as_str()) {
-        line.push_str(&format!(" — step: {}", step_id));
+        line.push_str(&format!(" — step: {}", one_line(step_id)));
+    }
+    if let Some(priority) = stated(task, "priority").filter(|priority| *priority != "medium") {
+        line.push_str(&format!(" — priority: {}", one_line(priority)));
     }
     line
 }
 
-fn format_plan_tasks_section(plan: &Value, limit: usize) -> Option<String> {
+/// The text an item states under `field`, without the spaces around it.
+fn stated<'a>(item: &'a Value, field: &str) -> Option<&'a str> {
+    item.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn task_description(task: &Value) -> Option<&str> {
+    stated(task, "description").or_else(|| stated(task, "content"))
+}
+
+/// The room for the texts of one plan: its description, its goals and the
+/// descriptions of its steps and tasks.
+const PLAN_TEXT_CHARS: usize = 40_000;
+/// The most tasks a plan's text lists.
+const PLAN_TASK_ROWS: usize = 200;
+/// Above a list of plans: tasks of the latest one, and characters of each.
+const LATEST_PLAN_TASKS: (usize, usize) = (10, 220);
+
+/// The first `rows` tasks of a plan, each with its description, at most
+/// `chars` characters of it. `rest` names the call that lists the others.
+fn format_plan_tasks_section(
+    plan: &Value,
+    rows: usize,
+    chars: usize,
+    rest: impl Fn(&str) -> String,
+) -> Option<String> {
     let tasks = plan.get("tasks").and_then(|v| v.as_array())?;
     if tasks.is_empty() {
         return Some("Tasks: none found for this plan.\n".to_string());
@@ -17183,41 +17399,67 @@ fn format_plan_tasks_section(plan: &Value, limit: usize) -> Option<String> {
 
     let plan_is_personal = stored_is_personal(plan);
     let mut out = format!("Tasks ({} total):\n", tasks.len());
-    for (idx, task) in tasks.iter().take(limit).enumerate() {
+    for (idx, task) in tasks.iter().take(rows).enumerate() {
         out.push_str(&format!("{}\n", format_task_item(task, idx + 1)));
         if let Some(visibility) = task_visibility_line(plan_is_personal, task) {
             out.push_str(&format!("   {visibility}\n"));
         }
-        if let Some(description) = task
-            .get("description")
-            .or_else(|| task.get("content"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            let preview: String = description.chars().take(220).collect();
-            out.push_str(&format!("   {}\n", preview.replace('\n', " ")));
+        if let Some(description) = task_description(task) {
+            out.push_str(&format!("   {}\n", cut_line(description, chars)));
         }
     }
-    if tasks.len() > limit {
+    if tasks.len() > rows {
         out.push_str(&format!(
-            "... {} more tasks not shown.\n",
-            tasks.len() - limit
+            "… {} more tasks: {} lists them.\n",
+            tasks.len() - rows,
+            rest(plan_id(plan).unwrap_or("<plan id>"))
         ));
     }
     Some(out)
 }
 
+/// A plan as its reader needs it: what it is for, its steps and its tasks,
+/// each text whole unless all of them together are too long.
 fn format_plan_text(result: &Value) -> String {
-    let title = plan_title(result);
-    let status = plan_status(result);
-    let progress = plan_progress(result);
+    let rows = |field: &str| -> &[Value] {
+        result
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    };
+    let steps = rows("steps");
+    let goals: Vec<&str> = rows("goals")
+        .iter()
+        .filter_map(|goal| goal.as_str().or_else(|| stated(goal, "title")))
+        .map(str::trim)
+        .filter(|goal| !goal.is_empty())
+        .collect();
+    // `content` repeats the plan's other texts: it is shown only for a plan
+    // that has none of them.
+    let description = stated(result, "description").or_else(|| {
+        (steps.is_empty() && goals.is_empty())
+            .then(|| stated(result, "content"))
+            .flatten()
+    });
+    let tasks = rows("tasks");
+    let texts = description
+        .into_iter()
+        .chain(goals.iter().copied())
+        .chain(steps.iter().filter_map(|step| stated(step, "description")))
+        .chain(
+            tasks
+                .iter()
+                .take(PLAN_TASK_ROWS)
+                .filter_map(task_description),
+        );
+    let chars = common_limit(texts.map(|text| text.chars().count()), PLAN_TEXT_CHARS);
 
+    let day = super::row_text::day_of(result).map_or_else(String::new, |day| format!(", {day}"));
     let mut text = format!(
-        "Plan: {} [{}] ({:.1}% complete)\nID: {}\n",
-        title,
-        status,
-        progress,
+        "Plan: {} [{}] ({:.1}% complete{day})\nID: {}\n",
+        one_line(plan_title(result)),
+        one_line(plan_status(result)),
+        plan_progress(result),
         plan_id(result).unwrap_or("unknown")
     );
     if let Some(visibility) = stored_is_personal(result).map(plan_visibility_line) {
@@ -17229,28 +17471,89 @@ fn format_plan_text(result: &Value) -> String {
         text.push_str(&finished_plan_note(result));
         text.push_str("\n\n");
     }
-
-    if let Some(steps) = result.get("steps").and_then(|v| v.as_array()) {
-        text.push_str("Steps:\n");
-        for step in steps {
-            let step_title = step
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Untitled");
-            let order = step.get("order").and_then(|v| v.as_i64()).unwrap_or(0);
-            text.push_str(&format!("{}. {}\n", order, step_title));
+    if let Some(description) = description {
+        text.push_str(&format!(
+            "Description: {}\n\n",
+            cut_line(description, chars)
+        ));
+    }
+    if !goals.is_empty() {
+        text.push_str("Goals:\n");
+        for goal in &goals {
+            text.push_str(&format!("- {}\n", cut_line(goal, chars)));
         }
         text.push('\n');
     }
 
-    if let Some(tasks) = format_plan_tasks_section(result, 20) {
+    if !steps.is_empty() {
+        text.push_str("Steps:\n");
+        for step in steps {
+            let order = step.get("order").and_then(|v| v.as_i64()).unwrap_or(0);
+            let title = one_line(stated(step, "title").unwrap_or("Untitled"));
+            let id = stated(step, "id")
+                .map_or_else(String::new, |id| format!(" — id: {}", one_line(id)));
+            text.push_str(&format!("{order}. {title}{id}\n"));
+            if let Some(description) = stated(step, "description") {
+                text.push_str(&format!("   {}\n", cut_line(description, chars)));
+            }
+        }
+        text.push('\n');
+    }
+
+    // The task actions insist on being told the workspace.
+    let workspace = stated(result, "workspace_id").unwrap_or("<workspace id>");
+    let section = format_plan_tasks_section(result, PLAN_TASK_ROWS, chars, |id| {
+        format!(
+            "memory(action=\"list_tasks\", plan_id=\"{id}\", workspace_id=\"{workspace}\", offset={PLAN_TASK_ROWS})"
+        )
+    });
+    if let Some(tasks) = section.or_else(|| plan_task_counts(result)) {
         text.push_str(&tasks);
     }
     if let Some(linked) = format_linked_summary(result) {
         text.push_str(&format!("\nLinked items: {}\n", linked));
     }
+    if chars < usize::MAX {
+        text.push_str(&format!(
+            "\n[OUTPUT_BUDGET] Texts of this plan are cut to fit. memory(action=\"get_task\", task_id=\"<id>\", workspace_id=\"{workspace}\") shows a task whole.\n",
+        ));
+    }
 
     text
+}
+
+/// How many tasks a plan has that was read without them, and what lists them.
+fn plan_task_counts(plan: &Value) -> Option<String> {
+    let count = |field: &str| plan.get(field).and_then(Value::as_u64);
+    let total = count("task_count")?;
+    if total == 0 {
+        return Some("Tasks: none.\n".to_string());
+    }
+    let complete = count("completed_task_count").unwrap_or(0);
+    Some(format!(
+        "Tasks: {total}, {complete} of them complete. session(action=\"get_plan\", plan_id=\"{}\", include_tasks=true) lists them.\n",
+        plan_id(plan).unwrap_or("<plan id>")
+    ))
+}
+
+/// Takes out of listed plans what a list does not need: `content`, which
+/// repeats a plan's other texts, and the descriptions of its steps. `get_plan`
+/// returns a plan whole.
+fn slim_listed_plans(plans: &mut Value) {
+    match plans {
+        Value::Array(rows) => rows.iter_mut().for_each(slim_listed_plans),
+        Value::Object(plan) if plan.contains_key("id") => {
+            plan.remove("content");
+            let steps = plan.get_mut("steps").and_then(Value::as_array_mut);
+            for step in steps.into_iter().flatten() {
+                if let Some(step) = step.as_object_mut() {
+                    step.remove("description");
+                }
+            }
+        }
+        Value::Object(answer) => answer.values_mut().for_each(slim_listed_plans),
+        _ => {}
+    }
 }
 
 /// Input for getting a plan.
@@ -17689,8 +17992,10 @@ impl ToolHandler for UpdatePlanTool {
             .and_then(|v| v.as_str())
             .unwrap_or("Untitled");
         let text = format!(
-            "Plan updated: {}\nLinked refs: linked_items supports doc|diagram|runbook|handoff.",
-            title
+            "Plan updated: {} [{}] ({:.1}% complete)\nID: {plan_id}\nLinked refs: linked_items supports doc|diagram|runbook|handoff.",
+            one_line(title),
+            one_line(plan_status(&result)),
+            plan_progress(&result)
         );
         Ok(found.tool_result(text, result))
     }
@@ -18054,10 +18359,12 @@ impl ToolHandler for ListPlansTool {
             text.push_str(
                 "Use `session(action=\"get_plan\", query=\"...\", include_tasks=true)` to open a named plan, or omit `query` to open this plan automatically.\n\n",
             );
-            if let Some(tasks) = latest_plan
-                .as_ref()
-                .and_then(|plan| format_plan_tasks_section(plan, 10))
-            {
+            if let Some(tasks) = latest_plan.as_ref().and_then(|plan| {
+                let (rows, chars) = LATEST_PLAN_TASKS;
+                format_plan_tasks_section(plan, rows, chars, |id| {
+                    format!("session(action=\"get_plan\", plan_id=\"{id}\", include_tasks=true)")
+                })
+            }) {
                 text.push_str(&tasks);
                 text.push('\n');
             }
@@ -18074,6 +18381,15 @@ impl ToolHandler for ListPlansTool {
         }
 
         let workspace_plan_fallback_used = workspace_result.is_some();
+        let (mut combined_plans, mut result) = (combined_plans, result);
+        let (mut workspace_result, mut latest_plan) = (workspace_result, latest_plan);
+        slim_listed_plans(&mut combined_plans);
+        slim_listed_plans(&mut result);
+        workspace_result.iter_mut().for_each(slim_listed_plans);
+        // The latest plan keeps the descriptions of its steps.
+        if let Some(plan) = latest_plan.as_mut().and_then(Value::as_object_mut) {
+            plan.remove("content");
+        }
         let structured = serde_json::json!({
             "plans": combined_plans,
             "scoped_plans": result,
@@ -18173,6 +18489,77 @@ fn composite_ground_cache_never_reuses_checkout_or_session_state() {
         let input: SessionInput = serde_json::from_value(value).unwrap();
         assert!(!composite_ground_cache_eligible(&input, false));
     }
+}
+
+/// Matching skills and newest media that a `ground` answer names.
+const GROUND_ROWS: usize = 5;
+
+/// The skills that match the message of a `ground` call, each with the call
+/// that runs it.
+fn ground_skill_lines(skills: &Value) -> String {
+    let rows: String = skills
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|skill| {
+            let field = |key: &str| {
+                skill
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(one_line)
+                    .filter(|text| !text.is_empty())
+            };
+            let name = field("name")?;
+            let about = field("description")
+                .or_else(|| field("title"))
+                .map(|about| format!("{}: ", cut_line(&about, 160)))
+                .unwrap_or_default();
+            Some(format!("- {about}skill(action=\"run\", name=\"{name}\")\n"))
+        })
+        .take(GROUND_ROWS)
+        .collect();
+    if rows.is_empty() {
+        return rows;
+    }
+    format!("\n[MATCHED_SKILLS] Skills for this message:\n{rows}")
+}
+
+/// The newest media of the scope of a `ground` call, by name and id.
+fn ground_media_lines(media: &Value) -> String {
+    let rows: String = media
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let field = |keys: [&str; 2]| {
+                keys.iter()
+                    .find_map(|key| item.get(*key).and_then(Value::as_str))
+                    .map(one_line)
+                    .filter(|text| !text.is_empty())
+            };
+            let id = field(["content_id", "id"])?;
+            let name = field(["title", "filename"]).unwrap_or_else(|| "unnamed".to_string());
+            let kind = field(["content_type", "type"]).unwrap_or_else(|| "media".to_string());
+            let status = field(["status", "state"])
+                .map(|status| format!(", {status}"))
+                .unwrap_or_default();
+            let day = day_of(item)
+                .map(|day| format!(" — {day}"))
+                .unwrap_or_default();
+            Some(format!(
+                "- {} (id: {id}) [{kind}{status}]{day}\n",
+                cut_line(&name, 160)
+            ))
+        })
+        .take(GROUND_ROWS)
+        .collect();
+    if rows.is_empty() {
+        return rows;
+    }
+    format!(
+        "\n[RECENT_MEDIA] Newest media here; media(action=\"search\", query=\"...\") searches what is indexed and media(action=\"status\", content_id=\"<id>\") reads one:\n{rows}"
+    )
 }
 
 /// One-shot grounding bundle: recall + doc/decision augmentations + lessons + skills + git.
@@ -18429,28 +18816,22 @@ async fn execute_session_ground(
     text.push_str(&crate::domains::grounding::format_grounding_block(
         hits, false,
     ));
-    let mut answer = AnswerText::new();
-    if grounding_recall.selection_mode == "shadow" && !decisions.is_empty() {
-        text.push('\n');
-        text.push_str(&format_recall_decision_matches(&decisions, &mut answer));
+    if grounding_recall.selection_mode == "shadow" {
+        let mut texts = RecallTexts::new(decisions.len() + docs.len());
+        if !decisions.is_empty() {
+            text.push('\n');
+            text.push_str(&format_recall_decision_matches(&decisions, &[], &mut texts));
+        }
+        if !docs.is_empty() {
+            text.push('\n');
+            text.push_str(&format_recall_doc_matches(&docs, &mut texts));
+        }
+        if let Some(calls) = recall_read_calls(&[], &decisions, &docs) {
+            text.push_str(&format!("{calls}\n"));
+        }
     }
-    if grounding_recall.selection_mode == "shadow" && !docs.is_empty() {
-        text.push('\n');
-        text.push_str(&format_recall_doc_matches(&docs, &mut answer));
-    }
-    let recent_media_count = recent_media
-        .as_array()
-        .map(|items| items.len())
-        .unwrap_or(0);
-    if recent_media_count > 0 {
-        text.push_str(&format!(
-            "\n[RECENT_MEDIA] {} recent media asset(s) available in this scope. Use media(action=\"status\", content_id=\"...\") for processing items, then media(action=\"search\", query=\"...\") once indexed.\n",
-            recent_media_count
-        ));
-    }
-    text.push_str(
-        "\nStructured fields: `lessons`, `skills`, `recent_media`, `recall`, `grounding_hits`, `feed_items`.\n",
-    );
+    text.push_str(&ground_skill_lines(&skills));
+    text.push_str(&ground_media_lines(&recent_media));
     if let Some(note) = git_note {
         text.push_str(&note);
     }
@@ -20526,6 +20907,10 @@ mod tests;
 #[cfg(test)]
 #[path = "session_excerpt_tests.rs"]
 mod excerpt_tests;
+
+#[cfg(test)]
+#[path = "session_record_tests.rs"]
+mod record_tests;
 
 #[cfg(test)]
 mod context_threshold_tests {

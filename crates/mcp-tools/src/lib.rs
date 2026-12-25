@@ -26,6 +26,7 @@ pub mod portable_schema;
 pub mod registry;
 pub mod schema;
 pub mod spend;
+mod text_answers;
 pub mod wire_tokens;
 
 #[cfg(test)]

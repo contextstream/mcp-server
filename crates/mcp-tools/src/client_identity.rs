@@ -7,7 +7,10 @@
 //! the transport had no name to pass.
 //!
 //! The name is self-reported. It is display data (which client an agent runs
-//! in) and is never used for authorization or to change what a tool does.
+//! in) and is never used for authorization or to change what a tool does or
+//! may read. It decides one thing about an answer, the form it is sent in: a
+//! coding agent's client gets the text of an answer that says everything in
+//! its text ([`model_reads_tool_text`], `crate::text_answers`).
 
 use serde_json::Value;
 use std::future::Future;
@@ -24,6 +27,19 @@ pub async fn run_with_client_name<F: Future>(name: Option<String>, future: F) ->
 /// The name of the client whose tool call is running now, when it gave one.
 pub fn current_client_name() -> Option<String> {
     CLIENT_NAME.try_with(Clone::clone).ok().flatten()
+}
+
+/// Whether the client whose tool call is running now is a coding agent's,
+/// whose model reads a tool's text ([`HarnessId::model_reads_tool_text`]).
+/// `false` for a client nobody knows and for one that gave no name: a
+/// program may read an answer's fields.
+///
+/// [`HarnessId::model_reads_tool_text`]: mcp_types::harness::HarnessId::model_reads_tool_text
+pub fn model_reads_tool_text() -> bool {
+    current_client_name()
+        .as_deref()
+        .and_then(mcp_types::harness::HarnessId::from_client_hint)
+        .is_some_and(mcp_types::harness::HarnessId::model_reads_tool_text)
 }
 
 /// The name a request's params carry: `_meta` of a stateless request, else
@@ -115,5 +131,31 @@ mod tests {
         assert_eq!(seen.as_deref(), Some("claude-code"));
         let none = run_with_client_name(None, async { current_client_name() }).await;
         assert_eq!(none, None);
+    }
+
+    #[tokio::test]
+    async fn only_a_known_coding_agent_reads_text() {
+        assert!(!model_reads_tool_text());
+        for (name, reads_text) in [
+            ("claude-code", true),
+            ("Claude-Code/2.1", true),
+            ("codex-mcp-client", true),
+            ("Visual Studio Code", true),
+            ("cursor-vscode", true),
+            ("contextcode", true),
+            // Programs and chat apps read the fields, and so does a client
+            // nobody knows, whatever its name holds.
+            ("coflow-flo", false),
+            ("chatgpt", false),
+            ("Gemini", false),
+            ("claude-ai", false),
+            ("my-cursor-proxy", false),
+            ("a client of tomorrow", false),
+        ] {
+            let seen =
+                run_with_client_name(Some(name.to_string()), async { model_reads_tool_text() })
+                    .await;
+            assert_eq!(seen, reads_text, "{name}");
+        }
     }
 }

@@ -14,18 +14,19 @@ use mcp_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing;
 use uuid::Uuid;
 
 use crate::domains::display_title::{one_line, quoted_body};
-use crate::domains::excerpt::{AnswerText, OneLine, ReadCall};
+use crate::domains::excerpt::{AnswerText, OneLine, ReadCall, ITEM_CHARS};
 use crate::domains::lookup::{
     self, Lookup, LookupAction, LookupCandidate, LookupContext, RecordKind,
 };
 use crate::domains::result_cache::{rendered_entry_fits, ResultCache};
+use crate::domains::row_text::{cut_line, day, day_of, due_day, Shares, TextPart};
 use crate::domains::scope::{
     attach_scope_recovery_metadata, recover_write_scope_after_project_error, resolve_read_scope,
     resolve_write_scope, ResolvedReadScope, ResolvedWriteScope,
@@ -45,6 +46,8 @@ const MEMORY_SEARCH_CACHE_MAX_ENTRY_BYTES: usize = 128 * 1024;
 const MEMORY_SEARCH_TOOL_TIMEOUT: Duration = Duration::from_secs(6);
 const MEMORY_SEARCH_DOCS_TIMEOUT: Duration = Duration::from_millis(1_500);
 const MEMORY_SEARCH_DOC_DETAIL_TIMEOUT: Duration = Duration::from_millis(750);
+/// The most of a doc a memory search shows whose query names it.
+const NAMED_DOC_CHARS: i64 = 12_000;
 
 static MEMORY_SEARCH_RESULT_CACHE: OnceLock<ResultCache<(String, Value)>> = OnceLock::new();
 
@@ -499,9 +502,9 @@ fn page_transcript_matches(
     text
 }
 
-/// Leaves the conversations themselves out of a page of transcript matches: the
-/// API sends each match whole, and a few long ones come to megabytes. The text
-/// quotes what matched, and `get_transcript` reads one conversation.
+/// Leaves the conversations themselves out of a page of transcripts, listed or
+/// matched: the API sends each whole, and a few long ones come to megabytes. The
+/// text quotes what matched, and `get_transcript` reads one conversation.
 fn drop_matched_conversations(result: &mut Value) {
     for item in extract_collection_array_mut(result).into_iter().flatten() {
         let Some(item) = item.as_object_mut() else {
@@ -594,37 +597,34 @@ fn extract_content_preview(item: &Value) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-// What `memory(action="search")` shows of each memory hit, in its text.
+// What `memory(action="search")` shows of each hit, in its text.
 //
 // The tool shows what the API returns and masks nothing: a token pasted
 // into a note is shown as stored, up to the bound below. Personal notes are
 // filtered by the API before the tool sees them; the tool has no visibility
 // rule of its own.
 
-/// The most characters of excerpt one hit shows, by how many memory hits the
-/// answer holds.
-fn memory_excerpt_bound(hits: usize) -> usize {
-    match hits {
-        0..=3 => 400,
-        4..=6 => 240,
-        _ => 160,
-    }
-}
+/// The most characters of excerpt one hit shows.
+const MEMORY_EXCERPT_CHARS: usize = ITEM_CHARS;
 
-/// The most characters of excerpt the whole answer shows; the hits past it
-/// show their title, as before.
-const MEMORY_EXCERPT_BUDGET: usize = 1_600;
+/// The most characters of excerpt the whole answer shows. A hit may show an
+/// equal share of what the hits before it have left, so with up to five hits
+/// each shows up to [`MEMORY_EXCERPT_CHARS`], with ten at least 600.
+const MEMORY_EXCERPT_BUDGET: usize = 6_000;
 
-/// A hit shows no excerpt shorter than this.
-const MEMORY_EXCERPT_MIN: usize = 80;
+/// The most characters of a hit's text that are looked through for the
+/// passage its excerpt starts from. A doc may hold two million.
+const MEMORY_HIT_TEXT_READ: usize = 256 * 1024;
 
-/// The most characters of a hit's text that are read (a node's details have
-/// no limit at the API).
-const MEMORY_HIT_TEXT_READ: usize = 16 * 1024;
+/// A longer text than this is read from the line that answers the query best,
+/// for this many characters.
+const MEMORY_HIT_PASSAGE_CHARS: usize = 8 * 1024;
 
-/// A hit's own text, and whether it continues past what the hit holds.
+/// A hit's own text or the passage of it that is read, whether more of the
+/// record stands before it, and whether it continues past what is held here.
 struct HitText {
     text: String,
+    starts_inside: bool,
     continues: bool,
 }
 
@@ -672,8 +672,11 @@ fn json_string_value(text: &str, key: &str) -> Option<(String, bool)> {
 /// content (`metadata.content_preview`, which the API cuts at 1,024 bytes
 /// with no mark), a node's `details`. A note written as JSON (a session's
 /// stop hook) shows its message, read from the cut JSON too; one without a
-/// message has no text. Raw JSON is never the text.
-fn memory_hit_text(item: &Value) -> Option<HitText> {
+/// message has no text. Raw JSON is never the text. A doc's text is its
+/// `content`; of a text longer than [`MEMORY_HIT_PASSAGE_CHARS`] only the
+/// passage around the line that holds most of `wanted` is read
+/// ([`passage_of`]).
+fn memory_hit_text(item: &Value, wanted: &HashSet<String>) -> Option<HitText> {
     let fields = [
         item.get("content"),
         item.get("details"),
@@ -707,13 +710,73 @@ fn memory_hit_text(item: &Value) -> Option<HitText> {
         }
         return Some(HitText {
             text: message,
+            starts_inside: false,
             continues: cut || read_cut,
         });
     }
+    let (passage, starts_inside, cut) = passage_of(raw, wanted, &extract_display_title(item));
     Some(HitText {
-        text: raw.to_string(),
-        continues: read_cut,
+        text: passage.to_string(),
+        starts_inside,
+        continues: cut || read_cut,
     })
+}
+
+/// The part of `text` an excerpt is made from: `(part, whether text stands
+/// before it, whether text stands after it)`. A text of up to
+/// [`MEMORY_HIT_PASSAGE_CHARS`] is read whole; of a longer one, the line that
+/// holds most of the `wanted` words (the first of equals) with the line
+/// before it, and what follows. A first line that only repeats the record's
+/// title is left out: the title stands above the excerpt.
+fn passage_of<'a>(text: &'a str, wanted: &HashSet<String>, title: &str) -> (&'a str, bool, bool) {
+    let title = bare_heading(title);
+    let text = match text.split_once('\n') {
+        Some((first, rest)) if !title.is_empty() && bare_heading(first) == title => {
+            rest.trim_start()
+        }
+        _ => text,
+    };
+    if text.char_indices().nth(MEMORY_HIT_PASSAGE_CHARS).is_none() {
+        return (text, false, false);
+    }
+    let stems: Vec<&str> = wanted.iter().take(64).map(String::as_str).collect();
+    // The best line so far: (words of the query, its start, the start of the
+    // line before it).
+    let mut best = (0, 0, 0);
+    let mut at = 0;
+    let mut before = 0;
+    let mut stem = String::new();
+    for line in text.split_inclusive('\n') {
+        let mut found = 0u64;
+        for word in line.split(|ch: char| !ch.is_alphanumeric()) {
+            stem.clear();
+            stem.extend(word.chars().flat_map(char::to_lowercase).take(4));
+            if let Some(index) = stems.iter().position(|wanted| **wanted == *stem) {
+                found |= 1 << index;
+            }
+        }
+        if found.count_ones() > best.0 {
+            best = (found.count_ones(), at, before);
+        }
+        if !line.trim().is_empty() {
+            before = at;
+        }
+        at += line.len();
+    }
+    let start = best.2;
+    let part = &text[start..];
+    let end = part
+        .char_indices()
+        .nth(MEMORY_HIT_PASSAGE_CHARS)
+        .map_or(part.len(), |(end, _)| end);
+    (&part[..end], start > 0, end < part.len())
+}
+
+/// A heading or a title without its marks (`# `, `**`), in lower case, to
+/// tell whether two say the same.
+fn bare_heading(line: &str) -> String {
+    line.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '#' | '*' | '_' | ':'))
+        .to_lowercase()
 }
 
 /// Words a full stop follows without ending a sentence.
@@ -762,7 +825,7 @@ fn hit_sentences(text: &str) -> Vec<String> {
 /// The query's words as a sentence is matched against them: words of four
 /// letters or more but the question's own, by their first four letters
 /// (`merge` matches `merging`).
-fn query_stems(text: &str) -> std::collections::HashSet<String> {
+fn query_stems(text: &str) -> HashSet<String> {
     const SKIP: &[&str] = &[
         "what", "when", "where", "which", "with", "that", "this", "from", "have", "does", "there",
         "their", "they", "them", "then", "would", "could", "should", "about", "into", "your",
@@ -817,23 +880,26 @@ fn gives_a_reason(sentence: &str) -> bool {
 /// none of the query's words, the start. A cut is marked at both ends with
 /// `...`. `None` when the hit has no text of its own.
 fn memory_hit_excerpt(item: &Value, query: &str, bound: usize) -> Option<String> {
-    let hit = memory_hit_text(item)?;
+    let wanted = query_stems(query);
+    let hit = memory_hit_text(item, &wanted)?;
     let sentences = hit_sentences(&hit.text);
     if sentences.is_empty() {
         return None;
     }
     let chars = |text: &str| text.chars().count();
+    let marked = |shown: &str, starts_cut: bool, ends_cut: bool| {
+        format!(
+            "{}{shown}{}",
+            if starts_cut { "... " } else { "" },
+            if ends_cut { " ..." } else { "" }
+        )
+    };
     let whole = sentences.join(" ");
     if chars(&whole) <= bound {
-        return Some(if hit.continues {
-            format!("{whole} ...")
-        } else {
-            whole
-        });
+        return Some(marked(&whole, hit.starts_inside, hit.continues));
     }
-    let wanted = query_stems(query);
     let covered = |range: std::ops::RangeInclusive<usize>| {
-        let mut stems = std::collections::HashSet::new();
+        let mut stems = HashSet::new();
         for index in range {
             stems.extend(query_stems(&sentences[index]));
         }
@@ -891,52 +957,50 @@ fn memory_hit_excerpt(item: &Value, query: &str, bound: usize) -> Option<String>
             last += 1;
         }
     }
-    let starts_cut = first > 0;
-    let ends_cut = cut_inside || last + 1 < sentences.len() || hit.continues;
-    Some(format!(
-        "{}{shown}{}",
-        if starts_cut { "... " } else { "" },
-        if ends_cut { " ..." } else { "" }
+    Some(marked(
+        &shown,
+        first > 0 || hit.starts_inside,
+        cut_inside || last + 1 < sentences.len() || hit.continues,
     ))
 }
 
-/// The excerpt each memory hit of an answer shows, by its id, in the
-/// answer's order: each within the bound its count gives, all within the
-/// answer's budget; the hits past the budget show none.
+/// The excerpt each row of an answer shows, by its id: a memory's own text or
+/// a doc's, the part of it that answers the query. Each within an equal share
+/// of what the rows before it left of the answer's budget.
 fn memory_hit_excerpts(
     query: &str,
     memory_results: &[Value],
+    docs: &[Value],
     shown: &[Value],
-) -> std::collections::HashMap<String, String> {
-    let memory_ids: Vec<&str> = shown
-        .iter()
-        .filter(|row| row.get("entity_type").and_then(Value::as_str) == Some("memory"))
-        .filter_map(|row| row.get("id").and_then(Value::as_str))
-        .collect();
-    let per_hit = memory_excerpt_bound(memory_ids.len());
-    let mut remaining = MEMORY_EXCERPT_BUDGET;
-    let mut excerpts = std::collections::HashMap::new();
-    for id in memory_ids {
-        let bound = per_hit.min(remaining);
-        if bound < MEMORY_EXCERPT_MIN {
-            break;
-        }
-        let Some(item) = memory_results
-            .iter()
-            .find(|item| extract_memory_result_id(item) == id)
-        else {
+) -> HashMap<String, String> {
+    let mut shares = Shares::new(MEMORY_EXCERPT_BUDGET, shown.len(), 0, MEMORY_EXCERPT_CHARS);
+    let mut excerpts = HashMap::new();
+    for row in shown {
+        let bound = shares.next();
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            shares.took(0);
             continue;
         };
-        if let Some(excerpt) = memory_hit_excerpt(item, query, bound) {
-            remaining = remaining.saturating_sub(
-                excerpt
-                    .trim_start_matches("... ")
-                    .trim_end_matches(" ...")
-                    .chars()
-                    .count(),
-            );
-            excerpts.insert(id.to_string(), excerpt);
-        }
+        let record = if is_doc_row(row) {
+            docs.iter()
+                .find(|doc| doc.get("id").and_then(Value::as_str) == Some(id))
+        } else {
+            memory_results
+                .iter()
+                .find(|item| extract_memory_result_id(item) == id)
+        };
+        let Some(excerpt) = record.and_then(|item| memory_hit_excerpt(item, query, bound)) else {
+            shares.took(0);
+            continue;
+        };
+        shares.took(
+            excerpt
+                .trim_start_matches("... ")
+                .trim_end_matches(" ...")
+                .chars()
+                .count(),
+        );
+        excerpts.insert(id.to_string(), excerpt);
     }
     excerpts
 }
@@ -1004,47 +1068,56 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
     let parts = question_parts(query);
     let mut text = String::new();
     // The page is at most TRANSCRIPT_SEARCH_MAX rows, numbered by position.
+    let mut shows_a_message = false;
     for (i, item) in items.iter().enumerate() {
-        let contents: Vec<&str> = item
+        // Each message with its number in the conversation, as `get_transcript`
+        // numbers them.
+        let contents: Vec<(usize, &str)> = item
             .get("messages")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|message| message.get("content").and_then(Value::as_str))
+            .enumerate()
+            .filter_map(|(at, message)| Some((at + 1, message.get("content")?.as_str()?)))
             .collect();
-        let field = |key: &str| one_line(item.get(key).and_then(Value::as_str).unwrap_or(""));
         text.push_str(&format!(
-            "\n{}. **{}** (id: {}) — {}, {}, {} messages",
+            "\n{}. **{}** (id: {}){}",
             offset + i + 1,
             extract_display_title(item),
-            field("id"),
-            field("client_name"),
-            field("started_at"),
-            item.get("message_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
+            one_line(item.get("id").and_then(Value::as_str).unwrap_or("")),
+            transcript_facts(item),
         ));
         // A literal is looked for in every message (one plain find each): it
         // is often in the middle of a long conversation, in a tool's output or
         // an error.
-        let snippet = contents.iter().find_map(|content| {
+        let snippet = contents.iter().find_map(|(number, content)| {
             let at = content.to_lowercase().find(&needle)?;
             // Lowercasing can move byte offsets; a miss starts at 0.
             let start = content.get(..at).map_or(0, |before| {
                 before.char_indices().rev().nth(40).map_or(0, |(i, _)| i)
             });
             let excerpt: String = content[start..].chars().take(160).collect();
-            Some(one_line(&excerpt))
+            Some((*number, one_line(&excerpt)))
         });
-        if let Some(snippet) = snippet {
-            text.push_str(&format!("\n   …{}…", snippet.trim()));
-        } else {
+        let passages = match snippet {
+            Some(snippet) => vec![snippet],
             // A question's passages weigh windows in every message they read,
             // so they read at most TRANSCRIPT_MATCH_SCAN_BYTES of it.
-            for passage in question_passages(&transcript_scan_pieces(&contents), &parts) {
-                text.push_str(&format!("\n   …{}…", passage.trim()));
-            }
+            None => question_passages(&transcript_scan_pieces(&contents), &parts),
+        };
+        for (number, passage) in passages {
+            shows_a_message = true;
+            text.push_str(&format!("\n   …{}… (message {number})", passage.trim()));
         }
+    }
+    if !items.is_empty() {
+        text.push_str(
+            "\n\nmemory(action=\"get_transcript\", transcript_id=\"<id>\") reads one from its start",
+        );
+        if shows_a_message {
+            text.push_str("; offset=<a message's number less one> starts at that message");
+        }
+        text.push('.');
     }
     text
 }
@@ -1058,12 +1131,12 @@ fn format_transcript_matches(result: &Value, query: &str, offset: usize) -> Stri
 /// still looked for in every message.
 const TRANSCRIPT_MATCH_SCAN_BYTES: usize = 128 * 1024;
 
-/// What a question's passages read of `contents` (a transcript's messages), in the
-/// conversation's order: the messages from the start while they fit half of
+/// What a question's passages read of `contents` (a transcript's messages, each
+/// with its number), in the conversation's order: the messages from the start while they fit half of
 /// [`TRANSCRIPT_MATCH_SCAN_BYTES`], then the messages from the end while they
 /// fit the other half, the last message of each half cut at a character
 /// boundary to what is left.
-fn transcript_scan_pieces<'a>(contents: &[&'a str]) -> Vec<&'a str> {
+fn transcript_scan_pieces<'a>(contents: &[(usize, &'a str)]) -> Vec<(usize, &'a str)> {
     fn cut_to(text: &str, max: usize) -> &str {
         if text.len() <= max {
             return text;
@@ -1080,9 +1153,10 @@ fn transcript_scan_pieces<'a>(contents: &[&'a str]) -> Vec<&'a str> {
     let mut used = 0;
     let mut next = 0;
     while next < contents.len() && used < head_budget {
-        let piece = cut_to(contents[next], head_budget - used);
+        let (number, content) = contents[next];
+        let piece = cut_to(content, head_budget - used);
         used += piece.len();
-        pieces.push(piece);
+        pieces.push((number, piece));
         next += 1;
     }
     let mut tail = Vec::new();
@@ -1090,9 +1164,10 @@ fn transcript_scan_pieces<'a>(contents: &[&'a str]) -> Vec<&'a str> {
     let mut last = contents.len();
     while last > next && used < tail_budget {
         last -= 1;
-        let piece = cut_to(contents[last], tail_budget - used);
+        let (number, content) = contents[last];
+        let piece = cut_to(content, tail_budget - used);
         used += piece.len();
-        tail.push(piece);
+        tail.push((number, piece));
     }
     pieces.extend(tail.into_iter().rev());
     pieces
@@ -1450,14 +1525,14 @@ struct MessagePassages {
 /// does not; the messages whose passages hold the most parts, at least two
 /// (one for a question of one part), at most [`QUESTION_PASSAGES_MAX`]
 /// passages in all. Each passage is one line of at most
-/// [`QUESTION_PASSAGE_CHARS`] characters.
-fn question_passages(contents: &[&str], parts: &[QuestionPart]) -> Vec<String> {
+/// [`QUESTION_PASSAGE_CHARS`] characters, with the number of its message.
+fn question_passages(contents: &[(usize, &str)], parts: &[QuestionPart]) -> Vec<(usize, String)> {
     if parts.is_empty() {
         return Vec::new();
     }
     let needed = parts.len().min(2);
     let mut chosen_by_message: Vec<MessagePassages> = Vec::new();
-    for (message, content) in contents.iter().enumerate() {
+    for (message, (_, content)) in contents.iter().enumerate() {
         let lowered = content.to_ascii_lowercase();
         let places: Vec<Vec<(usize, usize)>> = parts
             .iter()
@@ -1539,7 +1614,10 @@ fn question_passages(contents: &[&str], parts: &[QuestionPart]) -> Vec<String> {
     passages.sort();
     passages
         .into_iter()
-        .map(|(message, start, end)| one_line(&contents[message][start..end]))
+        .map(|(message, start, end)| {
+            let (number, content) = contents[message];
+            (number, one_line(&content[start..end]))
+        })
         .collect()
 }
 
@@ -1703,8 +1781,51 @@ fn slim_listed_docs(listing: &mut Value) {
     }
 }
 
+/// `12,345 characters`: how long a listed doc is.
+fn doc_length(doc: &Value) -> Option<String> {
+    Some(format!(
+        "{} characters",
+        group_digits(doc_content_chars(doc)?)
+    ))
+}
+
+/// What a listed transcript says after its title and id: the client, when it
+/// started, how long it is, when somebody last wrote in it, and its session.
+fn transcript_facts(item: &Value) -> String {
+    let stated = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|value| !value.is_empty())
+    };
+    let messages = item
+        .get("message_count")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            item.get("messages")
+                .and_then(Value::as_array)
+                .map(|messages| messages.len() as u64)
+        });
+    let facts: Vec<String> = [
+        stated("client_name"),
+        stated("started_at"),
+        messages.map(|count| format!("{count} messages")),
+        stated("last_exchange_at").map(|at| format!("last {at}")),
+        stated("session_id").map(|session| format!("session {session}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if facts.is_empty() {
+        return String::new();
+    }
+    format!(" — {}", facts.join(", "))
+}
+
 /// Format a collection of items into a human-readable list with IDs and titles.
 /// This allows the AI to see item details (especially IDs) so it can act on them.
+/// Each row also says what a reader picks one by: its state, the day it is
+/// from, and how long a doc is.
 fn format_collection(entity_name: &str, value: &Value) -> String {
     let items = extract_collection_array(value);
     let count = items.map(|a| a.len()).unwrap_or_else(|| {
@@ -1733,16 +1854,26 @@ fn format_collection(entity_name: &str, value: &Value) -> String {
         for (i, item) in arr.iter().enumerate() {
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("—");
             let title = extract_display_title(item);
-            let item_type = item
-                .get("doc_type")
-                .or_else(|| item.get("node_type"))
-                .or_else(|| item.get("type"))
-                .or_else(|| item.get("event_type"))
-                .or_else(|| item.get("priority"))
-                .and_then(|v| v.as_str());
+            let mut line = format!("{}. **{}** (id: {})", i + 1, title, one_line(id));
+            if entity_name == "transcripts" {
+                line.push_str(&transcript_facts(item));
+                text.push_str(&line);
+                text.push('\n');
+                continue;
+            }
+            let own_type = [
+                "doc_type",
+                "node_type",
+                "diagram_type",
+                "type",
+                "event_type",
+            ]
+            .into_iter()
+            .find_map(|field| item.get(field)?.as_str());
+            let priority = item.get("priority").and_then(Value::as_str);
+            let item_type = own_type.or(priority);
             let status = item.get("status").and_then(|v| v.as_str());
 
-            let mut line = format!("{}. **{}** (id: {})", i + 1, title, one_line(id));
             // Shared knowledge: an item of a linked workspace names it (#486).
             if let Some(t) = item_type {
                 let t = super::linked_workspaces::label_with_workspace(t, item);
@@ -1750,23 +1881,38 @@ fn format_collection(entity_name: &str, value: &Value) -> String {
             } else if let Some(name) = super::linked_workspaces::linked_workspace_name(item) {
                 line.push_str(&format!(" [from {}]", one_line(name)));
             }
-            if let Some(s) = status {
-                line.push_str(&format!(" — {}", one_line(s)));
-            }
-            if let Some(reason) = item
-                .get("blocked_reason")
-                .and_then(|v| v.as_str())
-                .filter(|reason| !reason.trim().is_empty())
-            {
-                line.push_str(&format!(" ({})", one_line(reason)));
-            }
             // A node another one replaced reads as current otherwise (#415).
             if let Some(successor) = item
                 .get("superseded_by")
                 .and_then(|v| v.as_str())
                 .filter(|successor| !successor.is_empty())
             {
-                line.push_str(&format!(" [superseded → {successor}]"));
+                line.push_str(&format!(" [superseded → {}]", one_line(successor)));
+            }
+            let blocked_reason = item
+                .get("blocked_reason")
+                .and_then(|v| v.as_str())
+                .filter(|reason| !reason.trim().is_empty());
+            let state = match (status, blocked_reason) {
+                (Some(status), Some(reason)) => {
+                    Some(format!("{} ({})", one_line(status), one_line(reason)))
+                }
+                (Some(status), None) => Some(one_line(status)),
+                (None, Some(reason)) => Some(format!("({})", one_line(reason))),
+                (None, None) => None,
+            };
+            let facts: Vec<String> = [
+                state,
+                priority.filter(|_| own_type.is_some()).map(one_line),
+                due_day(item),
+                day_of(item),
+                (entity_name == "docs").then(|| doc_length(item)).flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !facts.is_empty() {
+                line.push_str(&format!(" — {}", facts.join(", ")));
             }
             text.push_str(&line);
             text.push('\n');
@@ -1865,7 +2011,9 @@ impl DocWindow {
     }
 
     /// What was left out and how to read on; `None` when all of it shows.
-    fn note(&self) -> Option<String> {
+    /// `doc_id` names the doc when the answer is another action's than
+    /// `get_doc`: the caller cannot just pass an offset then.
+    fn note(&self, doc_id: Option<&str>) -> Option<String> {
         if self.is_whole() {
             return None;
         }
@@ -1884,6 +2032,13 @@ impl DocWindow {
         );
         if self.end == self.total {
             return Some(format!("[OUTPUT_BUDGET] {range} (the end)."));
+        }
+        if let Some(id) = doc_id {
+            return Some(format!(
+                "[OUTPUT_BUDGET] {range}. memory(action=\"get_doc\", doc_id=\"{}\", offset={}) returns the next part.",
+                one_line(id),
+                self.end
+            ));
         }
         Some(format!(
             "[OUTPUT_BUDGET] {range}. Pass offset={} for the next part (max_chars sets how many, up to {}), or use memory(action=\"search\") to find the part you need.",
@@ -1906,14 +2061,17 @@ fn group_digits(value: usize) -> String {
     grouped
 }
 
-/// The object in a doc response that holds `content` (top level, or under
-/// one or two `data` wrappers).
-fn doc_object_mut(value: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
-    if value.get("content").is_some() {
+/// The object in a response that holds `key` (top level, or under one or two
+/// `data` wrappers).
+fn object_holding_mut<'a>(
+    value: &'a mut Value,
+    key: &str,
+) -> Option<&'a mut serde_json::Map<String, Value>> {
+    if value.get(key).is_some() {
         return value.as_object_mut();
     }
     let data = value.get_mut("data")?;
-    if data.get("content").is_some() {
+    if data.get(key).is_some() {
         return data.as_object_mut();
     }
     data.get_mut("data").and_then(Value::as_object_mut)
@@ -1951,7 +2109,24 @@ fn carry_linked_label(detail: &mut Value, rows: &[Value], id: Uuid) {
 /// content (#384). The structured copy gets the same window, with where it
 /// sits in the whole, so neither copy carries a large doc in full.
 fn show_doc(value: &mut Value, offset: Option<i64>, max_chars: Option<i64>) -> String {
-    let content = extract_primary_object(value, &["id", "title", "content"])
+    show_doc_part(value, offset, max_chars, false)
+}
+
+/// [`show_doc`], for `get_doc` or, with `names_the_call`, for another answer
+/// that shows a doc: what was cut then names the `get_doc` that reads on.
+fn show_doc_part(
+    value: &mut Value,
+    offset: Option<i64>,
+    max_chars: Option<i64>,
+    names_the_call: bool,
+) -> String {
+    let doc = extract_primary_object(value, &["id", "title", "content"]);
+    let doc_id = doc
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|_| names_the_call)
+        .map(str::to_string);
+    let content = doc
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -1961,7 +2136,7 @@ fn show_doc(value: &mut Value, offset: Option<i64>, max_chars: Option<i64>) -> S
         return format_doc_detail(value);
     }
     let shown = window.slice(&content);
-    if let Some(doc) = doc_object_mut(value) {
+    if let Some(doc) = object_holding_mut(value, "content") {
         doc.insert("content".to_string(), Value::String(shown.to_string()));
         doc.insert(
             "content_window".to_string(),
@@ -1974,7 +2149,7 @@ fn show_doc(value: &mut Value, offset: Option<i64>, max_chars: Option<i64>) -> S
         );
     }
     let mut text = format_doc_detail(value);
-    if let Some(note) = window.note() {
+    if let Some(note) = window.note(doc_id.as_deref()) {
         text.push_str("\n\n");
         text.push_str(&note);
     }
@@ -2033,8 +2208,64 @@ fn format_doc_detail(value: &Value) -> String {
     text
 }
 
+/// Why a decision was made and what was turned down for it. A record keeps
+/// that beside its text, and some repeat it there.
+struct DecisionReason<'a> {
+    why: Option<&'a str>,
+    /// Each option, and why it was rejected.
+    turned_down: Vec<(&'a str, Option<&'a str>)>,
+}
+
+impl<'a> DecisionReason<'a> {
+    fn of(record: &'a Value) -> Self {
+        let said = |text: &'a Value| text.as_str().map(str::trim).filter(|text| !text.is_empty());
+        let decision = ["/metadata/decision", "/context/decision", "/structured"]
+            .into_iter()
+            .filter_map(|place| record.pointer(place))
+            .find(|decision| decision.is_object());
+        let field = |name: &str| decision.and_then(|decision| decision.get(name));
+        let options = field("alternatives").and_then(Value::as_array);
+        Self {
+            why: field("rationale").and_then(said),
+            turned_down: options
+                .into_iter()
+                .flatten()
+                .filter_map(|option| match option {
+                    Value::Object(option) => Some((
+                        option.get("option").and_then(said)?,
+                        option.get("rejected_reason").and_then(said),
+                    )),
+                    option => Some((said(option)?, None)),
+                })
+                .collect(),
+        }
+    }
+
+    /// What of it `text`, the record's own, does not say.
+    fn beyond(&self, text: &str) -> String {
+        let mut beyond = String::new();
+        if let Some(why) = self.why.filter(|why| !text.contains(why)) {
+            beyond.push_str(&format!("\n\nWhy: {}", quoted_body(why)));
+        }
+        let mut heading = "\n\nTurned down:";
+        for (option, reason) in &self.turned_down {
+            let reason = reason.filter(|reason| !text.contains(reason));
+            if reason.is_none() && text.contains(option) {
+                continue;
+            }
+            beyond.push_str(&format!("{heading}\n- {}", one_line(option)));
+            heading = "";
+            if let Some(reason) = reason {
+                beyond.push_str(&format!(" — rejected: {}", one_line(reason)));
+            }
+        }
+        beyond
+    }
+}
+
 /// A node as get_node shows it: type, title and id, then what changes its
-/// meaning (superseded, tags, last update) and its content (#396).
+/// meaning (superseded, tags, last update), its content (#396) and, of a
+/// decision, why it was made.
 fn format_node_detail(value: &Value) -> String {
     let node = extract_primary_object(value, &["id", "node_type", "summary"]);
     let text_of = |key: &str| {
@@ -2070,14 +2301,47 @@ fn format_node_detail(value: &Value) -> String {
     if let Some(updated) = text_of("updated_at") {
         text.push_str(&format!("\nUpdated: {updated}"));
     }
-    match text_of("details").or_else(|| text_of("content")) {
+    let content = text_of("details").or_else(|| text_of("content"));
+    let reason = DecisionReason::of(node).beyond(content.unwrap_or(title));
+    match content {
         Some(content) if content != title => {
             text.push_str("\n\n");
             text.push_str(&quoted_body(content));
         }
-        Some(_) => {}
-        None => text.push_str("\n\nThe node has no content beyond its title."),
+        None if reason.is_empty() => text.push_str("\n\nThe node has no content beyond its title."),
+        _ => {}
     }
+    text.push_str(&reason);
+    text
+}
+
+/// A document's update: which document, what was done, and its length now.
+fn updated_doc_text(
+    id: Uuid,
+    result: &Value,
+    applied_ops: Option<usize>,
+    length: Option<usize>,
+) -> String {
+    let doc = extract_primary_object(result, &["id", "title"]);
+    let title = doc
+        .get("title")
+        .and_then(Value::as_str)
+        .map(one_line)
+        .filter(|title| !title.is_empty());
+    let edits = applied_ops.map(|count| match count {
+        1 => "1 edit applied".to_string(),
+        count => format!("{count} edits applied"),
+    });
+    let length = length.map(|length| format!("{} characters now", group_digits(length)));
+    let facts: Vec<String> = [edits, length].into_iter().flatten().collect();
+    let mut text = format!("Doc updated: {id}");
+    if let Some(title) = title {
+        text.push_str(&format!(" — {title}"));
+    }
+    if !facts.is_empty() {
+        text.push_str(&format!(" ({})", facts.join(", ")));
+    }
+    text.push_str(".\nProgress: completed.");
     text
 }
 
@@ -2166,7 +2430,7 @@ fn format_memory_timeline(value: &Value, limit: Option<i64>) -> String {
 
 /// The memory summary as text (#407): totals, decisions and facts, the last
 /// activity, and the most frequent event types.
-fn format_memory_summary(value: &Value) -> String {
+pub(crate) fn format_memory_summary(value: &Value) -> String {
     let number = |keys: &[&str]| {
         keys.iter()
             .find_map(|key| value.get(*key).and_then(Value::as_u64))
@@ -2277,6 +2541,7 @@ fn format_event_detail(value: &Value) -> String {
     } else {
         text.push_str(&quoted_body(content));
     }
+    text.push_str(&DecisionReason::of(event).beyond(content));
     text
 }
 
@@ -2419,63 +2684,173 @@ fn format_todo_detail(value: &Value) -> String {
     text
 }
 
-fn format_transcript_detail(value: &Value) -> String {
-    const MAX_MESSAGES: usize = 40;
-    const MAX_MSG_CHARS: usize = 800;
+/// How many messages one `get_transcript` shows when `limit` is not given.
+const TRANSCRIPT_MESSAGES_DEFAULT: usize = 40;
+/// The most messages `limit` may ask for at once.
+const TRANSCRIPT_MESSAGES_MAX: usize = 500;
+/// How much of its messages' text one `get_transcript` shows when `max_chars`
+/// is not given: 800 characters of each of forty messages, or all of a long
+/// one asked for alone.
+const TRANSCRIPT_TEXT_DEFAULT_CHARS: usize = 32_000;
+/// Each message shown shows at least this much of itself.
+const TRANSCRIPT_MESSAGE_LEAST_CHARS: usize = 200;
 
-    let transcript = extract_primary_object(value, &["id", "messages", "session_id"]);
-    let id = transcript.get("id").and_then(|v| v.as_str()).unwrap_or("—");
-    let session_id = transcript.get("session_id").and_then(|v| v.as_str());
-    let title = transcript
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("(no title)");
-    let started_at = transcript.get("started_at").and_then(|v| v.as_str());
-    let ended_at = transcript.get("ended_at").and_then(|v| v.as_str());
-    let client_name = transcript.get("client_name").and_then(|v| v.as_str());
-    let summary = transcript.get("summary").and_then(|v| v.as_str());
-    let messages = transcript.get("messages").and_then(|v| v.as_array());
-    let message_count = messages.map(|m| m.len()).unwrap_or(0);
-
-    let mut text = format!("**{}**\nID: {}", title, id);
-    if let Some(sid) = session_id {
-        text.push_str(&format!("\nSession: {}", sid));
+/// A transcript as `get_transcript` shows it: `limit` messages from `offset`
+/// on, with `max_chars` characters of them in all. A message takes at most an
+/// equal share of what the ones before it left, so short messages leave more
+/// to the long ones. The structured copy gets the same part: 223 messages came
+/// to 414 KB, which no client shows, while the text ended after forty of them
+/// with no way to the rest.
+fn show_transcript(
+    value: &mut Value,
+    offset: Option<i64>,
+    limit: Option<i64>,
+    max_chars: Option<i64>,
+) -> String {
+    let asked = |given: Option<i64>, default: usize, most: usize| {
+        given
+            .filter(|given| *given > 0)
+            .and_then(|given| usize::try_from(given).ok())
+            .map_or(default, |given| given.min(most))
+    };
+    let offset = usize::try_from(offset.unwrap_or(0).max(0)).unwrap_or(usize::MAX);
+    let limit = asked(limit, TRANSCRIPT_MESSAGES_DEFAULT, TRANSCRIPT_MESSAGES_MAX);
+    let room = asked(
+        max_chars,
+        TRANSCRIPT_TEXT_DEFAULT_CHARS,
+        DOC_CONTENT_MAX_CHARS,
+    );
+    let mut text = transcript_header(value);
+    let Some(transcript) = object_holding_mut(value, "messages") else {
+        return text;
+    };
+    let Some(Value::Array(messages)) = transcript.get_mut("messages") else {
+        return text;
+    };
+    let total = messages.len();
+    text.push_str(&format!("\nMessages: {}", group_digits(total)));
+    if let Some(summary) = transcript
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|summary| !summary.trim().is_empty())
+    {
+        text.push_str(&format!("\n\nSummary: {}", quoted_body(summary.trim())));
     }
-    if let Some(c) = client_name {
-        text.push_str(&format!("\nClient: {}", c));
+    let Some(Value::Array(messages)) = transcript.get_mut("messages") else {
+        return text;
+    };
+    if total == 0 {
+        return text;
     }
-    if let Some(ts) = started_at {
-        text.push_str(&format!("\nStarted: {}", ts));
+    if offset >= total {
+        messages.clear();
+        text.push_str(&format!(
+            "\n\nOffset {offset} is past the end: the transcript has {} messages.",
+            group_digits(total)
+        ));
+        return text;
     }
-    if let Some(ts) = ended_at {
-        text.push_str(&format!("\nEnded: {}", ts));
-    }
-    text.push_str(&format!("\nMessages: {}", message_count));
-    if let Some(s) = summary {
-        text.push_str(&format!("\n\nSummary: {}", s));
-    }
-    if let Some(arr) = messages {
-        text.push_str("\n\n--- Messages ---");
-        let shown = arr.len().min(MAX_MESSAGES);
-        for (i, msg) in arr.iter().take(shown).enumerate() {
-            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("?");
-            let body = msg
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("(empty)");
-            let trimmed = if body.chars().count() > MAX_MSG_CHARS {
-                let truncated: String = body.chars().take(MAX_MSG_CHARS).collect();
-                format!("{}… [truncated]", truncated)
-            } else {
-                body.to_string()
-            };
-            text.push_str(&format!("\n\n[{}] {}: {}", i + 1, role, trimmed));
+    let end = offset.saturating_add(limit).min(total);
+    messages.truncate(end);
+    messages.drain(..offset);
+    text.push_str("\n\n--- Messages ---");
+    let mut cut_any = false;
+    let shown = messages.len();
+    let mut shares = Shares::new(room, shown, TRANSCRIPT_MESSAGE_LEAST_CHARS, room);
+    for (at, message) in messages.iter_mut().enumerate() {
+        let stated = |key: &str| message.get(key).and_then(Value::as_str);
+        let role = one_line(stated("role").unwrap_or("?"));
+        // To the minute: `2026-12-02T11:49:46Z` as `2026-12-02 11:49`.
+        let when = stated("timestamp")
+            .filter(|at| day(at).is_some())
+            .and_then(|at| at.get(..16))
+            .map(|at| format!(" ({})", one_line(&at.replace('T', " "))))
+            .unwrap_or_default();
+        let body = stated("content").unwrap_or_default();
+        let part = TextPart::of(body, 0, shares.next());
+        shares.took(part.end);
+        text.push_str(&format!("\n\n[{}] {role}{when}: ", offset + at + 1));
+        text.push_str(match part.text.as_str() {
+            "" => "(empty)",
+            shown => shown,
+        });
+        if part.is_whole() {
+            continue;
         }
-        if arr.len() > shown {
-            text.push_str(&format!(
-                "\n\n… {} more message(s) elided. Full payload in structured response.",
-                arr.len() - shown
-            ));
+        cut_any = true;
+        text.push_str(&format!(
+            "… [{} of {} characters]",
+            group_digits(part.end),
+            group_digits(part.total)
+        ));
+        let kept: String = body.chars().take(part.end).collect();
+        if let Some(message) = message.as_object_mut() {
+            message.insert("content".into(), kept.into());
+            message.insert("content_chars".into(), part.total.into());
+        }
+    }
+    let mut notes = Vec::new();
+    if offset > 0 || end < total {
+        let mut note = format!(
+            "Showing messages {}–{} of {}.",
+            group_digits(offset + 1),
+            group_digits(end),
+            group_digits(total)
+        );
+        if end < total {
+            note.push_str(&format!(" Pass offset={end} for the next ones."));
+        }
+        notes.push(note);
+    }
+    if cut_any {
+        notes.push(if shown == 1 {
+            format!(
+                "max_chars shows more of the message (up to {}).",
+                group_digits(DOC_CONTENT_MAX_CHARS)
+            )
+        } else {
+            "A cut message shows whole with limit=1 and offset=<its number less one>.".to_string()
+        });
+    }
+    if !notes.is_empty() {
+        text.push_str(&format!("\n\n[OUTPUT_BUDGET] {}", notes.join(" ")));
+    }
+    transcript.insert(
+        "messages_window".to_string(),
+        serde_json::json!({
+            "offset": offset,
+            "messages": shown,
+            "total_messages": total,
+            "next_offset": (end < total).then_some(end),
+        }),
+    );
+    text
+}
+
+/// What a transcript says of itself above its messages.
+fn transcript_header(value: &Value) -> String {
+    let transcript = extract_primary_object(value, &["id", "messages", "session_id"]);
+    let stated = |key: &str| {
+        transcript
+            .get(key)
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|value| !value.is_empty())
+    };
+    let mut text = format!(
+        "**{}**\nID: {}",
+        stated("title").unwrap_or_else(|| "(no title)".to_string()),
+        stated("id").unwrap_or_else(|| "—".to_string())
+    );
+    for (label, key) in [
+        ("Session", "session_id"),
+        ("Client", "client_name"),
+        ("Started", "started_at"),
+        ("Last exchange", "last_exchange_at"),
+        ("Ended", "ended_at"),
+    ] {
+        if let Some(value) = stated(key) {
+            text.push_str(&format!("\n{label}: {value}"));
         }
     }
     text
@@ -2655,6 +3030,19 @@ fn filtered_by_id_prefix(prefix: &str, listing: Result<Value>) -> Option<Value> 
                 .is_some_and(|id| lookup::id_starts_with(id, prefix))
         });
     filtered.then_some(listing)
+}
+
+/// `listing`, the records a reference is matched against, unless `lookup` is a
+/// whole id: that names its record by itself, so nothing is listed for it, and
+/// a caller without a workspace can use it too.
+async fn unless_whole_id(
+    lookup: &str,
+    listing: impl std::future::Future<Output = Result<Value>>,
+) -> Result<Value> {
+    if Uuid::parse_str(lookup.trim()).is_ok() {
+        return Ok(Value::Null);
+    }
+    listing.await
 }
 
 /// The events an `event_id` is matched against. The start of an id
@@ -3060,12 +3448,24 @@ async fn search_docs_by_title(
         is_personal,
         query,
         limit,
+        DocBodies::LeftOut,
     )
     .await
     .map(|(docs, _)| docs)
 }
 
+/// Whether the docs a title search returns carry their bodies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocBodies {
+    /// Of the docs the server matched, for a caller that shows a passage.
+    OfMatches,
+    /// None: the caller needs ids and titles. Fifty docs with their bodies
+    /// came to megabytes for one title.
+    LeftOut,
+}
+
 /// [`search_docs_by_title`], with the `linked_workspaces` its query read reported.
+#[allow(clippy::too_many_arguments)]
 async fn search_docs_by_title_reporting(
     client: &ContextStreamClient,
     workspace_id: Option<Uuid>,
@@ -3074,20 +3474,39 @@ async fn search_docs_by_title_reporting(
     is_personal: Option<bool>,
     query: &str,
     limit: Option<i64>,
+    bodies: DocBodies,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let fetch_limit = limit.unwrap_or(50).clamp(5, 100);
     let return_limit = limit.unwrap_or(10).clamp(1, 25) as usize;
     let query = query.trim();
-    let server_docs = client
-        .list_docs(
-            workspace_id,
-            project_id,
-            doc_type.map(str::to_string),
-            is_personal,
-            Some(query.to_string()),
-            Some(fetch_limit),
-        )
-        .await?;
+    let doc_type = doc_type.map(str::to_string);
+    let asked = Some(query.to_string());
+    let server_docs = match bodies {
+        DocBodies::OfMatches => {
+            client
+                .list_docs(
+                    workspace_id,
+                    project_id,
+                    doc_type.clone(),
+                    is_personal,
+                    asked,
+                    Some(fetch_limit),
+                )
+                .await?
+        }
+        DocBodies::LeftOut => {
+            client
+                .list_doc_summaries(
+                    workspace_id,
+                    project_id,
+                    doc_type.clone(),
+                    is_personal,
+                    asked,
+                    Some(fetch_limit),
+                )
+                .await?
+        }
+    };
     let linked_reports = super::linked_workspaces::linked_workspaces(&server_docs);
     let mut docs = extract_collection_array(&server_docs)
         .cloned()
@@ -3101,11 +3520,12 @@ async fn search_docs_by_title_reporting(
         .unwrap_or_default();
 
     if ranked_server_docs.is_empty() || best_server_score < DOC_LOCAL_SWEEP_SCORE {
+        // Only their titles are compared with the query.
         let all_docs = client
-            .list_docs(
+            .list_doc_summaries(
                 workspace_id,
                 project_id,
-                doc_type.map(str::to_string),
+                doc_type,
                 is_personal,
                 None,
                 Some(fetch_limit),
@@ -3123,15 +3543,18 @@ async fn search_docs_by_title_reporting(
     Ok((ranked, linked_reports))
 }
 
-/// What a doc the server matched by its body scores in memory search: as
-/// much as the best memory hit (scores run 0-300), so memory hits no longer
-/// push it out of the answer (#416).
-const DOC_SERVER_BODY_SCORE: i64 = 300;
+/// How a doc the server matched by its body is marked (`match_source`).
+const DOC_SERVER_BODY: &str = "server_body";
+
+/// In memory search a doc matched by its body stands after every so many
+/// memories ([`build_hybrid_search_results`]).
+const MEMORIES_BEFORE_A_BODY_MATCH: usize = 2;
 
 /// The server's doc search reads bodies too; a doc it returned for the query
 /// with no title word in common scored 0 here and was dropped, so a runbook
 /// was found only by its title words (#416). Such docs follow the title
-/// matches, in the server's order.
+/// matches, in the server's order. They get no score: that a body holds the
+/// words says nothing about how close the doc is.
 fn keep_server_body_matches(ranked: &mut Vec<Value>, server_matches: Vec<Value>, limit: usize) {
     for doc in server_matches {
         if ranked.len() >= limit {
@@ -3146,8 +3569,8 @@ fn keep_server_body_matches(ranked: &mut Vec<Value>, server_matches: Vec<Value>,
         {
             let mut doc = doc;
             if let Some(fields) = doc.as_object_mut() {
-                fields.insert("match_score".into(), DOC_SERVER_BODY_SCORE.into());
-                fields.insert("match_source".into(), "server_body".into());
+                fields.insert("match_score".into(), 0.into());
+                fields.insert("match_source".into(), DOC_SERVER_BODY.into());
             }
             ranked.push(doc);
         }
@@ -3172,12 +3595,26 @@ fn format_doc_matches(query: &str, docs: &[Value]) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
         text.push_str(&format!(
-            "{}. **{}** (id: {}) [{}]\n",
+            "{}. **{}** (id: {}) [{}]",
             i + 1,
-            title,
+            one_line(title),
             id,
-            super::linked_workspaces::label_with_workspace(doc_type, doc)
+            one_line(&super::linked_workspaces::label_with_workspace(
+                doc_type, doc
+            ))
         ));
+        let facts: Vec<String> = [
+            day_of(doc),
+            doc_length(doc),
+            (doc_match_source(doc) == DOC_SERVER_BODY).then(|| "found by its text".to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !facts.is_empty() {
+            text.push_str(&format!(" — {}", facts.join(", ")));
+        }
+        text.push('\n');
     }
 
     text.push_str(
@@ -3260,7 +3697,7 @@ async fn listed_docs(
     is_personal: Option<bool>,
 ) -> Result<Vec<Value>> {
     let listed = client
-        .list_docs(
+        .list_doc_summaries(
             workspace_id,
             project_id,
             doc_type.map(str::to_string),
@@ -3312,16 +3749,37 @@ fn memory_search_error_allows_docs_fallback(error: &Error) -> bool {
     }
 }
 
+/// How many characters a doc's body has: counted, or as the API states it for
+/// a doc listed without its body.
+fn doc_content_chars(doc: &Value) -> Option<usize> {
+    doc.get("content_chars")
+        .and_then(Value::as_u64)
+        .and_then(|chars| usize::try_from(chars).ok())
+        .or_else(|| Some(doc.get("content")?.as_str()?.chars().count()))
+}
+
 fn normalize_doc_search_result(doc: &Value) -> Value {
+    // A doc listed without its body brings a preview of its own.
+    let preview = ["content", "preview"]
+        .into_iter()
+        .filter_map(|field| doc.get(field)?.as_str())
+        .find(|text| !text.trim().is_empty())
+        .map(|text| truncate_preview(text, 150));
     let mut normalized = serde_json::json!({
         "entity_type": "doc",
         "id": doc.get("id").and_then(|v| v.as_str()).unwrap_or("unknown"),
         "title": doc.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled"),
-        "preview": doc.get("content").and_then(|v| v.as_str()).map(|value| truncate_preview(value, 150)),
+        "preview": preview,
         "score": doc_match_score(doc),
         "match_source": doc_match_source(doc),
         "doc_type": doc.get("doc_type").and_then(|v| v.as_str()).unwrap_or("unknown"),
     });
+    if let Some(chars) = doc_content_chars(doc) {
+        normalized["content_chars"] = chars.into();
+    }
+    if let Some(updated) = doc.get("updated_at").filter(|at| at.is_string()) {
+        normalized["updated_at"] = updated.clone();
+    }
     // Shared knowledge: a doc from a linked workspace keeps its workspace (#486).
     if let Some(name) = super::linked_workspaces::linked_workspace_name(doc) {
         normalized["linked"] = Value::Bool(true);
@@ -3343,6 +3801,15 @@ fn normalize_memory_search_result(item: &Value) -> Value {
         "match_source": "memory_search",
         "node_type": extract_memory_result_type(item),
     });
+    for field in ["result_type", "occurred_at", "valid_from", "updated_at"] {
+        if let Some(value) = item
+            .get(field)
+            .or_else(|| item.get("metadata")?.get(field))
+            .filter(|value| value.is_string())
+        {
+            normalized[field] = value.clone();
+        }
+    }
     // Shared knowledge: a hit from a linked workspace keeps its workspace.
     if let Some(name) = super::linked_workspaces::linked_workspace_name(item) {
         normalized["linked"] = Value::Bool(true);
@@ -3360,41 +3827,107 @@ fn result_score(item: &Value) -> i64 {
         .unwrap_or_default()
 }
 
-fn result_entity_rank(item: &Value) -> i64 {
-    match item.get("entity_type").and_then(|v| v.as_str()) {
-        Some("doc") => 1,
-        _ => 0,
-    }
+fn is_doc_row(item: &Value) -> bool {
+    item.get("entity_type").and_then(Value::as_str) == Some("doc")
 }
 
+/// The rows of a memory search: docs whose title matches and memories by
+/// score, a doc first among equals.
+///
+/// A doc the server matched only by its body has no score to compare. It once
+/// got the most a memory can have, so that memories would not push it out
+/// (#416); then such docs stood before every memory, and a common word in ten
+/// docs left no room for the closest memory. So each takes the place after
+/// two more memories, in the server's order, and those left over follow the
+/// last memory. Its `score` is that of the row it follows, so that a program
+/// that sorts by score keeps the order.
 fn build_hybrid_search_results(
     memory_results: &[Value],
     docs: &[Value],
     limit: usize,
 ) -> Vec<Value> {
-    let mut results = Vec::new();
-    results.extend(docs.iter().map(normalize_doc_search_result));
-    results.extend(memory_results.iter().map(normalize_memory_search_result));
-    results.sort_by(|a, b| {
+    let (by_body, mut ranked): (Vec<Value>, Vec<Value>) = docs
+        .iter()
+        .map(normalize_doc_search_result)
+        .partition(|doc| doc.get("match_source").and_then(Value::as_str) == Some(DOC_SERVER_BODY));
+    ranked.extend(memory_results.iter().map(normalize_memory_search_result));
+    ranked.sort_by(|a, b| {
         result_score(b)
             .cmp(&result_score(a))
-            .then_with(|| result_entity_rank(b).cmp(&result_entity_rank(a)))
+            .then_with(|| is_doc_row(b).cmp(&is_doc_row(a)))
     });
+
+    let mut by_body = by_body.into_iter();
+    let mut results: Vec<Value> = Vec::with_capacity(limit);
+    let mut memories = 0;
+    for row in ranked {
+        let is_memory = !is_doc_row(&row);
+        results.push(row);
+        if is_memory {
+            memories += 1;
+            if memories % MEMORIES_BEFORE_A_BODY_MATCH == 0 {
+                push_unscored(&mut results, by_body.next());
+            }
+        }
+    }
+    for doc in by_body {
+        push_unscored(&mut results, Some(doc));
+    }
     results.truncate(limit);
     results
 }
 
-#[cfg(test)]
-fn format_hybrid_search_results(query: &str, results: &[Value]) -> String {
-    format_hybrid_search_results_with(query, results, &std::collections::HashMap::new())
+/// Puts `doc` last, with the score of the row before it.
+fn push_unscored(results: &mut Vec<Value>, doc: Option<Value>) {
+    let Some(mut doc) = doc else {
+        return;
+    };
+    doc["score"] = results.last().map_or(0, result_score).into();
+    results.push(doc);
 }
 
-/// The answer's text; a memory hit with an excerpt shows it in place of its
-/// preview (the structured half keeps the preview).
+#[cfg(test)]
+fn format_hybrid_search_results(query: &str, results: &[Value]) -> String {
+    format_hybrid_search_results_with(query, results, &HashMap::new(), results.len())
+}
+
+/// Which record a row is, as its label and the call that reads it name it;
+/// `None` when the row does not say.
+fn record_kind(row: &Value) -> Option<&'static str> {
+    if is_doc_row(row) {
+        return Some("doc");
+    }
+    match row.get("result_type").and_then(Value::as_str) {
+        Some("Event") => Some("event"),
+        Some("KnowledgeNode") => Some("node"),
+        _ => None,
+    }
+}
+
+/// The calls that return a listed record whole, for the kinds listed.
+fn whole_record_calls(rows: &[Value]) -> Option<String> {
+    let calls: Vec<String> = [
+        ("doc", "get_doc", "doc_id"),
+        ("node", "get_node", "node_id"),
+        ("event", "get_event", "event_id"),
+    ]
+    .into_iter()
+    .filter(|(kind, ..)| rows.iter().any(|row| record_kind(row) == Some(*kind)))
+    .map(|(kind, action, argument)| {
+        format!("memory(action=\"{action}\", {argument}=\"<id>\") for {kind}/…")
+    })
+    .collect();
+    (!calls.is_empty()).then(|| format!("Whole records: {}.", calls.join(", ")))
+}
+
+/// The answer's text: each row with what it is, its title and id, the day it
+/// is from, and the excerpt that answers the query, or its preview (the
+/// structured half keeps the preview). `found` rows were found in all.
 fn format_hybrid_search_results_with(
     query: &str,
     results: &[Value],
-    excerpts: &std::collections::HashMap<String, String>,
+    excerpts: &HashMap<String, String>,
+    found: usize,
 ) -> String {
     if results.is_empty() {
         return format!("No memory or doc matches found for \"{}\".", query.trim());
@@ -3412,35 +3945,44 @@ fn format_hybrid_search_results_with(
             .get("title")
             .and_then(|v| v.as_str())
             .unwrap_or("Untitled");
-        let label = match item.get("entity_type").and_then(|v| v.as_str()) {
-            Some("doc") => format!(
-                "doc/{}",
-                item.get("doc_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-            ),
-            _ => item
-                .get("node_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string(),
+        let record_type = item
+            .get(if is_doc_row(item) {
+                "doc_type"
+            } else {
+                "node_type"
+            })
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let label = match record_kind(item) {
+            Some(kind) => format!("{kind}/{record_type}"),
+            None => record_type.to_string(),
         };
 
         let label = super::linked_workspaces::label_with_workspace(&label, item);
         text.push_str(&format!(
-            "{}. [{}] **{}** (id: {})\n",
+            "{}. [{}] **{}** (id: {})",
             i + 1,
             one_line(&label),
             one_line(title),
             one_line(id)
         ));
+        let facts: Vec<String> = [
+            day_of(item),
+            doc_content_chars(item).map(|chars| format!("{} characters", group_digits(chars))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !facts.is_empty() {
+            text.push_str(&format!(" — {}", facts.join(", ")));
+        }
+        text.push('\n');
 
-        let excerpt = (item.get("entity_type").and_then(|v| v.as_str()) == Some("memory"))
-            .then(|| excerpts.get(id))
-            .flatten();
-        if let Some(preview) = excerpt
+        if let Some(preview) = excerpts
+            .get(id)
             .map(String::as_str)
             .or_else(|| item.get("preview").and_then(|v| v.as_str()))
+            .filter(|preview| bare_heading(preview) != bare_heading(title))
         {
             if !preview.trim().is_empty() {
                 text.push_str(&format!("   {}\n", one_line(preview)));
@@ -3450,6 +3992,16 @@ fn format_hybrid_search_results_with(
         text.push('\n');
     }
 
+    if found > results.len() {
+        text.push_str(&format!(
+            "{} more were found; a higher limit (at most 25) lists them.\n",
+            group_digits(found - results.len())
+        ));
+    }
+    if let Some(calls) = whole_record_calls(results) {
+        text.push_str(&calls);
+        text.push('\n');
+    }
     text
 }
 
@@ -3627,6 +4179,7 @@ impl ToolHandler for MemorySearchTool {
                         None,
                         &query,
                         limit,
+                        DocBodies::OfMatches,
                     ),
                 )
                 .await
@@ -3677,6 +4230,7 @@ impl ToolHandler for MemorySearchTool {
             &docs,
             limit.unwrap_or(10).clamp(1, 25) as usize,
         );
+        let found = memory_results.len() + docs.len();
 
         let mut doc_detail_degraded = false;
         // A search whose query names one doc (the rule in `lookup`) also
@@ -3687,7 +4241,7 @@ impl ToolHandler for MemorySearchTool {
             DOC.kind,
             false,
         );
-        let resolved_doc = match named_doc {
+        let mut resolved_doc = match named_doc {
             lookup::Outcome::Found { id: doc_uuid, .. } => {
                 let now = tokio::time::Instant::now();
                 let detail_deadline =
@@ -3719,19 +4273,20 @@ impl ToolHandler for MemorySearchTool {
             _ => None,
         };
 
-        let excerpts = memory_hit_excerpts(&query, &memory_results, &hybrid_results);
-        let text = if let Some(doc) = resolved_doc.as_ref() {
-            let related_results =
-                format_hybrid_search_results_with(&query, &hybrid_results, &excerpts);
-            format!(
-                "Resolved doc query \"{}\".\n\n{}\n\nRelated matches:\n\n{}",
+        let excerpts = memory_hit_excerpts(&query, &memory_results, &docs, &hybrid_results);
+        let rows = format_hybrid_search_results_with(&query, &hybrid_results, &excerpts, found);
+        let text = match resolved_doc.as_mut() {
+            Some(doc) => format!(
+                "Resolved doc query \"{}\".\n\n{}\n\nRelated matches:\n\n{rows}",
                 query,
-                format_doc_detail(doc),
-                related_results
-            )
-        } else {
-            format_hybrid_search_results_with(&query, &hybrid_results, &excerpts)
+                show_doc_part(doc, None, Some(NAMED_DOC_CHARS), true),
+            ),
+            None => rows,
         };
+        // The rows show what answers the query in each doc; `get_doc` reads
+        // one whole.
+        let mut docs = docs;
+        docs.iter_mut().for_each(slim_listed_doc);
         let mut notices = Vec::new();
         let mut degraded_sources = Vec::new();
         if memory_degraded {
@@ -3788,7 +4343,6 @@ impl ToolHandler for MemorySearchTool {
             "results": hybrid_results,
             "doc_matches": docs,
             "resolved_doc": resolved_doc,
-            "raw_memory_search": response,
             "memory_results": memory_results,
             "degraded": degraded,
             "degraded_sources": degraded_sources,
@@ -4109,6 +4663,9 @@ pub(crate) fn render_degraded_lines(envelope: &Value) -> String {
     text
 }
 
+/// The most a listed decision says of the options turned down for it.
+const TURNED_DOWN_CHARS: usize = 240;
+
 /// Render the `decisions.v1` envelope as typed `[DECISION]` lines.
 ///
 /// Missing typed fields render as `unknown` / `none`; nothing is inferred.
@@ -4194,11 +4751,10 @@ pub(crate) fn render_decisions_envelope(
                 // only when that is the field shown here.
                 let text_is_details =
                     node.get("content").is_none() && node.get("details").is_some();
-                let shown = answer.show_row(
+                let shown = answer.show(
                     content,
                     OneLine::Collapsed,
                     ReadCall::for_decision_row(node, list_workspace, text_is_details),
-                    None,
                     Some(row_offset),
                 );
                 if let Some(body) = shown.text {
@@ -4214,12 +4770,11 @@ pub(crate) fn render_decisions_envelope(
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
             {
-                // No call returns a rationale, so its line names none.
-                let shown = answer.show_row(
+                // `get_node` says why a decision was made.
+                let shown = answer.show(
                     rationale,
                     OneLine::LineFeedsAsSpaces,
-                    ReadCall::None,
-                    None,
+                    ReadCall::for_decision_row(node, list_workspace, true),
                     Some(row_offset),
                 );
                 match (shown.text, shown.marker) {
@@ -4232,6 +4787,18 @@ pub(crate) fn render_decisions_envelope(
                     (None, Some(marker)) => text.push_str(&format!("   rationale: {marker}\n")),
                     (None, None) => {}
                 }
+            }
+            // The options by name; the record says why each was rejected.
+            let turned_down: Vec<&str> = DecisionReason::of(node)
+                .turned_down
+                .into_iter()
+                .map(|(option, _)| option)
+                .collect();
+            if !turned_down.is_empty() {
+                text.push_str(&format!(
+                    "   turned down: {}\n",
+                    cut_line(&turned_down.join("; "), TURNED_DOWN_CHARS)
+                ));
             }
             let mut links = Vec::new();
             if let Some(value) = decision_str(node, &["superseded_by"]) {
@@ -5937,12 +6504,15 @@ impl MemoryTool {
                     .node_id
                     .ok_or_else(|| Error::Validation("node_id is required".to_string()))?;
                 let node_lookup = node_id.trim().to_string();
-                let node_listing = nodes_for_reference(
-                    &self.client,
-                    workspace_id,
-                    project_id,
-                    input.node_type.clone(),
+                let node_listing = unless_whole_id(
                     &node_lookup,
+                    nodes_for_reference(
+                        &self.client,
+                        workspace_id,
+                        project_id,
+                        input.node_type.clone(),
+                        &node_lookup,
+                    ),
                 )
                 .await?;
                 let found = match resolve_from_collection_lookup(
@@ -5975,12 +6545,15 @@ impl MemoryTool {
                     .node_id
                     .ok_or_else(|| Error::Validation("node_id is required".to_string()))?;
                 let node_lookup = node_id.trim().to_string();
-                let node_listing = nodes_for_reference(
-                    &self.client,
-                    workspace_id,
-                    project_id,
-                    input.node_type.clone(),
+                let node_listing = unless_whole_id(
                     &node_lookup,
+                    nodes_for_reference(
+                        &self.client,
+                        workspace_id,
+                        project_id,
+                        input.node_type.clone(),
+                        &node_lookup,
+                    ),
                 )
                 .await?;
                 let found = match resolve_from_collection_lookup(
@@ -6040,15 +6613,21 @@ impl MemoryTool {
                     .node_id
                     .ok_or_else(|| Error::Validation("node_id is required".to_string()))?;
                 let node_lookup = node_id.trim().to_string();
-                let node_listing = nodes_for_reference(
+                let delete_all = input.delete_all.unwrap_or(false);
+                let listing = nodes_for_reference(
                     &self.client,
                     workspace_id,
                     project_id,
                     input.node_type.clone(),
                     &node_lookup,
-                )
-                .await?;
-                if input.delete_all.unwrap_or(false) {
+                );
+                // A bulk delete counts the records it finds, by a whole id too.
+                let node_listing = if delete_all {
+                    listing.await?
+                } else {
+                    unless_whole_id(&node_lookup, listing).await?
+                };
+                if delete_all {
                     let matches = collect_bulk_delete_matches(
                         &node_listing,
                         &node_lookup,
@@ -6421,12 +7000,15 @@ impl MemoryTool {
                 let workspace_id = read_scope.workspace_id;
                 let project_id = read_scope.project_id;
                 let event_lookup = event_id.trim().to_string();
-                let events_listing = events_for_reference(
-                    &self.client,
-                    workspace_id,
-                    project_id,
-                    input.event_type.clone(),
+                let events_listing = unless_whole_id(
                     &event_lookup,
+                    events_for_reference(
+                        &self.client,
+                        workspace_id,
+                        project_id,
+                        input.event_type.clone(),
+                        &event_lookup,
+                    ),
                 )
                 .await?;
                 let found = match resolve_from_collection_lookup(
@@ -6480,12 +7062,15 @@ impl MemoryTool {
                 let workspace_id = read_scope.workspace_id;
                 let project_id = read_scope.project_id;
                 let event_lookup = event_id.trim().to_string();
-                let events_listing = events_for_reference(
-                    &self.client,
-                    workspace_id,
-                    project_id,
-                    input.event_type.clone(),
+                let events_listing = unless_whole_id(
                     &event_lookup,
+                    events_for_reference(
+                        &self.client,
+                        workspace_id,
+                        project_id,
+                        input.event_type.clone(),
+                        &event_lookup,
+                    ),
                 )
                 .await?;
                 let found = match resolve_from_collection_lookup(
@@ -6538,15 +7123,21 @@ impl MemoryTool {
                 let workspace_id = read_scope.workspace_id;
                 let project_id = read_scope.project_id;
                 let event_lookup = event_id.trim().to_string();
-                let events_listing = events_for_reference(
+                let delete_all = input.delete_all.unwrap_or(false);
+                let listing = events_for_reference(
                     &self.client,
                     workspace_id,
                     project_id,
                     input.event_type.clone(),
                     &event_lookup,
-                )
-                .await?;
-                if input.delete_all.unwrap_or(false) {
+                );
+                // A bulk delete counts the records it finds, by a whole id too.
+                let events_listing = if delete_all {
+                    listing.await?
+                } else {
+                    unless_whole_id(&event_lookup, listing).await?
+                };
+                if delete_all {
                     let matches = collect_bulk_delete_matches(
                         &events_listing,
                         &event_lookup,
@@ -6906,16 +7497,17 @@ impl MemoryTool {
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
                 let task_lookup = task_id.trim().to_string();
                 let plan_id = input_plan_id;
-                let task_listing = self
-                    .client
-                    .list_tasks(
+                let task_listing = unless_whole_id(
+                    &task_lookup,
+                    self.client.list_tasks(
                         workspace_id,
                         project_id,
                         plan_id,
                         None,
                         Some(100),
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &TASK,
                     LookupAction::READ,
@@ -6949,16 +7541,17 @@ impl MemoryTool {
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
                 let task_lookup = task_id.trim().to_string();
                 let plan_id = input_plan_id;
-                let task_listing = self
-                    .client
-                    .list_tasks(
+                let task_listing = unless_whole_id(
+                    &task_lookup,
+                    self.client.list_tasks(
                         workspace_id,
                         project_id,
                         plan_id,
                         None,
                         Some(100),
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let (action, hint) =
                     lookup::update_action(input.task_status.as_deref(), OPEN_TASK_STATUSES);
                 let found = match resolve_from_collection_lookup(
@@ -7054,16 +7647,17 @@ impl MemoryTool {
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
                 let task_lookup = task_id.trim().to_string();
                 let plan_id = input_plan_id;
-                let task_listing = self
-                    .client
-                    .list_tasks(
+                let task_listing = unless_whole_id(
+                    &task_lookup,
+                    self.client.list_tasks(
                         workspace_id,
                         project_id,
                         plan_id,
                         input.task_status.clone(),
                         Some(100),
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &TASK,
                     LookupAction::DELETE,
@@ -7261,9 +7855,9 @@ impl MemoryTool {
                     .todo_id
                     .ok_or_else(|| Error::Validation("todo_id is required".to_string()))?;
                 let todo_lookup = todo_id.trim().to_string();
-                let todo_listing = self
-                    .client
-                    .list_todos(ListTodosParams {
+                let todo_listing = unless_whole_id(
+                    &todo_lookup,
+                    self.client.list_todos(ListTodosParams {
                         workspace_id,
                         project_id,
                         status: input.todo_status.clone(),
@@ -7281,8 +7875,9 @@ impl MemoryTool {
                         completed_before: None,
                         limit: Some(100),
                         page: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &TODO,
                     LookupAction::READ,
@@ -7314,9 +7909,9 @@ impl MemoryTool {
                     .todo_id
                     .ok_or_else(|| Error::Validation("todo_id is required".to_string()))?;
                 let todo_lookup = todo_id.trim().to_string();
-                let todo_listing = self
-                    .client
-                    .list_todos(ListTodosParams {
+                let todo_listing = unless_whole_id(
+                    &todo_lookup,
+                    self.client.list_todos(ListTodosParams {
                         workspace_id,
                         project_id,
                         // `todo_status`, `todo_priority`, and `is_personal` are
@@ -7337,8 +7932,9 @@ impl MemoryTool {
                         completed_before: None,
                         limit: Some(100),
                         page: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await?;
                 let (action, hint) =
                     lookup::update_action(input.todo_status.as_deref(), OPEN_TODO_STATUSES);
                 let found = match resolve_from_collection_lookup(
@@ -7391,9 +7987,9 @@ impl MemoryTool {
                     .todo_id
                     .ok_or_else(|| Error::Validation("todo_id is required".to_string()))?;
                 let todo_lookup = todo_id.trim().to_string();
-                let todo_listing = self
-                    .client
-                    .list_todos(ListTodosParams {
+                let todo_listing = unless_whole_id(
+                    &todo_lookup,
+                    self.client.list_todos(ListTodosParams {
                         workspace_id,
                         project_id,
                         status: input.todo_status.clone(),
@@ -7411,8 +8007,9 @@ impl MemoryTool {
                         completed_before: None,
                         limit: Some(100),
                         page: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &TODO,
                     LookupAction::DELETE,
@@ -7438,9 +8035,9 @@ impl MemoryTool {
                     .todo_id
                     .ok_or_else(|| Error::Validation("todo_id is required".to_string()))?;
                 let todo_lookup = todo_id.trim().to_string();
-                let todo_listing = self
-                    .client
-                    .list_todos(ListTodosParams {
+                let todo_listing = unless_whole_id(
+                    &todo_lookup,
+                    self.client.list_todos(ListTodosParams {
                         workspace_id,
                         project_id,
                         status: input.todo_status.clone(),
@@ -7458,8 +8055,9 @@ impl MemoryTool {
                         completed_before: None,
                         limit: Some(100),
                         page: None,
-                    })
-                    .await?;
+                    }),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &TODO,
                     LookupAction::COMPLETE,
@@ -7630,16 +8228,17 @@ impl MemoryTool {
                     .diagram_id
                     .ok_or_else(|| Error::Validation("diagram_id is required".to_string()))?;
                 let diagram_lookup = diagram_id.trim().to_string();
-                let diagrams_listing = self
-                    .client
-                    .list_diagrams(
+                let diagrams_listing = unless_whole_id(
+                    &diagram_lookup,
+                    self.client.list_diagrams(
                         workspace_id,
                         project_id,
                         lookup_is_personal,
                         Some(100),
                         input.diagram_type.clone(),
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &DIAGRAM,
                     LookupAction::READ,
@@ -7665,17 +8264,18 @@ impl MemoryTool {
                     .diagram_id
                     .ok_or_else(|| Error::Validation("diagram_id is required".to_string()))?;
                 let diagram_lookup = diagram_id.trim().to_string();
-                let diagrams_listing = self
-                    .client
-                    .list_diagrams(
+                let diagrams_listing = unless_whole_id(
+                    &diagram_lookup,
+                    self.client.list_diagrams(
                         workspace_id,
                         project_id,
                         // `is_personal` is the new visibility here, not a filter.
                         update_lookup_is_personal,
                         Some(100),
                         input.diagram_type.clone(),
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &DIAGRAM,
                     LookupAction::UPDATE,
@@ -7724,16 +8324,17 @@ impl MemoryTool {
                     .diagram_id
                     .ok_or_else(|| Error::Validation("diagram_id is required".to_string()))?;
                 let diagram_lookup = diagram_id.trim().to_string();
-                let diagrams_listing = self
-                    .client
-                    .list_diagrams(
+                let diagrams_listing = unless_whole_id(
+                    &diagram_lookup,
+                    self.client.list_diagrams(
                         workspace_id,
                         project_id,
                         lookup_is_personal,
                         Some(100),
                         input.diagram_type.clone(),
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let found = match resolve_from_collection_lookup(
                     &DIAGRAM,
                     LookupAction::DELETE,
@@ -7966,6 +8567,8 @@ impl MemoryTool {
                 }
 
                 let text = format_doc_matches(query, &matches);
+                let mut matches = matches;
+                matches.iter_mut().for_each(slim_listed_doc);
                 let structured = serde_json::json!({
                     "query": query,
                     "matches": matches,
@@ -8026,6 +8629,7 @@ impl MemoryTool {
                 if let Some(content) = content.as_deref() {
                     check_doc_content_size(content)?;
                 }
+                let length = content.as_deref().map(|content| content.chars().count());
                 let params = UpdateDocParams {
                     title: input.title,
                     content,
@@ -8053,15 +8657,7 @@ impl MemoryTool {
                         }),
                     );
                 }
-                let text = match applied_ops {
-                    Some(count) => format!(
-                        "Doc updated: {} ({} edit{} applied).\nProgress: completed.",
-                        id,
-                        count,
-                        if count == 1 { "" } else { "s" }
-                    ),
-                    None => format!("Doc updated: {}.\nProgress: completed.", id),
-                };
+                let text = updated_doc_text(id, &result, applied_ops, length);
                 Ok(found.tool_result(text, result))
             }
             "delete_doc" => {
@@ -8223,7 +8819,7 @@ impl MemoryTool {
 
             // === Transcript Actions ===
             "list_transcripts" => {
-                let result = mcp_client::with_list_offset(
+                let mut result = mcp_client::with_list_offset(
                     input.offset,
                     self.client.list_transcripts(
                         workspace_id,
@@ -8237,6 +8833,8 @@ impl MemoryTool {
                 )
                 .await?;
                 let text = format_collection_page("transcripts", &result, input.offset, input.limit);
+                // Three listed conversations came to 435 KB.
+                drop_matched_conversations(&mut result);
                 Ok(ToolResult::with_structured(text, result))
             }
             "get_transcript" => {
@@ -8245,9 +8843,10 @@ impl MemoryTool {
                     .ok_or_else(|| Error::Validation("transcript_id is required".to_string()))?;
                 let id = Uuid::parse_str(&transcript_id)
                     .map_err(|_| Error::Validation("Invalid transcript_id UUID".to_string()))?;
-                let result = self.client.get_transcript(id).await?;
+                let mut result = self.client.get_transcript(id).await?;
                 consume_grounding_memory_tool(&self.session).await;
-                let text = format_transcript_detail(&result);
+                let text =
+                    show_transcript(&mut result, input.offset, input.limit, input.max_chars);
                 Ok(ToolResult::with_structured(text, result))
             }
             "search_transcripts" => {
@@ -9613,3 +10212,7 @@ mod tests;
 #[cfg(test)]
 #[path = "memory_excerpt_tests.rs"]
 mod excerpt_tests;
+
+#[cfg(test)]
+#[path = "memory_record_tests.rs"]
+mod record_tests;

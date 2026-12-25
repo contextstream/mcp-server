@@ -40,6 +40,7 @@ pub mod reminder;
 pub mod remote_checks;
 pub(crate) mod result_cache;
 pub mod review_capsule;
+mod row_text;
 pub mod run_deliveries;
 mod run_requirements;
 pub(crate) mod scope;

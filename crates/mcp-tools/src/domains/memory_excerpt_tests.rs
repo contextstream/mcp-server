@@ -192,7 +192,10 @@ async fn counts_and_cuts_are_of_the_text_the_client_receives() {
     assert_eq!(shown, "a".repeat(1_199), "the letter stays with its accent");
     assert_eq!(
         marker_lines(&text),
-        ["[1,199 of the 1,386 characters in this row are shown]"]
+        [format!(
+            "[1,199 of the 1,386 characters in this row are shown; read the record with {}]",
+            node_call(NODE)
+        )]
     );
 }
 
@@ -275,8 +278,8 @@ fn a_rationale_is_shown_when_the_row_carries_one_and_nothing_is_said_when_it_doe
     );
     assert!(marker_lines(&text).is_empty());
 
-    // A long one ends at a sentence. No call returns a rationale, so its
-    // line names none.
+    // A long one ends at a sentence, and its line names the call that
+    // returns it whole.
     let row = with(
         decision_row("One store."),
         json!({"structured": {"rationale": sentences(40)}}),
@@ -284,12 +287,12 @@ fn a_rationale_is_shown_when_the_row_carries_one_and_nothing_is_said_when_it_doe
     let text = rendered(vec![row]);
     assert!(
         text.contains(&format!(
-            "\n   rationale: {}\n   [1,188 of the 1,639 characters in this row are shown]\n   source=node",
-            sentences(29)
+            "\n   rationale: {}\n   [1,188 of the 1,639 characters in this row are shown; read the record with {}]\n   source=node",
+            sentences(29),
+            node_call(NODE)
         )),
         "{text}"
     );
-    assert!(!text.contains("memory("), "{text}");
 
     // A row with no rationale, an empty one, or no `structured` at all:
     // not a word about a rationale.
@@ -317,6 +320,37 @@ fn a_rationale_is_shown_when_the_row_carries_one_and_nothing_is_said_when_it_doe
     let text = rendered(vec![row.clone(), row]);
     let both = "\n   Required by the audit.\n   rationale: Required by the audit.\n";
     assert_eq!(text.matches(both).count(), 2, "{text}");
+}
+
+/// A reader of the list sees that there were other options, and which; the
+/// record says why each was rejected.
+#[test]
+fn a_decision_names_the_options_that_were_turned_down() {
+    let line = |alternatives: Value| {
+        let text = rendered(vec![with(
+            decision_row("One store."),
+            json!({"structured": {"rationale": "Easier to back up.",
+                                  "alternatives": alternatives}}),
+        )]);
+        text.lines()
+            .find(|line| line.starts_with("   turned down: "))
+            .map(str::to_string)
+    };
+    assert_eq!(
+        line(
+            json!([{"option": "Two\nstores", "rejected_reason": "They drift apart."},
+                    "A queue", {"option": " "}, {"note": "none"}])
+        )
+        .as_deref(),
+        Some("   turned down: Two stores; A queue")
+    );
+    for none in [json!([]), Value::Null, json!("A queue")] {
+        assert_eq!(line(none), None);
+    }
+    let many: Vec<String> = (10..50).map(|n| format!("Option {n}")).collect();
+    let cut = line(json!(many)).expect("the options");
+    assert!(cut.starts_with("   turned down: Option 10; Option 11; "));
+    assert!(cut.ends_with(" of 438 characters]"), "{cut}");
 }
 
 #[test]

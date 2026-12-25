@@ -7,8 +7,7 @@
 //!   No cut falls inside a character or a grapheme cluster.
 //! - One line under a cut text says how many characters are shown of how many
 //!   the row carries. It names a call only for a decision node whose shown
-//!   text is the field that call returns ([`ReadCall`]); a row with no call
-//!   and no id in its title line gives its id there.
+//!   text that call returns ([`ReadCall`]).
 //! - One answer shows up to [`ANSWER_CHARS`] characters of the texts longer
 //!   than [`ALWAYS_SHOWN_CHARS`] ([`AnswerText`]). From the first such text
 //!   that does not fit, each such text shows at most its first
@@ -312,25 +311,25 @@ impl<'a> ReadCall<'a> {
     /// For a row of the decision read model (`GET /memory/decisions`).
     ///
     /// `workspace` is the workspace the list was read in, as the API's
-    /// answer states it, and `text_is_details` says that the text shown is
-    /// the row's `details`, the field `get_node` prints. A call is named
-    /// when all of this holds; one doubt and there is none:
+    /// answer states it, and `get_node_says_it` says that the text shown is
+    /// one `get_node` prints: the row's `details`, or why it was made. A call
+    /// is named when all of this holds; one doubt and there is none:
     /// - the list's workspace is known, so the call can carry it;
     /// - the row's `source` is `node` and its `id` is a UUID;
     /// - the row names no other node, no other workspace, and is not marked
     ///   as a linked workspace's or as deleted;
-    /// - the text shown is `details`.
+    /// - `get_node` prints the text shown.
     pub fn for_decision_row(
         row: &'a Value,
         workspace: Option<&'a Value>,
-        text_is_details: bool,
+        get_node_says_it: bool,
     ) -> Self {
         let (Some(id), Some(workspace_id)) = (uuid_str(row.get("id")), uuid_str(workspace)) else {
             return Self::None;
         };
         let is_node = row.get("source").and_then(Value::as_str) == Some("node");
         let deleted = row.get("deleted_at").is_some_and(|at| !at.is_null());
-        if text_is_details
+        if get_node_says_it
             && is_node
             && !deleted
             && names_no_other(row, "node_id", id)
@@ -409,28 +408,14 @@ impl AnswerText {
 
     /// What the answer shows of `text`, displayed as `line`.
     ///
-    /// `listed_id` is the row's own id for a row whose title line does not
-    /// show one: the line under a cut text gives it when no call is named,
-    /// so the record can be found again.
+    /// `list_offset` is for a row of a list that can be read on from a
+    /// position: the `offset` at which the list starts with this row. A row
+    /// past the answer's limit says it.
     pub fn show(
         &mut self,
         text: &str,
         line: OneLine,
         call: ReadCall<'_>,
-        listed_id: Option<&str>,
-    ) -> Shown {
-        self.show_row(text, line, call, listed_id, None)
-    }
-
-    /// As [`AnswerText::show`], for a row of a list that can be read on
-    /// from a position: `list_offset` is the `offset` at which the list
-    /// starts with this row. A row past the answer's limit says it.
-    pub fn show_row(
-        &mut self,
-        text: &str,
-        line: OneLine,
-        call: ReadCall<'_>,
-        listed_id: Option<&str>,
         list_offset: Option<usize>,
     ) -> Shown {
         let cut = excerpt(text, line, ITEM_CHARS);
@@ -459,11 +444,10 @@ impl AnswerText {
             self.remaining -= cut.shown_chars;
             (cut, String::new())
         };
-        let mut tail = match (call.written(), listed_id) {
-            (Some(call), _) => format!("; {call}"),
-            (None, Some(id)) => format!("; id: {}", super::display_title::one_line(id)),
-            (None, None) => String::new(),
-        };
+        let mut tail = call
+            .written()
+            .map(|call| format!("; {call}"))
+            .unwrap_or_default();
         if let (true, Some(offset)) = (self.full, list_offset) {
             tail.push_str(&format!(
                 "; the list goes on from here with offset={offset}"
@@ -913,12 +897,7 @@ mod tests {
             shown.marker.as_deref(),
             Some("[1,188 of the 1,639 characters in this row are shown; read the record with memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\", workspace_id=\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\")]")
         );
-        // A row with no call gives its id when it has one, else the counts.
-        let shown = answer.show(&text, OneLine::Collapsed, ReadCall::None, Some(EVENT));
-        assert_eq!(
-            shown.marker.as_deref(),
-            Some("[1,188 of the 1,639 characters in this row are shown; id: 22222222-2222-4222-8222-222222222222]")
-        );
+        // A row with no call gives the counts.
         let shown = answer.show(&text, OneLine::Collapsed, ReadCall::None, None);
         assert_eq!(
             shown.marker.as_deref(),
@@ -930,7 +909,7 @@ mod tests {
             (shown.text.as_deref(), shown.marker),
             (Some("Short."), None)
         );
-        let shown = answer.show(" \n ", OneLine::Collapsed, node_call(), Some(NODE));
+        let shown = answer.show(" \n ", OneLine::Collapsed, node_call(), None);
         assert_eq!((shown.text.as_deref(), shown.marker), (Some(""), None));
     }
 
@@ -948,17 +927,11 @@ mod tests {
         // The sixteenth does not fit: it shows its first 200 characters, as
         // much as before there was a limit, with its call; a row of a list
         // says where the list goes on.
-        let shown = answer.show_row(&text, OneLine::Collapsed, node_call(), None, Some(15));
+        let shown = answer.show(&text, OneLine::Collapsed, node_call(), Some(15));
         assert_eq!(shown.text, Some("x".repeat(ALWAYS_SHOWN_CHARS)));
         assert_eq!(
             shown.marker.as_deref(),
             Some("[200 of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; read the record with memory(action=\"get_node\", node_id=\"11111111-1111-4111-8111-111111111111\", workspace_id=\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"); the list goes on from here with offset=15]")
-        );
-        // A row with no call gives the id it has, when it has one.
-        let shown = answer.show(&text, OneLine::Collapsed, ReadCall::None, Some(EVENT));
-        assert_eq!(
-            shown.marker.as_deref(),
-            Some("[200 of the 1,200 characters in this row are shown: this answer shows at most 18,000 characters of longer texts; id: 22222222-2222-4222-8222-222222222222]")
         );
         // At a word end when there is one.
         let words = "word ".repeat(300);

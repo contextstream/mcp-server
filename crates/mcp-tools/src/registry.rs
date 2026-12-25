@@ -962,6 +962,16 @@ pub(crate) fn drop_control_characters(mut result: ToolResult) -> ToolResult {
     result
 }
 
+/// The last step of every call: the answer without control characters, in the
+/// form its reader reads ([`crate::text_answers`]).
+fn answer_for_its_reader(asked: &crate::text_answers::Call, result: ToolResult) -> ToolResult {
+    crate::text_answers::for_its_reader(
+        asked,
+        drop_control_characters(result),
+        &crate::wire_tokens::current_wire_response_context(),
+    )
+}
+
 impl ToolRegistry {
     /// Create a new tool registry.
     pub fn new(config: &Config) -> Self {
@@ -1282,6 +1292,7 @@ impl ToolRegistry {
         refuse_mistyped_arguments(name, &tool.input_schema, &input)?;
         ignore_placeholder_scope_ids(name, &mut input);
         let undeclared = crate::input_shape::undeclared_arguments(&tool.input_schema, &input);
+        let asked = crate::text_answers::Call::of(name, &input);
 
         // Attribute downstream server-side compliance events to the agent's
         // model: resolve it from the file-backed session model cache (warmed by
@@ -1329,7 +1340,7 @@ impl ToolRegistry {
             self.report_activation_outcome(name, tool.metadata.category.as_str(), outcome.as_ref())
                 .await;
         }
-        outcome.map(drop_control_characters)
+        outcome.map(|result| answer_for_its_reader(&asked, result))
     }
 
     fn report_acceleration_observation(
@@ -1695,6 +1706,7 @@ impl ToolRegistry {
         refuse_mistyped_arguments(name, &operation.input_schema, &input)?;
         ignore_placeholder_scope_ids(name, &mut input);
         let undeclared = crate::input_shape::undeclared_arguments(&operation.input_schema, &input);
+        let asked = crate::text_answers::Call::of(name, &input);
 
         let observation =
             acceleration_observation_request(name, &input).map(|request| (request, Instant::now()));
@@ -1713,7 +1725,7 @@ impl ToolRegistry {
             outcome.as_ref(),
         )
         .await;
-        outcome.map(drop_control_characters)
+        outcome.map(|result| answer_for_its_reader(&asked, result))
     }
 
     /// Get operation count (router mode).

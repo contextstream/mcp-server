@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Long answers reach your agent on the hosted server.** Claude Code, VS Code and Codex show their model an answer's structured part whenever there is one. For a long list or record that part is often larger than the client accepts, so the agent got an error or a file in place of the answer. What `memory`, `session`, `entity` and `coordination` read and save now goes to coding agents as text alone, as the local server has always sent it. What only the structured part said is now in the text, on both servers; the entries below name it.
+  - An answer of another tool goes out as text alone too when its structured part is larger than 40 KB and the text has something to say. A line in the answer says so.
+  - Programs, chat apps and clients the server does not know still get both parts.
+  - Migration: a program that gives a coding agent's name as its `clientInfo.name` and reads `structuredContent` should give a name of its own.
+- **Messages from other agents show up on the hosted server while an agent works.** A coordination notice that arrives during a call is added to the text of its answer, which these clients did not show.
+- **Memory search lists the closest memories first.** Documents that only share words with the question stood before every memory, and a page of them left no room for one. Such a document now comes after every second memory. A hit shows up to 1,200 characters from the passage that answers the question, where it showed at most 400, and the answer names the call that returns a whole record.
+- **Recall lists every row it counts.** The text listed half of them, without their ids. Each row now has its id and up to 1,200 characters. The answer says when a part of the recall did not finish in time, and which linked workspaces it read.
+- **Long records can be read to their end.** A text that is cut says how much of it is shown and which call returns the rest.
+  - `get_plan` shows all goals, steps and tasks with their descriptions. It stopped at 20 tasks.
+  - `get_transcript` takes `offset`, `limit` and `max_chars`. It showed 40 messages of a conversation and no more.
+  - `entity(action="get")` takes `offset` when a record's fields are longer than one answer.
+  - `get_lessons` shows when a lesson applies and what it cost, not only its rule.
+- **A decision says why it was made.** `get_node` and `get_event` show the rationale and the options that were turned down, and `memory(action="decisions")` names those options.
+- **Lists say when.** A listed event, node, task, todo, doc, diagram, transcript, ticket or handoff shows the day it is from. A ticket also shows its priority, due day and labels, and a doc its length. `limit` and `offset` inside the `query` of an `entity` list are no longer ignored.
+- **The inbox lists every notice and item.** The text named five notices. Each notice now has the call that acknowledges it, and each item what it says. `coordination(action="agents")` shows what each agent is doing.
+- **A record named by its whole id is read at once.** For a node, event, task, todo or diagram, the server first listed 100 records to match the id against. That took longer and needed a workspace. A short id or a title is still matched.
+- **`session(action="ground")` names the skills that match and the newest media,** and `session(action="summary")` says what the workspace holds instead of "No summary available."
+- **Smaller structured parts, for every client.** Migration:
+  - `memory(action="search")` no longer holds `raw_memory_search`. The rows of `doc_matches` hold no bodies, and `resolved_doc` holds the part of the doc that the text shows.
+  - `get_transcript` holds the messages it shows, and `messages_window` says which these are. `list_transcripts` leaves the messages out.
+  - `list_plans` leaves out `content` and the descriptions of steps. `get_plan` returns them.
 - **A refused argument no longer slows the next call.** On a local install with a client that speaks the MCP version of July 28, 2026, a call refused only for its arguments made the next call start a new session, twelve requests before its own. The session is now kept when the API refused nothing and it already has a workspace and a project.
 - **`studio`, `questions` and `agents` take less room in the tool list.** They are listed only for the accounts they are offered to, and still carried their whole manuals there: `studio` alone 27 KB. The manuals now come from `help(action="reference", topic="studio")`, as those of the other tools do since 1.0.211. The ContextStudio connector lists no `help`, so it keeps the manual in its list.
 - **Lists say what they leave out.** A list of tickets or incidents says that finished ones are not in it and how to list them; "No tickets found." read as if a resolved ticket did not exist. A team list names the workspaces it could not read, and is an error when none could be read, instead of "No team tasks found."

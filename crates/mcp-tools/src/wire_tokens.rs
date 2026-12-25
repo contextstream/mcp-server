@@ -183,6 +183,10 @@ pub struct WireResponseContext {
     /// established text-only payload unless a bounded recovery response opts
     /// in explicitly.
     pub include_structured: bool,
+    /// The call comes from a coding agent's client, whose model reads the
+    /// answer: one whose text says everything goes out as its text
+    /// (`crate::text_answers`).
+    pub model_reads_text: bool,
     observation: WireTokenObservation,
 }
 
@@ -198,6 +202,7 @@ impl WireResponseContext {
             call_title,
             call_icon,
             include_structured: true,
+            model_reads_text: crate::client_identity::model_reads_tool_text(),
             observation: WireTokenObservation::default(),
         }
     }
@@ -213,6 +218,7 @@ impl WireResponseContext {
             call_title,
             call_icon,
             include_structured: false,
+            model_reads_text: false,
             observation: WireTokenObservation::default(),
         }
     }
@@ -224,6 +230,7 @@ impl WireResponseContext {
             call_title,
             call_icon,
             include_structured: true,
+            model_reads_text: false,
             observation: WireTokenObservation::default(),
         }
     }
@@ -235,6 +242,7 @@ impl WireResponseContext {
             call_title: None,
             call_icon: None,
             include_structured: true,
+            model_reads_text: false,
             observation: WireTokenObservation::default(),
         }
     }

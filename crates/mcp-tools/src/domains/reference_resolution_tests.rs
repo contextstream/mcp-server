@@ -266,8 +266,9 @@ async fn update_doc_resolves_one_clear_title_and_says_which_doc_it_took() {
         .expect("update");
     assert!(!result.is_error);
     assert!(text_of(&result).starts_with(&format!(
-        "Resolved \"the deploy runbook doc\" to doc **Deploy runbook** (id: {runbook}).\n\nDoc updated: {runbook}."
+        "Resolved \"the deploy runbook doc\" to doc **Deploy runbook** (id: {runbook}).\n\nDoc updated: {runbook}"
     )));
+    assert!(text_of(&result).contains("(1 characters now).\nProgress: completed."));
     assert_eq!(
         result.structured_content.as_ref().unwrap()["lookup_resolution"],
         json!({
@@ -1461,6 +1462,93 @@ async fn a_doc_reference_that_names_nothing_names_doc_id() {
             "{input}: {text}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// A whole id
+// ---------------------------------------------------------------------------
+
+/// A whole id names its record by itself, so the record is all the API is
+/// asked for. A hundred records used to be listed first, which decided
+/// nothing and needed a workspace.
+#[tokio::test]
+async fn a_whole_id_is_not_looked_up_in_a_listing() {
+    let id = Uuid::new_v4();
+    let record = json!({"id": id, "title": "Ledger", "summary": "Ledger", "node_type": "fact",
+                        "event_type": "note", "status": "pending", "content": "The ledger moved."});
+    let mut routes = Vec::new();
+    for path in [
+        "memory/nodes",
+        "memory/events",
+        "tasks",
+        "todos",
+        "diagrams",
+    ] {
+        for method in ["GET", "PATCH", "PUT", "POST", "DELETE"] {
+            routes.push(route(
+                method,
+                &format!("/api/v1/{path}/{id}"),
+                200,
+                record.clone(),
+            ));
+        }
+    }
+    let api = Api::start(routes).await;
+    for (kind, path, actions) in [
+        ("node", "memory/nodes", &["get", "update", "delete"][..]),
+        ("event", "memory/events", &["get", "update", "delete"][..]),
+        ("task", "tasks", &["get", "update", "delete"][..]),
+        (
+            "todo",
+            "todos",
+            &["get", "update", "complete", "delete"][..],
+        ),
+        ("diagram", "diagrams", &["get", "update", "delete"][..]),
+    ] {
+        for action in actions {
+            let mut call = json!({"action": format!("{action}_{kind}"), "workspace_id": api.ws});
+            call[format!("{kind}_id")] = json!(id);
+            if *action == "update" {
+                call["title"] = json!("The ledger");
+            }
+            let before = api.mock.requests().len();
+            let result = api
+                .memory()
+                .execute(call)
+                .await
+                .unwrap_or_else(|error| panic!("{action}_{kind}: {error}"));
+            assert!(!result.is_error, "{action}_{kind}: {}", text_of(&result));
+            let asked = api.mock.requests().split_off(before);
+            assert!(
+                matches!(asked.as_slice(), [one] if one.contains(&format!("/api/v1/{path}/{id}"))),
+                "{action}_{kind} asked for {asked:?}"
+            );
+        }
+    }
+}
+
+/// A bulk delete says how many records it found, so it lists them also when
+/// it is given a whole id.
+#[tokio::test]
+async fn a_bulk_delete_by_a_whole_id_still_counts_what_it_found() {
+    let node = Uuid::new_v4();
+    let api = Api::start_with(|ws| {
+        node_routes(
+            ws,
+            json!([{"id": node, "title": "Ledger", "node_type": "fact"}]),
+        )
+    })
+    .await;
+    let result = api
+        .memory()
+        .execute(
+            json!({"action": "delete_node", "node_id": node, "delete_all": true,
+                        "workspace_id": api.ws}),
+        )
+        .await
+        .expect("the node is deleted");
+    assert_eq!(result.structured_content.as_ref().unwrap()["deleted"], 1);
+    assert!(api.saw(&format!("DELETE /api/v1/memory/nodes/{node}")));
 }
 
 // ---------------------------------------------------------------------------

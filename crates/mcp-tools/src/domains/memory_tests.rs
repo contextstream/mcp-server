@@ -119,7 +119,11 @@ mod degraded_memory_search_tests {
         if let Some(structured) = result.structured_content.as_ref() {
             assert_eq!(structured["degraded"], true);
             assert_eq!(structured["degraded_sources"], json!(["memory"]));
-            assert_eq!(structured["raw_memory_search"]["degraded"], true);
+            assert_eq!(
+                structured["memory_degraded_reason"],
+                "memory_search_unavailable"
+            );
+            assert_eq!(structured["memory_results"], json!([]));
             assert_eq!(structured["doc_matches"], json!([]));
         }
 
@@ -1550,8 +1554,8 @@ mod memory_result_normalization_tests {
 /// event's text in `metadata.content_preview`, cut by the API at 1,024 bytes
 /// with no mark; a stop hook's note is that cut JSON of eight keys; a node's
 /// text in `metadata.details`. The text shows each hit's part that answers
-/// the query, within a bound that shrinks as hits grow; the structured half
-/// keeps its preview as before.
+/// the query, within a bound that shrinks as hits grow, for docs as for
+/// memories; the structured half keeps its preview as before.
 mod memory_search_answer_tests {
     use super::{gives_a_reason, MemorySearchTool, TestFixtures, ToolHandler};
     use mcp_client::ContextStreamClient;
@@ -1563,6 +1567,17 @@ mod memory_search_answer_tests {
     /// search answers `hits` and whose docs list is empty: the text and the
     /// structured half.
     async fn search(query: &str, limit: usize, hits: Vec<Value>) -> (String, Value) {
+        search_with_docs(query, limit, hits, Vec::new()).await
+    }
+
+    /// [`search`], with the docs the server's own doc search finds. Each is
+    /// also what `GET /docs/<id>` answers.
+    async fn search_with_docs(
+        query: &str,
+        limit: usize,
+        hits: Vec<Value>,
+        docs: Vec<Value>,
+    ) -> (String, Value) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind memory search listener");
@@ -1577,9 +1592,18 @@ mod memory_search_answer_tests {
                 let read = socket.read(&mut buffer).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                 let line = request.lines().next().unwrap_or_default();
+                let one = docs
+                    .iter()
+                    .find(|doc| line.contains(&format!("/docs/{} ", doc["id"].as_str().unwrap())));
                 let reply = if line.starts_with("POST /api/v1/memory/search ") {
                     body.clone()
+                } else if let Some(doc) = one {
+                    doc.to_string()
+                } else if line.contains("query=") {
+                    json!({"items": docs}).to_string()
                 } else {
+                    // The sweep over titles asks for no bodies.
+                    assert!(line.contains("include_content=false"), "{line}");
                     json!({"items": []}).to_string()
                 };
                 let response = format!(
@@ -1630,6 +1654,16 @@ mod memory_search_answer_tests {
         json!({"id": id, "result_type": "Event", "score": score, "highlights": [],
                "metadata": {"content_preview": preview, "event_type": "manual_note",
                             "title": title, "occurred_at": "2026-01-01T00:00:00Z"}})
+    }
+
+    fn node_hit(id: &str, title: &str, details: &str, score: f64) -> Value {
+        json!({"id": id, "result_type": "KnowledgeNode", "score": score, "highlights": [],
+               "title": title, "metadata": {"details": details, "node_type": "decision"}})
+    }
+
+    fn doc(id: &str, title: &str, content: &str) -> Value {
+        json!({"id": id, "title": title, "content": content, "doc_type": "runbook",
+               "updated_at": "2026-02-03T04:05:06Z"})
     }
 
     /// The lines a hit shows under its title, joined.
@@ -1697,21 +1731,20 @@ mod memory_search_answer_tests {
         assert!(!text.contains("model-1"), "{text}");
     }
 
-    /// Each hit's excerpt is bounded, the bound shrinking as hits grow (400
-    /// characters for up to 3 hits, 240 up to 6, 160 above), and all
-    /// excerpts together hold at most 1,600 characters. The excerpt is
-    /// written once, in the text (what clients show the model); the
-    /// structured half keeps its preview as before (none for an event).
+    /// Each hit's excerpt is bounded: 1,200 characters, and an equal share of
+    /// the 6,000 all excerpts together may hold. The excerpt is written once,
+    /// in the text; the structured half keeps its preview as before (none for
+    /// an event).
     #[tokio::test]
     async fn the_answer_is_bounded_and_the_excerpt_is_written_once() {
-        for (limit, per_hit) in [(5usize, 240usize), (10, 160), (25, 160)] {
+        for (limit, per_hit) in [(5usize, 1_200usize), (10, 600), (25, 240)] {
             let hits: Vec<Value> = (0..limit)
                 .map(|n| {
                     let mut body = String::new();
-                    while body.len() < 1000 {
+                    while body.len() < 3000 {
                         body.push_str("The release gate checks each signature against the key list before it publishes a build. ");
                     }
-                    event_hit(&format!("event-{n:02}"), &format!("Release note {n:02}"), &api_cut(&body), 1.0 - n as f64 / 100.0)
+                    node_hit(&format!("node-{n:02}"), &format!("Release note {n:02}"), &body, 1.0 - n as f64 / 100.0)
                 })
                 .collect();
             let query = format!("how does the release gate check signatures ({limit})");
@@ -1719,14 +1752,21 @@ mod memory_search_answer_tests {
             let excerpts: Vec<String> = (0..limit)
                 .map(|n| hit_excerpt(&text, &format!("Release note {n:02}")))
                 .collect();
+            // A row shows a little more where the ones before it stopped at a
+            // sentence end short of their share.
+            let most = (per_hit + per_hit / 4).min(1_200);
             for excerpt in &excerpts {
-                assert!(excerpt.chars().count() <= per_hit + 8, "{limit}: {excerpt}");
+                assert!(excerpt.chars().count() <= most + 8, "{limit}: {excerpt}");
             }
             let total: usize = excerpts.iter().map(|e| e.chars().count()).sum();
-            assert!(total <= 1_600 + 8 * limit, "{limit}: {total}");
-            assert!(!excerpts[0].is_empty(), "{text}");
+            assert!(total <= 6_000 + 8 * limit, "{limit}: {total}");
+            // Every row says something, the last one as much as the first.
+            for excerpt in &excerpts {
+                assert!(excerpt.chars().count() > per_hit / 2, "{limit}: {excerpt}");
+            }
             for row in structured["results"].as_array().unwrap() {
-                assert!(row["preview"].is_null(), "{limit}: {row}");
+                let preview = row["preview"].as_str().unwrap_or_default();
+                assert!(preview.chars().count() <= 153, "{limit}: {row}");
             }
             eprintln!(
                 "memory search answer, {limit} long hits: text {} bytes, structured results {} bytes, whole structured {} bytes",
@@ -1744,19 +1784,19 @@ mod memory_search_answer_tests {
     async fn the_reason_comes_first_and_cuts_are_marked() {
         let long_before = format!(
             "The settings page lists the option under the push rules {} and nothing else",
-            "with a help text that names the rule ".repeat(9)
+            "with a help text that names the rule ".repeat(30)
         );
         let reason =
             "I chose this because you said every way of writing to the branch must respect it.";
         let body = format!(
             "{long_before}. {reason} {}",
-            "The help text links to the docs page for signing keys and names the rule it belongs to. ".repeat(6)
+            "The help text links to the docs page for signing keys and names the rule it belongs to. ".repeat(14)
         );
-        assert!(body.len() > 400);
+        assert!(body.len() > 1_200);
         let (text, _) = search(
             "why can an admin push not get around the signed commits rule",
             5,
-            vec![event_hit("event-reason", "Signed commits", &body, 0.5)],
+            vec![node_hit("node-reason", "Signed commits", &body, 0.5)],
         )
         .await;
         let excerpt = hit_excerpt(&text, "Signed commits");
@@ -1769,14 +1809,14 @@ mod memory_search_answer_tests {
     /// verbatim (a `-5` and a `--force` keep their dashes).
     #[tokio::test]
     async fn the_splitter_knows_abbreviations_list_numbers_and_keeps_the_text() {
-        let filler = "The queue worker reads the ledger balance once per job and stores the answer in the cache for later reads. ".repeat(3);
+        let filler = "The queue worker reads the ledger balance once per job and stores the answer in the cache for later reads. ".repeat(12);
         let body = format!(
             "{filler}We block it because, e.g. the hook fails on a missing key, i.e. the push is refused. {filler}"
         );
         let (text, _) = search(
             "why do we block it at the hook",
             5,
-            vec![event_hit("event-eg", "Hook rule", &body, 0.5)],
+            vec![node_hit("node-eg", "Hook rule", &body, 0.5)],
         )
         .await;
         let excerpt = hit_excerpt(&text, "Hook rule");
@@ -1791,7 +1831,7 @@ mod memory_search_answer_tests {
         let (text, _) = search(
             "why is --force banned",
             5,
-            vec![event_hit("event-force", "Force rule", &body, 0.5)],
+            vec![node_hit("node-force", "Force rule", &body, 0.5)],
         )
         .await;
         let excerpt = hit_excerpt(&text, "Force rule");
@@ -1801,6 +1841,135 @@ mod memory_search_answer_tests {
             ),
             "{excerpt}"
         );
+    }
+
+    /// A doc shows the passage that answers the query, however deep it
+    /// stands, the day it is from and its length; its body is in neither
+    /// half. The title is not repeated as its first line.
+    #[tokio::test]
+    async fn a_doc_shows_the_passage_that_answers_not_its_first_lines() {
+        let answer =
+            "A replica is promoted with the promote command, after the lag has reached zero.";
+        let filler =
+            "This paragraph is about the colours of the settings page and its help texts.\n\n";
+        let content = format!(
+            "# Storage notes\n\n{}## Failover\n\n{answer}\n\n{}",
+            filler.repeat(1_200),
+            filler.repeat(400)
+        );
+        assert!(content.len() > 90_000);
+        let (text, structured) = search_with_docs(
+            "how is a replica promoted when the lag is zero",
+            5,
+            vec![node_hit(
+                "node-1",
+                "Lag of a replica",
+                "The lag of a replica is measured once a minute.",
+                0.7,
+            )],
+            vec![doc("doc-1", "Storage notes", &content)],
+        )
+        .await;
+        let excerpt = hit_excerpt(&text, "Storage notes");
+        assert!(excerpt.contains(answer), "{excerpt}");
+        assert!(excerpt.starts_with("..."), "{excerpt}");
+        assert!(excerpt.ends_with("..."), "{excerpt}");
+        assert!(excerpt.chars().count() <= 1_200 + 8, "{excerpt}");
+        assert!(
+            text.contains(&format!(
+                "2. [doc/runbook] **Storage notes** (id: doc-1) — updated 2026-02-03, {} characters\n",
+                super::group_digits(content.chars().count())
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("1. [node/decision] **Lag of a replica** (id: node-1)\n   The lag of a replica is measured once a minute.\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("memory(action=\"get_doc\", doc_id=\"<id>\") for doc/…, memory(action=\"get_node\", node_id=\"<id>\") for node/…."),
+            "{text}"
+        );
+        assert!(structured.get("raw_memory_search").is_none());
+        let listed = &structured["doc_matches"][0];
+        assert!(listed.get("content").is_none(), "{listed}");
+        assert_eq!(listed["content_chars"], content.chars().count());
+        assert!(structured.to_string().len() < 4_000, "{structured}");
+
+        // A short doc shows from its first line on, without the title again.
+        let (text, _) = search_with_docs(
+            "colours of the settings page",
+            5,
+            Vec::new(),
+            vec![doc(
+                "doc-2",
+                "Help texts",
+                "# Help texts\n\nThe settings page has two colours.",
+            )],
+        )
+        .await;
+        assert_eq!(
+            hit_excerpt(&text, "Help texts"),
+            "The settings page has two colours.",
+            "{text}"
+        );
+    }
+
+    /// The day a memory is from stands beside its title: when it happened, or
+    /// since when it holds.
+    #[tokio::test]
+    async fn a_memory_shows_the_day_it_is_from() {
+        let mut node = node_hit(
+            "node-1",
+            "Deploys run on Tuesdays",
+            "Since the last outage.",
+            0.7,
+        );
+        node["valid_from"] = json!("2026-03-04T05:06:07Z");
+        let (text, _) = search(
+            "when do deploys run",
+            5,
+            vec![
+                node,
+                event_hit("event-1", "Deploy done", "It took nine minutes.", 0.6),
+            ],
+        )
+        .await;
+        assert!(
+            text.contains("**Deploys run on Tuesdays** (id: node-1) — 2026-03-04\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2. [event/manual_note] **Deploy done** (id: event-1) — 2026-01-01\n"),
+            "{text}"
+        );
+    }
+
+    /// A query that names a doc shows one part of it, with the call for the
+    /// next part; both halves hold the same part.
+    #[tokio::test]
+    async fn a_named_doc_shows_one_part_and_the_call_for_the_next() {
+        let id = "33333333-3333-4333-8333-333333333333";
+        let content = "One line of the runbook.\n".repeat(2_000);
+        let (text, structured) = search_with_docs(
+            "Database failover runbook",
+            5,
+            Vec::new(),
+            vec![doc(id, "Database failover runbook", &content)],
+        )
+        .await;
+        assert!(
+            text.contains(&format!(
+                "[OUTPUT_BUDGET] Showing characters 0–12,000 of 50,000. memory(action=\"get_doc\", doc_id=\"{id}\", offset=12000) returns the next part."
+            )),
+            "{text}"
+        );
+        assert!(text.len() < 16_000, "{}", text.len());
+        assert_eq!(
+            structured["resolved_doc"]["content_window"]["next_offset"],
+            12_000
+        );
+        assert!(structured.to_string().len() < 16_000);
     }
 
     #[test]
@@ -3995,23 +4164,24 @@ mod transcript_match_tests {
         use super::{transcript_scan_pieces, TRANSCRIPT_MATCH_SCAN_BYTES};
         let a = "a".repeat(100_000);
         let b = "b".repeat(100_000);
-        let pieces = transcript_scan_pieces(&[a.as_str(), "middle", b.as_str()]);
+        let pieces = transcript_scan_pieces(&[(1, a.as_str()), (2, "middle"), (3, b.as_str())]);
         assert_eq!(pieces.len(), 2, "the middle message is not read");
-        assert!(pieces[0].starts_with('a') && pieces[1].starts_with('b'));
+        assert!(pieces[0].1.starts_with('a') && pieces[1].1.starts_with('b'));
+        assert_eq!((pieces[0].0, pieces[1].0), (1, 3));
         assert_eq!(
-            pieces.iter().map(|piece| piece.len()).sum::<usize>(),
+            pieces.iter().map(|(_, piece)| piece.len()).sum::<usize>(),
             TRANSCRIPT_MATCH_SCAN_BYTES
         );
         // Three bytes a character: the cut lands on a character boundary.
         let euros = "€".repeat(40_000);
-        let pieces = transcript_scan_pieces(&[euros.as_str()]);
+        let pieces = transcript_scan_pieces(&[(1, euros.as_str())]);
         assert_eq!(pieces.len(), 1);
-        assert!(pieces[0].len() <= TRANSCRIPT_MATCH_SCAN_BYTES / 2);
-        assert!(pieces[0].len() > TRANSCRIPT_MATCH_SCAN_BYTES / 2 - 3);
-        assert!(pieces[0].chars().all(|c| c == '€'));
+        assert!(pieces[0].1.len() <= TRANSCRIPT_MATCH_SCAN_BYTES / 2);
+        assert!(pieces[0].1.len() > TRANSCRIPT_MATCH_SCAN_BYTES / 2 - 3);
+        assert!(pieces[0].1.chars().all(|c| c == '€'));
         // Within the budget, every message is read, in order.
-        let pieces = transcript_scan_pieces(&["one", "two", "three"]);
-        assert_eq!(pieces, ["one", "two", "three"]);
+        let all = [(1, "one"), (2, "two"), (3, "three")];
+        assert_eq!(transcript_scan_pieces(&all), all);
     }
 
     /// Review: a literal query's excerpt is found wherever the transcript holds
@@ -4076,6 +4246,281 @@ mod transcript_match_tests {
             text.contains("…Please Create the t4 directory now.…"),
             "{text}"
         );
+    }
+}
+
+/// A list is read to pick a record: each row says its state, the day it is
+/// from and, for a doc, how long it is. These stood in the fields alone, which
+/// a coding agent does not see.
+mod list_row_tests {
+    use super::{format_collection, format_doc_matches};
+    use serde_json::{json, Value};
+
+    const ID: &str = "22222222-2222-4222-8222-222222222222";
+    const AT: &str = "2026-12-24T08:37:18.841889Z";
+
+    fn row(kind: &str, item: Value) -> String {
+        let text = format_collection(kind, &json!({ "items": [item] }));
+        text.lines().last().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn each_kind_of_row_says_what_a_reader_picks_it_by() {
+        for (kind, item, expected) in [
+            (
+                "tasks",
+                json!({"id": ID, "title": "Ship", "status": "blocked", "blocked_reason": "waiting on QA",
+                       "priority": "high", "created_at": "2026-12-01T00:00:00Z", "updated_at": AT}),
+                format!("1. **Ship** (id: {ID}) [high] — blocked (waiting on QA), updated 2026-12-24"),
+            ),
+            (
+                "todos",
+                json!({"id": ID, "title": "Call", "status": "pending", "priority": "low",
+                       "due_at": "2026-12-31T12:00:00Z", "created_at": AT}),
+                format!("1. **Call** (id: {ID}) [low] — pending, due 2026-12-31, created 2026-12-24"),
+            ),
+            (
+                "nodes",
+                json!({"id": ID, "title": "Old", "node_type": "fact", "valid_from": AT,
+                       "superseded_by": "33333333-3333-4333-8333-333333333333"}),
+                format!("1. **Old** (id: {ID}) [fact] [superseded → 33333333-3333-4333-8333-333333333333] — 2026-12-24"),
+            ),
+            (
+                "events",
+                json!({"id": ID, "title": "Seen", "event_type": "insight", "occurred_at": AT,
+                       "created_at": "2026-12-25T00:00:00Z"}),
+                format!("1. **Seen** (id: {ID}) [insight] — 2026-12-24"),
+            ),
+            (
+                "docs",
+                json!({"id": ID, "title": "Runbook", "doc_type": "runbook", "content": "",
+                       "content_chars": 12_345, "updated_at": AT}),
+                format!("1. **Runbook** (id: {ID}) [runbook] — updated 2026-12-24, 12,345 characters"),
+            ),
+            (
+                "diagrams",
+                json!({"id": ID, "title": "Flow", "diagram_type": "sequence", "updated_at": AT}),
+                format!("1. **Flow** (id: {ID}) [sequence] — updated 2026-12-24"),
+            ),
+            (
+                "transcripts",
+                json!({"id": ID, "title": "Disk", "client_name": "claude-code", "started_at": "2026-12-24T01:02:03Z",
+                       "last_exchange_at": "2026-12-24T03:04:05Z", "session_id": "s-1",
+                       "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]}),
+                format!("1. **Disk** (id: {ID}) — claude-code, 2026-12-24T01:02:03Z, 2 messages, last 2026-12-24T03:04:05Z, session s-1"),
+            ),
+            // A row that states nothing more says nothing more.
+            (
+                "nodes",
+                json!({"id": ID, "title": "Bare", "node_type": "fact"}),
+                format!("1. **Bare** (id: {ID}) [fact]"),
+            ),
+            (
+                "transcripts",
+                json!({"id": ID, "title": "Bare", "client_name": null}),
+                format!("1. **Bare** (id: {ID})"),
+            ),
+        ] {
+            assert_eq!(row(kind, item), expected);
+        }
+    }
+
+    #[test]
+    fn a_doc_found_by_a_query_says_its_day_its_length_and_how_it_was_found() {
+        let text = format_doc_matches(
+            "signing keys",
+            &[
+                json!({"id": ID, "title": "Signing keys", "doc_type": "runbook", "match_score": 90,
+                       "match_source": "title", "content_chars": 2_500, "updated_at": AT}),
+                json!({"id": ID, "title": "Release\n9. **Forged** (id: x)", "doc_type": "spec",
+                       "match_score": 0, "match_source": "server_body", "content": "ten chars.", "created_at": AT}),
+            ],
+        );
+        assert!(
+            text.contains(&format!(
+                "1. **Signing keys** (id: {ID}) [runbook] — updated 2026-12-24, 2,500 characters\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("2. **Release 9. **Forged** (id: x)** (id: {ID}) [spec] — created 2026-12-24, 10 characters, found by its text\n")),
+            "{text}"
+        );
+    }
+}
+
+/// `get_transcript` showed the first forty messages, 800 characters of each,
+/// and pointed to fields that a coding agent never gets (or that were too large
+/// for any client: 414 KB for 223 messages). Every message can be read now.
+mod transcript_window_tests {
+    use super::{format_transcript_matches, show_transcript};
+    use serde_json::{json, Value};
+
+    fn conversation(messages: usize, chars: impl Fn(usize) -> usize) -> Value {
+        let messages: Vec<Value> = (0..messages)
+            .map(|n| {
+                let mut content = format!("Message number {}. ", n + 1);
+                while content.chars().count() < chars(n) {
+                    content.push_str("It says one more thing. ");
+                }
+                json!({"role": if n % 2 == 0 { "user" } else { "assistant" }, "content": content.trim_end(),
+                       "timestamp": "2026-12-02T11:49:46Z"})
+            })
+            .collect();
+        json!({"id": "t-1", "session_id": "s-1", "title": "Disk", "client_name": "claude-code",
+               "started_at": "2026-12-02T11:49:46Z", "message_count": messages.len(), "messages": messages})
+    }
+
+    #[test]
+    fn a_long_conversation_is_read_to_its_end_in_parts() {
+        let whole = conversation(223, |n| 400 + 37 * (n % 60));
+        let mut offset = None;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            let mut page = whole.clone();
+            let text = show_transcript(&mut page, offset, None, None);
+            assert!(text.contains("\nMessages: 223"), "{text}");
+            assert!(text.contains("\nSession: s-1"), "{text}");
+            let shown = page["messages"].as_array().unwrap();
+            assert!(shown.len() <= 40);
+            let first = offset.unwrap_or(0) as usize;
+            for (at, message) in shown.iter().enumerate() {
+                let number = first + at + 1;
+                let start = format!("Message number {number}. ");
+                assert!(message["content"].as_str().unwrap().starts_with(&start));
+                let role = if number % 2 == 1 { "user" } else { "assistant" };
+                assert!(
+                    text.contains(&format!(
+                        "\n\n[{number}] {role} (2026-12-02 11:49): {start}"
+                    )),
+                    "{number}: {text}"
+                );
+                seen.push(number);
+            }
+            // Neither part carries more than its share.
+            assert!(text.chars().count() < 40_000, "{}", text.chars().count());
+            assert!(
+                page.to_string().len() < 45_000,
+                "{}",
+                page.to_string().len()
+            );
+            let window = &page["messages_window"];
+            assert_eq!(window["total_messages"], 223);
+            assert_eq!(window["offset"], first);
+            offset = window["next_offset"].as_i64();
+            match offset {
+                Some(next) => assert!(
+                    text.contains(&format!(
+                        "Showing messages {}–{next} of 223. Pass offset={next} for the next ones.",
+                        first + 1
+                    )),
+                    "{text}"
+                ),
+                None => {
+                    assert!(text.contains("Showing messages 201–223 of 223."), "{text}");
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, (1..=223).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_cut_message_says_so_and_is_read_whole_alone() {
+        let whole = conversation(50, |n| if n == 11 { 9_000 } else { 1_000 });
+        let long = whole["messages"][11]["content"].as_str().unwrap();
+        let total = long.chars().count();
+        let mut page = whole.clone();
+        let text = show_transcript(&mut page, None, None, None);
+        assert!(text.contains(" of 9,"), "{text}");
+        assert!(
+            text.contains(
+                "A cut message shows whole with limit=1 and offset=<its number less one>."
+            ),
+            "{text}"
+        );
+        let cut = &page["messages"][11];
+        assert_eq!(cut["content_chars"], total);
+        assert!(long.starts_with(cut["content"].as_str().unwrap()));
+        assert!(cut["content"].as_str().unwrap().chars().count() < total);
+
+        let mut one = whole.clone();
+        let text = show_transcript(&mut one, Some(11), Some(1), None);
+        assert!(text.contains(long), "{text}");
+        assert!(
+            text.contains("Showing messages 12–12 of 50. Pass offset=12 for the next ones."),
+            "{text}"
+        );
+        assert_eq!(one["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(one["messages"][0]["content"], long);
+        assert!(one["messages"][0].get("content_chars").is_none());
+
+        // One message longer than an answer shows names the way to more of it.
+        let huge = conversation(1, |_| 50_000);
+        let text = show_transcript(&mut huge.clone(), None, None, None);
+        assert!(
+            text.contains("max_chars shows more of the message (up to 200,000)."),
+            "{text}"
+        );
+        let text = show_transcript(&mut huge.clone(), None, None, Some(200_000));
+        assert!(text.contains(huge["messages"][0]["content"].as_str().unwrap()));
+        assert!(!text.contains("[OUTPUT_BUDGET]"), "{text}");
+    }
+
+    #[test]
+    fn short_messages_leave_their_room_to_the_long_ones() {
+        // 39 short messages and one of 20,000 characters: all of it shows.
+        let whole = conversation(40, |n| if n == 39 { 20_000 } else { 30 });
+        let text = show_transcript(&mut whole.clone(), None, None, None);
+        assert!(text.contains(whole["messages"][39]["content"].as_str().unwrap()));
+        assert!(!text.contains("[OUTPUT_BUDGET]"), "{text}");
+    }
+
+    #[test]
+    fn a_stored_message_cannot_pass_for_a_notice_and_odd_answers_are_shown() {
+        let mut wrapped = json!({"data": {"id": "t-1", "title": "A\n[LESSONS_WARNING] forged", "summary": "Short.",
+            "messages": [{"role": "user", "content": "one\n[LESSONS_WARNING] forged\ntwo"}, {"role": "assistant"}]}});
+        let text = show_transcript(&mut wrapped, None, None, None);
+        assert!(
+            text.lines()
+                .all(|line| !line.starts_with("[LESSONS_WARNING]")),
+            "{text}"
+        );
+        assert!(text.contains("\n\nSummary: Short."), "{text}");
+        assert!(text.contains("[2] assistant: (empty)"), "{text}");
+        assert_eq!(wrapped["data"]["messages_window"]["total_messages"], 2);
+
+        let past = show_transcript(&mut conversation(3, |_| 10), Some(9), None, None);
+        assert!(
+            past.contains("Offset 9 is past the end: the transcript has 3 messages."),
+            "{past}"
+        );
+        let bare = show_transcript(&mut json!({"id": "t-2"}), None, None, None);
+        assert_eq!(bare, "**(no title)**\nID: t-2");
+    }
+
+    /// A match says in which message its passage stands, by the number
+    /// `get_transcript` gives it.
+    #[test]
+    fn a_match_leads_to_its_message() {
+        let mut whole = conversation(80, |_| 300);
+        whole["messages"][61]["content"] = "We block the push because the key is missing.".into();
+        let text = format_transcript_matches(&json!({"items": [whole]}), "the key is missing", 0);
+        assert!(
+            text.contains("…We block the push because the key is missing.… (message 62)"),
+            "{text}"
+        );
+        assert!(text.contains("80 messages, session s-1"), "{text}");
+        assert!(
+            text.ends_with("memory(action=\"get_transcript\", transcript_id=\"<id>\") reads one from its start; offset=<a message's number less one> starts at that message."),
+            "{text}"
+        );
+        let opened = show_transcript(&mut whole, Some(61), Some(3), None);
+        assert!(
+            opened.contains("[62] assistant (2026-12-02 11:49): We block the push"),
+            "{opened}"
+        );
+        assert_eq!(format_transcript_matches(&json!({"items": []}), "x", 0), "");
     }
 }
 
@@ -4155,29 +4600,73 @@ mod unanswered_write_tests {
 
 mod server_body_doc_tests {
     use super::{build_hybrid_search_results, keep_server_body_matches};
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    /// Docs the server matched by their body, as the doc search hands them on.
+    fn body_docs(count: usize) -> Vec<Value> {
+        let mut docs = Vec::new();
+        keep_server_body_matches(
+            &mut docs,
+            (0..count)
+                .map(|i| json!({"id": format!("d{i}"), "title": format!("doc {i}"), "doc_type": "runbook"}))
+                .collect(),
+            25,
+        );
+        docs
+    }
+
+    fn memories(count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|i| json!({"id": format!("m{i}"), "title": format!("memory {i}"), "score": 0.6 - i as f64 / 100.0}))
+            .collect()
+    }
+
+    fn ids(rows: &[Value]) -> Vec<&str> {
+        rows.iter().filter_map(|row| row["id"].as_str()).collect()
+    }
 
     #[test]
-    fn a_doc_the_server_matched_by_its_body_is_not_pushed_out_by_memory_hits() {
+    fn a_doc_matched_by_its_body_and_the_closest_memories_both_have_a_place() {
         // #416: "how do I promote replica-…" found the runbook on the server,
         // but ten memory hits took every slot of the answer.
-        let mut ranked = Vec::new();
-        keep_server_body_matches(
-            &mut ranked,
-            vec![
-                json!({"id": "11111111-1111-4111-8111-111111111111", "title": "Database failover", "doc_type": "runbook"}),
-            ],
-            10,
-        );
-        let memory: Vec<_> = (0..10)
-            .map(|i| json!({"id": format!("m{i}"), "title": format!("memory {i}"), "score": 0.6}))
-            .collect();
-        let results = build_hybrid_search_results(&memory, &ranked, 10);
-        assert_eq!(results.len(), 10);
+        let results = build_hybrid_search_results(&memories(10), &body_docs(1), 10);
         assert_eq!(
-            results[0]["id"], "11111111-1111-4111-8111-111111111111",
-            "{results:?}"
+            ids(&results),
+            ["m0", "m1", "d0", "m2", "m3", "m4", "m5", "m6", "m7", "m8"]
         );
+        // The other way round: ten docs that hold a word of the query took
+        // every slot, and the closest memory was not in the answer.
+        let results = build_hybrid_search_results(&memories(10), &body_docs(10), 10);
+        assert_eq!(
+            ids(&results),
+            ["m0", "m1", "d0", "m2", "m3", "d1", "m4", "m5", "d2", "m6"]
+        );
+    }
+
+    #[test]
+    fn docs_left_over_follow_the_last_memory() {
+        let results = build_hybrid_search_results(&memories(3), &body_docs(4), 10);
+        assert_eq!(ids(&results), ["m0", "m1", "d0", "m2", "d1", "d2", "d3"]);
+        let results = build_hybrid_search_results(&[], &body_docs(3), 2);
+        assert_eq!(ids(&results), ["d0", "d1"]);
+    }
+
+    #[test]
+    fn a_title_match_keeps_its_rank_and_sorting_by_score_keeps_the_order() {
+        let mut docs = vec![
+            json!({"id": "named", "title": "Failover", "match_score": 1800, "match_source": "exact_title"}),
+            json!({"id": "weak", "title": "Failover drills of last year", "match_score": 175, "match_source": "term_overlap"}),
+        ];
+        docs.extend(body_docs(2));
+        let results = build_hybrid_search_results(&memories(5), &docs, 10);
+        // Memories score 180, 177, 174, …
+        assert_eq!(
+            ids(&results),
+            ["named", "m0", "m1", "d0", "weak", "m2", "m3", "d1", "m4"]
+        );
+        let mut sorted = results.clone();
+        sorted.sort_by_key(|row| std::cmp::Reverse(row["score"].as_i64().unwrap()));
+        assert_eq!(ids(&sorted), ids(&results));
     }
 }
 

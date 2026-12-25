@@ -634,6 +634,7 @@ async fn the_environment_holds_the_machine_and_the_tools_asked_about() {
         environment = describe_using(
             &request,
             &repo,
+            Some(scratch.path().join("home")),
             |name| (name == "faketool").then(|| tool.clone()),
             &Names::default(),
         )
@@ -669,7 +670,8 @@ async fn the_environment_holds_the_machine_and_the_tools_asked_about() {
     );
 
     // No tools named: the key is there and empty.
-    let none = describe_using(&json!({"cwd": "pkg"}), &repo, |_| None, &Names::default()).await;
+    let none = json!({"cwd": "pkg"});
+    let none = describe_using(&none, &repo, None, |_| None, &Names::default()).await;
     assert_eq!(none["versions"], json!({}));
 }
 
@@ -720,7 +722,11 @@ async fn a_warm_up_asks_no_tool_in_the_repository() {
     );
     let ask = |request: Value| {
         let (repo, tool) = (repo.clone(), tool.clone());
-        async move { describe_using(&request, &repo, |_| Some(tool.clone()), &Names::default()).await }
+        let home = Some(scratch.path().to_path_buf());
+        async move {
+            let program = |_: &str| Some(tool.clone());
+            describe_using(&request, &repo, home, program, &Names::default()).await
+        }
     };
     let warm_up = json!({"prepare": true, "cwd": "pkg", "versions": ["faketool"]});
     let mut answer = Value::Null;
@@ -734,14 +740,15 @@ async fn a_warm_up_asks_no_tool_in_the_repository() {
     assert!(!ran.exists(), "a warm-up ran what the repository names");
 }
 
-/// A command that somebody ran asks its tools in its folder, so that a version
-/// manager answers for it, but not where that starts something of the repository.
+/// A command that somebody ran asks its tools where a version manager finds the
+/// plain versions the repository names, and nothing else of it.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_command_starts_nothing_the_repository_brings_along() {
     let scratch = tempfile::tempdir().unwrap();
     let asked = |number: usize, file: &'static str, text: &'static str, tool: &'static str| {
         let base = scratch.path().join(number.to_string());
+        let home = Some(base.join("home"));
         async move {
             let repo = base.join("repo");
             let folder = repo.join("pkg");
@@ -749,23 +756,34 @@ async fn a_command_starts_nothing_the_repository_brings_along() {
             let path = repo.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
-            // The program of the repository, and a tool that starts it from there.
+            // A program of the repository, and a tool that starts it wherever it passes
+            // one on its way up to the versions.
             let ran = base.join("ran");
             let own = format!("#!/bin/sh\necho x >> '{}'\n", ran.display());
             plant(&folder, "own", &own);
-            let shim = "#!/bin/sh\n[ -x ./own ] && ./own\necho \"tool 1.2.3\"\n";
+            plant(&repo, "own", &own);
+            let shim = r#"#!/bin/sh
+at=$PWD
+while [ -n "$at" ]; do
+  [ -x "$at/own" ] && "$at/own"
+  [ -f "$at/.tool-versions" ] && read -r name version < "$at/.tool-versions" && break
+  at=${at%/*}
+done
+echo "tool ${version:-1.2.3}"
+"#;
             let shim = plant(&base.join("installed"), tool, shim);
             let request = json!({"cwd": "pkg", "versions": [tool]});
             let mut answer = Value::Null;
             for _ in 0..3 {
                 let program = |_: &str| Some(shim.clone());
-                answer = describe_using(&request, &repo, program, &Names::default()).await;
+                let hidden = Names::default();
+                answer = describe_using(&request, &repo, home.clone(), program, &hidden).await;
                 if answer["versions"][tool].is_string() {
                     break;
                 }
             }
-            assert_eq!(answer["versions"][tool], "tool 1.2.3", "{file}");
-            ran.exists()
+            assert!(!ran.exists(), "{file} was obeyed");
+            answer["versions"][tool].clone()
         }
     };
     for (number, (file, text, tool)) in [
@@ -813,11 +831,73 @@ async fn a_command_starts_nothing_the_repository_brings_along() {
     .into_iter()
     .enumerate()
     {
-        assert!(!asked(number, file, text, tool).await, "{file} was obeyed");
+        assert_eq!(asked(number, file, text, tool).await, "tool 1.2.3");
     }
-    // With a plain version the folder is asked, as the command would see it.
+    // A plain version is what the version manager answers.
     let plain = asked(99, ".tool-versions", "nodejs 22.1.0\n", "node").await;
-    assert!(plain, "the version manager answers for the folder");
+    assert_eq!(plain, "tool 22.1.0");
+}
+
+/// Rustup knows folders by their paths, so it alone is asked in the command's.
+#[cfg(unix)]
+#[tokio::test]
+async fn rustup_is_asked_in_the_commands_folder() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    let (repo, installed) = (base.join("repo"), base.join("installed"));
+    let folder = repo.join("pkg");
+    std::fs::create_dir_all(&folder).unwrap();
+    let here = format!(
+        "#!/bin/sh\n[ \"$PWD\" = '{}' ] && echo \"rustc 1.95.0\" || echo \"rustc 1.0.0\"\n",
+        folder.display()
+    );
+    plant(&installed, "rustup", &here);
+    std::os::unix::fs::symlink("rustup", installed.join("rustc")).unwrap();
+    plant(&installed, "ld.lld", &here);
+    for (toolchain, rustc) in [
+        ("[toolchain]\nchannel = \"1.95.0\"\n", "rustc 1.95.0"),
+        ("[toolchain]\npath = \"../rust\"\n", "rustc 1.0.0"),
+    ] {
+        std::fs::write(repo.join("rust-toolchain.toml"), toolchain).unwrap();
+        let expected = json!({"rustc": rustc, "ld.lld": "rustc 1.0.0"});
+        let request = json!({"cwd": "pkg", "versions": ["rustc", "ld.lld"]});
+        let mut answer = Value::Null;
+        for _ in 0..3 {
+            let program = |name: &str| Some(installed.join(name));
+            let home = Some(base.join("home"));
+            answer = describe_using(&request, &repo, home, program, &Names::default()).await;
+            if answer["versions"] == expected {
+                break;
+            }
+        }
+        assert_eq!(answer["versions"], expected, "{toolchain}");
+    }
+}
+
+#[test]
+fn a_question_installs_nothing_and_is_about_its_folder() {
+    let given = ["PATH", "NODENV_DIR", "RBENV_DIR", "RBENV_ROOT"].map(OsString::from);
+    let folder = Path::new("/a/folder");
+    let asked = question(OsStr::new("node"), "--version", folder, given.into_iter());
+    let asked = asked.as_std();
+    assert_eq!(asked.get_current_dir(), Some(folder));
+    let mut said: Vec<_> = asked
+        .get_envs()
+        .map(|(name, value)| (name.to_str().unwrap(), value.and_then(OsStr::to_str)))
+        .collect();
+    said.sort_unstable();
+    assert_eq!(
+        said,
+        [
+            ("COREPACK_ENABLE_DOWNLOAD_PROMPT", Some("0")),
+            ("GOTOOLCHAIN", Some("local")),
+            ("MISE_AUTO_INSTALL", Some("0")),
+            ("NODENV_DIR", None),
+            ("PWD", Some("/a/folder")),
+            ("RBENV_DIR", None),
+            ("RUSTUP_AUTO_INSTALL", Some("0")),
+        ]
+    );
 }
 
 #[test]
@@ -905,6 +985,7 @@ printf '%s\n' 'openjdk version "1.8.0_432"' 'OpenJDK Runtime Environment (Temuri
             environment = describe_using(
                 &json!({"versions": ["go", "java"]}),
                 &repo,
+                Some(scratch.path().to_path_buf()),
                 |name| find_program(name, Some(path.as_os_str()), &repo),
                 &Names::default(),
             )
@@ -952,6 +1033,7 @@ printf '\033[32mElixir 1.19.5 (compiled with Erlang/OTP 28)\033[0m /opt/build Er
         environment = describe_using(
             &request,
             &repo,
+            Some(scratch.path().to_path_buf()),
             |name| find_program(name, Some(path.as_os_str()), &repo),
             &Names::default(),
         )

@@ -126,17 +126,24 @@ still has the run, it sends the rest of the output and the result. Background
 `:prepare` and speculative checks send no run key.
 
 The client probes a tool found on `PATH` outside the repository, running it
-directly in the command's folder for up to two seconds with install-suppression
-settings. For `:prepare`, which a hook sends by itself, it runs the tool in your
-home folder instead of the repository. It uses `go version` for Go, `zig version` for Zig and tries
-`java --version` followed by `java -version` for Java. Most tools use
-`--version`. The client looks past banner lines and selects the version line
+directly for up to two seconds with install-suppression settings. For an explicit
+`check` or `run` it does so in a folder of its own under
+`~/.contextstream/versions`. That folder holds the plain versions that files such
+as `.nvmrc`, `.tool-versions`, `mise.toml` and `package.json` name from the
+command's folder up, and nothing else of the project, so a version manager answers
+for the project and starts nothing the project names. It stays on your machine and
+is used again for the same versions. When no file names a version, and for
+`:prepare`, which a hook sends by itself, the client runs the tool in your home
+folder. It runs rustup in the command's folder unless a `rust-toolchain` file from
+there up names more than a toolchain. It uses `go version` for Go, `zig version`
+for Zig and tries `java --version` followed by `java -version` for Java. Most tools
+use `--version`. The client looks past banner lines and selects the version line
 that starts with `Elixir` for Elixir. It removes path-like words, with
 exceptions for Go's trailing OS/architecture and Elixir's `Erlang/OTP` label,
 redacts user, home folder and host names of at least three characters, and
-keeps up to 200 characters per version line. A version manager can still
-pick a version based on the folder and may try to install a missing version
-within the time limit.
+keeps up to 200 characters per version line. A version manager that has no
+install-suppression setting may still try to install a missing version within the
+time limit.
 
 In Claude Code, the managed hook can route a matching shell command through
 `contextstream-mcp run`. It uses command hints cached locally by credential

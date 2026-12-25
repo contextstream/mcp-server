@@ -12,24 +12,23 @@
 //! are left out, the user name, the home folder's name and the host name are
 //! replaced, and what is left is cut to 200 characters.
 //!
-//! A tool is asked its version by running it directly (no shell) in the
-//! command's folder, so a version manager that picks the version by folder
-//! answers as the command would see it. The program that runs is found only in
-//! the folders of the caller's own `PATH` that are absolute and outside the
-//! repository, never in the repository or the command's folder, so a cloned
-//! repository cannot supply it. The tool has two seconds, is told not to
-//! install anything, and its answer is cut to one short line.
+//! A tool is asked its version by running it directly (no shell). The program
+//! that runs is found only in the folders of the caller's own `PATH` that are
+//! absolute and outside the repository, never in the repository or the command's
+//! folder, so a cloned repository cannot supply it. The tool has two seconds, is
+//! told not to install anything, and its answer is cut to one short line.
 //!
 //! Some tools run what the folder they are started in names, even to say their
-//! version. So a warm-up (`prepare`), which a hook sends by itself when a
-//! session starts in a repository, asks them in a folder outside it
-//! ([`folder_outside`]): only a command that somebody ran asks in its folder.
-//! Even then a tool is asked outside when a file of the repository may make it
-//! start a program or a script the repository brings along
-//! ([`own_programs::may_answer`]). The service reads the versions a repository
-//! pins by itself.
+//! version. So none is asked in the repository. For a command that somebody ran
+//! it is asked in a folder of ours that holds the plain versions the repository
+//! names, and nothing else of it: a version manager that picks the version by
+//! folder then answers as the command would see it ([`version_files`]). Where
+//! there are none, and for a warm-up (`prepare`), which a hook sends by itself
+//! when a session starts in a repository, it is asked in a folder outside
+//! ([`folder_outside`]). The service reads the versions a repository pins by
+//! itself.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -40,7 +39,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::own_programs;
+use crate::version_files;
 
 /// `off`, `0`, `false`, `no` or `disabled` sends no `environment` at all, and
 /// the service then treats it as unknown.
@@ -81,6 +80,7 @@ pub async fn describe(request: &Value, root: &Path) -> Option<Value> {
         describe_using(
             request,
             root,
+            dirs::home_dir(),
             |name| find_program(name, path.as_deref(), root),
             &hidden,
         )
@@ -88,33 +88,38 @@ pub async fn describe(request: &Value, root: &Path) -> Option<Value> {
     )
 }
 
-/// [`describe`], with `program` choosing what runs for a tool's name (`None`:
-/// there is no such program for it) and `hidden` the names a tool's line must
-/// not carry.
+/// [`describe`], with `home` the person's home folder, `program` choosing what
+/// runs for a tool's name (`None`: there is no such program for it) and `hidden`
+/// the names a tool's line must not carry.
 async fn describe_using(
     request: &Value,
     root: &Path,
+    home: Option<PathBuf>,
     program: impl Fn(&str) -> Option<PathBuf>,
     hidden: &Names,
 ) -> Value {
-    let outside = folder_outside(root, dirs::home_dir());
-    let folder = if request.get("prepare").and_then(Value::as_bool) == Some(true) {
-        outside.clone()
-    } else {
-        probe_folder(
-            root,
-            request.get("cwd").and_then(Value::as_str).unwrap_or(""),
-        )
-    };
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
+    let by_itself = request.get("prepare").and_then(Value::as_bool) == Some(true);
+    let cwd = request.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let folder = (!by_itself).then(|| probe_folder(root, cwd));
+    let copied = folder
+        .as_ref()
+        .zip(home.as_ref())
+        .and_then(|(folder, home)| {
+            version_files::copied(folder, root, &home.join(".contextstream").join("versions"))
+        });
+    let elsewhere = copied.unwrap_or_else(|| folder_outside(root, home));
     let names = tool_names(request);
-    let (program, folder, outside) = (&program, &folder, &outside);
+    let (program, folder, elsewhere) = (&program, &folder, &elsewhere);
+    let cargo_home = cargo_home.as_deref();
     let answers = futures::future::join_all(names.iter().map(|name| async move {
         let program = program(name.as_str())?;
-        let folder = if own_programs::may_answer(name, folder, root) {
-            outside
-        } else {
-            folder
-        };
+        let folder = folder
+            .as_ref()
+            .filter(|folder| version_files::rustup_finds_names(&program, cargo_home, folder))
+            .unwrap_or(elsewhere);
         version_of(name, program.as_os_str(), folder, PROBE_LIMIT, hidden).await
     }))
     .await;
@@ -166,7 +171,7 @@ fn is_tool_name(name: &str) -> bool {
         })
 }
 
-/// The folder a tool is asked in: the command's own, when it is a folder inside
+/// The folder whose versions count: the command's own, when it is a folder inside
 /// the repository; otherwise the repository's top folder.
 pub fn probe_folder(root: &Path, cwd: &str) -> PathBuf {
     let relative = Path::new(cwd);
@@ -183,10 +188,10 @@ pub fn probe_folder(root: &Path, cwd: &str) -> PathBuf {
     root.to_path_buf()
 }
 
-/// The folder a tool is asked in when nobody ran a command in the repository
-/// at `root`: the home folder, where a person's own choice of versions is, or
-/// the top of the file system when the home folder is missing or is in the
-/// repository.
+/// The folder a tool is asked in when nobody ran a command in the repository at
+/// `root`, or when nothing there names a version: the home folder, where a person's
+/// own choice of versions is, or the top of the file system when the home folder is
+/// missing or is in the repository.
 fn folder_outside(root: &Path, home: Option<PathBuf>) -> PathBuf {
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let top = real(root);
@@ -285,19 +290,8 @@ async fn probe_once(
     folder: &Path,
     hidden: &Names,
 ) -> Option<String> {
-    let mut command = Command::new(program);
-    command
-        .arg(arg)
-        .current_dir(folder)
-        // A probe must never install or ask about installing anything.
-        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
-        .env("RUSTUP_AUTO_INSTALL", "0")
-        .env("GOTOOLCHAIN", "local")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().ok()?;
+    let given = std::env::vars_os().map(|(name, _)| name);
+    let mut child = question(program, arg, folder, given).spawn().ok()?;
     let out = read_some(child.stdout.take()?);
     let err = read_some(child.stderr.take()?);
     let (out, err, status) = tokio::join!(out, err, child.wait());
@@ -313,6 +307,36 @@ async fn probe_once(
         _ => None,
     };
     redact_with_product_label(&line, hidden, product_label)
+}
+
+/// The command that asks `program` its version in `folder`. `given` are the names of
+/// the variables this process has.
+fn question(
+    program: &OsStr,
+    arg: &str,
+    folder: &Path,
+    given: impl Iterator<Item = OsString>,
+) -> Command {
+    let mut command = Command::new(program);
+    // A version manager that started this process says in which folder it did
+    // (`NODENV_DIR`), and would look there again.
+    for name in given.filter(|name| name.to_string_lossy().ends_with("ENV_DIR")) {
+        command.env_remove(name);
+    }
+    command
+        .arg(arg)
+        .current_dir(folder)
+        .env("PWD", folder)
+        // A probe must never install or ask about installing anything.
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("GOTOOLCHAIN", "local")
+        .env("MISE_AUTO_INSTALL", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
 }
 
 /// The first [`MAX_OUTPUT_BYTES`] of `pipe`. The rest is read and dropped, so a

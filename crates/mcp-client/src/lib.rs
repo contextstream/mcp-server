@@ -38,7 +38,6 @@ pub mod hosted_tools;
 pub mod http;
 pub mod ingest_guard;
 pub mod json;
-pub mod own_programs;
 pub mod parity;
 pub mod path_inside;
 pub mod plan_loops;
@@ -54,6 +53,7 @@ pub mod studio;
 pub mod ticket;
 pub mod type_check_inputs;
 pub mod verification_gates;
+mod version_files;
 pub mod wait_deadline;
 
 pub use cache::{Cache, CacheKey};

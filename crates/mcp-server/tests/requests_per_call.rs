@@ -12,6 +12,7 @@
 //! - A write that relied on a kept project goes where the same write goes in a
 //!   process that keeps nothing, or the API refuses it and it is written
 //!   nowhere. The write after a refusal ends as in the other process.
+//! - What a session sends beside its calls is in `docs/data-handling.md`.
 //!
 //! On the gateway, where many people share one process:
 //!
@@ -20,7 +21,7 @@
 #![cfg(unix)]
 
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -424,9 +425,19 @@ struct Server {
 
 impl Server {
     fn start(machine: &Machine, api: &Api, protocol: Protocol) -> Self {
+        Self::start_with(machine, api, protocol, &[])
+    }
+
+    fn start_with(
+        machine: &Machine,
+        api: &Api,
+        protocol: Protocol,
+        settings: &[(&str, &str)],
+    ) -> Self {
         let mut child = machine
             .command(api)
             .env("CONTEXTSTREAM_API_KEY", KEY)
+            .envs(settings.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -701,6 +712,150 @@ fn context_and_init_learn_the_account_beside_their_other_requests() {
                 "{protocol:?} {tool}: {order:#?}"
             );
         }
+    }
+}
+
+/// What a local session sends beside the requests of its calls, and the row of
+/// `docs/data-handling.md` that says so.
+const SENT_BESIDE_THE_CALLS: [(&str, &str); 2] = [
+    ("POST /activation/events", "| Usage metadata |"),
+    ("POST /coordination/check-in", "| Agent check-in |"),
+];
+
+/// The requests that the calls of [`sent_by_a_session`] are made of. A new one
+/// joins this list only when the call cannot do its work without it; anything
+/// else is a row of the document first.
+const SENT_BY_THE_CALLS: [&str; 21] = [
+    "POST /context/hook",
+    "POST /context/smart",
+    "POST /diagrams",
+    "POST /docs",
+    "POST /docs/roadmap",
+    "POST /handoffs",
+    "POST /lessons",
+    "POST /memory/decisions",
+    "POST /memory/events",
+    "POST /memory/events/ingest",
+    "POST /memory/nodes",
+    "POST /memory/search",
+    "POST /plans",
+    "POST /search/explore",
+    "POST /search/keyword",
+    "POST /session/init",
+    "POST /session/recall",
+    "POST /session/remember",
+    "POST /tasks",
+    "POST /tickets",
+    "POST /todos",
+];
+
+/// Every address a local session sends something to: `init`, `context`, each
+/// read and each write, all of them twice, and a call that fails.
+fn sent_by_a_session(protocol: Protocol, settings: &[(&str, &str)]) -> BTreeSet<String> {
+    let machine = Machine::new();
+    let api = Api::start();
+    let mut server = Server::start_with(&machine, &api, protocol, settings);
+    let start = in_the_project(json!({"folder_path": machine.repo}));
+    let turn = in_the_project(json!({"user_message": "How do we rename the cart?"}));
+    let mut calls = vec![("init", start), ("context", turn)];
+    calls.extend(reads());
+    calls.extend(
+        writes()
+            .into_iter()
+            .map(|(_, tool, arguments)| (tool, arguments)),
+    );
+    calls.push((
+        "memory",
+        in_the_project(json!({"action": "no_such_action"})),
+    ));
+    for (tool, arguments) in calls {
+        for _ in 0..2 {
+            server.call(tool, &arguments);
+            // The same call as an operation, where the tools are listed so.
+            server.call(
+                "execute_operation",
+                &json!({"name": tool, "arguments": arguments}),
+            );
+        }
+    }
+    for (tool, arguments) in [
+        ("tool_search", json!({"query": "rename"})),
+        ("operations", json!({"query": "rename"})),
+        (
+            "batch_operations",
+            json!({"operations": [{"name": "memory", "arguments": reads()[0].1}]}),
+        ),
+    ] {
+        server.call(tool, &arguments);
+        server.call(tool, &arguments);
+    }
+    api.settle();
+    api.asked()
+        .into_iter()
+        .filter(|asked| !asked.call.starts_with("GET "))
+        .map(|asked| {
+            asked
+                .call
+                .replace(PROJECT_ID, "{id}")
+                .replace(RECORD_ID, "{id}")
+        })
+        .collect()
+}
+
+/// 1.0.214 told the API of each tool call: the tool, how long it took and
+/// whether it failed. The document did not say so and no setting ended it.
+#[test]
+fn a_local_session_sends_only_what_its_calls_need_and_the_privacy_document_names() {
+    let document = include_str!("../../../docs/data-handling.md");
+    for (call, row) in SENT_BESIDE_THE_CALLS {
+        assert!(
+            document.lines().any(|line| line.starts_with(row)),
+            "{call}: no row {row}"
+        );
+    }
+    let known: BTreeSet<String> = SENT_BESIDE_THE_CALLS
+        .iter()
+        .map(|(call, _)| *call)
+        .chain(SENT_BY_THE_CALLS)
+        .map(str::to_string)
+        .collect();
+    let agentic = ("CONTEXTSTREAM_TOOL_SURFACE_PROFILE", "openai_agentic");
+    let router = ("CONTEXTSTREAM_ROUTER_MODE", "true");
+    let off = ("CONTEXTSTREAM_ACTIVATION_EVENTS", "off");
+    let sessions: [(Protocol, &[(&str, &str)]); 5] = [
+        (Protocol::Sessions, &[]),
+        (Protocol::Stateless, &[]),
+        (Protocol::Sessions, &[agentic]),
+        (Protocol::Sessions, &[router]),
+        (Protocol::Sessions, &[off]),
+    ];
+    let sent: Vec<_> = std::thread::scope(|scope| {
+        let running = sessions.map(|(protocol, settings)| {
+            scope.spawn(move || (protocol, settings, sent_by_a_session(protocol, settings)))
+        });
+        running
+            .into_iter()
+            .map(|session| session.join().expect("a session"))
+            .collect()
+    });
+    let mut unknown: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (protocol, settings, sent) in &sent {
+        for call in sent.difference(&known) {
+            let session = format!("{protocol:?} {settings:?}");
+            unknown.entry(call).or_default().push(session);
+        }
+    }
+    assert!(
+        unknown.is_empty(),
+        "sent to an address that is on neither list: {unknown:#?}"
+    );
+    for (protocol, settings, sent) in sent {
+        assert!(sent.contains("POST /session/init"), "{sent:?}");
+        assert_eq!(
+            sent.contains("POST /activation/events"),
+            !settings.contains(&off),
+            "{protocol:?} {settings:?}: {sent:?}"
+        );
     }
 }
 

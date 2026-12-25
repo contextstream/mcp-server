@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A local install no longer reports each tool call.** 1.0.214 sent ContextStream a short report after every tool call of a local install: the tool's name, how long it took, whether it failed, the workspace and project ids, your client and its model where known. It held no message and no arguments, but `docs/data-handling.md` did not name it and `CONTEXTSTREAM_ACTIVATION_EVENTS=off` did not stop it. It came back by accident, as a side effect of a repair; 1.0.47 to 1.0.213 did not send it. It is gone, and a test now holds everything a local session sends to the calls' own requests and to what the document names.
+
 ## 1.0.214
 
 - **Asking a tool its version starts nothing that a repository brings along.** Before a remote check, some tools are asked their version in your project's folder. A version manager starts the program that a file there names, so a cloned repository could have had one of its own started. They are now asked in a folder of the client's own that holds the plain versions your project names and nothing else of it, so a version manager still answers for your project. Asking mise no longer installs a version that is missing.

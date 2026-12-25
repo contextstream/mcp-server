@@ -3072,11 +3072,6 @@ async fn handle_request_dispatch(
                 )
             });
 
-            // Tool-use quality telemetry: time the call and emit a per-tool-call
-            // event so the Agentic dashboard reflects direct (stdio) tool use —
-            // tool mix, latency, and error rate — not just the adaptive surface.
-            let tool_call_input = AgenticTelemetryInput::from_arguments(&arguments);
-            let tool_call_started = std::time::Instant::now();
             let wire_context = mcp_tools::wire_tokens::WireResponseContext::stdio_jsonrpc(
                 id.clone(),
                 call_title.clone(),
@@ -3094,21 +3089,6 @@ async fn handle_request_dispatch(
                     }
                 })
                 .await;
-            let tool_call_latency_ms = tool_call_started.elapsed().as_millis() as u64;
-            if !review_cred_only {
-                telemetry
-                    .emit_tool_call(
-                        tool_name,
-                        tool_call_latency_ms,
-                        tool_call_outcome
-                            .as_ref()
-                            .map(|result| result.is_error)
-                            .unwrap_or(true),
-                        &tool_call_input,
-                    )
-                    .await;
-            }
-
             match tool_call_outcome {
                 Ok(result) => {
                     if !review_cred_only {

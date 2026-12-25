@@ -782,6 +782,12 @@ impl AgenticTelemetry {
         action_label: &str,
         input: &AgenticTelemetryInput,
     ) -> Option<TurnSnapshot> {
+        // A local install reports none of its tool use: what it sends on its
+        // own is in `docs/data-handling.md` and in setup's notice, and this
+        // is in neither.
+        if mcp_client::get_task_session_key().is_some_and(|key| key.is_local_stdio()) {
+            return None;
+        }
         let partition = telemetry_partition(None)?;
         let state = self.session.state().await;
         let turn_scope = input.turn_id.clone().unwrap_or_else(|| {
@@ -942,42 +948,6 @@ impl AgenticTelemetry {
                 debug!("agentic telemetry emit skipped: {}", error);
             }
         });
-    }
-
-    /// Emit a per-tool-call "tool-use quality" event for direct (stdio) tool
-    /// calls. Records the call against the current turn so tool_yield_count /
-    /// retry are tracked for direct tool use too, then emits an
-    /// `agentic_tool_call` event carrying the tool name, latency, and result.
-    /// Best-effort; call once per executed tool from the stdio dispatch.
-    pub async fn emit_tool_call(
-        &self,
-        tool_name: &str,
-        latency_ms: u64,
-        is_error: bool,
-        input: &AgenticTelemetryInput,
-    ) {
-        let Some(snapshot) = self
-            .record_turn_attempt("tool_call", tool_name, input)
-            .await
-        else {
-            return;
-        };
-        let mut metadata = Map::new();
-        metadata.insert(
-            "tool_name".to_string(),
-            Value::String(tool_name.to_string()),
-        );
-        metadata.insert("latency_ms".to_string(), Value::from(latency_ms));
-        metadata.insert(
-            META_RETRY_COUNT.to_string(),
-            Value::from(snapshot.retry_count as u64),
-        );
-        metadata.insert(
-            META_TOOL_YIELD_COUNT.to_string(),
-            Value::from(snapshot.tool_yield_count as u64),
-        );
-        let result = if is_error { "fail" } else { "pass" };
-        self.emit_rule(&snapshot, "agentic_tool_call", result, 1, metadata);
     }
 }
 

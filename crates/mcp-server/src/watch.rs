@@ -110,6 +110,19 @@ const EVENT_CHANNEL_CAP: usize = 4096;
 /// How many waiting events are recorded with one write of the ledger.
 const EVENT_BATCH_MAX: usize = 1024;
 
+/// The least rest of a checkout between two full scans. It doubles from scan to
+/// scan up to [`FULL_SCAN_REST_MAX`], and is never less than
+/// [`FULL_SCAN_REST_PER_SCAN`] times what the last scan took. Where file events
+/// are lost all the time, every scan is out of date when it ends, and without a
+/// rest one follows the other for as long as the machine is busy.
+const FULL_SCAN_REST_MIN: Duration = Duration::from_secs(10);
+/// The longest rest, and how long after a rest a checkout needs no full scan
+/// before the next one starts with the least rest again.
+const FULL_SCAN_REST_MAX: Duration = Duration::from_secs(10 * 60);
+const FULL_SCAN_REST_PER_SCAN: u32 = 5;
+/// How often lost file events are reported in the log while they go on.
+const LOST_EVENTS_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
 const WATCH_LOCK_FILE: &str = "watch.lock";
 const WATCH_HEARTBEAT_FILE: &str = "watch.heartbeat.json";
 const WATCH_STOP_REQUEST_FILE: &str = "watch.stop.json";
@@ -1407,6 +1420,69 @@ impl IngestHold {
 
 type IngestHolds = Arc<Mutex<HashMap<WatchTargetKey, IngestHold>>>;
 
+/// The rest a checkout takes after a full scan. Only full scans wait for its
+/// end: a few edited files are sent as always.
+#[derive(Debug, Clone, Copy)]
+struct FullScanRest {
+    until: Instant,
+    lasts: Duration,
+}
+
+type FullScanRests = Arc<Mutex<HashMap<WatchTargetKey, FullScanRest>>>;
+
+/// Until when the checkout's next full scan has to wait, or `None` when it may
+/// start.
+fn full_scan_waits_until(
+    rests: &FullScanRests,
+    key: &WatchTargetKey,
+    now: Instant,
+) -> Option<Instant> {
+    rests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .map(|rest| rest.until)
+        .filter(|until| *until > now)
+}
+
+/// A full scan was made: the checkout rests, longer than after the one before.
+///
+/// A large checkout is scanned in parts. A part that brought `files` is followed
+/// by the next one at once. One that brought none may have passed over files that
+/// did not change, or have got nowhere: it takes the least rest, which does not
+/// grow. Only the end of a `whole` scan makes the next rest longer.
+fn rest_after_full_scan(
+    rests: &FullScanRests,
+    key: WatchTargetKey,
+    (started, ended): (Instant, Instant),
+    whole: bool,
+    files: i64,
+) {
+    if !whole && files > 0 {
+        return;
+    }
+    let mut rests = rests.lock().unwrap_or_else(|error| error.into_inner());
+    // No full scan was needed for a long time: such a checkout starts afresh.
+    rests.retain(|_, rest| started < rest.until + FULL_SCAN_REST_MAX);
+    let before = rests.get(&key).map(|rest| rest.lasts);
+    let least = ended
+        .saturating_duration_since(started)
+        .saturating_mul(FULL_SCAN_REST_PER_SCAN)
+        .max(FULL_SCAN_REST_MIN);
+    let rest = match before {
+        Some(before) if whole => least.max(before.saturating_mul(2)),
+        _ => least,
+    }
+    .min(FULL_SCAN_REST_MAX);
+    rests.insert(
+        key,
+        FullScanRest {
+            until: ended + rest,
+            lasts: if whole { rest } else { before.unwrap_or(rest) },
+        },
+    );
+}
+
 /// What one flush attempt did, so the scheduler can tell a request the API
 /// refused from work that simply was not sent yet.
 #[derive(Debug)]
@@ -1519,11 +1595,17 @@ fn watch_submission_mode(
     }
 }
 
+/// Whether the edits at hand can be sent as they are, without a scan.
+fn few_enough_to_send(changed_count: usize) -> bool {
+    (1..=WATCH_TARGETED_MAX).contains(&changed_count)
+}
+
 async fn flush_project(
     client: ContextStreamClient,
     target: &WatchTarget,
     changed: HashSet<PathBuf>,
     force_full: bool,
+    rests: &FullScanRests,
 ) -> WatchFlushOutcome {
     if !validate_watch_root(Path::new(&target.folder_path))
         || !watch_target_matches_checkout_config(target)
@@ -1543,7 +1625,14 @@ async fn flush_project(
         return WatchFlushOutcome::NotSent(None);
     };
     let initial_snapshot = dirty_drain::snapshot_watch_dirty(&target.folder_path);
-    let mode = watch_submission_mode(force_full, initial_snapshot.force_full, changed.len());
+    let mut mode = watch_submission_mode(force_full, initial_snapshot.force_full, changed.len());
+    // The checkout rests from its last full scan. The ledger keeps what asks for
+    // the next one; a few edited files need not wait for it.
+    let scan_waits = mode == PendingSubmissionMode::Full
+        && full_scan_waits_until(rests, &watch_target_key(target), Instant::now()).is_some();
+    if scan_waits && few_enough_to_send(changed.len()) {
+        mode = PendingSubmissionMode::Targeted;
+    }
     let retry = || WatchSubmissionRetry {
         paths: changed
             .iter()
@@ -1551,6 +1640,10 @@ async fn flush_project(
             .collect(),
         mode,
     };
+
+    if scan_waits && mode == PendingSubmissionMode::Full {
+        return WatchFlushOutcome::NotSent(Some(retry()));
+    }
 
     // A full scan owns a durable epoch even when overflow/error recovery has
     // only a root obligation and no retained path versions. The epoch lets a
@@ -1578,6 +1671,10 @@ async fn flush_project(
             })
             .collect()
     };
+    if submitted_versions.is_empty() && scan_waits {
+        // The ledger could not keep these paths. The scan that waits covers them.
+        return WatchFlushOutcome::NotSent(None);
+    }
     if submitted_versions.is_empty() && mode != PendingSubmissionMode::Full {
         tracing::warn!(
             project_id = %target.project_id,
@@ -1616,7 +1713,7 @@ async fn flush_project(
     };
 
     if mode == PendingSubmissionMode::Full {
-        flush_project_full(client, target, submitted_versions, reservation).await
+        flush_project_full(client, target, submitted_versions, reservation, rests).await
     } else {
         // Paths withheld by the reservation stay durable and the receipt
         // reconciler makes them eligible when the older job settles.
@@ -1674,7 +1771,9 @@ async fn flush_project_full(
     target: &WatchTarget,
     submitted_versions: std::collections::BTreeMap<String, String>,
     reservation: PendingSubmissionReservation,
+    rests: &FullScanRests,
 ) -> WatchFlushOutcome {
+    let started = Instant::now();
     let retry = || WatchSubmissionRetry {
         paths: submitted_versions.keys().cloned().collect(),
         mode: PendingSubmissionMode::Full,
@@ -1708,6 +1807,14 @@ async fn flush_project_full(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let job_ids = ingest_result_job_ids(&result);
+            // A scan that failed has a hold of its own (`IngestHold`).
+            rest_after_full_scan(
+                rests,
+                watch_target_key(target),
+                (started, Instant::now()),
+                committed && scan_complete,
+                files,
+            );
             if !committed || !scan_complete {
                 // The client preserves the actual job paths. Keep the watch
                 // epoch dirty for a fresh scan without reserving unrelated paths.
@@ -1912,6 +2019,7 @@ fn take_due_watch_projects(
     pending: &Arc<Mutex<HashMap<WatchTargetKey, PendingProject>>>,
     inflight: &Arc<Mutex<HashSet<WatchTargetKey>>>,
     holds: &IngestHolds,
+    rests: &FullScanRests,
     now: Instant,
 ) -> Vec<(WatchTarget, HashSet<PathBuf>, bool)> {
     // A held checkout keeps its queued work untouched until the hold ends.
@@ -1942,9 +2050,24 @@ fn take_due_watch_projects(
             }
             continue;
         }
-        if let Some(entry) = guard.remove(&key) {
+        let Some(mut entry) = guard.remove(&key) else {
+            continue;
+        };
+        let full = watch_submission_mode(entry.force_full, false, entry.changed.len())
+            == PendingSubmissionMode::Full;
+        let Some(until) = full_scan_waits_until(rests, &key, now).filter(|_| full) else {
             due.push((entry.target, entry.changed, entry.force_full));
+            continue;
+        };
+        // The scan stays queued until the checkout has rested. The files edited
+        // meanwhile go now, unless they are so many that only a scan covers them.
+        if few_enough_to_send(entry.changed.len()) {
+            let changed = std::mem::take(&mut entry.changed);
+            due.push((entry.target.clone(), changed, false));
         }
+        entry.force_full = true;
+        entry.deadline = until;
+        guard.insert(key, entry);
     }
     due
 }
@@ -2156,26 +2279,124 @@ fn mark_full_rescan_obligations(roots: &[String], reason: &str) {
     );
 }
 
-/// Forward paths without blocking notify's callback thread. If even one path
-/// cannot enter the bounded channel, exact event fidelity has been lost: stop
-/// forwarding that event and durably require a covering scan for every active
-/// root before returning. Paths under a build or VCS folder are never indexed,
-/// so they take no place in the channel: a build alone used to fill it.
-fn forward_notify_paths_with<F>(
-    paths: Vec<PathBuf>,
-    tx: &tokio::sync::mpsc::Sender<PathBuf>,
-    roots: &[String],
-    mark: F,
-) -> std::result::Result<(), usize>
-where
-    F: FnOnce(&[String]) -> usize,
-{
-    for path in paths {
-        if !path_has_ignored_component(&path) && tx.try_send(path).is_err() {
-            return Err(mark(roots));
+/// The checkouts file events were lost for since the last [`Self::settle`].
+///
+/// Notify's callback only notes them here. On a busy machine it hears of losses
+/// many times a second, and a callback that writes the ledger each time is slow
+/// enough to lose the next events itself. The loop writes them down together,
+/// every [`FLUSH_TICK`].
+#[derive(Default)]
+struct LostEvents {
+    roots: std::collections::BTreeSet<String>,
+    /// Not reported in the log yet: how often, and why the last time.
+    times: usize,
+    reason: String,
+    reported: Option<Instant>,
+}
+
+impl LostEvents {
+    fn note(&mut self, roots: Vec<String>, reason: &str) {
+        if roots.is_empty() {
+            return;
+        }
+        self.roots.extend(roots);
+        self.times += 1;
+        if self.reason != reason {
+            self.reason = reason.to_string();
         }
     }
-    Ok(())
+
+    /// Ask for a full scan of the noted checkouts. `mark` returns how many carry
+    /// the obligation now; if it is not all of them, they stay noted.
+    fn settle(&mut self, now: Instant, mark: impl FnOnce(&[String]) -> usize) {
+        if self.roots.is_empty() {
+            return;
+        }
+        let roots: Vec<String> = self.roots.iter().cloned().collect();
+        let marked = mark(&roots);
+        if marked == roots.len() {
+            self.roots.clear();
+        }
+        if self
+            .reported
+            .is_some_and(|at| now.saturating_duration_since(at) < LOST_EVENTS_REPORT_INTERVAL)
+        {
+            return;
+        }
+        tracing::warn!(
+            reason = %self.reason,
+            times = self.times,
+            targets = roots.len(),
+            persisted = marked,
+            "watch: file events were lost; full scans of these checkouts are asked for"
+        );
+        self.times = 0;
+        self.reported = Some(now);
+    }
+}
+
+/// Write down what notify's callback noted. The lock is not held meanwhile, so
+/// the callback never waits for the disk.
+fn settle_lost_events(lost: &Mutex<LostEvents>) {
+    let mut noted = {
+        let mut lost = lost.lock().unwrap_or_else(|error| error.into_inner());
+        if lost.roots.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *lost)
+    };
+    noted.settle(Instant::now(), dirty_drain::mark_watch_roots_force_full);
+    let mut lost = lost.lock().unwrap_or_else(|error| error.into_inner());
+    let newer = std::mem::replace(&mut *lost, noted);
+    lost.times += newer.times;
+    if !newer.roots.is_empty() {
+        lost.roots.extend(newer.roots);
+        lost.reason = newer.reason;
+    }
+}
+
+/// Forward paths without blocking notify's callback thread, and return those the
+/// bounded channel had no place for: their checkouts need a full scan. Paths
+/// under a build or VCS folder are never indexed, so they take no place in the
+/// channel: a build alone used to fill it.
+fn forward_notify_paths(
+    paths: Vec<PathBuf>,
+    tx: &tokio::sync::mpsc::Sender<PathBuf>,
+) -> Vec<PathBuf> {
+    use tokio::sync::mpsc::error::TrySendError;
+    paths
+        .into_iter()
+        .filter(|path| !path_has_ignored_component(path))
+        .filter_map(|path| match tx.try_send(path) {
+            Ok(()) => None,
+            Err(TrySendError::Full(path) | TrySendError::Closed(path)) => Some(path),
+        })
+        .collect()
+}
+
+/// The checkouts that miss something when what happened at `paths` is not known:
+/// the closest one above each path, and every one below it. A folder no index
+/// holds is nobody's, and neither is a path outside every checkout.
+fn roots_missing(paths: &[PathBuf], roots: &[String]) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for path in paths {
+        if path_has_ignored_component(path) {
+            continue;
+        }
+        let closest = roots
+            .iter()
+            .filter(|root| path.starts_with(Path::new(root.as_str())))
+            .max_by_key(|root| Path::new(root.as_str()).components().count());
+        let below = roots
+            .iter()
+            .filter(|root| Path::new(root.as_str()).starts_with(path));
+        for root in closest.into_iter().chain(below) {
+            if !missing.contains(root) {
+                missing.push(root.clone());
+            }
+        }
+    }
+    missing
 }
 
 /// The path that came and those already waiting behind it, as many as
@@ -2350,11 +2571,19 @@ pub async fn run_watch() -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PathBuf>(EVENT_CHANNEL_CAP);
     let notify_roots = Arc::new(Mutex::new(watch_roots(&targets)));
     let callback_roots = notify_roots.clone();
+    let lost_events = Arc::new(Mutex::new(LostEvents::default()));
+    let callback_lost = lost_events.clone();
     let watcher_result = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let roots = callback_roots
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        let lose = |roots: Vec<String>, reason: &str| {
+            callback_lost
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .note(roots, reason);
+        };
         // Before any look at the event's kind or paths: a rescan can come without paths, or with a kind that
         // means nothing by itself.
         if let Some(lost) = res
@@ -2362,26 +2591,29 @@ pub async fn run_watch() -> Result<()> {
             .ok()
             .and_then(|event| roots_to_rescan(event, &roots))
         {
-            mark_full_rescan_obligations(&lost, "the system lost file events");
+            lose(lost, "the system lost file events");
         }
         match res {
             Ok(event) if !event_may_change_content(&event.kind) => {}
             Ok(event) => {
-                if let Err(marked) = forward_notify_paths_with(
-                    event.paths,
-                    &tx,
-                    &roots,
-                    dirty_drain::mark_watch_roots_force_full,
-                ) {
-                    tracing::warn!(
-                        targets = roots.len(),
-                        persisted = marked,
-                        "watch: notify channel overflow/disconnect; durable full rescans required"
+                let dropped = forward_notify_paths(event.paths, &tx);
+                if !dropped.is_empty() {
+                    lose(
+                        roots_missing(&dropped, &roots),
+                        "more events than the watcher can hold",
                     );
                 }
             }
-            Err(error) => {
-                mark_full_rescan_obligations(&roots, &error.to_string());
+            // An error names the folder it is about: one that could not be watched, for example. Without a
+            // name it can be about any of them. The names stay out of the log.
+            Err(mut error) => {
+                let paths = std::mem::take(&mut error.paths);
+                let missing = if paths.is_empty() {
+                    roots
+                } else {
+                    roots_missing(&paths, &roots)
+                };
+                lose(missing, &error.to_string());
             }
         }
     });
@@ -2404,6 +2636,7 @@ pub async fn run_watch() -> Result<()> {
         Arc::new(Mutex::new(HashMap::new()));
     let inflight: Arc<Mutex<HashSet<WatchTargetKey>>> = Arc::new(Mutex::new(HashSet::new()));
     let holds = IngestHolds::default();
+    let rests = FullScanRests::default();
     let reconcile_running = Arc::new(AtomicBool::new(false));
 
     // Restore durable 202/attestation-only receipts before the normal debounce
@@ -2540,8 +2773,12 @@ pub async fn run_watch() -> Result<()> {
                         spawn_link_audit(&client, &link_audit_running);
                     }
                 }
+                // It writes into ~/.contextstream, like the edits above.
+                if liveness.state_dir_loss().is_none() {
+                    settle_lost_events(&lost_events);
+                }
                 let now = Instant::now();
-                let due = take_due_watch_projects(&pending, &inflight, &holds, now);
+                let due = take_due_watch_projects(&pending, &inflight, &holds, &rests, now);
 
                 for (target, changed, force_full) in due {
                     let key = watch_target_key(&target);
@@ -2550,8 +2787,10 @@ pub async fn run_watch() -> Result<()> {
                     let inflight = inflight.clone();
                     let pending = pending.clone();
                     let holds = holds.clone();
+                    let rests = rests.clone();
                     tokio::spawn(async move {
-                        let outcome = flush_project(client, &target, changed, force_full).await;
+                        let outcome =
+                            flush_project(client, &target, changed, force_full, &rests).await;
                         record_watch_flush_outcome(
                             &pending,
                             &holds,
@@ -2672,6 +2911,9 @@ pub async fn run_watch() -> Result<()> {
         }
     }
 
+    if liveness.state_dir_loss().is_none() {
+        settle_lost_events(&lost_events);
+    }
     drop(lock);
     Ok(())
 }
@@ -3384,26 +3626,101 @@ mod tests {
         )));
     }
 
+    /// A lost event marked every checkout there is, and all of them were scanned.
     #[test]
-    fn notify_channel_overflow_marks_every_active_root_for_full_rescan() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    fn a_full_channel_asks_for_a_scan_of_the_checkouts_whose_events_it_dropped() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         tx.try_send(PathBuf::from("already-queued.rs")).unwrap();
         let roots = vec!["/repo/a".to_string(), "/repo/b".to_string()];
-        let mut marked_roots = Vec::new();
 
-        let persisted =
-            forward_notify_paths_with(vec![PathBuf::from("overflowed.rs")], &tx, &roots, |roots| {
-                marked_roots.extend_from_slice(roots);
-                roots.len()
-            })
-            .expect_err("a saturated channel must require durable full rescans");
+        let dropped = forward_notify_paths(
+            vec![
+                PathBuf::from("/repo/a/node_modules/x/index.js"),
+                PathBuf::from("/repo/b/overflowed.rs"),
+                PathBuf::from("/elsewhere/too.rs"),
+            ],
+            &tx,
+        );
+        assert_eq!(
+            dropped,
+            [
+                PathBuf::from("/repo/b/overflowed.rs"),
+                PathBuf::from("/elsewhere/too.rs")
+            ],
+            "a file no index holds takes no place in a full channel"
+        );
+        assert_eq!(roots_missing(&dropped, &roots), ["/repo/b"]);
 
-        assert_eq!(persisted, roots.len());
-        assert_eq!(marked_roots, roots);
+        rx.try_recv().unwrap();
+        assert!(forward_notify_paths(vec![PathBuf::from("/repo/a/x.rs")], &tx).is_empty());
+        rx.close();
+        let gone = vec![PathBuf::from("/repo/a/y.rs")];
+        assert_eq!(forward_notify_paths(gone.clone(), &tx), gone);
+    }
 
-        let ignored = vec![PathBuf::from("/repo/a/node_modules/x/index.js")];
-        forward_notify_paths_with(ignored, &tx, &roots, |_| panic!("nothing was lost"))
-            .expect("a file no index holds takes no place in a full channel");
+    #[test]
+    fn what_is_missed_at_a_path_is_missed_by_the_closest_checkout_and_those_below() {
+        let roots: Vec<String> = ["/repo", "/repo/a", "/repo/a/sub", "/repo/ab", "/other"]
+            .map(String::from)
+            .to_vec();
+        let missing = |path: &str| roots_missing(&[PathBuf::from(path)], &roots);
+        assert_eq!(missing("/repo/x/new-folder"), ["/repo"]);
+        assert_eq!(
+            missing("/repo/a/src"),
+            ["/repo/a"],
+            "not the checkout above it"
+        );
+        assert_eq!(missing("/repo/a"), ["/repo/a", "/repo/a/sub"]);
+        assert_eq!(missing("/repo/a/.git/objects/00"), [""; 0]);
+        assert_eq!(missing("/elsewhere"), [""; 0]);
+        assert_eq!(
+            roots_missing(
+                &["/repo/ab/one", "/repo/ab/two", "/other/three"].map(PathBuf::from),
+                &roots
+            ),
+            ["/repo/ab", "/other"]
+        );
+    }
+
+    #[test]
+    fn lost_events_are_written_down_together_and_kept_until_that_worked() {
+        let start = Instant::now();
+        let mut lost = LostEvents::default();
+        lost.settle(start, |_| panic!("nothing was lost"));
+        lost.note(Vec::new(), "a folder of nobody");
+        lost.settle(start, |_| panic!("nothing was lost"));
+
+        for _ in 0..500 {
+            lost.note(vec!["/repo/b".to_string(), "/repo/a".to_string()], "full");
+        }
+        lost.note(vec!["/repo/b".to_string()], "full");
+        let mut written = Vec::new();
+        lost.settle(start, |roots| {
+            written.push(roots.to_vec());
+            0
+        });
+        assert_eq!(
+            written,
+            [["/repo/a", "/repo/b"]],
+            "one write for all of them"
+        );
+        assert_eq!(lost.times, 0, "reported");
+
+        // The ledger could not be written: asked again at the next look.
+        lost.settle(start + FLUSH_TICK, |roots| {
+            written.push(roots.to_vec());
+            roots.len()
+        });
+        assert_eq!(written.len(), 2);
+        lost.settle(start + FLUSH_TICK * 2, |_| panic!("all of it is written"));
+
+        // Losses that go on are written each time, and reported once a minute.
+        lost.note(vec!["/repo/a".to_string()], "full");
+        lost.settle(start + secs(30), |roots| roots.len());
+        assert_eq!((lost.roots.len(), lost.times), (0, 1));
+        lost.note(vec!["/repo/a".to_string()], "full");
+        lost.settle(start + LOST_EVENTS_REPORT_INTERVAL, |roots| roots.len());
+        assert_eq!((lost.roots.len(), lost.times), (0, 0));
     }
 
     #[test]
@@ -3508,6 +3825,7 @@ mod tests {
             &pending,
             &Arc::new(Mutex::new(HashSet::new())),
             &IngestHolds::default(),
+            &FullScanRests::default(),
             Instant::now(),
         );
         assert_eq!(due.len(), 1);
@@ -3583,8 +3901,13 @@ mod tests {
         }
 
         let inflight = Arc::new(Mutex::new(HashSet::from([watch_target_key(&first)])));
-        let due =
-            take_due_watch_projects(&pending, &inflight, &IngestHolds::default(), Instant::now());
+        let due = take_due_watch_projects(
+            &pending,
+            &inflight,
+            &IngestHolds::default(),
+            &FullScanRests::default(),
+            Instant::now(),
+        );
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0, second);
         assert!(
@@ -3604,11 +3927,15 @@ mod tests {
         pending: Arc<Mutex<HashMap<WatchTargetKey, PendingProject>>>,
         inflight: Arc<Mutex<HashSet<WatchTargetKey>>>,
         holds: IngestHolds,
+        rests: FullScanRests,
         start: Instant,
         now: Instant,
         /// Re-queued on every job-reconcile tick while set, like durable
         /// dirty paths re-seeded by `reconcile_watch_targets`.
         reseed: Option<WatchSubmissionRetry>,
+        /// File events are lost all the time: what is re-queued stays asked for
+        /// after a scan as well.
+        losing: bool,
         submissions: Vec<(Duration, HashSet<PathBuf>, bool)>,
     }
 
@@ -3624,9 +3951,11 @@ mod tests {
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 inflight: Arc::new(Mutex::new(HashSet::new())),
                 holds: IngestHolds::default(),
+                rests: FullScanRests::default(),
                 start,
                 now: start,
                 reseed: None,
+                losing: false,
                 submissions: Vec::new(),
             }
         }
@@ -3655,14 +3984,31 @@ mod tests {
                         enqueue_watch_retry(&self.pending, &self.target, retry);
                     }
                 }
-                for (target, changed, force_full) in
-                    take_due_watch_projects(&self.pending, &self.inflight, &self.holds, self.now)
-                {
+                for (target, changed, force_full) in take_due_watch_projects(
+                    &self.pending,
+                    &self.inflight,
+                    &self.holds,
+                    &self.rests,
+                    self.now,
+                ) {
                     self.submissions
                         .push((self.now - self.start, changed.clone(), force_full));
                     let outcome = match api(self.submissions.len()) {
                         Ok(()) => {
-                            self.reseed = None;
+                            // As in `flush_project_full`; here a scan takes no time.
+                            if watch_submission_mode(force_full, false, changed.len())
+                                == PendingSubmissionMode::Full
+                            {
+                                let key = watch_target_key(&target);
+                                rest_after_full_scan(
+                                    &self.rests,
+                                    key,
+                                    (self.now, self.now),
+                                    true,
+                                    0,
+                                );
+                            }
+                            self.reseed = self.reseed.take().filter(|_| self.losing);
                             WatchFlushOutcome::Sent(None)
                         }
                         Err(error) => WatchFlushOutcome::Failed(
@@ -3699,6 +4045,129 @@ mod tests {
 
     fn secs(value: u64) -> Duration {
         Duration::from_secs(value)
+    }
+
+    /// On a busy machine events are lost during every scan. One scan followed the
+    /// other, 45 in ten minutes for each checkout, and none found a change.
+    #[test]
+    fn full_scans_rest_longer_and_longer_while_events_are_lost() {
+        let mut sim = WatchSim::new();
+        sim.losing = true;
+        sim.reseed = Some(WatchSubmissionRetry {
+            paths: Vec::new(),
+            mode: PendingSubmissionMode::Full,
+        });
+        sim.run_until(secs(3600), &mut |_| Ok(()));
+        let times = sim.submission_times();
+        assert!(sim.submissions.iter().all(|(_, _, full)| *full));
+        let pauses: Vec<Duration> = times.windows(2).map(|two| two[1] - two[0]).collect();
+        let slack = JOB_RECONCILE_INTERVAL + DEBOUNCE + FLUSH_TICK;
+        for (pause, rest) in pauses.iter().zip([10, 20, 40, 80, 160, 320, 600, 600]) {
+            assert!(
+                *pause >= secs(rest) && *pause <= secs(rest) + slack,
+                "a pause of {pause:?} where the rest is {rest} s"
+            );
+        }
+        assert_eq!(times.iter().filter(|at| **at <= secs(600)).count(), 6);
+        assert!(
+            times.len() <= 12,
+            "{} scans in an hour, all of them needed no more than that",
+            times.len()
+        );
+    }
+
+    #[test]
+    fn edited_files_are_sent_while_the_next_full_scan_waits() {
+        let mut sim = WatchSim::new();
+        let scan = |sim: &WatchSim| {
+            enqueue_watch_retry(
+                &sim.pending,
+                &sim.target,
+                WatchSubmissionRetry {
+                    paths: Vec::new(),
+                    mode: PendingSubmissionMode::Full,
+                },
+            )
+        };
+        let mut accept = |_| Ok(());
+        for minute in 0..4 {
+            scan(&sim);
+            sim.run_until(secs(60 * (minute + 1)), &mut accept);
+        }
+        assert_eq!(sim.submissions.len(), 4);
+        scan(&sim);
+        sim.edit(
+            "/repo/held-checkout/src/lib.rs",
+            PendingSubmissionMode::Full,
+        );
+        let asked = sim.now;
+        sim.run_until(asked - sim.start + secs(3), &mut accept);
+        let (_, changed, full) = sim.submissions.last().unwrap();
+        assert_eq!((sim.submissions.len(), *full), (5, false));
+        assert_eq!(changed.len(), 1, "the edit went at once, without a scan");
+
+        // The scan it waits for still comes, and brings no file twice.
+        sim.run_until(asked - sim.start + secs(30), &mut accept);
+        let (_, changed, full) = sim.submissions.last().unwrap();
+        assert_eq!((sim.submissions.len(), *full), (6, true));
+        assert!(changed.is_empty());
+
+        // Many edited files are the scan's work: they wait for it.
+        for n in 0..=WATCH_TARGETED_MAX {
+            let path = format!("/repo/held-checkout/src/{n}.rs");
+            sim.edit(&path, PendingSubmissionMode::Targeted);
+        }
+        let asked = sim.now;
+        sim.run_until(asked - sim.start + secs(60), &mut accept);
+        assert_eq!(sim.submissions.len(), 6);
+        sim.run_until(asked - sim.start + secs(330), &mut accept);
+        assert_eq!(sim.submissions.len(), 7);
+        assert_eq!(sim.submissions[6].1.len(), WATCH_TARGETED_MAX + 1);
+    }
+
+    #[test]
+    fn a_rest_starts_afresh_after_a_quiet_time_and_grows_with_the_scan() {
+        let rests = FullScanRests::default();
+        let key = watch_target_key(&WatchSim::new().target);
+        let start = Instant::now();
+        let rest = |started: Duration, took: Duration| {
+            let ended = start + started + took;
+            rest_after_full_scan(&rests, key.clone(), (start + started, ended), true, 0);
+            full_scan_waits_until(&rests, &key, ended).unwrap() - ended
+        };
+        assert_eq!(rest(secs(0), secs(0)), FULL_SCAN_REST_MIN);
+        assert_eq!(rest(secs(10), secs(0)), FULL_SCAN_REST_MIN * 2);
+        assert_eq!(rest(secs(30), secs(20)), secs(100), "five times the scan");
+        assert_eq!(rest(secs(150), secs(300)), FULL_SCAN_REST_MAX);
+        assert_eq!(
+            full_scan_waits_until(&rests, &key, start + secs(1050)),
+            None,
+            "the rest is over"
+        );
+        assert_eq!(
+            rest(secs(1050) + FULL_SCAN_REST_MAX, secs(0)),
+            FULL_SCAN_REST_MIN
+        );
+    }
+
+    #[test]
+    fn the_parts_of_a_large_scan_follow_each_other() {
+        let rests = FullScanRests::default();
+        let key = watch_target_key(&WatchSim::new().target);
+        let start = Instant::now();
+        let part = |at: u64, whole: bool, files: i64| {
+            let now = start + secs(at);
+            rest_after_full_scan(&rests, key.clone(), (now, now), whole, files);
+            full_scan_waits_until(&rests, &key, now).map(|until| until - now)
+        };
+        assert_eq!(part(0, false, 20_000), None, "more to come");
+        for at in 1..50 {
+            let rest = part(at * 11, false, 0);
+            assert_eq!(rest, Some(FULL_SCAN_REST_MIN), "it may pass over a part");
+        }
+        assert_eq!(part(600, false, 3), None);
+        assert_eq!(part(601, true, 3), Some(FULL_SCAN_REST_MIN * 2));
+        assert_eq!(part(622, true, 0), Some(FULL_SCAN_REST_MIN * 4));
     }
 
     fn rate_limited(retry_after: u64) -> mcp_types::Error {

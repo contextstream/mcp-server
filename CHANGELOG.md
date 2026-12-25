@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **A local install no longer reports each tool call.** 1.0.214 sent ContextStream a short report after every tool call of a local install: the tool's name, how long it took, whether it failed, the workspace and project ids, your client and its model where known. It held no message and no arguments, but `docs/data-handling.md` did not name it and `CONTEXTSTREAM_ACTIVATION_EVENTS=off` did not stop it. It came back by accident, as a side effect of a repair; 1.0.47 to 1.0.213 did not send it. It is gone, and a test now holds everything a local session sends to the calls' own requests and to what the document names.
+- **The watcher no longer scans the same folders over and over on a busy machine.** When the system drops file events, a folder has to be scanned in full to find what changed. 1.0.214 marked every watched folder for each dropped event and scanned it again within seconds: on a machine where builds run all day that came to 1,138 scans of 24 folders in ten minutes, one processor kept busy, and not one changed file found. Now only the folders that missed something are marked, and a folder rests between two scans: ten seconds at first, longer each time while events are still being dropped, ten minutes at most. Files you edit meanwhile are sent at once, as before.
 
 ## 1.0.214
 

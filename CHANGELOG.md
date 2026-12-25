@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Charts, archive search and exports work for people who signed in without an API key.** On the hosted server, `chart`, `async_job` and `memory(action="search_archive")` told them that they have no access to their own workspace. The API is now asked with their own sign-in, at every call.
+
 ## 1.0.214
 
 - **Asking a tool its version starts nothing that a repository brings along.** Before a remote check, some tools are asked their version in your project's folder. A version manager starts the program that a file there names, so a cloned repository could have had one of its own started. They are now asked in a folder of the client's own that holds the plain versions your project names and nothing else of it, so a version manager still answers for your project. Asking mise no longer installs a version that is missing.

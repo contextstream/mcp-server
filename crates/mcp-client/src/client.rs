@@ -7428,7 +7428,15 @@ impl ContextStreamClient {
                 Error::Validation(format!("Failed to parse cached workspace: {}", e))
             });
         }
+        self.get_workspace_fresh(id).await
+    }
+
+    /// A workspace straight from the API, for a question that what was read
+    /// some minutes ago may not answer: whether the caller may open it.
+    pub async fn get_workspace_fresh(&self, id: Uuid) -> Result<Workspace> {
         let result: Workspace = self.get(&format!("/workspaces/{}", id)).await?;
+        let cache_key =
+            current_client_cache_identity().map(|caller| Self::workspace_cache_key(&caller, id));
         self.cache_response(
             cache_key,
             serde_json::to_value(&result).unwrap(),

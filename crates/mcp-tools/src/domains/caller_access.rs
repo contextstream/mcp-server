@@ -62,13 +62,22 @@ pub fn known_caller_access(workspace_id: Uuid, project_id: Option<Uuid>) -> Opti
 /// Whether the caller can read `workspace_id` and, when given, `project_id`
 /// (which must belong to that workspace). Asks the API with the caller's own
 /// credentials, and remembers the answer per caller.
+///
+/// A person who signed in without an API key brings a token that only the API
+/// can verify, so there is no caller to remember an answer for. The API is
+/// asked with that token at every call: what follows is read under the
+/// gateway's service token, and a token that was signed out, or whose person
+/// lost access, must end with the next call.
 pub async fn caller_can_read(
     client: &ContextStreamClient,
     workspace_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<bool> {
     let Some(caller) = caller_identity() else {
-        return Ok(false);
+        return match brings_a_token() {
+            true => ask_api(client, workspace_id, project_id).await,
+            false => Ok(false),
+        };
     };
     let key = (caller, workspace_id, project_id);
     if let Some(allowed) = remembered(&key) {
@@ -77,6 +86,12 @@ pub async fn caller_can_read(
     let allowed = ask_api(client, workspace_id, project_id).await?;
     remember(key, allowed);
     Ok(allowed)
+}
+
+/// Whether the request carries a bearer token of its own. Without one, a
+/// question to the API would go out under the gateway's credentials.
+fn brings_a_token() -> bool {
+    mcp_client::get_task_auth_override().is_some_and(|auth| auth.jwt.is_some())
 }
 
 /// The account the API authenticated for the current caller's own credentials
@@ -124,12 +139,14 @@ pub fn check_caller_access_in_background(
     });
 }
 
+/// Asks the API, never what is kept of a workspace or a project: that is there
+/// to spare a request, not to decide who may read.
 async fn ask_api(
     client: &ContextStreamClient,
     workspace_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<bool> {
-    match client.get_workspace(workspace_id).await {
+    match client.get_workspace_fresh(workspace_id).await {
         Ok(_) => {}
         Err(error) if is_refusal(&error) => return Ok(false),
         Err(error) => return Err(error),
@@ -137,10 +154,7 @@ async fn ask_api(
     let Some(project_id) = project_id else {
         return Ok(true);
     };
-    match client
-        .get_project_for_workspace(project_id, Some(workspace_id))
-        .await
-    {
+    match client.get_project_fresh(project_id).await {
         Ok(project) => Ok(project.workspace_id == Some(workspace_id)),
         Err(error) if is_refusal(&error) => Ok(false),
         Err(error) => Err(error),
@@ -208,6 +222,149 @@ mod tests {
             known_caller_access(Uuid::from_u128(0x4380_0002), None),
             Some(false)
         );
+    }
+
+    /// An API that knows one token and lets it open one workspace, until
+    /// `open` is taken away. Counts what it is asked.
+    struct OneWorkspace {
+        url: String,
+        open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl OneWorkspace {
+        async fn start(token: &'static str, workspace: Uuid, project: Uuid) -> Self {
+            use std::sync::atomic::Ordering;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (is_open, count) = (open.clone(), asked.clone());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buffer = vec![0_u8; 64 * 1024];
+                    let read = socket.read(&mut buffer).await.unwrap_or_default();
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let known = request.contains(&format!("Bearer {token}\r\n"))
+                        && is_open.load(Ordering::SeqCst);
+                    let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                    let answer = match known {
+                        true if path == format!("/api/v1/workspaces/{workspace}") => {
+                            Some(serde_json::json!({
+                            "id": workspace, "name": "own",
+                            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                            }))
+                        }
+                        true if path == format!("/api/v1/projects/{project}") => Some(
+                            serde_json::json!({ "id": project, "name": "own", "workspace_id": workspace }),
+                        ),
+                        _ => None,
+                    };
+                    let (status, body) = match answer {
+                        Some(body) => ("200 OK", body),
+                        None => ("403 Forbidden", serde_json::json!({ "error": "forbidden" })),
+                    };
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            Self { url, open, asked }
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The call of a person signed in with `token`, as the gateway runs it: a
+    /// session partition for the token, and no caller to keep answers for.
+    async fn signed_in(
+        client: &ContextStreamClient,
+        token: &str,
+        workspace_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> bool {
+        let auth = mcp_types::AuthOverride {
+            jwt: Some(token.to_string()),
+            ..Default::default()
+        };
+        mcp_client::run_with_session_key(
+            mcp_types::SessionKey::for_http_unverified_bearer(token, "a-session"),
+            || {
+                mcp_client::run_with_auth_override(auth, || {
+                    caller_can_read(client, workspace_id, project_id)
+                })
+            },
+        )
+        .await
+        .expect("an answer")
+    }
+
+    /// Someone who signed in without an API key was told that they have no
+    /// access to their own workspace.
+    #[tokio::test]
+    async fn a_person_signed_in_without_a_key_reads_what_the_api_lets_them_read() {
+        let [workspace, project, other] =
+            [0x20, 0x21, 0x22].map(|n| Uuid::from_u128(0x4380_0000 + n));
+        let api = OneWorkspace::start("own.sign.in", workspace, project).await;
+        // The gateway has credentials too. None of these questions may use them.
+        let client = ContextStreamClient::new(mcp_types::config::Config {
+            api_url: api.url.clone(),
+            api_key: Some("gateway-process-key".to_string()),
+            ..Default::default()
+        });
+        let may =
+            |token: &'static str, workspace, project| signed_in(&client, token, workspace, project);
+        assert!(may("own.sign.in", workspace, None).await);
+        assert!(may("own.sign.in", workspace, Some(project)).await);
+        assert!(!may("own.sign.in", other, None).await, "not theirs");
+        assert!(!may("own.sign.in", other, Some(project)).await, "not there");
+        assert!(
+            !may("another.sign.in", workspace, None).await,
+            "someone else"
+        );
+        assert!(may("own.sign.in", workspace, Some(project)).await);
+
+        // Signed out, or no longer in the workspace: over with the next call,
+        // although this process has just read both.
+        let before = api.asked();
+        api.open.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!may("own.sign.in", workspace, None).await);
+        assert!(!may("own.sign.in", workspace, Some(project)).await);
+        assert_eq!(api.asked() - before, 2, "each call asked the API");
+    }
+
+    /// A request that brings no token is not asked about: the question would
+    /// go out under the gateway's own credentials, which may read anything.
+    #[tokio::test]
+    async fn a_request_without_a_token_is_refused_without_a_question() {
+        let [workspace, project] = [0x23, 0x24].map(|n| Uuid::from_u128(0x4380_0000 + n));
+        let api = OneWorkspace::start("gateway.own.token", workspace, project).await;
+        let client = ContextStreamClient::new(mcp_types::config::Config {
+            api_url: api.url.clone(),
+            jwt: Some("gateway.own.token".to_string()),
+            ..Default::default()
+        });
+        assert!(!caller_can_read(&client, workspace, None).await.unwrap());
+        let only_a_capsule = mcp_types::AuthOverride {
+            capsule_credential: Some("a-capsule".to_string()),
+            ..Default::default()
+        };
+        for auth in [mcp_types::AuthOverride::default(), only_a_capsule] {
+            let allowed = mcp_client::run_with_auth_override(auth, || {
+                caller_can_read(&client, workspace, Some(project))
+            })
+            .await
+            .unwrap();
+            assert!(!allowed);
+        }
+        assert_eq!(api.asked(), 0);
     }
 
     #[test]

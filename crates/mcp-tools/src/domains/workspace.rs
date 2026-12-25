@@ -317,7 +317,8 @@ impl ToolHandler for WorkspaceTool {
                 let id = Uuid::parse_str(workspace_id.trim())
                     .map_err(|_| not_an_id("workspace_id", "workspace", &workspace_id))?;
 
-                match self.client.get_workspace(id).await {
+                // The workspace itself is the answer here, so it is read now.
+                match self.client.get_workspace_fresh(id).await {
                     Ok(workspace) => {
                         let text = format!("Workspace: {} ({})", workspace.name, workspace.id);
                         Ok(ToolResult::with_structured(text, serde_json::to_value(&workspace).unwrap_or_default()))

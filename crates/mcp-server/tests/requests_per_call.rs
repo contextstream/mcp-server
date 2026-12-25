@@ -1309,3 +1309,50 @@ fn a_revoked_credential_is_refused_by_the_very_next_call_of_the_gateway() {
         }
     }
 }
+
+/// A workspace or a project is kept for minutes, so that calls about what is in
+/// it need no look-up. Asked for itself, it is read from the API each time, and
+/// the answer is the one the API gives this caller now.
+#[test]
+fn a_workspace_or_project_asked_for_itself_is_read_from_the_api() {
+    let api = Api::start();
+    let gateway = Gateway::start(&api);
+    let workspace = json!({"action": "get", "workspace_id": WORKSPACE_ID});
+    let project = in_the_project(json!({"action": "get"}));
+    let refused = |answer: &str| answer.starts_with("HTTP/1.1 401") || answer.contains("[ERROR]");
+    for credential in ["ada~5".to_string(), format!("ada~6{SIGNED_IN}")] {
+        for (tool, arguments, id) in [
+            ("workspace", &workspace, WORKSPACE_ID),
+            ("project", &project, PROJECT_ID),
+        ] {
+            let before = api.asked().len();
+            for _ in 0..2 {
+                let answer = gateway.call(&credential, "a-session", tool, arguments);
+                assert!(
+                    !refused(&answer) && answer.contains(id),
+                    "{credential}, {tool}: {answer}"
+                );
+            }
+            let itself = format!("GET /{tool}s/{id}");
+            let read = api.asked()[before..]
+                .iter()
+                .filter(|asked| asked.call == itself)
+                .count();
+            assert!(
+                read >= 2,
+                "{credential}, {tool}: read {read} times for 2 calls"
+            );
+        }
+        api.log().revoked.insert(credential.clone());
+        for (tool, arguments) in [("workspace", &workspace), ("project", &project)] {
+            let answer = gateway.send(&credential, "a-session", tool, arguments);
+            assert!(refused(&answer), "{credential}, {tool}: {answer}");
+        }
+    }
+    // Bo loses the project, and nothing else.
+    let answer = gateway.call("bo~5", "session-of-bo", "project", &project);
+    assert!(!refused(&answer), "{answer}");
+    api.log().without_project.insert("bo".to_string());
+    let answer = gateway.send("bo~5", "session-of-bo", "project", &project);
+    assert!(refused(&answer), "{answer}");
+}

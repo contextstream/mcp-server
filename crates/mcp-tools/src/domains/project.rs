@@ -1001,10 +1001,16 @@ async fn resolve_read_project(
     }
 
     for (candidate_id, source) in candidates {
-        match client
-            .get_project_for_workspace(candidate_id, resolved_workspace_id)
-            .await
-        {
+        // For `get` the project itself is the answer, so it is read now. The
+        // other actions go on to ask the API about it.
+        let found = if action == "get" {
+            client.get_project_fresh(candidate_id).await
+        } else {
+            client
+                .get_project_for_workspace(candidate_id, resolved_workspace_id)
+                .await
+        };
+        match found {
             Ok(project) => {
                 if let (Some(expected), Some(actual)) =
                     (resolved_workspace_id, project.workspace_id)

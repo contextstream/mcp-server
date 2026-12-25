@@ -1495,6 +1495,7 @@ fn mark_watch_roots_force_full_at_path<R: AsRef<str>>(state_path: &Path, roots: 
         for root in &roots {
             changed |= ensure_watch_root_entry(ledger, root);
             changed |= ensure_watch_root_generation(ledger, root);
+            changed |= outdate_running_full_scan(ledger, root);
             changed |= set_watch_force_full(ledger, root, true);
         }
         (roots.len(), changed)
@@ -2546,6 +2547,31 @@ fn set_watch_force_full(data: &mut Value, root: &str, force_full: bool) -> bool 
             entry.insert("force_full".to_string(), Value::Bool(force_full))
                 != Some(Value::Bool(force_full))
         })
+}
+
+/// A full scan under way may have read a file before the change that was lost,
+/// so its end must not take away the obligation set for that loss. The root
+/// gets a new generation, as an edit gives it, and the end of the scan asks for
+/// another pass. Once per scan: from the second loss on the two differ already.
+/// Returns whether that changed the ledger.
+fn outdate_running_full_scan(data: &mut Value, root: &str) -> bool {
+    let Some(entry) = data
+        .get_mut("workspaces")
+        .and_then(Value::as_object_mut)
+        .and_then(|workspaces| workspaces.get_mut(root))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let scanned = entry.get("full_scan_epoch_version").and_then(Value::as_str);
+    if scanned.is_none() || scanned != entry.get("generation").and_then(Value::as_str) {
+        return false;
+    }
+    entry.insert(
+        "generation".to_string(),
+        Value::String(Uuid::new_v4().to_string()),
+    );
+    true
 }
 
 fn reset_full_scan_epoch(data: &mut Value, root: &str) {
@@ -4529,6 +4555,64 @@ mod tests {
         std::fs::write(&ledger, saved.to_string()).unwrap();
         assert_eq!(mark_watch_roots_force_full_at_path(&ledger, &roots), 2);
         assert!(marked("/repo/a") && marked("/repo/b"));
+    }
+
+    /// A full scan has set the mark itself. Events lost while it ran found the
+    /// root marked, and the end of the scan took the mark away with them.
+    #[test]
+    fn events_lost_during_a_full_scan_are_covered_by_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("dirty-files.json");
+        let root = "/repo/a";
+        let read = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap()
+        };
+        let finish = |data: &mut Value, scanned: &str| {
+            apply_committed_watch_versions(
+                data,
+                root,
+                &BTreeMap::new(),
+                PendingSubmissionMode::Full,
+                Some(scanned),
+                true,
+            )
+        };
+        assert_eq!(mark_watch_roots_force_full_at_path(&ledger, &[root]), 1);
+        let mut saved = read();
+        let scanned = saved["workspaces"][root]["generation"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        saved["workspaces"][root]["full_scan_epoch_version"] = json!(scanned);
+        std::fs::write(&ledger, saved.to_string()).unwrap();
+
+        // Nothing lost: the scan covers the root.
+        let mut quiet = saved.clone();
+        assert!(!finish(&mut quiet, &scanned));
+        assert_eq!(quiet["workspaces"][root]["force_full"], false);
+
+        // The first loss is written, the many after it are not.
+        assert_eq!(mark_watch_roots_force_full_at_path(&ledger, &[root]), 1);
+        let mut lost = read();
+        assert_ne!(lost["workspaces"][root]["generation"], json!(scanned));
+        let compact = lost.to_string();
+        std::fs::write(&ledger, &compact).unwrap();
+        assert_eq!(mark_watch_roots_force_full_at_path(&ledger, &[root]), 1);
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), compact);
+
+        // The scan's end asks for another one, which starts from here.
+        assert!(finish(&mut lost, &scanned));
+        assert_eq!(lost["workspaces"][root]["force_full"], true);
+        assert!(lost["workspaces"][root]
+            .get("full_scan_epoch_version")
+            .is_none());
+        let next = lost["workspaces"][root]["generation"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        lost["workspaces"][root]["full_scan_epoch_version"] = json!(next);
+        assert!(!finish(&mut lost, &next));
+        assert_eq!(lost["workspaces"][root]["force_full"], false);
     }
 
     #[tokio::test]

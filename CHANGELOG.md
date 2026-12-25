@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Charts, archive search and exports work for people who signed in without an API key.** On the hosted server, `chart`, `async_job` and `memory(action="search_archive")` told them that they have no access to their own workspace. The API is now asked with their own sign-in, at every call.
+- **A change the watcher missed during a full scan is found by the next one.** When the system drops file events, the watcher scans the whole folder. Events dropped while such a scan was running counted as covered by it, though the scan may have read the file before it changed. The index then kept the old text until the file's next edit. The watcher now scans once more.
 
 ## 1.0.214
 

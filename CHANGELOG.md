@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.214
 
 - **Asking a tool its version starts nothing that a repository brings along.** Before a remote check, some tools are asked their version in your project's folder. A version manager starts the program that a file there names, so a cloned repository could have had one of its own started. They are now asked in a folder of the client's own that holds the plain versions your project names and nothing else of it, so a version manager still answers for your project. Asking mise no longer installs a version that is missing.
 - **Two calls less on every turn for an account in a team.** `init`, `context` and `session(action="ground")` asked for the team's priorities and searched the topics of teammates' transcripts, the second with your message. The API has neither route: both always answered "not found" and showed nothing. They are no longer asked. `memory(action="team_transcript_topics")` is unchanged.

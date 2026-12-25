@@ -740,6 +740,37 @@ async fn a_warm_up_asks_no_tool_in_the_repository() {
     assert!(!ran.exists(), "a warm-up ran what the repository names");
 }
 
+/// The versions a repository names count for a command that somebody ran, and not for
+/// a warm-up, which nobody typed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_up_goes_by_no_version_that_the_repository_names() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (repo, home) = (scratch.path().join("repo"), scratch.path().join("home"));
+    for folder in [&repo, &home] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(repo.join(".nvmrc"), "22.1.0\n").unwrap();
+    let tool = plant(
+        &scratch.path().join("installed"),
+        "node",
+        "#!/bin/sh\n[ -f .nvmrc ] && read -r named < .nvmrc\necho \"node ${named:-1.2.3}\"\n",
+    );
+    for (warm_up, said) in [(true, "node 1.2.3"), (false, "node 22.1.0")] {
+        let request = json!({"prepare": warm_up, "versions": ["node"]});
+        let mut answer = Value::Null;
+        for _ in 0..3 {
+            let program = |_: &str| Some(tool.clone());
+            let home = Some(home.clone());
+            answer = describe_using(&request, &repo, home, program, &Names::default()).await;
+            if answer["versions"]["node"].is_string() {
+                break;
+            }
+        }
+        assert_eq!(answer["versions"], json!({"node": said}), "{warm_up}");
+    }
+}
+
 /// A command that somebody ran asks its tools where a version manager finds the
 /// plain versions the repository names, and nothing else of it.
 #[cfg(unix)]

@@ -8,6 +8,7 @@
 - **A run stands on its agent's card.** With Claude Code on the hosted server, the work an agent reported with `progress` stood in the Agent Hub beside the agent, as a second one. The report could only name its connection. It now names the session that connection gave with `init` or `context`.
 - **An agent is listed under the client it runs in.** The Agent Hub showed a Codex session as "Claude Code", and so a session in Droid, Copilot CLI, Gemini CLI, Qwen Code or Kimi Code: their hooks named the shape of answer they take, which is Claude Code's. They now say who they are too.
 - **An answer in a person's own words reads as one.** Agent Hub lets people type an answer to a question that offers choices. The agent was told that they ask for more before they decide. It now reads that they took none of the choices and that their note says what they want.
+- **A repository with SHA-256 ids is not checked remotely any more.** Its last commit was taken for an empty one, so a remote check ran there on no files, and one that finds nothing to complain about passed. Such a check now runs on your machine.
 
 ## 1.0.213
 

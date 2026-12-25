@@ -774,8 +774,25 @@ async fn a_command_starts_nothing_the_repository_brings_along() {
             "[toolchain]\npath = \"/x/rust\"\n",
             "rustc",
         ),
+        ("rust-toolchain", "/x/rust\n", "rustc"),
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\n\"p\\u0061th\" = \"/x/rust\"\n",
+            "cargo",
+        ),
         (".tool-versions", "nodejs path:/x/node\n", "node"),
         ("mise.toml", "[env]\n_.source = \"./env.sh\"\n", "node"),
+        (
+            "mise.toml",
+            "[tools]\nnode = \"22\"\n[env]\nNODE_OPTIONS = \"--require ./x.js\"\n",
+            "node",
+        ),
+        (
+            ".config/mise/config.toml",
+            "[tools]\nnode = \"22\"\n",
+            "node",
+        ),
+        ("mise.local.toml", "[tools]\nnode = \"22\"\n", "node"),
         (".python-version", "../x/python\n", "python3"),
         (".mvn/jvm.config", "-javaagent:x.jar\n", "mvn"),
         (

@@ -1584,6 +1584,18 @@ mod memory_search_answer_tests {
         hits: Vec<Value>,
         docs: Vec<Value>,
     ) -> (String, Value) {
+        search_beside_newest(query, limit, hits, docs, json!({"items": []})).await
+    }
+
+    /// [`search_with_docs`], with the list of the newest docs, which the
+    /// server answers with whatever the query is.
+    async fn search_beside_newest(
+        query: &str,
+        limit: usize,
+        hits: Vec<Value>,
+        docs: Vec<Value>,
+        newest: Value,
+    ) -> (String, Value) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind memory search listener");
@@ -1610,7 +1622,7 @@ mod memory_search_answer_tests {
                 } else {
                     // The sweep over titles asks for no bodies.
                     assert!(line.contains("include_content=false"), "{line}");
-                    json!({"items": []}).to_string()
+                    newest.to_string()
                 };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -1635,6 +1647,97 @@ mod memory_search_answer_tests {
             text,
             result.structured_content.clone().unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn a_doc_stands_before_the_closest_memory_only_when_the_question_names_it() {
+        const MEMORY: &str = "The release waits for the image build";
+        const NAMED: &str = "Image build runbook";
+        const SHARES_WORDS: &str =
+            "Live checks, first build: result, films, evidence, cost, release and decisions";
+        const NAMES_ONE: &str = "What did we decide about the release that waits for the \
+                                 slow image build on the new host?";
+        const NAMES_NONE: &str = "Is the billing page of the new site done, and who has to \
+                                  look at it before the release build?";
+
+        for (question, total, expected) in [
+            // The newest two of 240 docs.
+            (NAMES_ONE, 240, vec![NAMED, MEMORY]),
+            (NAMES_NONE, 240, vec![MEMORY]),
+            // All the docs there are: one that shares two words may be meant.
+            (NAMES_ONE, 2, vec![NAMED, MEMORY, SHARES_WORDS]),
+            (NAMES_NONE, 2, vec![MEMORY, SHARES_WORDS]),
+        ] {
+            let hit = event_hit(
+                "33333333-3333-4333-8333-333333333333",
+                MEMORY,
+                "The release waits for the image build, which takes nine minutes.",
+                0.62,
+            );
+            let newest = json!({"total": total, "items": [
+                {"id": "11111111-1111-4111-8111-111111111111", "title": SHARES_WORDS, "doc_type": "general"},
+                {"id": "22222222-2222-4222-8222-222222222222", "title": NAMED, "doc_type": "runbook"},
+            ]});
+            let (_, answer) =
+                search_beside_newest(question, 10, vec![hit], Vec::new(), newest).await;
+            let titles: Vec<&str> = answer["results"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .filter_map(|row| row["title"].as_str())
+                .collect();
+            assert_eq!(titles, expected, "{question} with {total} docs");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_newest_docs_are_asked_for_beside_the_doc_search() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the API");
+        let addr = listener.local_addr().expect("its address");
+        let listed = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let listed = listed.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let line = request.lines().next().unwrap_or_default();
+                    if line.starts_with("GET /api/v1/docs") {
+                        if line.contains("query=") {
+                            // It answers only once the newest are asked for.
+                            let _ = listed.acquire().await;
+                        } else {
+                            listed.add_permits(1);
+                        }
+                    }
+                    let reply = json!({"items": [], "results": []}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let mut config = TestFixtures::test_config();
+        config.api_url = format!("http://{addr}");
+        config.api_key = Some("test-key".to_string());
+        let answer = MemorySearchTool::new(ContextStreamClient::new(config))
+            .execute(json!({"query": "why does the image build wait", "limit": 5}))
+            .await
+            .expect("the memory search answers");
+        server.abort();
+        let answer = answer.structured_content.expect("fields");
+        assert_eq!(
+            answer["degraded"], false,
+            "asked for one after the other, the docs come too late: {answer}"
+        );
     }
 
     /// The API's cut of an event's text: the first 1,024 bytes, no mark.
@@ -4015,7 +4118,7 @@ mod blocked_reason_tests {
 }
 
 mod doc_body_match_tests {
-    use super::keep_server_body_matches;
+    use super::keep_unscored_docs;
     use serde_json::json;
 
     #[test]
@@ -4026,11 +4129,11 @@ mod doc_body_match_tests {
             json!({"id": "a", "title": "Database failover"}),
             json!({"id": "b", "title": "Storage notes"}),
         ];
-        keep_server_body_matches(&mut ranked, server, 10);
+        keep_unscored_docs(&mut ranked, server, "server_body", 10);
         let ids: Vec<&str> = ranked.iter().filter_map(|doc| doc["id"].as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
         let mut full = vec![json!({"id": "a"})];
-        keep_server_body_matches(&mut full, vec![json!({"id": "b"})], 1);
+        keep_unscored_docs(&mut full, vec![json!({"id": "b"})], "server_body", 1);
         assert_eq!(full.len(), 1);
     }
 }
@@ -4604,18 +4707,71 @@ mod unanswered_write_tests {
     }
 }
 
+mod title_answer_tests {
+    use super::{title_answers, PreparedDocQuery};
+    use serde_json::json;
+
+    fn answers(title: &str, question: &str) -> bool {
+        title_answers(
+            &json!({"id": "d", "title": title}),
+            &PreparedDocQuery::new(question),
+        )
+    }
+
+    #[test]
+    fn a_title_answers_when_the_question_names_what_it_is_about() {
+        for (title, question) in [
+            // Half of its words, in a long message. "Spec" names the kind of doc.
+            (
+                "Checkout, release 2: build spec",
+                "Go on with the checkout: finish release 2, then look at the tests that failed last night",
+            ),
+            // Another form of the word.
+            ("Deployment of the gateway", "the gateway is slow since the last deploy"),
+            // Most of a short question.
+            (
+                "Agent room, release 1: what it changes, and what I found on the way",
+                "agent room pricing",
+            ),
+            // Named in quotes, however long the title is.
+            (
+                "Search reliability fix plan (server side), active scope, February",
+                "Is \"search reliability fix plan\" still what we follow for the gateway and its clients?",
+            ),
+        ] {
+            assert!(answers(title, question), "{title:?} for {question:?}");
+        }
+    }
+
+    #[test]
+    fn a_few_common_words_make_no_answer() {
+        let message = "The new image is live. Found: the quota for disks in the second region \
+                       is full since the first build machine was moved, so the release waits";
+        for title in [
+            "Live checks, first authorized build: result, films, evidence, cost, release and decisions",
+            "Found while documenting the product for the help pages (25 December)",
+            // One word of two.
+            "Release calendar",
+            "",
+        ] {
+            assert!(!answers(title, message), "{title:?}");
+        }
+    }
+}
+
 mod server_body_doc_tests {
-    use super::{build_hybrid_search_results, keep_server_body_matches};
+    use super::{build_hybrid_search_results, keep_unscored_docs};
     use serde_json::{json, Value};
 
     /// Docs the server matched by their body, as the doc search hands them on.
     fn body_docs(count: usize) -> Vec<Value> {
         let mut docs = Vec::new();
-        keep_server_body_matches(
+        keep_unscored_docs(
             &mut docs,
             (0..count)
                 .map(|i| json!({"id": format!("d{i}"), "title": format!("doc {i}"), "doc_type": "runbook"}))
                 .collect(),
+            "server_body",
             25,
         );
         docs

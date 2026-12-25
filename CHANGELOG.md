@@ -7,6 +7,10 @@
 - **A run stands on its agent's card.** With Claude Code on the hosted server, the work an agent reported with `progress` stood in the Agent Hub beside the agent, as a second one. The report could only name its connection. It now names the session that connection gave with `init` or `context`.
 - **An agent is listed under the client it runs in.** The Agent Hub showed a Codex session as "Claude Code", and so a session in Droid, Copilot CLI, Gemini CLI, Qwen Code or Kimi Code: their hooks named the shape of answer they take, which is Claude Code's. They now say who they are too.
 - **An answer in a person's own words reads as one.** Agent Hub lets people type an answer to a question that offers choices. The agent was told that they ask for more before they decide. It now reads that they took none of the choices and that their note says what they want.
+- **A tool call no longer waits for what the one before it had just read.** On a local install, since 1.0.47, every call that named a project first asked the API for that project, and `init` and `context` ended with waits for your account. The server now knows a project for five minutes and your account for one. Together with the two calls above, a full `context` makes nine requests where 1.0.213 made thirteen, at most two of them one after the other where it was five, and took about half the time when we measured it. Searches, recalls and lists are asked for every time, as before.
+  - The hosted server now does the same for people who signed in through the browser. It already did for those with an API key.
+  - What is known belongs to one credential, and another one never sees it. A key or a sign-in that was revoked is refused by the very next call.
+  - A project that was deleted or moved is asked for again as soon as the API refuses it. A note, doc or task for it is never written to another project instead.
 
 ## 1.0.213
 

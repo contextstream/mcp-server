@@ -224,7 +224,8 @@ mod degraded_memory_search_tests {
         let (first, second) = within_real_time(
             Duration::from_secs(60),
             "the two memory searches",
-            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
+            // A caller for whom a whole answer would be kept.
+            mcp_client::run_with_caller_cache_identity("a-gateway-caller".to_string(), || async {
                 let first = tool
                     .execute(input.clone())
                     .await
@@ -538,21 +539,17 @@ mod caller_cache_identity_tests {
         .await;
         assert_eq!(anonymous, None);
 
-        let stdio = mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
-            current_memory_cache_identity()
-        })
-        .await
-        .expect("explicit stdio cache identity");
-        assert!(stdio.starts_with("l:stdio:"));
-        assert!(memory_search_cache_key_for_caller(
-            Some(&stdio),
-            workspace_id,
-            None,
-            "query",
-            None,
-            None
-        )
-        .is_some());
+        // On the person's own machine each call makes its own request.
+        for stdio in [
+            mcp_types::SessionKey::Local,
+            mcp_types::SessionKey::for_local_call("one-call"),
+        ] {
+            let kept_under = mcp_client::run_with_session_key(stdio, || async {
+                current_memory_cache_identity()
+            })
+            .await;
+            assert_eq!(kept_under, None);
+        }
 
         let authenticated = mcp_client::run_with_session_key(
             mcp_types::SessionKey::Jwt("raw-jwt-secret".to_string()),
@@ -562,6 +559,15 @@ mod caller_cache_identity_tests {
         .expect("authenticated cache identity");
         assert!(authenticated.starts_with("csuc:v2:j:"));
         assert!(!authenticated.contains("raw-jwt-secret"));
+        assert!(memory_search_cache_key_for_caller(
+            Some(&authenticated),
+            workspace_id,
+            None,
+            "query",
+            None,
+            None
+        )
+        .is_some());
     }
 
     #[test]
@@ -664,15 +670,15 @@ mod transcript_atlas_scope_tests {
     }
 
     #[tokio::test]
-    async fn explicit_stdio_calls_atlas_with_mandatory_caller_scope() {
+    async fn a_known_caller_calls_atlas_with_mandatory_caller_scope() {
         let concrete = Arc::new(CountingAtlasSearch::default());
         let provider: Arc<dyn AtlasSearchProvider> = concrete.clone();
         let caller_identity =
-            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
+            mcp_client::run_with_caller_cache_identity("a-gateway-caller".to_string(), || async {
                 current_memory_cache_identity()
             })
             .await
-            .expect("explicit stdio cache identity");
+            .expect("the caller's cache identity");
         let mut result = json!({"items": []});
 
         enrich_transcript_search_with_atlas(

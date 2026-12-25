@@ -1001,7 +1001,10 @@ async fn resolve_read_project(
     }
 
     for (candidate_id, source) in candidates {
-        match client.get_project(candidate_id).await {
+        match client
+            .get_project_for_workspace(candidate_id, resolved_workspace_id)
+            .await
+        {
             Ok(project) => {
                 if let (Some(expected), Some(actual)) =
                     (resolved_workspace_id, project.workspace_id)

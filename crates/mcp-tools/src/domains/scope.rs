@@ -279,7 +279,10 @@ pub(crate) async fn project_outside_workspace(
     workspace_id: Option<Uuid>,
     project_id: Uuid,
 ) -> Option<OutsideWorkspace> {
-    match client.get_project(project_id).await {
+    match client
+        .get_project_for_workspace(project_id, workspace_id)
+        .await
+    {
         Ok(project) => match (workspace_id, project.workspace_id) {
             (Some(asked), Some(owner)) if asked != owner => Some(OutsideWorkspace::Foreign),
             _ => None,
@@ -438,7 +441,10 @@ async fn validate_project_candidate(
     candidate: Uuid,
     workspace_id: &mut Option<Uuid>,
 ) -> Result<Option<Uuid>> {
-    match client.get_project(candidate).await {
+    match client
+        .get_project_for_workspace(candidate, *workspace_id)
+        .await
+    {
         Ok(project) => {
             if let Some(project_ws) = project.workspace_id {
                 match *workspace_id {
@@ -556,7 +562,10 @@ async fn resolve_write_scope_inner(
         None
     };
     if let Some(explicit_id) = explicit_project_id {
-        match client.get_project(explicit_id).await {
+        match client
+            .get_project_for_workspace(explicit_id, workspace_id)
+            .await
+        {
             Ok(project) => {
                 if let Some(project_ws) = project.workspace_id {
                     match workspace_id {
@@ -1023,7 +1032,10 @@ pub async fn resolve_read_scope(
         && !workspace_backed_by_folder;
 
     if let Some(explicit_id) = explicit_project_id {
-        match client.get_project(explicit_id).await {
+        match client
+            .get_project_for_workspace(explicit_id, workspace_id)
+            .await
+        {
             Ok(project) => {
                 if let Some(project_ws) = project.workspace_id {
                     match workspace_id {
@@ -2247,6 +2259,41 @@ mod tests {
         // The corrected scope must be persisted back to the session.
         assert_eq!(state.workspace_id, Some(real_workspace));
         assert_eq!(state.project_id, Some(project_id));
+    }
+
+    /// The project a write names was moved into the workspace after this
+    /// process had looked at it: the write goes to it, and to no other.
+    #[tokio::test]
+    async fn write_scope_finds_a_project_that_was_moved_here_since_it_was_kept() {
+        let (here, elsewhere, project_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let moved = serde_json::to_string(&project_in_workspace(project_id, here)).unwrap();
+        let (api_url, server) = spawn_single_json_response("200 OK", moved).await;
+        let config = mcp_types::Config {
+            api_url,
+            ..mcp_types::Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = SessionManager::new(client.clone(), config);
+
+        let scope = mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
+            client.prime_cached_project_from(
+                project_in_workspace(project_id, elsewhere),
+                std::time::Duration::from_secs(60),
+            );
+            resolve_write_scope(
+                &client,
+                &session,
+                Some(&here.to_string()),
+                Some(&project_id.to_string()),
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+
+        server.await.unwrap();
+        assert_eq!(scope.workspace_id, Some(here));
+        assert_eq!(scope.project_id, Some(project_id));
     }
 
     /// An EXPLICITLY provided workspace_id stays authoritative: a session

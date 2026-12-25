@@ -186,7 +186,12 @@ fn telemetry_partition(explicit_mcp_session_id: Option<&str>) -> Option<Telemetr
     // session exists, that unguessable session digest is the complete
     // partition; retaining the initialize request nonce would make the next
     // request unable to find its own hints.
-    if mcp_session.is_some() && matches!(caller, Some(SessionKey::AnonymousHttp(_))) {
+    if mcp_session.is_some()
+        && matches!(
+            caller,
+            Some(SessionKey::AnonymousHttp(_) | SessionKey::LocalCall(_))
+        )
+    {
         caller = None;
     }
     if caller.is_none() && mcp_session.is_none() {

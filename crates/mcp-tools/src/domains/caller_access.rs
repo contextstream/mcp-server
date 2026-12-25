@@ -80,13 +80,14 @@ pub async fn caller_can_read(
 }
 
 /// The account the API authenticated for the current caller's own credentials
-/// (`/account/context`, cached per caller), for telemetry: a tool call is
+/// (`/auth/me`, cached per caller), for telemetry: a tool call is
 /// recorded under the person who made it, as well as the workspace's owner.
 /// None for a caller with no credentials of their own (system work, an
 /// unauthenticated request) or when the API can't say.
 pub async fn caller_user_id(client: &ContextStreamClient) -> Option<Uuid> {
     mcp_client::get_task_auth_override()?;
-    caller_identity()?;
+    // Else the API would be asked anew with every call.
+    mcp_client::current_client_cache_identity()?;
     client
         .get_account_context()
         .await
@@ -136,7 +137,10 @@ async fn ask_api(
     let Some(project_id) = project_id else {
         return Ok(true);
     };
-    match client.get_project(project_id).await {
+    match client
+        .get_project_for_workspace(project_id, Some(workspace_id))
+        .await
+    {
         Ok(project) => Ok(project.workspace_id == Some(workspace_id)),
         Err(error) if is_refusal(&error) => Ok(false),
         Err(error) => Err(error),
@@ -215,7 +219,7 @@ mod tests {
         assert!(!is_refusal(&Error::Timeout(30)));
     }
 
-    /// An API that answers `/account/context` with the account of whichever
+    /// An API that answers `/auth/me` with the account of whichever
     /// caller's own key the request carries, and refuses anything else.
     /// Serves exactly `requests` connections, so an extra call would fail.
     async fn account_api(accounts: Vec<(&'static str, Uuid)>, requests: usize) -> String {
@@ -233,8 +237,10 @@ mod tests {
                     .await
                     .expect("read account request");
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                // A caller nobody knows is asked for their plan as well.
                 assert!(
-                    request.starts_with("GET /api/v1/account/context "),
+                    request.starts_with("GET /api/v1/auth/me ")
+                        || request.starts_with("GET /api/v1/credits/balance "),
                     "{request}"
                 );
                 let account = accounts
@@ -244,7 +250,7 @@ mod tests {
                 let (status, body) = match account {
                     Some(id) => (
                         "200 OK",
-                        serde_json::json!({ "user_id": id, "account_type": "team" }),
+                        serde_json::json!({ "id": id, "plan_name": "team" }),
                     ),
                     None => (
                         "401 Unauthorized",
@@ -316,7 +322,7 @@ mod tests {
         // System work: no caller credentials, so the gateway's own account is never named.
         assert_eq!(caller_user_id(&client).await, None);
         // Credentials the API refuses name no one either.
-        let api_url = account_api(vec![], 1).await;
+        let api_url = account_api(vec![], 2).await;
         let refusing = ContextStreamClient::new(mcp_types::config::Config {
             api_url,
             api_key: None,

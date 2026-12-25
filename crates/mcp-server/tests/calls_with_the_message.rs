@@ -119,7 +119,6 @@ fn answer(mut stream: TcpStream, kept: &Mutex<Vec<Request>>) {
         "selected_context": "team",
     });
     let data = match call.as_str() {
-        "GET /account/context" => team,
         "GET /auth/me" => json!({"id": WORKSPACE_ID, "account_context": team}),
         "GET /docs" | "GET /memory/decisions" => json!([]),
         call if call.starts_with("GET /projects/") => project,
@@ -406,8 +405,8 @@ fn no_call_says_that_transcripts_are_off_while_they_are_on() {
 }
 
 /// `init` and `context` asked for a team's priorities and the topics of its
-/// transcripts on every turn. The API has neither route: it answered 404 each
-/// time.
+/// transcripts on every turn, and began with a route for the account that the
+/// API does not have either: it answered 404 each time.
 #[test]
 fn an_account_in_a_team_asks_no_route_that_the_api_does_not_have() {
     let requests = requests_of_a_session("true");
@@ -415,16 +414,16 @@ fn an_account_in_a_team_asks_no_route_that_the_api_does_not_have() {
         requests
             .iter()
             .map(Request::call)
-            .any(|call| call == "GET /account/context" || call == "GET /auth/me"),
+            .any(|call| call == "GET /auth/me"),
         "the session never learned that the account is in a team: {:?}",
         requests.iter().map(Request::call).collect::<Vec<_>>()
     );
-    let team: Vec<String> = requests
+    let missing: Vec<String> = requests
         .iter()
         .map(Request::call)
-        .filter(|call| call.contains(" /team/"))
+        .filter(|call| call.contains(" /team/") || call.contains(" /account/"))
         .collect();
-    assert!(team.is_empty(), "{team:?}");
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
 /// The document names every search the message goes into.

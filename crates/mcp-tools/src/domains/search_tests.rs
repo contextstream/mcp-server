@@ -1277,7 +1277,7 @@ mod guided_search_tests {
         let warm_input = json!({"query": query, "mode": "guided"});
         // The first call only fills the cache: a minute, so that no deadline
         // of its own cuts it short on a busy host.
-        mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
+        mcp_client::run_with_caller_cache_identity("a-gateway-caller".to_string(), || async {
             warm_tool
                 .execute_with_guided_timeout(warm_input, std::time::Duration::from_secs(60))
                 .await
@@ -1301,16 +1301,17 @@ mod guided_search_tests {
             std::time::Duration::from_secs(120),
         );
         let started = std::time::Instant::now();
-        let cached = mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || async {
-            cached_tool
-                .execute_with_guided_timeout(
-                    json!({"query": query, "mode": "guided"}),
-                    std::time::Duration::from_millis(800),
-                )
-                .await
-                .expect("cache-hit finalization should fail closed on deadline")
-        })
-        .await;
+        let cached =
+            mcp_client::run_with_caller_cache_identity("a-gateway-caller".to_string(), || async {
+                cached_tool
+                    .execute_with_guided_timeout(
+                        json!({"query": query, "mode": "guided"}),
+                        std::time::Duration::from_millis(800),
+                    )
+                    .await
+                    .expect("cache-hit finalization should fail closed on deadline")
+            })
+            .await;
         let wall = started.elapsed();
         assert_eq!(
             cached.structured_content.as_ref().unwrap()["degradation_reason"],
@@ -9542,9 +9543,10 @@ mod scope_widening_tests {
         let input = json!({"query": query, "mode": "keyword"});
         let run = |input: Value| {
             let tool = &tool;
-            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, move || async move {
-                text_of(&tool.execute(input).await.unwrap())
-            })
+            mcp_client::run_with_caller_cache_identity(
+                "a-gateway-caller".to_string(),
+                move || async move { text_of(&tool.execute(input).await.unwrap()) },
+            )
         };
         let first = run(input.clone()).await;
         assert!(first.contains("The scan is incomplete"), "{first}");
@@ -11517,19 +11519,23 @@ mod scope_widening_tests {
         session
             .update_scope(Some(workspace), Some(project), None)
             .await;
-        // A caller the answer cache knows: without one nothing is kept.
+        // A caller the answer cache knows: without one, and on stdio, nothing
+        // is kept.
         let ask = |arguments: Value| {
             let tool = &tool;
-            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, move || async move {
-                let result = tool.execute(arguments).await.expect("the search answers");
-                (
-                    text_of(&result),
-                    result
-                        .structured_content
-                        .clone()
-                        .expect("structured answer"),
-                )
-            })
+            mcp_client::run_with_caller_cache_identity(
+                "a-gateway-caller".to_string(),
+                move || async move {
+                    let result = tool.execute(arguments).await.expect("the search answers");
+                    (
+                        text_of(&result),
+                        result
+                            .structured_content
+                            .clone()
+                            .expect("structured answer"),
+                    )
+                },
+            )
         };
         let unique = Uuid::new_v4().simple().to_string();
         let with_text = |structured: &Value| structured["results"][0].get("content").is_some();
@@ -13244,13 +13250,16 @@ mod scope_widening_tests {
             .await;
         let ask = |arguments: Value| {
             let tool = &tool;
-            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, move || async move {
-                let result = tool.execute(arguments).await.expect("the search answers");
-                (
-                    text_of(&result),
-                    result.structured_content.clone().expect("structured"),
-                )
-            })
+            mcp_client::run_with_caller_cache_identity(
+                "a-gateway-caller".to_string(),
+                move || async move {
+                    let result = tool.execute(arguments).await.expect("the search answers");
+                    (
+                        text_of(&result),
+                        result.structured_content.clone().expect("structured"),
+                    )
+                },
+            )
         };
         let searches = || {
             server
@@ -13532,13 +13541,16 @@ mod scope_widening_tests {
             .await;
         let ask = |arguments: Value| {
             let tool = &tool;
-            mcp_client::run_with_session_key(mcp_types::SessionKey::Local, move || async move {
-                let result = tool.execute(arguments).await.expect("the search answers");
-                (
-                    text_of(&result),
-                    result.structured_content.clone().expect("structured"),
-                )
-            })
+            mcp_client::run_with_caller_cache_identity(
+                "a-gateway-caller".to_string(),
+                move || async move {
+                    let result = tool.execute(arguments).await.expect("the search answers");
+                    (
+                        text_of(&result),
+                        result.structured_content.clone().expect("structured"),
+                    )
+                },
+            )
         };
         let searches = || {
             server
@@ -22000,9 +22012,10 @@ mod scope_widening_tests {
             let mut answers = Vec::new();
             for _ in 0..2 {
                 let call = || {
-                    mcp_client::run_with_session_key(mcp_types::SessionKey::Local, || {
-                        tool.execute(arguments.clone())
-                    })
+                    mcp_client::run_with_caller_cache_identity(
+                        "a-gateway-caller".to_string(),
+                        || tool.execute(arguments.clone()),
+                    )
                 };
                 let result = if hosted {
                     mcp_client::run_with_auth_override(key_only_auth(), call).await

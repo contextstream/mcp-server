@@ -1616,13 +1616,47 @@ These are the user's explicit preferences. Violating them ignores user configura
 
 const DEFAULT_AUTO_UPDATE_COMMAND: &str = "contextstream-mcp update --force";
 
+/// The account, read beside a call's other requests: it depends on none of
+/// them, and read after them it held up every answer for a round trip of its
+/// own. `None` when it could not be read.
+struct AccountRead(tokio::task::JoinHandle<Option<mcp_types::AccountContextSnapshot>>);
+
+impl AccountRead {
+    fn start(client: &ContextStreamClient) -> Self {
+        let client = client.clone();
+        Self(mcp_client::spawn_with_task_context(async move {
+            client.get_account_context().await.ok().flatten()
+        }))
+    }
+
+    async fn finish(mut self) -> Option<mcp_types::AccountContextSnapshot> {
+        (&mut self.0).await.ok().flatten()
+    }
+}
+
+impl Drop for AccountRead {
+    /// A call that ends without the account does not go on asking for it.
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn build_account_mode_surfaces(
     client: &ContextStreamClient,
     session: &SessionManager,
     tool_override: Option<&str>,
 ) -> String {
-    let config = client.config().await;
     let account_ctx = client.get_account_context().await.ok().flatten();
+    account_mode_surfaces(client, session, tool_override, account_ctx).await
+}
+
+async fn account_mode_surfaces(
+    client: &ContextStreamClient,
+    session: &SessionManager,
+    tool_override: Option<&str>,
+    account_ctx: Option<mcp_types::AccountContextSnapshot>,
+) -> String {
+    let config = client.config().await;
     let resolution = refresh_account_execution_state(
         session,
         config.account_mode_preference,
@@ -3304,7 +3338,17 @@ impl ToolHandler for InitTool {
             scope_provenance: Some(scope_provenance.to_string()),
         };
 
-        let mut result = match self.client.session_init_best_effort(params).await? {
+        // Which account asks, and whether it keeps learning on: neither
+        // depends on the session's answer, so both are asked beside it.
+        let account_read = AccountRead::start(&self.client);
+        let (result, account_learning) = tokio::join!(
+            self.client.session_init_best_effort(params),
+            // Read afresh on init only. This fact cannot grant consent and
+            // never inherits cached account state from a previous
+            // initialization.
+            fresh_account_learning_status(&self.client),
+        );
+        let mut result = match result? {
             Some(result) => result,
             None => {
                 tracing::debug!(
@@ -3617,18 +3661,20 @@ impl ToolHandler for InitTool {
         // between reads or writes, and neither can return early. Running them
         // together takes the scan (up to ~1.2s) off the account lookups'
         // critical path without changing either result or the text order.
-        let (local_delta, account_block) = tokio::join!(
-            local_delta_summary(folder_path_owned.as_deref()),
-            build_account_mode_surfaces(
+        let account_surfaces = async {
+            account_mode_surfaces(
                 &self.client,
                 self.session.as_ref(),
                 input.account_mode.as_deref(),
-            ),
+                account_read.finish().await,
+            )
+            .await
+        };
+        let (local_delta, account_block) = tokio::join!(
+            local_delta_summary(folder_path_owned.as_deref()),
+            account_surfaces,
         );
-
-        // Read afresh on init only. This fact cannot grant consent and never
-        // inherits cached account state from a previous initialization.
-        result["account_learning"] = fresh_account_learning_status(&self.client).await;
+        result["account_learning"] = account_learning;
 
         // Auto-index: trigger background ingest when index is missing, aging, stale,
         // or the local worktree has changes newer than the last local ingest.
@@ -5099,7 +5145,7 @@ fn routing_scope_key(
         workspace_id,
         project_id,
         folder_path,
-        super::atlas_warm_cache::current_user_scope_token().as_deref(),
+        mcp_client::current_client_cache_identity().as_deref(),
     )
 }
 
@@ -5130,6 +5176,25 @@ fn routing_notices_are_caller_partitioned_and_anonymous_calls_are_not_damped() {
         routing_scope_key_for_caller(ws, None, None, None),
         routing_scope_key_for_caller(ws, None, None, None)
     );
+}
+
+/// The local server serves one person. What they were told once is not told
+/// again with every answer, also when each call comes without a session.
+#[tokio::test]
+async fn a_routing_notice_is_told_once_over_stdio() {
+    let workspace = Some(Uuid::new_v4());
+    let key = || async { routing_scope_key(workspace, None, Some("/checkout")) };
+    let of_a_session = mcp_client::run_with_session_key(mcp_types::SessionKey::Local, key).await;
+    assert!(routing_notice_first_emission(
+        &of_a_session,
+        "notice",
+        false
+    ));
+    for call in ["1", "2"] {
+        let call = mcp_types::SessionKey::for_local_call(call);
+        let of_a_call = mcp_client::run_with_session_key(call, key).await;
+        assert!(!routing_notice_first_emission(&of_a_call, "notice", false));
+    }
 }
 
 /// Records the notice for this scope and reports whether it should be shown.
@@ -9085,7 +9150,7 @@ impl ToolHandler for ContextTool {
             context: wire_response_context,
             structured_asked: format_is("structured"),
             session_key: context_session_key(
-                super::atlas_warm_cache::current_user_scope_token().as_deref(),
+                mcp_client::current_client_cache_identity().as_deref(),
                 context_session_id.as_deref(),
             ),
             unnamed_session: context_session_id.clone().filter(|_| {
@@ -10023,6 +10088,9 @@ impl ToolHandler for ContextTool {
             None
         };
 
+        // Which account asks (`[ACCOUNT_CONTEXT]`), beside the primary call.
+        let account_read = AccountRead::start(&self.client);
+
         // Coordination inbox (Wave 4b / v3): fetched in parallel with the primary
         // call via `spawn_with_task_context` (preserving caller auth, agent handle/title,
         // and device headers) and rendered as `[COORDINATION]` lines; never auto-acked.
@@ -10558,10 +10626,11 @@ impl ToolHandler for ContextTool {
                 }
             }
 
-            let account_block = build_account_mode_surfaces(
+            let account_block = account_mode_surfaces(
                 &self.client,
                 self.session.as_ref(),
                 input.account_mode.as_deref(),
+                account_read.finish().await,
             )
             .await;
             if !account_block.is_empty() {
@@ -10902,10 +10971,11 @@ impl ToolHandler for ContextTool {
                 }
             }
 
-            let account_block = build_account_mode_surfaces(
+            let account_block = account_mode_surfaces(
                 &self.client,
                 self.session.as_ref(),
                 input.account_mode.as_deref(),
+                account_read.finish().await,
             )
             .await;
             if !account_block.is_empty() {

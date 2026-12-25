@@ -1259,10 +1259,18 @@ fn main() -> Result<()> {
         }
         command => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
+            .thread_stack_size(WORKER_STACK_BYTES)
             .build()?
             .block_on(run_command(command)),
     }
 }
+
+/// The stack of a worker thread, which is where tool calls run: as much as the
+/// main thread usually has. An optimized build needs a few hundred kilobytes at
+/// most. An unoptimized one, which is what the tests run, needs about the two
+/// megabytes a thread gets by default, and a server whose stack overflows ends
+/// without an answer. Address space only: what is not used takes no memory.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// One-shot commands print for a person or a script, and the reader may close
 /// the pipe early (`about | head -2`). Rust ignores SIGPIPE, so `println!` then

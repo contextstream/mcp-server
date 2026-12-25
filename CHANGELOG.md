@@ -1,10 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- **Charts, archive search and exports work for people who signed in without an API key.** On the hosted server, `chart`, `async_job` and `memory(action="search_archive")` told them that they have no access to their own workspace. The API is now asked with their own sign-in, at every call.
-- **A change the watcher missed during a full scan is found by the next one.** When the system drops file events, the watcher scans the whole folder. Events dropped while such a scan was running counted as covered by it, though the scan may have read the file before it changed. The index then kept the old text until the file's next edit. The watcher now scans once more.
-
 ## 1.0.214
 
 - **Asking a tool its version starts nothing that a repository brings along.** Before a remote check, some tools are asked their version in your project's folder. A version manager starts the program that a file there names, so a cloned repository could have had one of its own started. They are now asked in a folder of the client's own that holds the plain versions your project names and nothing else of it, so a version manager still answers for your project. Asking mise no longer installs a version that is missing.
@@ -21,6 +16,8 @@
   - A project that was deleted or moved is asked for again as soon as the API refuses it. A note, doc or task for it is never written to another project instead.
 - **Memory search puts a document first only when your question names it.** Every search also compares the question with the titles of the newest documents, and two or three common words were enough to place a document before the closest memory. The question now has to name at least half of the title's words, or the title more than half of the question's. A document that shares fewer comes after the closest memories, and only where you have so few documents that all of them are compared. The two lists of documents that a search reads are asked for side by side.
 - **The watcher writes to your disk only when something changed.** When many files change at once, as in a build or a branch switch, the system drops some of the watcher's file events, and it then marks every folder it watches for a full scan. It saved its whole list of changes once per folder each time, also when all of them were marked already, and once per changed file. On a machine with 47 watched folders that came to 275 GB in five hours. It now saves once for all folders and all waiting files, and files in folders such as `target` and `node_modules` take no place in its queue.
+- **Charts, archive search and exports work for people who signed in without an API key.** On the hosted server, `chart`, `async_job` and `memory(action="search_archive")` told them that they have no access to their own workspace. The API is now asked with their own sign-in, at every call.
+- **A change the watcher missed during a full scan is found by the next one.** When the system drops file events, the watcher scans the whole folder. Events dropped while such a scan was running counted as covered by it, though the scan may have read the file before it changed. The index then kept the old text until the file's next edit. The watcher now scans once more.
 
 ## 1.0.213
 

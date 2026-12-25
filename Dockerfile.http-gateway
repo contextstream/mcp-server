@@ -80,6 +80,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Copy actual sources
 COPY crates/ crates/
+# A test of the server compiles this document in.
+COPY docs/data-handling.md docs/data-handling.md
 
 # Touch source files to invalidate the dummy builds
 RUN find crates -name "*.rs" -exec touch {} +

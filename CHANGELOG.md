@@ -11,6 +11,7 @@
   - The hosted server now does the same for people who signed in through the browser. It already did for those with an API key.
   - What is known belongs to one credential, and another one never sees it. A key or a sign-in that was revoked is refused by the very next call.
   - A project that was deleted or moved is asked for again as soon as the API refuses it. A note, doc or task for it is never written to another project instead.
+- **Memory search puts a document first only when your question names it.** Every search also compares the question with the titles of the newest documents, and two or three common words were enough to place a document before the closest memory. The question now has to name at least half of the title's words, or the title more than half of the question's. A document that shares fewer comes after the closest memories, and only where you have so few documents that all of them are compared. The two lists of documents that a search reads are asked for side by side.
 
 ## 1.0.213
 

@@ -3674,6 +3674,52 @@ fn score_doc_candidate(doc: &Value, prepared: &PreparedDocQuery) -> DocCandidate
     }
 }
 
+/// Whether a doc that the server did not find for a question answers it by its
+/// title alone.
+///
+/// A message of thirty words shares two or three common ones ("release",
+/// "build") with most long titles, and a title match stands before every
+/// memory: the first row was then a doc about something else. A title answers
+/// when the question names at least half of the words that say what the doc is
+/// about, and two of them or all, or when the title holds more than half of
+/// the question's.
+fn title_answers(doc: &Value, prepared: &PreparedDocQuery) -> bool {
+    let score = score_doc_candidate(doc, prepared);
+    if !matches!(
+        score.match_source,
+        "term_overlap" | "strong_overlap" | "doc_intent_overlap"
+    ) {
+        return score.score > 0;
+    }
+    let title: HashSet<String> =
+        query_terms(doc.get("title").and_then(Value::as_str).unwrap_or(""))
+            .into_iter()
+            .filter(|word| !is_doc_intent_term(word))
+            .collect();
+    let question: HashSet<&String> = prepared
+        .terms
+        .iter()
+        .filter(|word| !is_doc_intent_term(word))
+        .collect();
+    let named = title
+        .iter()
+        .filter(|word| question.iter().any(|asked| is_same_word(word, asked)))
+        .count();
+    let held = question
+        .iter()
+        .filter(|asked| title.iter().any(|word| is_same_word(word, asked)))
+        .count();
+    (named > 0 && named == title.len())
+        || (named >= 2 && named * 2 >= title.len())
+        || held * 2 > question.len()
+}
+
+/// Two forms of one word: "deploy" and "deployment".
+fn is_same_word(one: &str, other: &str) -> bool {
+    let shorter = one.len().min(other.len());
+    one == other || (shorter >= 4 && one.as_bytes()[..shorter] == other.as_bytes()[..shorter])
+}
+
 fn annotate_doc_match(mut doc: Value, score: &DocCandidateScore) -> Value {
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("match_score".to_string(), serde_json::json!(score.score));
@@ -3754,7 +3800,9 @@ async fn search_docs_by_title(
     query: &str,
     limit: Option<i64>,
 ) -> Result<Vec<Value>> {
-    search_docs_by_title_reporting(
+    // Boxed: several arms of the memory tool wait for this, and each would hold
+    // the state of its requests once more.
+    let docs = Box::pin(search_docs_by_title_reporting(
         client,
         workspace_id,
         project_id,
@@ -3763,9 +3811,8 @@ async fn search_docs_by_title(
         query,
         limit,
         DocBodies::LeftOut,
-    )
-    .await
-    .map(|(docs, _)| docs)
+    ));
+    docs.await.map(|(docs, _)| docs)
 }
 
 /// Whether the docs a title search returns carry their bodies.
@@ -3797,30 +3844,45 @@ async fn search_docs_by_title_reporting(
     let query = query.trim();
     let doc_type = doc_type.map(str::to_string);
     let asked = Some(query.to_string());
-    let server_docs = match bodies {
+    // Only the titles of the newest docs are compared with the query.
+    let newest_docs = || {
+        client.list_doc_summaries(
+            workspace_id,
+            project_id,
+            doc_type.clone(),
+            is_personal,
+            None,
+            Some(fetch_limit),
+        )
+    };
+    // No doc holds every word of most questions, so memory search nearly
+    // always needs both lists: it asks for them side by side. For a title the
+    // first is mostly enough.
+    let (server_docs, listed_beside) = match bodies {
         DocBodies::OfMatches => {
-            client
-                .list_docs(
+            let (matches, newest) = tokio::join!(
+                client.list_docs(
                     workspace_id,
                     project_id,
                     doc_type.clone(),
                     is_personal,
                     asked,
                     Some(fetch_limit),
-                )
-                .await?
+                ),
+                newest_docs(),
+            );
+            (matches?, Some(newest))
         }
         DocBodies::LeftOut => {
-            client
-                .list_doc_summaries(
-                    workspace_id,
-                    project_id,
-                    doc_type.clone(),
-                    is_personal,
-                    asked,
-                    Some(fetch_limit),
-                )
-                .await?
+            let matches = client.list_doc_summaries(
+                workspace_id,
+                project_id,
+                doc_type.clone(),
+                is_personal,
+                asked,
+                Some(fetch_limit),
+            );
+            (matches.await?, None)
         }
     };
     let linked_reports = super::linked_workspaces::linked_workspaces(&server_docs);
@@ -3828,6 +3890,7 @@ async fn search_docs_by_title_reporting(
         .cloned()
         .unwrap_or_default();
     let server_matches = docs.clone();
+    let mut near_titles = Vec::new();
 
     let ranked_server_docs = rank_docs_for_query(docs.clone(), query, return_limit);
     let best_server_score = ranked_server_docs
@@ -3836,43 +3899,68 @@ async fn search_docs_by_title_reporting(
         .unwrap_or_default();
 
     if ranked_server_docs.is_empty() || best_server_score < DOC_LOCAL_SWEEP_SCORE {
-        // Only their titles are compared with the query.
-        let all_docs = client
-            .list_doc_summaries(
-                workspace_id,
-                project_id,
-                doc_type,
-                is_personal,
-                None,
-                Some(fetch_limit),
-            )
-            .await?;
-        docs.extend(
-            extract_collection_array(&all_docs)
-                .cloned()
-                .unwrap_or_default(),
-        );
+        let newest = match listed_beside {
+            Some(newest) => newest?,
+            None => newest_docs().await?,
+        };
+        let listed = extract_collection_array(&newest)
+            .cloned()
+            .unwrap_or_default();
+        if bodies == DocBodies::OfMatches {
+            let prepared = PreparedDocQuery::new(query);
+            // Where these are all the docs there are, one that shares two
+            // words may be the one that is meant. The newest ten of hundreds
+            // share them by chance.
+            let listed_count = i64::try_from(listed.len()).unwrap_or(i64::MAX);
+            let total = newest
+                .get("total")
+                .or_else(|| newest.pointer("/data/total"))
+                .and_then(Value::as_i64);
+            let all_docs = super::linked_workspaces::linked_workspaces(&newest).is_empty()
+                && total.map_or(listed_count < fetch_limit, |total| total <= listed_count);
+            let (answers, others): (Vec<Value>, Vec<Value>) = listed
+                .into_iter()
+                .partition(|doc| title_answers(doc, &prepared));
+            docs.extend(answers);
+            if all_docs {
+                near_titles = rank_docs_for_query(others, query, return_limit);
+            }
+        } else {
+            docs.extend(listed);
+        }
     }
 
     let mut ranked = rank_docs_for_query(dedupe_docs(docs), query, return_limit);
-    keep_server_body_matches(&mut ranked, server_matches, return_limit);
+    keep_unscored_docs(&mut ranked, server_matches, DOC_SERVER_BODY, return_limit);
+    keep_unscored_docs(&mut ranked, near_titles, DOC_NEAR_TITLE, return_limit);
     Ok((ranked, linked_reports))
 }
 
 /// How a doc the server matched by its body is marked (`match_source`).
 const DOC_SERVER_BODY: &str = "server_body";
 
-/// In memory search a doc matched by its body stands after every so many
-/// memories ([`build_hybrid_search_results`]).
+/// How a doc is marked whose title shares a few words with the question, but
+/// does not answer it ([`title_answers`]).
+const DOC_NEAR_TITLE: &str = "near_title";
+
+/// In memory search a doc without a score, matched by its body or by a few
+/// words of its title, stands after every so many memories
+/// ([`build_hybrid_search_results`]).
 const MEMORIES_BEFORE_A_BODY_MATCH: usize = 2;
 
 /// The server's doc search reads bodies too; a doc it returned for the query
 /// with no title word in common scored 0 here and was dropped, so a runbook
 /// was found only by its title words (#416). Such docs follow the title
 /// matches, in the server's order. They get no score: that a body holds the
-/// words says nothing about how close the doc is.
-fn keep_server_body_matches(ranked: &mut Vec<Value>, server_matches: Vec<Value>, limit: usize) {
-    for doc in server_matches {
+/// words says nothing about how close the doc is. Nor do a few common words
+/// in a title.
+fn keep_unscored_docs(
+    ranked: &mut Vec<Value>,
+    docs: Vec<Value>,
+    match_source: &'static str,
+    limit: usize,
+) {
+    for doc in docs {
         if ranked.len() >= limit {
             break;
         }
@@ -3886,7 +3974,7 @@ fn keep_server_body_matches(ranked: &mut Vec<Value>, server_matches: Vec<Value>,
             let mut doc = doc;
             if let Some(fields) = doc.as_object_mut() {
                 fields.insert("match_score".into(), 0.into());
-                fields.insert("match_source".into(), DOC_SERVER_BODY.into());
+                fields.insert("match_source".into(), match_source.into());
             }
             ranked.push(doc);
         }
@@ -4162,10 +4250,13 @@ fn build_hybrid_search_results(
     docs: &[Value],
     limit: usize,
 ) -> Vec<Value> {
-    let (by_body, mut ranked): (Vec<Value>, Vec<Value>) = docs
+    let (unscored, mut ranked): (Vec<Value>, Vec<Value>) = docs
         .iter()
         .map(normalize_doc_search_result)
-        .partition(|doc| doc.get("match_source").and_then(Value::as_str) == Some(DOC_SERVER_BODY));
+        .partition(|doc| {
+            let source = doc.get("match_source").and_then(Value::as_str);
+            matches!(source, Some(DOC_SERVER_BODY | DOC_NEAR_TITLE))
+        });
     ranked.extend(memory_results.iter().map(normalize_memory_search_result));
     ranked.sort_by(|a, b| {
         result_score(b)
@@ -4173,7 +4264,7 @@ fn build_hybrid_search_results(
             .then_with(|| is_doc_row(b).cmp(&is_doc_row(a)))
     });
 
-    let mut by_body = by_body.into_iter();
+    let mut unscored = unscored.into_iter();
     let mut results: Vec<Value> = Vec::with_capacity(limit);
     let mut memories = 0;
     for row in ranked {
@@ -4182,11 +4273,11 @@ fn build_hybrid_search_results(
         if is_memory {
             memories += 1;
             if memories % MEMORIES_BEFORE_A_BODY_MATCH == 0 {
-                push_unscored(&mut results, by_body.next());
+                push_unscored(&mut results, unscored.next());
             }
         }
     }
-    for doc in by_body {
+    for doc in unscored {
         push_unscored(&mut results, Some(doc));
     }
     results.truncate(limit);

@@ -40,8 +40,8 @@ use async_trait::async_trait;
 use mcp_client::stage_timings::{record_stage, record_stage_ms};
 use mcp_client::{
     client::{HotPathHintEntry, HotPathsHint},
-    CheckoutRoutingScope, ContextStreamClient, GraphDependenciesParams, GraphTarget, IngestFailure,
-    IngestLocalParams, RequestOptions, SearchParams, TargetedFileDecision,
+    CheckoutRoutingScope, ContextStreamClient, IngestFailure, IngestLocalParams, RequestOptions,
+    SearchParams, TargetedFileDecision,
 };
 use mcp_session::{auto_init::resolve_workspace, SessionManager};
 use mcp_types::{
@@ -914,14 +914,6 @@ const HOT_PATH_HINT_LIMIT: usize = 8;
 // v2 intentionally stops treating unvalidated search results as activity.
 // Only live editor/dirty-file evidence may shape this advisory hint.
 const HOT_PATH_PROFILE_VERSION: u32 = 2;
-/// Graph enrichment is supplemental context for search results. Keep it on a
-/// strict budget so a slow graph backend never blocks the primary search tool.
-// Graph context is optional enrichment, never a prerequisite for returning
-// ranked code evidence. Regional production showed unavailable graph calls
-// consistently consuming the old 1.5s ceiling and dominating search P95.
-// Keep a small warm-cache window, then return the core answer immediately.
-const GRAPH_ENRICHMENT_TIMEOUT: Duration = Duration::from_millis(250);
-
 const VCS_QUERY_SIGNALS: &[&str] = &[
     "pull request",
     "merge request",
@@ -1195,13 +1187,6 @@ fn should_fetch_project_map_route_hint(
     // lookups almost never match a route and should not pay the map assembly
     // cost just to return `None`.
     project_map_route_query_tokens(query).len() >= 2
-}
-
-fn should_fetch_graph_enrichment(query: &str, count_only_output: bool, no_hits: bool) -> bool {
-    !count_only_output
-        && !no_hits
-        && !is_identifier_query(query)
-        && !looks_like_symbol_anchor_query(query)
 }
 
 fn format_project_map_route_hint(route: &ProjectAgentMapRouteHint) -> String {
@@ -8355,173 +8340,6 @@ impl LocalEnrichOutcome {
             results: Vec::new(),
             diagnostic: Some(diagnostic),
         }
-    }
-}
-
-// ============================================================================
-// Graph-boosted search enrichment
-// ============================================================================
-
-/// A single graph enrichment entry showing where a component/type is used.
-struct GraphEnrichmentEntry {
-    component_name: String,
-    used_by: Vec<String>,
-}
-
-/// Graph enrichment context appended to search results.
-struct GraphEnrichment {
-    entries: Vec<GraphEnrichmentEntry>,
-}
-
-/// Attempt to enrich search results with graph reverse-dependency data.
-/// Returns None if graph is unavailable or no enrichment is found.
-/// This is non-blocking and best-effort — search results are never degraded.
-async fn try_graph_enrichment(
-    client: &ContextStreamClient,
-    result: &SearchResponse,
-    project_id: Option<Uuid>,
-) -> Option<GraphEnrichment> {
-    let project_id = project_id?;
-
-    // Extract unique file paths from top 3 results
-    let file_paths: Vec<&str> = result
-        .results
-        .iter()
-        .take(3)
-        .filter_map(|r| r.file_path.as_deref())
-        .collect();
-
-    if file_paths.is_empty() {
-        return None;
-    }
-
-    // Extract names to query — components (PascalCase) AND modules (any file stem)
-    struct EnrichmentTarget {
-        name: String,
-        target_type: &'static str,
-    }
-    let mut targets: Vec<EnrichmentTarget> = Vec::new();
-    let mut seen_names = std::collections::HashSet::new();
-
-    for path in &file_paths {
-        let p = Path::new(path);
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            if stem == "index" || stem == "mod" || stem == "lib" {
-                continue;
-            }
-            if seen_names.contains(stem) {
-                continue;
-            }
-            seen_names.insert(stem.to_string());
-
-            if stem.starts_with(|c: char| c.is_uppercase()) {
-                // PascalCase → likely component, also try as module
-                targets.push(EnrichmentTarget {
-                    name: stem.to_string(),
-                    target_type: "component",
-                });
-            }
-            // Always query as module for dependency info
-            targets.push(EnrichmentTarget {
-                name: path.to_string(),
-                target_type: "module",
-            });
-        }
-    }
-
-    if targets.is_empty() {
-        return None;
-    }
-
-    // Query graph targets concurrently. These are independent lookups, so
-    // broad searches should pay the slowest call rather than the sum of four.
-    let entry_futures = targets.into_iter().take(4).map(|target| async move {
-        match target.target_type {
-            "component" => {
-                if let Ok(result) = client
-                    .graph_usages(&target.name, "component", Some(project_id), Some(10))
-                    .await
-                {
-                    if let Some(usages) = result.get("usages").and_then(|v| v.as_array()) {
-                        if !usages.is_empty() {
-                            let used_by: Vec<String> = usages
-                                .iter()
-                                .take(5)
-                                .filter_map(|u| {
-                                    u.get("file_path")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| format!("`{}`", s))
-                                })
-                                .collect();
-
-                            if !used_by.is_empty() {
-                                return Some(GraphEnrichmentEntry {
-                                    component_name: target.name.clone(),
-                                    used_by,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            "module" => {
-                let dep_params = GraphDependenciesParams {
-                    target: GraphTarget {
-                        target_type: "module".to_string(),
-                        id: None,
-                        path: Some(target.name.clone()),
-                    },
-                    workspace_id: None,
-                    project_id: Some(project_id),
-                    max_depth: Some(1),
-                    include_transitive: Some(false),
-                };
-                match client.graph_dependencies(dep_params).await {
-                    Ok(result) => {
-                        if let Some(deps) = result.get("dependencies").and_then(|v| v.as_array()) {
-                            let dep_paths: Vec<String> = deps
-                                .iter()
-                                .take(5)
-                                .filter_map(|d| {
-                                    d.get("target")
-                                        .and_then(|t| t.get("path").or_else(|| t.get("file_path")))
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| format!("`{}`", s))
-                                })
-                                .collect();
-
-                            if !dep_paths.is_empty() {
-                                // Extract just the filename for the label
-                                let label = Path::new(&target.name)
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&target.name);
-                                return Some(GraphEnrichmentEntry {
-                                    component_name: format!("{} (deps)", label),
-                                    used_by: dep_paths,
-                                });
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // Graph not available — silently skip
-                    }
-                }
-            }
-            _ => {}
-        }
-        None
-    });
-    let entries: Vec<GraphEnrichmentEntry> = futures::future::join_all(entry_futures)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-
-    if entries.is_empty() {
-        None
-    } else {
-        Some(GraphEnrichment { entries })
     }
 }
 
@@ -18957,47 +18775,24 @@ impl SearchTool {
             vec![]
         };
 
-        // Graph and prewarmed project-map intelligence are independent
-        // enrichments. Run them concurrently so broad searches pay at most
-        // the slower enrichment, not their sum. Exact/count paths skip the
-        // map entirely because they cannot use a route hint.
-        let graph_enrichment = async {
-            if !should_fetch_graph_enrichment(&input.query, count_only_output, no_hits) {
-                return None;
-            }
-            match tokio::time::timeout(
-                GRAPH_ENRICHMENT_TIMEOUT,
-                try_graph_enrichment(&self.client, &result, resolved_project_id),
-            )
-            .await
-            {
-                Ok(context) => context,
-                Err(_) => {
-                    tracing::debug!(
-                        timeout_ms = GRAPH_ENRICHMENT_TIMEOUT.as_millis() as u64,
-                        "search graph enrichment timed out; returning search results without graph context"
-                    );
-                    None
-                }
-            }
-        };
-        let project_map_enrichment = async {
-            if !should_fetch_project_map_route_hint(
-                &input.query,
-                base_params.output_format.as_deref(),
-                &result,
-            ) {
-                return None;
-            }
+        // No look-up in the graph follows the results: each one is an
+        // operation of its own that uses credits, and the `graph` tool makes
+        // it for whoever asks. The route hint comes from the project map kept
+        // here; exact and count searches cannot use one.
+        let enrichment_started = Instant::now();
+        let project_map_route = if should_fetch_project_map_route_hint(
+            &input.query,
+            base_params.output_format.as_deref(),
+            &result,
+        ) {
             fetch_project_map_route_hint(
                 &self.client,
                 project_id.or(resolved_project_id),
                 &input.query,
             )
+        } else {
+            None
         };
-        let enrichment_started = Instant::now();
-        let (graph_context, project_map_route) =
-            tokio::join!(graph_enrichment, project_map_enrichment);
         record_stage_ms("enrichment_ms", enrichment_started.elapsed());
         let readable_session_folder = session_folder_path
             .as_deref()
@@ -20181,28 +19976,6 @@ impl SearchTool {
             }
         }
 
-        // Append graph enrichment if available
-        if let Some(ref ctx) = graph_context {
-            text.push_str("\n[GRAPH_CONTEXT] Code relationships for these results:\n");
-            for entry in &ctx.entries {
-                if entry.component_name.ends_with("(deps)") {
-                    text.push_str(&format!(
-                        "- `{}` depends on: {}\n",
-                        entry.component_name,
-                        entry.used_by.join(", ")
-                    ));
-                } else {
-                    text.push_str(&format!(
-                        "- `{}` is used in: {}\n",
-                        entry.component_name,
-                        entry.used_by.join(", ")
-                    ));
-                }
-            }
-            text.push_str(
-                "Use graph(action=\"dependencies|impact|usages|call_path\") for deeper analysis.\n",
-            );
-        }
         // The graph's alerts are advice for reading the code: an answer that
         // lists no row's text (`minimal`, `paths`, `count`) leaves them to the
         // complete one.

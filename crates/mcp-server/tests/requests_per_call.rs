@@ -8,6 +8,7 @@
 //!   that sends its whole context with each request (2026-07-28).
 //! - `context` and `init` learn the account beside their other requests, not
 //!   after them.
+//! - A code search looks nothing up in the graph for the files it found.
 //! - A project the API refuses is kept no longer: the next call asks for it.
 //! - A write that relied on a kept project goes where the same write goes in a
 //!   process that keeps nothing, or the API refuses it and it is written
@@ -36,6 +37,8 @@ const PROJECT_ID: &str = "33333333-3333-4333-8333-333333333333";
 /// The project the folder is mapped to: always there.
 const FOLDER_PROJECT_ID: &str = "44444444-4444-4444-8444-444444444444";
 const RECORD_ID: &str = "55555555-5555-4555-8555-555555555555";
+/// The files a search finds.
+const FILES: [&str; 3] = ["src/Cart.tsx", "src/prices.rs", "src/checkout.rs"];
 /// A word that only what is written holds.
 const MARK: &str = "plumtree";
 const KEY: &str = "cs_requests_test_not_a_real_key";
@@ -82,6 +85,8 @@ struct Log {
     without_project: HashSet<String>,
     /// Credentials the API no longer takes.
     revoked: HashSet<String>,
+    /// Whether a search finds [`FILES`].
+    found: bool,
     /// The answer to the first call waits until the others were asked.
     hold: Option<(&'static str, Vec<&'static str>)>,
 }
@@ -308,6 +313,15 @@ fn answer(log: &Log, asked: &Asked) -> (u16, Value) {
             },
         }),
         "GET /docs" | "GET /memory/decisions" | "GET /lessons" => json!([]),
+        call if log.found && call.starts_with("POST /search/") => {
+            let rows = FILES.map(|file| {
+                json!({
+                    "id": file, "file_path": file, "start_line": 1, "end_line": 1,
+                    "content": "the cart and its prices", "score": 0.9,
+                })
+            });
+            json!({"results": rows, "total": FILES.len()})
+        }
         call if call.starts_with("GET /projects/") => {
             let id = call.trim_start_matches("GET /projects/");
             project(id.split('/').next().unwrap_or(id), WORKSPACE_ID)
@@ -677,6 +691,60 @@ fn the_project_that_calls_name_is_asked_for_once() {
                 .map(|asked| asked.call.clone())
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+/// Once its results were in, a search made up to four look-ups of its own in
+/// the graph for the files it had found, and each used credits. A session's
+/// later search sends the search and nothing else.
+#[test]
+fn a_code_search_looks_nothing_up_for_the_files_it_found() {
+    for protocol in [Protocol::Sessions, Protocol::Stateless] {
+        for (mode, route) in [
+            ("auto", "explore"),
+            ("hybrid", "hybrid"),
+            ("semantic", "semantic"),
+            ("keyword", "keyword"),
+        ] {
+            let (machine, api) = (Machine::new(), Api::start());
+            std::fs::create_dir_all(machine.repo.join("src")).expect("src");
+            for file in FILES {
+                std::fs::write(machine.repo.join(file), "the cart and its prices\n").expect(file);
+            }
+            api.log().found = true;
+            let mut server = Server::start(&machine, &api, protocol);
+            let mut search = |said: &str| {
+                api.log().asked.clear();
+                let answer = server.call(
+                    "search",
+                    &in_the_project(json!({"mode": mode, "query": said})),
+                );
+                for file in FILES {
+                    assert!(
+                        !answer.error && answer.text.contains(file),
+                        "{protocol:?} {mode}: {}",
+                        answer.text
+                    );
+                }
+                api.settle();
+                let asked = api.asked().into_iter().map(|asked| asked.call);
+                asked.collect::<Vec<_>>()
+            };
+            let first = search("how does the cart work out its prices?");
+            assert!(
+                !first.iter().any(|call| call.contains("/graph/")),
+                "{protocol:?} {mode}: {first:?}"
+            );
+            let mut later = search("where are the prices of the cart rounded?");
+            // The answers here do not tell how fresh the index is, so that is
+            // asked for.
+            later.retain(|call| *call != format!("GET /projects/{PROJECT_ID}/index/status"));
+            assert_eq!(
+                later,
+                [format!("POST /search/{route}")],
+                "{protocol:?} {mode}"
+            );
+        }
     }
 }
 

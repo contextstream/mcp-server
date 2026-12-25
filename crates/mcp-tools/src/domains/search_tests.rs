@@ -1907,13 +1907,12 @@ mod auto_mode_tests {
         scoped_session_folder_path, search_cache, search_cache_key_at,
         search_response_structured_value, search_tool_result_wire_budget, sha256_hex_bytes,
         should_allow_workspace_scope_fallback, should_append_index_health_footer,
-        should_apply_local_enrichment, should_fetch_graph_enrichment,
-        should_fetch_project_map_route_hint, should_filter_artifact_paths,
-        should_retry_keyword_with_semantic, should_retry_keyword_with_symbol_modes,
-        should_surface_index_health_before_results, suggest_output_format, targeted_local_delta,
-        targeted_payload_content_bytes, which_rg, ApiIndexHint, DirtyFileHint, IndexHealth,
-        LocalEnrichDiagnostic, LocalIndexEntry, ResolvedSearchCacheShapers, SearchInput,
-        SearchMode, GRAPH_ENRICHMENT_TIMEOUT, MAX_VALID_SEARCH_CURSOR_BYTES,
+        should_apply_local_enrichment, should_fetch_project_map_route_hint,
+        should_filter_artifact_paths, should_retry_keyword_with_semantic,
+        should_retry_keyword_with_symbol_modes, should_surface_index_health_before_results,
+        suggest_output_format, targeted_local_delta, targeted_payload_content_bytes, which_rg,
+        ApiIndexHint, DirtyFileHint, IndexHealth, LocalEnrichDiagnostic, LocalIndexEntry,
+        ResolvedSearchCacheShapers, SearchInput, SearchMode, MAX_VALID_SEARCH_CURSOR_BYTES,
         SEARCH_STRUCTURED_OUTPUT_BUDGET_MIN,
     };
     use super::{should_prefer_semantic_results, should_retry_semantic_fallback};
@@ -5309,34 +5308,6 @@ mod auto_mode_tests {
             "authentication middleware ownership flow",
             Some("full"),
             &SearchResponse::default(),
-        ));
-    }
-
-    #[test]
-    fn graph_enrichment_stays_off_count_exact_symbol_and_empty_critical_paths() {
-        assert_eq!(
-            GRAPH_ENRICHMENT_TIMEOUT,
-            std::time::Duration::from_millis(250)
-        );
-        assert!(!should_fetch_graph_enrichment(
-            "authentication middleware ownership flow",
-            true,
-            false,
-        ));
-        assert!(!should_fetch_graph_enrichment(
-            "buildEdgeNodeResult",
-            false,
-            false,
-        ));
-        assert!(!should_fetch_graph_enrichment(
-            "authentication middleware ownership flow",
-            false,
-            true,
-        ));
-        assert!(should_fetch_graph_enrichment(
-            "authentication middleware ownership flow",
-            false,
-            false,
         ));
     }
 
@@ -12194,11 +12165,6 @@ mod scope_widening_tests {
             }],
             ..Default::default()
         };
-        assert!(crate::domains::search::should_fetch_graph_enrichment(
-            "src/components/SearchBar.tsx",
-            false,
-            false
-        ));
         assert!(crate::domains::search::should_fetch_project_map_route_hint(
             "src/components/SearchBar.tsx",
             None,

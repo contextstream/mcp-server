@@ -1256,12 +1256,14 @@ impl SessionFile {
 // ============================================================================
 
 fn state_path(host_session: &str) -> Option<PathBuf> {
+    Some(state_path_in(&state_dir()?, host_session))
+}
+
+fn state_path_in(state: &Path, host_session: &str) -> PathBuf {
     let digest = sha256_hex(host_session.as_bytes());
-    Some(
-        state_dir()?
-            .join("run-progress")
-            .join(format!("{}.json", &digest[..32])),
-    )
+    state
+        .join("run-progress")
+        .join(format!("{}.json", &digest[..32]))
 }
 
 fn read(path: &Path) -> Option<SessionFile> {

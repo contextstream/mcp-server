@@ -772,11 +772,12 @@ fn one_keep_alive_a_session_and_never_one_for_two() {
     assert!(beater_running(&second));
     drop(other);
 
-    // Two host sessions never share a state file.
-    let a = state_path("host-session-a").unwrap();
-    let b = state_path("host-session-b").unwrap();
+    // Two host sessions never share a state file. (The home folder is not
+    // asked for here: another test of this process may be changing it.)
+    let a = state_path_in(dir.path(), "host-session-a");
+    let b = state_path_in(dir.path(), "host-session-b");
     assert_ne!(a, b);
-    assert_eq!(a, state_path("host-session-a").unwrap());
+    assert_eq!(a, state_path_in(dir.path(), "host-session-a"));
     // The host's own session id is not in the file's name.
     assert!(!a.to_string_lossy().contains("host-session-a"));
 }

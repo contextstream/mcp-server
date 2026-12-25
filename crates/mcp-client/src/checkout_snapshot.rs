@@ -1097,6 +1097,18 @@ impl WriteAll for ZlibEncoder<Vec<u8>> {
     }
 }
 
+/// Whether a folder on the way from `repo` to `path` is a link. Git never looks behind one:
+/// what is found there is not the repository's file.
+fn behind_a_link(repo: &Path, path: &str) -> bool {
+    Path::new(path)
+        .ancestors()
+        .skip(1)
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .any(|folder| {
+            std::fs::symlink_metadata(repo.join(folder)).is_ok_and(|meta| meta.is_symlink())
+        })
+}
+
 /// The work tree against HEAD: changed, added and untracked files (with the
 /// ignore rules honoured, and never an install a service makes itself), each
 /// with its blob written to the private store, and the deleted paths.
@@ -1156,11 +1168,18 @@ async fn overlay(
         if !seen.insert(path.clone()) {
             continue;
         }
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let untracked = record[0] == b'?';
         match std::fs::symlink_metadata(repo.join(&path)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => deletes.push(path),
+            // Not there, or its folder is a file now.
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => deletes.push(path),
             Err(e) => return Err(SnapshotError::Io(format!("{path}: {e}"))),
             // A nested repository, or a folder git lists as one entry.
-            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_dir() && untracked => {}
+            // A folder took the place of a tracked file. What is in it is listed by itself.
+            Ok(meta) if meta.is_dir() => deletes.push(path),
+            // A link took the place of a tracked file's folder, and leads to another file.
+            Ok(_) if !untracked && behind_a_link(repo, &path) => deletes.push(path),
             Ok(_) => changed.push(path),
         }
     }

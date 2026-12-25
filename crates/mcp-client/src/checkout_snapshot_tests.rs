@@ -181,6 +181,81 @@ async fn the_target_tree_is_the_tree_git_makes_of_the_same_files() {
     assert_eq!(blob.oid, git_ok(dir, &["hash-object", "a.txt"]));
 }
 
+/// The snapshot of `dir`, whose tree has to be the one git makes of HEAD with `add` and
+/// without `remove`.
+async fn snapshot_of(dir: &Path, add: &[&str], remove: &[&str]) -> CheckoutSnapshot {
+    let snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
+    assert_eq!(snapshot.deletes, remove);
+    assert_eq!(snapshot.target_tree, reference_tree(dir, add, remove));
+    snapshot
+}
+
+#[tokio::test]
+async fn a_tracked_file_that_is_an_empty_or_ignored_folder_now_is_gone() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    std::fs::remove_file(dir.join("c.txt")).unwrap();
+    std::fs::create_dir(dir.join("c.txt")).unwrap();
+    let empty = snapshot_of(dir, &[], &["c.txt"]).await;
+    assert!(empty.overlay.is_empty());
+    assert_ne!(empty.target_tree, empty.base_tree, "the file is not there");
+    // What git ignores in it changes nothing.
+    write(dir, "c.txt/ignored.log", "noise\n");
+    let ignored = snapshot_of(dir, &[], &["c.txt"]).await;
+    assert_eq!(ignored.target_tree, empty.target_tree);
+    // Nor does a repository of its own, which is no part of this one.
+    git_ok(&dir.join("c.txt"), &["init", "-q"]);
+    write(dir, "c.txt/x.txt", "x\n");
+    let nested = snapshot_of(dir, &[], &["c.txt"]).await;
+    assert_eq!(nested.target_tree, empty.target_tree);
+}
+
+#[tokio::test]
+async fn a_tracked_file_that_is_a_folder_with_files_now_is_those_files() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    std::fs::remove_file(dir.join("c.txt")).unwrap();
+    write(dir, "c.txt/in/new.txt", "deeper\n");
+    let snapshot = snapshot_of(dir, &["c.txt/in/new.txt"], &["c.txt"]).await;
+    assert_eq!(
+        paths(&snapshot.overlay),
+        [("c.txt/in/new.txt".to_string(), "100644".to_string())]
+    );
+    // Staged, it is the same checkout.
+    git_ok(dir, &["add", "-A"]);
+    let staged = snapshot_of(dir, &["c.txt/in/new.txt"], &["c.txt"]).await;
+    assert_eq!(staged.target_tree, snapshot.target_tree);
+}
+
+#[tokio::test]
+async fn a_tracked_folder_that_is_a_file_now_is_that_file() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    std::fs::remove_dir_all(dir.join("src")).unwrap();
+    write(dir, "src", "one file\n");
+    let snapshot = snapshot_of(dir, &["src"], &["src/lib.rs"]).await;
+    assert_eq!(
+        paths(&snapshot.overlay),
+        [("src".to_string(), "100644".to_string())]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tracked_folder_that_is_a_link_now_is_that_link() {
+    let repo = repo_with_history();
+    let dir = repo.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    write(elsewhere.path(), "lib.rs", "pub fn other() {}\n");
+    std::fs::remove_dir_all(dir.join("src")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dir.join("src")).unwrap();
+    let snapshot = snapshot_of(dir, &["src"], &["src/lib.rs"]).await;
+    assert_eq!(
+        paths(&snapshot.overlay),
+        [("src".to_string(), "120000".to_string())]
+    );
+}
+
 /// Where nothing was built locally, `target` holds no `CACHEDIR.TAG`, and nothing may ignore
 /// it: the test executables `run --tests-here` keeps there are still not the person's work.
 #[tokio::test]

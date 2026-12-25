@@ -544,8 +544,8 @@ fn session_scopes_path() -> Option<PathBuf> {
 /// Plans and docs saved later in the session use it when the checkout has no
 /// verified local link (the same scope the agent's own calls would use).
 ///
-/// `api_session_id` is the id an `init` result named: `None` (a `context`
-/// result) keeps the one already recorded, and a new `init` replaces it.
+/// `api_session_id` is the id the session works under: `None` keeps the one
+/// already recorded, and a new `init` replaces it.
 pub(crate) fn record_session_scope(
     host_session_id: &str,
     cwd: &str,

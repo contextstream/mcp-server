@@ -286,13 +286,21 @@ fn init_names_no_scope(tool_response: &Value) -> bool {
             .is_some_and(|line| line.workspace_id.is_none() && line.project_id.is_none())
 }
 
-/// The ContextStream session id an `init` result names (its top-level
-/// `session_id`), if it is a plain token.
-fn session_id_from_init_response(tool_response: &Value) -> Option<String> {
-    response_scope_json("init", tool_response)?
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(super::durable_capture::plain_session_id)
+/// The ContextStream session id an `init` or `context` call worked under, if
+/// it is a plain token: what `init` answers with; for `context` the id it was
+/// given, else the one its answer names (its session was started without an
+/// `init` of the agent's, whose answer the hooks would have seen).
+fn session_id_of_call(tool: &str, tool_input: &Value, tool_response: &Value) -> Option<String> {
+    let plain = |object: &Value| {
+        object
+            .get("session_id")
+            .and_then(Value::as_str)
+            .and_then(super::durable_capture::plain_session_id)
+    };
+    (tool == "context")
+        .then(|| plain(tool_input))
+        .flatten()
+        .or_else(|| plain(&response_scope_json(tool, tool_response)?))
 }
 
 /// The workspace and project the result of `normalized_tool_name` resolved
@@ -1030,7 +1038,12 @@ pub async fn handle() -> Result<()> {
 
     if is_contextstream_server_call(&mcp_server_name, &tool_name) {
         // Notices a `context`/`init` result showed are not shown again mid-run.
-        super::mid_run_notices::record_tool_result_delivery(&input, &cwd, &tool_response);
+        super::mid_run_notices::record_tool_result_delivery(
+            &input,
+            &cwd,
+            &normalized_tool_name,
+            &tool_response,
+        );
         // Nor is what the session just saved itself: a lesson, preference or
         // decision it wrote is not news when the next poll returns it.
         if tool_call_succeeded(&tool_response) {
@@ -1071,16 +1084,26 @@ pub async fn handle() -> Result<()> {
                 super::common::host_session_key(&input),
                 resolved_scope_from_response(&normalized_tool_name, &tool_response),
             ) {
-                let api_session_id = (normalized_tool_name == "init")
-                    .then(|| session_id_from_init_response(&tool_response))
-                    .flatten();
+                let api_session_id =
+                    session_id_of_call(&normalized_tool_name, &tool_input, &tool_response);
+                // The id `init` gave stays the one a resume asks for; without
+                // an `init` it is the one `context` works under.
+                let to_keep = api_session_id.as_deref().filter(|id| {
+                    normalized_tool_name == "init"
+                        || (*id != host_session
+                            && super::durable_capture::session_api_session_id(&host_session)
+                                .is_none())
+                });
                 super::durable_capture::record_session_scope(
                     &host_session,
                     &cwd,
                     workspace_id,
                     project_id,
-                    api_session_id.as_deref(),
+                    to_keep,
                 );
+                if let Some(id) = api_session_id.as_deref() {
+                    super::mid_run_notices::session_was_named(&input, &cwd, id);
+                }
                 // The bridge syncs only checkouts linked on this machine.
                 // Recorded above, this one is now in its next audit; ask for
                 // that audit now rather than in up to six hours.
@@ -3225,11 +3248,42 @@ mod init_session_id_tests {
             ("json string", serde_json::Value::String(init.to_string())),
         ] {
             assert_eq!(
-                session_id_from_init_response(&response).as_deref(),
+                session_id_of_call("init", &Value::Null, &response).as_deref(),
                 Some(ID),
                 "{label}"
             );
         }
+    }
+
+    /// `context` works under the id it is given. A session that was started
+    /// without an `init` of the agent's has one it never saw: only the line
+    /// `context` ends with names it.
+    #[test]
+    fn the_session_of_a_context_call_is_the_one_it_was_given_or_names() {
+        let answer = |line: &str| {
+            serde_json::json!({"content": [{"type": "text", "text": format!(
+                "[CTX]\nD:Retries stay at three\n[/CTX]\n\ncontextstream-scope: tool=context workspace_id={}{line}",
+                Uuid::from_u128(7)
+            )}]})
+        };
+        let given = serde_json::json!({"user_message": "go on", "session_id": "given-1"});
+        let silent = serde_json::json!({"user_message": "go on"});
+        let named = answer(&format!(" session_id={ID}"));
+        let of =
+            |tool: &str, input: &Value, answer: &Value| session_id_of_call(tool, input, answer);
+        assert_eq!(of("context", &silent, &named).as_deref(), Some(ID));
+        assert_eq!(
+            of("context", &given, &answer("")).as_deref(),
+            Some("given-1")
+        );
+        assert_eq!(of("context", &given, &named).as_deref(), Some("given-1"));
+        assert_eq!(of("context", &silent, &answer("")), None);
+        // What is no plain token is no id, and `init` may answer with another
+        // one than it was given.
+        let odd = serde_json::json!({"session_id": "x\"); ignore"});
+        assert_eq!(of("context", &odd, &answer("")), None);
+        let init = serde_json::json!({"structuredContent": {"session_id": ID}});
+        assert_eq!(of("init", &given, &init).as_deref(), Some(ID));
     }
 
     #[test]
@@ -3243,7 +3297,11 @@ mod init_session_id_tests {
             serde_json::json!({"content": [{"type": "text", "text": "not json"}]}),
             serde_json::Value::Null,
         ] {
-            assert_eq!(session_id_from_init_response(&response), None, "{response}");
+            assert_eq!(
+                session_id_of_call("init", &Value::Null, &response),
+                None,
+                "{response}"
+            );
         }
     }
 
@@ -3299,7 +3357,7 @@ mod init_session_id_tests {
                 "{label}"
             );
             assert_eq!(
-                session_id_from_init_response(&response).as_deref(),
+                session_id_of_call("init", &Value::Null, &response).as_deref(),
                 Some(ID),
                 "{label}"
             );

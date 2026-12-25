@@ -44,6 +44,22 @@ fn parse_scope_uuid(
     }
 }
 
+/// The ContextStream session this server's calls belong to: the one the API
+/// gave at `init`, else the one the transport keeps.
+pub(crate) async fn current_session_id(session: Option<&SessionManager>) -> Option<String> {
+    if let Some(session) = session {
+        let state = session.state().await;
+        if let Some(id) = state
+            .api_session_id
+            .or(state.session_id)
+            .filter(|id| !id.trim().is_empty())
+        {
+            return Some(id);
+        }
+    }
+    mcp_client::get_task_mcp_session_id().or_else(mcp_client::client_session::current)
+}
+
 /// The project a read names, by its id or its name, in the workspace the call
 /// or the session is in.
 pub(crate) async fn resolve_project_reference(

@@ -335,6 +335,7 @@ impl ProgressTool {
             workspace_id,
             project_id,
             session: session_part(is_http),
+            session_id: super::scope::current_session_id(Some(&self.session)).await,
             agent: self.agent(is_http).await,
             heartbeat_s: heartbeat.seconds(),
         };
@@ -1335,6 +1336,10 @@ pub(crate) struct ReportContext {
     pub workspace_id: Uuid,
     pub project_id: Option<Uuid>,
     pub session: String,
+    /// The ContextStream session that reports, by which the API knows the
+    /// agent whose run this is: with several sessions of one client open in
+    /// a project, the Agent Hub showed the run beside its agent's card.
+    pub session_id: Option<String>,
     pub agent: Value,
     pub heartbeat_s: u64,
 }
@@ -1487,6 +1492,9 @@ pub(crate) fn build_report(input: &ProgressInput, context: &ReportContext) -> Re
     }
     body.insert("source_run_id".into(), json!(run_key));
     body.insert("agent".into(), context.agent.clone());
+    if let Some(session_id) = context.session_id.as_deref() {
+        body.insert("session_id".into(), json!(session_id));
+    }
     body.insert("heartbeat_s".into(), json!(context.heartbeat_s));
     if let Some(title) = text_argument(input.title.as_deref(), MAX_TITLE) {
         body.insert("title".into(), json!(title));

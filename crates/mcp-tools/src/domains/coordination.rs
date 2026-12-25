@@ -422,17 +422,7 @@ impl CoordinationTool {
         if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return Some(id.to_string());
         }
-        if let Some(session) = self.session.as_deref() {
-            let state = session.state().await;
-            if let Some(id) = state
-                .api_session_id
-                .or(state.session_id)
-                .filter(|s| !s.trim().is_empty())
-            {
-                return Some(id);
-            }
-        }
-        mcp_client::get_task_mcp_session_id().or_else(mcp_client::client_session::current)
+        super::scope::current_session_id(self.session.as_deref()).await
     }
 
     async fn resolve_caller_context(
@@ -737,6 +727,12 @@ impl ToolHandler for CoordinationTool {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let harness = crate::client_identity::current_client_name();
+                // Both are the agent's own words here. One that it gives alone
+                // is what it does; sent as both, it reads as what it was asked.
+                let summary = clean_nonempty(input.task_summary.as_deref());
+                let activity =
+                    clean_nonempty(input.current_activity.as_deref()).or_else(|| summary.clone());
+                let summary = summary.filter(|summary| Some(summary) != activity.as_ref());
                 let result = self
                     .client
                     .coordination_check_in_v3(mcp_client::CoordinationCheckInParams {
@@ -759,9 +755,8 @@ impl ToolHandler for CoordinationTool {
                         repo_name,
                         branch,
                         status: status.or_else(|| Some("working".to_string())),
-                        current_activity: clean_nonempty(input.current_activity.as_deref())
-                            .or_else(|| clean_nonempty(input.task_summary.as_deref())),
-                        task_summary: clean_nonempty(input.task_summary.as_deref()),
+                        current_activity: activity,
+                        task_summary: summary,
                         team_visible: input.team_visible,
                         metadata: Some(metadata),
                     })
@@ -2226,10 +2221,9 @@ fn format_share(result: &Value, title: &str) -> String {
     let mut parts = vec![shared];
     if let Some(deliveries) = payload.get("deliveries").and_then(Value::as_array) {
         if deliveries.is_empty() {
-            parts.push(
-                "No matching recipient agents right now; durable message is queued for catch-up."
-                    .to_string(),
-            );
+            // The API refuses a message to agents that fits none; what reaches
+            // nobody all the same waits for nobody.
+            parts.push("It reached no agent: nobody it is for is here now.".to_string());
         } else {
             let recipients: Vec<String> = deliveries
                 .iter()
@@ -3149,6 +3143,63 @@ mod tests {
         );
         // And here why the session's project isn't used.
         assert!(msg.contains("is not this session's"), "{msg}");
+    }
+
+    /// The API takes `task_summary` for what the person asked, which only
+    /// they may read, and `current_activity` for what the agent does. An agent
+    /// that gives one line gives the second.
+    #[tokio::test]
+    async fn a_check_in_of_the_agents_own_words_says_what_it_does() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            while bodies.len() < 3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 16 * 1024];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                let (_, body) = request.split_once("\r\n\r\n").expect("a body");
+                bodies.push(serde_json::from_str::<Value>(body).expect("JSON"));
+                let answer = r#"{"data":{"agent_id":"11111111-1111-4111-8111-111111111111"}}"#;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        let config = mcp_types::Config {
+            api_url: format!("http://{addr}/api/v1"),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(mcp_session::SessionManager::new(client.clone(), config));
+        session
+            .update_scope(Some(Uuid::new_v4()), Some(Uuid::new_v4()), None)
+            .await;
+        let tool = CoordinationTool::new(client).with_session(session);
+        for given in [
+            json!({"task_summary": "Renaming the cart"}),
+            json!({"current_activity": "Renaming the cart", "task_summary": "Renaming the cart"}),
+            json!({"current_activity": "Running the tests", "task_summary": "The cart gets a new name"}),
+        ] {
+            let mut call = json!({"action": "check_in", "session_id": "s"});
+            for (key, value) in given.as_object().unwrap() {
+                call[key] = value.clone();
+            }
+            tool.execute(call).await.expect("checked in");
+        }
+        let bodies = served.await.unwrap();
+        for body in &bodies[..2] {
+            assert_eq!(body["current_activity"], "Renaming the cart", "{body}");
+            assert!(body.get("task_summary").is_none(), "{body}");
+        }
+        assert_eq!(bodies[2]["current_activity"], "Running the tests");
+        assert_eq!(bodies[2]["task_summary"], "The cart gets a new name");
     }
 
     #[tokio::test]

@@ -589,6 +589,8 @@ struct ApiConfig {
     agent_name: Option<String>,
     /// Human-readable agent title (spaces allowed, e.g. `"Lead Architect"`).
     agent_title: Option<String>,
+    /// Transcripts are off here: the API makes no title of the prompt.
+    transcripts_off: bool,
 }
 
 /// The hook context as the prompt hook has it.
@@ -740,10 +742,10 @@ pub async fn handle() -> Result<()> {
     // of its own, before the deadline is set (`queue_the_prompt`). Not for
     // Codex or a named client: no hook of ours hears its replies, so the
     // transcript would hold a session's prompts alone.
-    let queued_prompt = if reminder_enabled && !codex && named.is_none() {
-        queue_the_prompt(&input, editor)
+    let (queued_prompt, kept_setting) = if reminder_enabled && !codex && named.is_none() {
+        queue_the_prompt(&input, editor).unzip()
     } else {
-        None
+        (None, None)
     };
     // Codex and the clients with hook names of their own wait as released
     // (`mid_run_notices::hook_state_wait`), and so do the editors that give
@@ -819,6 +821,16 @@ pub async fn handle() -> Result<()> {
             .and_then(super::durable_capture::session_api_session_id);
         config.agent_name = resolved_scope.agent_name;
         config.agent_title = resolved_scope.agent_title;
+        config.transcripts_off = config.task_summary.is_some()
+            && !match kept_setting {
+                // The thread that queues the prompt read it already. Where the
+                // disk is so slow that it has not, the prompt is not known to
+                // be kept: no title now, and one with the next prompt.
+                Some(setting) => setting
+                    .recv_timeout(wait_before_answer(deadline, SETTING_WAIT))
+                    .unwrap_or(false),
+                None => super::common::keeps_transcripts(&input, &cwd),
+            };
     }
 
     // Standing text goes to a session once per window, not with every prompt.
@@ -1276,6 +1288,10 @@ type QueuedPrompt = (
     super::transcript_capture::Recorded,
 );
 
+/// How long the context request waits to hear whether transcripts are saved
+/// here, from the thread that reads the setting ([`queue_the_prompt`]).
+const SETTING_WAIT: Duration = Duration::from_millis(100);
+
 /// Put the prompt in the session's transcript queue, on a thread of its own
 /// started now, before the hook's deadline is set: the hook sends it later
 /// (`transcript_fut`), and a prompt it does not send waits there for the next
@@ -1285,14 +1301,19 @@ type QueuedPrompt = (
 /// waits for on its own thread (the run's lock, the folder's scope, the
 /// disk) comes before it. The capture used to begin only when the hook got
 /// to its requests, and on a slow machine the deadline ended the process
-/// before then, and the prompt was lost. What came of it, once queued: `None`
-/// when no thread could be started.
+/// before then, and the prompt was lost. What came of it, once queued, and,
+/// before that, whether transcripts are saved here: `None` when no thread
+/// could be started.
 fn queue_the_prompt(
     input: &Value,
     editor: EditorFormat,
-) -> Option<std::sync::mpsc::Receiver<QueuedPrompt>> {
+) -> Option<(
+    std::sync::mpsc::Receiver<QueuedPrompt>,
+    std::sync::mpsc::Receiver<bool>,
+)> {
     let hold = answer::hold_the_end();
     let (queued, receiver) = std::sync::mpsc::channel::<QueuedPrompt>();
+    let (kept, setting) = std::sync::mpsc::channel::<bool>();
     let input = input.clone();
     let client = editor.as_api_str();
     std::thread::Builder::new()
@@ -1310,6 +1331,7 @@ fn queue_the_prompt(
                 .and_then(Value::as_bool)
                 .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
                 .unwrap_or(config.save_transcript_default);
+            let _ = kept.send(save_transcript);
             if !save_transcript || config.api_key.is_empty() {
                 return;
             }
@@ -1320,7 +1342,7 @@ fn queue_the_prompt(
             }
         })
         .ok()?;
-    Some(receiver)
+    Some((receiver, setting))
 }
 
 /// Body for POST /api/v1/context/hook. The prompt's summary rides along so the
@@ -1376,6 +1398,9 @@ fn hook_context_body(
     body.insert("transport".to_string(), Value::String("hook".to_string()));
     if let Some(ref summary) = config.task_summary {
         body.insert("task_summary".to_string(), Value::String(summary.clone()));
+        if config.transcripts_off {
+            body.insert("transcripts_off".to_string(), Value::Bool(true));
+        }
     }
     if let Some(ref session) = config.coordination_session_id {
         body.insert(
@@ -1512,6 +1537,7 @@ fn load_config(cwd: &str) -> ApiConfig {
         coordination_session_id: None,
         agent_name: None,
         agent_title: None,
+        transcripts_off: false,
     }
 }
 
@@ -1587,6 +1613,7 @@ mod tests {
             coordination_session_id: None,
             agent_name: None,
             agent_title: None,
+            transcripts_off: false,
         };
         let body = hook_context_body(&config, EditorFormat::Claude, "/repo", "/repo");
         assert!(!body.contains_key("task_summary"));
@@ -1625,6 +1652,7 @@ mod tests {
             coordination_session_id: None,
             agent_name: None,
             agent_title: None,
+            transcripts_off: false,
         };
         let repo = root.path().to_str().unwrap();
         let body = hook_context_body(&config, EditorFormat::Claude, repo, repo);

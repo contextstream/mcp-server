@@ -1586,6 +1586,7 @@ M:request metrics 403 handling details
             context: context.clone(),
             structured_asked: true,
             session_key: None,
+            unnamed_session: None,
         };
         let result = crate::wire_tokens::run_with_wire_response_context(
             context.clone(),
@@ -1670,6 +1671,7 @@ M:request metrics 403 handling details
             context: context.clone(),
             structured_asked,
             session_key: None,
+            unnamed_session: None,
         };
         let decision = policy.decision;
         let result = crate::wire_tokens::run_with_wire_response_context(
@@ -1745,6 +1747,7 @@ M:request metrics 403 handling details
             context: context.clone(),
             structured_asked: true,
             session_key: None,
+            unnamed_session: None,
         };
         let shadow_policy = ContextWireTokenizerPolicy {
             decision: crate::wire_tokens::RolloutDecision {
@@ -1758,6 +1761,7 @@ M:request metrics 403 handling details
             context: context.clone(),
             structured_asked: true,
             session_key: None,
+            unnamed_session: None,
         };
         let text = format!(
             "[GROUNDING] {}\n[LESSONS_WARNING] preserve this",
@@ -8724,6 +8728,124 @@ mod init_scope_resolution_tests {
         );
     }
 
+    /// The bodies of the check-ins so far, once there are `count` of them.
+    async fn check_ins(mock: &ScopeMock, count: usize) -> Vec<Value> {
+        let started = std::time::Instant::now();
+        loop {
+            let bodies: Vec<Value> = mock
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.starts_with("POST /api/v1/coordination/check-in"))
+                .map(|(_, body)| body.clone())
+                .collect();
+            if bodies.len() >= count {
+                return bodies;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                mock.calls()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A transport that starts the session by itself before another tool does
+    /// it under an id that neither the agent nor its hooks know. It checked
+    /// in, and the agent stood on the Hub twice.
+    #[tokio::test]
+    async fn a_start_the_agent_did_not_ask_for_checks_nobody_in() {
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let mock = ScopeMock::spawn(move |line, body| {
+            if line.starts_with("POST /api/v1/session/init") {
+                let mut answer = init_answer(workspace_id, project_id, "shop");
+                answer["session_id"] = body["session_id"].clone();
+                (200, answer)
+            } else if line.starts_with("POST /api/v1/coordination/check-in") {
+                (200, json!({"ok": true}))
+            } else {
+                (404, json!({"error": "not found"}))
+            }
+        })
+        .await;
+        let start = |session: &str| {
+            let (client, manager) = mock.client_and_session();
+            let input = json!({
+                "workspace_id": workspace_id, "project_id": project_id,
+                "session_id": session, "context_hint": "Rename the cart",
+                "auto_update": false,
+            });
+            async move { InitTool::new(client, manager).execute(input).await }
+        };
+        run_unseen_start(start("by-itself")).await.expect("init");
+        start("by-the-agent").await.expect("init");
+        check_ins(&mock, 1).await;
+        // One of the first start would be on its way by now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let bodies = check_ins(&mock, 1).await;
+        assert_eq!(mock.init_bodies().len(), 2, "{:?}", mock.calls());
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies[0]["session_id"], "by-the-agent");
+        // The person's words are what the agent was asked, and nothing else.
+        assert_eq!(bodies[0]["task_summary"], "Rename the cart");
+        assert!(bodies[0].get("current_activity").is_none(), "{}", bodies[0]);
+    }
+
+    /// `context` finds a scope it does not know with a quick start. Without a
+    /// session id the API made up a session for that one call and named it by
+    /// the person's words: an agent on the Hub that nobody had started.
+    #[tokio::test]
+    async fn the_quick_start_inside_context_is_the_sessions_own() {
+        for given in [Some("session-1"), None] {
+            let mock = ScopeMock::spawn(|line, _| {
+                if line.starts_with("POST /api/v1/session/init") {
+                    (200, json!({"workspace_id": null, "project_id": null}))
+                } else {
+                    (404, json!({"error": "not found"}))
+                }
+            })
+            .await;
+            let mut config = TestFixtures::test_config();
+            config.api_url = format!("http://{}", mock.address);
+            config.default_workspace_id = None;
+            config.default_project_id = None;
+            let client = ContextStreamClient::new(config.clone());
+            let session = Arc::new(SessionManager::new(client.clone(), config));
+            let index_keeper = create_mock_index_keeper_from(&client, &session);
+            let tool = ContextTool::new(
+                client,
+                session,
+                index_keeper,
+                mcp_types::atlas_layer::noop_layer(),
+            );
+            let folder = tempfile::tempdir().expect("a folder");
+            let mut call = json!({
+                "user_message": "Rename the cart", "folder_path": folder.path(),
+            });
+            if let Some(id) = given {
+                call["session_id"] = json!(id);
+            }
+            let answer = tool.execute(call).await.expect("an answer");
+            assert!(
+                text_of(&answer).contains("[SETUP_REQUIRED]"),
+                "{}",
+                text_of(&answer)
+            );
+            let bodies = mock.init_bodies();
+            assert_eq!(bodies.len(), 1, "{:?}", mock.calls());
+            let said = |key: &str| bodies[0].get(key).and_then(Value::as_str);
+            assert_eq!(said("session_id"), given, "{}", bodies[0]);
+            assert_eq!(
+                said("context_hint"),
+                given.map(|_| "Rename the cart"),
+                "{}",
+                bodies[0]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_all_zero_workspace_id_is_ignored_not_sent_to_the_api() {
         let workspace_id = Uuid::new_v4();
@@ -9881,6 +10003,7 @@ fn context_scope_alerts_reach_structured_content_on_every_emission() {
         context,
         structured_asked: false,
         session_key: None,
+        unnamed_session: None,
     };
     let current = uuid::Uuid::from_u128(0x11);
     let other = uuid::Uuid::from_u128(0x22);

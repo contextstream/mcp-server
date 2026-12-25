@@ -17208,8 +17208,9 @@ impl ContextStreamClient {
     /// the vast majority of responses while enabling faster fallback on slow turns.
     pub async fn context_smart(&self, params: ContextParams) -> Result<ContextResponse> {
         let config = self.config.read().await;
-        let body = params.with_defaults(&config);
+        let mut body = params.with_defaults(&config);
         drop(config);
+        self.note_transcripts_off(&mut body).await;
         let timeout_secs = std::env::var("MCP_CONTEXT_SMART_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -17349,6 +17350,7 @@ impl ContextStreamClient {
                 body["client_name"] = serde_json::json!(name);
             }
         }
+        self.note_transcripts_off(&mut body).await;
 
         self.post_with_options(
             "/context/hook",
@@ -17435,11 +17437,23 @@ impl ContextStreamClient {
         self.post("/flash/verify", body).await
     }
 
+    /// Say in a request that carries the person's words that transcripts are
+    /// off, by the setting of this process or of a hosted connection: the API
+    /// then keeps nothing of them in another way either (the title of the
+    /// session's card in the Agent Hub is made from its request).
+    async fn note_transcripts_off(&self, body: &mut serde_json::Value) {
+        let config = self.config().await;
+        if !config.transcripts_enabled || !config.hook_transcripts_enabled {
+            body["transcripts_off"] = serde_json::Value::Bool(true);
+        }
+    }
+
     /// Initialize session.
     pub async fn session_init(&self, params: SessionInitParams) -> Result<serde_json::Value> {
         let config = self.config.read().await;
-        let body = params.with_defaults(&config);
+        let mut body = params.with_defaults(&config);
         drop(config);
+        self.note_transcripts_off(&mut body).await;
         let mut answer: serde_json::Value = self.post("/session/init", body).await?;
         self.withhold_gateway_version_notice(&mut answer).await;
         Ok(answer)
@@ -17554,8 +17568,9 @@ impl ContextStreamClient {
     /// Used by context self-healing to avoid long stalls when setup is missing/stale.
     pub async fn session_init_quick(&self, params: SessionInitParams) -> Result<serde_json::Value> {
         let config = self.config.read().await;
-        let body = params.with_defaults(&config);
+        let mut body = params.with_defaults(&config);
         drop(config);
+        self.note_transcripts_off(&mut body).await;
         let mut answer: serde_json::Value = self
             .post_with_options(
                 "/session/init",
@@ -21755,11 +21770,10 @@ impl ContextStreamClient {
         if let Some(ref parent_session_id) = params.parent_session_id {
             body["parent_session_id"] = serde_json::json!(parent_session_id);
         }
+        // What the agent was asked, and what it says it does: the first is the
+        // person's own, the second is shown to teammates where they share it.
         if let Some(ref summary) = params.task_summary {
             body["task_summary"] = serde_json::json!(summary);
-            if params.current_activity.is_none() {
-                body["current_activity"] = serde_json::json!(summary);
-            }
         }
         if let Some(ref activity) = params.current_activity {
             body["current_activity"] = serde_json::json!(activity);
@@ -21830,6 +21844,7 @@ impl ContextStreamClient {
                 body["metadata"]["agent_name"] = serde_json::json!(handle);
             }
         }
+        self.note_transcripts_off(&mut body).await;
         self.post("/coordination/check-in", &body).await
     }
 
@@ -32181,6 +32196,102 @@ mod tests {
         assert_eq!(body(1)["assistant_message"], "done");
         assert_eq!(body(1)["client_name"], "claude-code");
         assert_eq!(body(1)["user_message"], "continue");
+    }
+
+    /// Every request that carries the person's words says when transcripts are
+    /// off, by the process's setting or a hosted connection's.
+    #[tokio::test]
+    async fn a_request_says_that_transcripts_are_off_where_it_carries_the_persons_words() {
+        let ok = || {
+            (
+                "200 OK",
+                serde_json::json!({"context": "ready"}).to_string(),
+            )
+        };
+        let (client, server) =
+            client_with_http_sequence((0..10).map(|_| ok()).collect::<Vec<_>>()).await;
+        {
+            let mut config = client.config.write().await;
+            config.transcripts_enabled = true;
+            config.hook_transcripts_enabled = true;
+        }
+        let ask = || async {
+            let _ = client
+                .session_init(SessionInitParams {
+                    context_hint: Some("Rename the cart".to_string()),
+                    ..SessionInitParams::default()
+                })
+                .await;
+            let _ = client
+                .context_smart(ContextParams {
+                    user_message: "Rename the cart".to_string(),
+                    ..ContextParams::default()
+                })
+                .await;
+            let _ = client
+                .context_fast_for_checkout(None, None, Some("s"), Some("Rename the cart"), None)
+                .await;
+            let _ = client
+                .session_init_quick(SessionInitParams {
+                    context_hint: Some("Rename the cart".to_string()),
+                    ..SessionInitParams::default()
+                })
+                .await;
+            let _ = client
+                .coordination_check_in_v3(CoordinationCheckInParams {
+                    session_id: "s".to_string(),
+                    task_summary: Some("Rename the cart".to_string()),
+                    ..CoordinationCheckInParams::default()
+                })
+                .await;
+        };
+        ask().await;
+        let off = ConfigOverride {
+            hook_transcripts_enabled: Some(false),
+            ..ConfigOverride::default()
+        };
+        run_with_config_override(off, ask).await;
+        let requests = server.await.expect("server");
+        for (at, raw) in requests.iter().enumerate() {
+            let (head, body) = raw.split_once("\r\n\r\n").expect("a body");
+            let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
+            let said = body.get("transcripts_off").cloned();
+            let expected = (at >= 5).then_some(serde_json::Value::Bool(true));
+            assert_eq!(said, expected, "{at}: {}", head.lines().next().unwrap());
+            assert!(raw.contains("Rename the cart"), "{raw}");
+        }
+    }
+
+    /// What a person asked of an agent is not what the agent says it does:
+    /// teammates may be shown the second, and read the first there.
+    #[tokio::test]
+    async fn a_check_in_says_what_was_asked_only_as_that() {
+        let ok = || ("200 OK", serde_json::json!({"ok": true}).to_string());
+        let (client, server) = client_with_http_sequence(vec![ok(), ok()]).await;
+        let asked = CoordinationCheckInParams {
+            session_id: "s".to_string(),
+            task_summary: Some("rename the cart, the boss waits".to_string()),
+            ..CoordinationCheckInParams::default()
+        };
+        let both = CoordinationCheckInParams {
+            current_activity: Some("Renaming the cart".to_string()),
+            ..asked.clone()
+        };
+        for params in [asked, both] {
+            client
+                .coordination_check_in_v3(params)
+                .await
+                .expect("checked in");
+        }
+        let requests = server.await.expect("server");
+        let bodies: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|raw| serde_json::from_str(raw.split_once("\r\n\r\n").expect("a body").1).unwrap())
+            .collect();
+        assert_eq!(bodies[0]["task_summary"], "rename the cart, the boss waits");
+        assert!(bodies[0].get("current_activity").is_none(), "{}", bodies[0]);
+        assert_eq!(bodies[1]["task_summary"], "rename the cart, the boss waits");
+        assert_eq!(bodies[1]["current_activity"], "Renaming the cart");
     }
 
     #[tokio::test]

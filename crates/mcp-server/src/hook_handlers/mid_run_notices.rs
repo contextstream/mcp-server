@@ -60,6 +60,8 @@ const MAX_DELIVERED_IDS: usize = 256;
 const MAX_SEEN_STATIC_LINES: usize = 256;
 /// Notices waiting for the next hook; older ones give way to newer.
 const MAX_PENDING_NOTICES: usize = 16;
+/// API session ids remembered as told ([`session_was_named`]).
+const MAX_TOLD_SESSION_IDS: usize = 16;
 /// How long the prompt hook leaves out standing lines it already showed.
 const DEFAULT_STANDING_REPEAT_SECS: u64 = 600;
 /// A session's state file is removed after `MAX_SESSION_AGE`, so no window
@@ -102,6 +104,12 @@ const MIN_SELF_AUTHORED_TITLE_CHARS: usize = 6;
 pub(crate) struct MidRunSessionState {
     #[serde(default)]
     pub last_poll_unix_ms: u64,
+    /// When the watcher last asked for the session
+    /// ([`poll_active_sessions_for_watch`]). A clock of its own: a hook's poll
+    /// is what says that the session is at work, and it waited its turn
+    /// whenever the watcher had just asked.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_catch_up_unix_ms: u64,
     /// The first poll sends the session's task summary; later ones do not.
     #[serde(default)]
     pub checked_in_summary: bool,
@@ -133,6 +141,10 @@ pub(crate) struct MidRunSessionState {
     /// API session id linked to this session, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_session_id: Option<String>,
+    /// The API session ids the API was told are this session's
+    /// ([`session_was_named`]; at most `MAX_TOLD_SESSION_IDS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told_session_ids: Vec<String>,
     /// Human-readable agent title (spaces allowed, e.g. `"Lead Architect"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_title: Option<String>,
@@ -191,6 +203,11 @@ pub(crate) struct MidRunSessionState {
     /// `MAX_SHOWN_ONCE`); see [`claim_once_per_session`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shown_once: Vec<String>,
+    /// When the session last wrote here ([`Writer::Session`]). The watcher's
+    /// catch-up ([`poll_active_sessions_for_watch`]) writes this file too, so
+    /// the file's own age does not say when the session was last at work.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_hook_unix_ms: u64,
     /// Titles of the lessons, preferences and decisions this session saved
     /// itself, lowercased with whitespace collapsed (at most
     /// `MAX_SELF_AUTHORED_TITLES`): a poll that returns one does not announce
@@ -261,6 +278,51 @@ fn take_back_unprinted(entry: &mut MidRunSessionState, now_ms: u64) {
     entry.pending = pending;
 }
 
+/// What tells one tagged block from another: a notice by its id, anything
+/// else (and a notice without one) by its words.
+fn block_token(block: &str) -> String {
+    block
+        .starts_with("[COORDINATION]")
+        .then(|| extract_notice_id_from_line(block))
+        .flatten()
+        .unwrap_or_else(|| sha256_hex(block.as_bytes()))
+}
+
+/// `notice`, as [`filter_and_record_polled_context`] rendered it, without the
+/// blocks in `shown`; `None` when it then says nothing any more.
+fn without_shown(notice: &str, shown: &[String]) -> Option<String> {
+    let is_block = |line: &str| {
+        ["[COORDINATION]", "[LESSONS_WARNING]", "[PREFERENCE]"]
+            .iter()
+            .any(|tag| line.starts_with(tag))
+    };
+    let (gone, left): (Vec<&str>, Vec<&str>) = notice
+        .lines()
+        .partition(|line| is_block(line) && shown.contains(&block_token(line)));
+    if gone.is_empty() {
+        return Some(notice.to_string());
+    }
+    left.iter()
+        .any(|line| is_block(line))
+        .then(|| left.join("\n"))
+}
+
+/// Takes what the agent has just been shown out of what waits for its next
+/// tool call, which showed it a second time. A notice that a hook took and has
+/// not printed goes too when it holds nothing else: it would come back.
+fn drop_shown(entry: &mut MidRunSessionState, shown: &[String]) {
+    if shown.is_empty() {
+        return;
+    }
+    entry.pending = std::mem::take(&mut entry.pending)
+        .iter()
+        .filter_map(|notice| without_shown(notice, shown))
+        .collect();
+    entry
+        .lent
+        .retain(|lent| without_shown(&lent.notice, shown).is_some());
+}
+
 /// A run the session reported with `progress`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReportedRun {
@@ -268,6 +330,9 @@ pub(crate) struct ReportedRun {
     /// The workspace the report named; the session's own when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    /// The subagent (`agent_id`) that reported it; `None`: the main agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_by: Option<String>,
 }
 
 /// The last full copy of a coordination notice the prompt hook printed.
@@ -390,10 +455,33 @@ fn update_session_entry_within<T>(
     wait: Option<Duration>,
     update: impl FnOnce(&mut MidRunSessionState) -> T,
 ) -> Option<T> {
+    write_session_entry(Writer::Session, key, wait, update)
+}
+
+/// Who writes a session's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    /// The session: a hook of it, a process one started, or its server.
+    Session,
+    /// The catch-up of `contextstream-mcp watch`. When the session last wrote
+    /// stays as it is; a state from before that was written down counts from
+    /// now, so the watcher leaves it after its window at most.
+    Watcher,
+}
+
+fn write_session_entry<T>(
+    writer: Writer,
+    key: &str,
+    wait: Option<Duration>,
+    update: impl FnOnce(&mut MidRunSessionState) -> T,
+) -> Option<T> {
     let path = session_path(key)?;
     let update = |entry: &mut MidRunSessionState| {
         let result = update(entry);
         entry.updated_at = Utc::now().to_rfc3339();
+        if writer == Writer::Session || entry.last_hook_unix_ms == 0 {
+            entry.last_hook_unix_ms = now_unix_ms();
+        }
         result
     };
     match wait {
@@ -689,19 +777,18 @@ pub(crate) fn derive_agent_name(input: &Value, cwd: &str) -> Option<String> {
             }
         }
     }
-    for prompt_key in ["prompt", "lastUserInput"] {
-        if let Some(prompt) = input.get(prompt_key).and_then(Value::as_str) {
-            if let Some(handle) = extract_heading_agent_name(prompt) {
-                return Some(handle);
-            }
-        }
+    // An agent started in a folder of its own is given a brief whose heading
+    // names it (`# cc-qa: ...`). Anywhere else a heading is the person's own
+    // ("# Checkout"), and the agent went by that word for everybody.
+    if !is_scratch_or_temp_path(cwd) || crate::link::is_agent_worktree(cwd) {
+        return None;
     }
-    if let Some(brief) = read_brief_snippet(cwd) {
-        if let Some(handle) = extract_heading_agent_name(&brief) {
-            return Some(handle);
-        }
-    }
-    None
+    let brief = || read_brief_snippet(cwd);
+    ["prompt", "lastUserInput"]
+        .iter()
+        .filter_map(|key| input.get(*key).and_then(Value::as_str))
+        .find_map(extract_heading_agent_name)
+        .or_else(|| brief().as_deref().and_then(extract_heading_agent_name))
 }
 
 /// Extract `(workspace_id, project_id, repo_root)` from a local non-scratch
@@ -1139,7 +1226,11 @@ pub(crate) fn forget_observed_workspace(host_session_id: &str, cwd: &str, refuse
 /// available.
 pub(crate) fn resolve_hook_scope(input: &Value, cwd: &str) -> ResolvedHookScope {
     let host_session_id = common::host_session_key(input);
-    let coordination_session_id = host_session_id.as_deref().and_then(session_api_session_id);
+    let coordination_session_id = input
+        .get(NAMED_SESSION_KEY)
+        .and_then(Value::as_str)
+        .and_then(super::durable_capture::plain_session_id)
+        .or_else(|| host_session_id.as_deref().and_then(session_api_session_id));
     let key = session_state_key(input, cwd);
     let cached = read_session_entry_fast(&key);
 
@@ -1375,7 +1466,10 @@ pub(crate) fn record_prompt_delivery(
         if entry.agent_title.is_none() {
             entry.agent_title = title;
         }
-        for block in tagged_blocks(context_text) {
+        let blocks = tagged_blocks(context_text);
+        let shown: Vec<String> = blocks.iter().map(|block| block_token(block)).collect();
+        drop_shown(entry, &shown);
+        for block in blocks {
             if block.starts_with("[COORDINATION]") {
                 let extracted = extract_notice_id_from_line(&block);
                 if let Some(ref id) = extracted {
@@ -2181,12 +2275,30 @@ fn tool_result_text(value: &Value, out: &mut String) {
 /// Record the `[COORDINATION]` notices a ContextStream tool result (such as
 /// `context` or `init`) already showed, so a mid-run poll that later returns
 /// the same notice does not show it a second time.
-pub(crate) fn record_tool_result_delivery(input: &Value, cwd: &str, tool_response: &Value) {
+///
+/// What `init` or `context` showed a subagent counts as delivered to the
+/// session for the API, which cannot tell the two apart; its main agent has
+/// not read it, so it is left for that agent's next tool call.
+pub(crate) fn record_tool_result_delivery(
+    input: &Value,
+    cwd: &str,
+    tool: &str,
+    tool_response: &Value,
+) {
     if !mid_run_notices_enabled() {
         return;
     }
     let mut text = String::new();
     tool_result_text(tool_response, &mut text);
+    if super::run_progress::Actor::of(input).agent_id.is_some() {
+        if matches!(tool, "init" | "context") && text.contains("[COORDINATION]") {
+            let key = session_state_key(input, cwd);
+            let _ = update_session_entry_for_hook(input, &key, |entry| {
+                queue_polled_context(entry, &text, false)
+            });
+        }
+        return;
+    }
     let ids: Vec<String> = tagged_blocks(&text)
         .iter()
         .filter(|block| block.starts_with("[COORDINATION]"))
@@ -2197,6 +2309,7 @@ pub(crate) fn record_tool_result_delivery(input: &Value, cwd: &str, tool_respons
     }
     let key = session_state_key(input, cwd);
     let _ = update_session_entry_for_hook(input, &key, |entry| {
+        drop_shown(entry, &ids);
         for id in ids {
             push_bounded(&mut entry.delivered_notice_ids, id, MAX_DELIVERED_IDS);
         }
@@ -2311,6 +2424,8 @@ fn progress_finding(
                 )
             },
         ),
+        // The hook knows who called ([`record_progress_answer`]).
+        reported_by: None,
     });
     finding
 }
@@ -2372,7 +2487,12 @@ pub(crate) fn record_progress_answer(
     }
     let mut all_text = String::new();
     tool_result_text(tool_response, &mut all_text);
-    let finding = progress_finding(tool_input, answer, &all_text);
+    let mut finding = progress_finding(tool_input, answer, &all_text);
+    if let Some(run) = finding.reported.as_mut() {
+        run.reported_by = super::run_progress::Actor::of(input)
+            .agent_id
+            .map(str::to_string);
+    }
     if let (Some(reported), Some(session)) = (&finding.reported, common::host_session_key(input)) {
         if let Ok(run) = Uuid::parse_str(&reported.run_id) {
             super::hook_rules::note_run(&session, cwd, run, reported.workspace_id.as_deref());
@@ -2487,6 +2607,16 @@ async fn check_deliveries(key: &str, editor: &str, config: &ApiConfig) {
     });
 }
 
+/// [`filter_and_record_polled_context`], left for the session's next hook.
+fn queue_polled_context(entry: &mut MidRunSessionState, raw_context: &str, complete: bool) {
+    let (rendered, _) = filter_and_record_polled_context(entry, raw_context, complete);
+    if let Some(rendered) = rendered {
+        entry.pending.push(rendered);
+        let excess = entry.pending.len().saturating_sub(MAX_PENDING_NOTICES);
+        entry.pending.drain(0..excess);
+    }
+}
+
 /// Keep what a poll returned that this session has not seen: every new
 /// `[COORDINATION]` notice, and lessons or preferences that appeared after
 /// the first complete context, except the ones this session saved itself
@@ -2570,6 +2700,17 @@ fn claim_for_hook(
 ) -> (Vec<String>, bool, bool) {
     take_back_unprinted(entry, now_ms);
     let notices = std::mem::take(&mut entry.pending);
+    let (start_poll, first_poll) = claim_poll(entry, now_ms, interval_ms, cwd);
+    (notices, start_poll, first_poll)
+}
+
+/// Whether this hook starts a poll, and whether it is the session's first.
+fn claim_poll(
+    entry: &mut MidRunSessionState,
+    now_ms: u64,
+    interval_ms: u64,
+    cwd: &str,
+) -> (bool, bool) {
     let start_poll = poll_is_due(entry, now_ms, interval_ms);
     let first_poll = start_poll && !entry.checked_in_summary;
     if start_poll {
@@ -2577,19 +2718,94 @@ fn claim_for_hook(
         entry.checked_in_summary = true;
     }
     entry.cwd = Some(cwd.to_string());
-    (notices, start_poll, first_poll)
+    (start_poll, first_poll)
+}
+
+/// Whether a waiting notice points at what a person sent a run that the
+/// subagent `agent_id` reported.
+fn is_for_a_run_of(entry: &MidRunSessionState, notice: &str, agent_id: &str) -> bool {
+    entry.reported_runs.iter().any(|run| {
+        run.reported_by.as_deref() == Some(agent_id)
+            && notice.contains(&format!("run_id=\"{}\"", run.run_id))
+    })
+}
+
+/// The notices that stop work among what waits, each with the token that says
+/// the subagent `agent_id` was shown it.
+fn blocking_notices(entry: &MidRunSessionState, agent_id: &str) -> Vec<(String, String)> {
+    entry
+        .pending
+        .iter()
+        .flat_map(|notice| tagged_blocks(notice))
+        .filter(|block| block.starts_with("[COORDINATION] (blocking)"))
+        .map(|block| {
+            let mut token = sha256_hex(format!("{agent_id}\n{block}").as_bytes());
+            token.truncate(24);
+            (format!("subagent:{token}"), block)
+        })
+        .filter(|(token, _)| !entry.shown_once.contains(token))
+        .collect()
+}
+
+/// What a tool call of the subagent `agent_id` is shown. The session's notices
+/// are its main agent's: they were used up by whichever agent made the next
+/// tool call, and the one they were sent to never read them. They wait for it
+/// now, and a subagent is shown two kinds: what a person sent a run that it
+/// reported itself, which is its own (the first part), and, once, a copy of a
+/// notice that stops work, since the main agent may be hours away from its
+/// next call while the subagent does the work the notice is about.
+fn claim_for_subagent(
+    entry: &mut MidRunSessionState,
+    agent_id: &str,
+    now_ms: u64,
+) -> (Vec<String>, Option<String>) {
+    take_back_unprinted(entry, now_ms);
+    let (own, waiting) = std::mem::take(&mut entry.pending)
+        .into_iter()
+        .partition(|notice| is_for_a_run_of(entry, notice, agent_id));
+    entry.pending = waiting;
+    let blocking: Vec<String> = blocking_notices(entry, agent_id)
+        .into_iter()
+        .filter(|(token, _)| claim_once(entry, token))
+        .map(|(_, block)| block)
+        .collect();
+    let copy = (!blocking.is_empty()).then(|| {
+        format!(
+            "[CONTEXTSTREAM LIVE NOTICE] For the agent that started you, which gets it too:\n{}\nIf it changes what you are doing, act on it and say so in your result. Leave the reply to that agent.",
+            blocking.join("\n")
+        )
+    });
+    (own, copy)
 }
 
 fn poll_is_due(entry: &MidRunSessionState, now_ms: u64, interval_ms: u64) -> bool {
     now_ms.saturating_sub(entry.last_poll_unix_ms) >= interval_ms
 }
 
+/// Whether the watcher asks for the session: nobody did within the interval,
+/// neither a hook of it nor the watcher.
+fn catch_up_is_due(entry: &MidRunSessionState, now_ms: u64, interval_ms: u64) -> bool {
+    poll_is_due(entry, now_ms, interval_ms)
+        && now_ms.saturating_sub(entry.last_catch_up_unix_ms) >= interval_ms
+}
+
 /// Whether a read of the session's state, without its lock, finds nothing
-/// for a hook to show or start: no notice waits, none comes back from a hook
-/// that ended without printing it, and no poll is due.
-fn nothing_for_hook(key: &str, now_ms: u64, interval_ms: u64) -> bool {
+/// for a hook to show or start: no notice waits (for `subagent`, when it is
+/// one's hook), none comes back from a hook that ended without printing it,
+/// and no poll is due.
+fn nothing_for_hook(key: &str, subagent: Option<&str>, now_ms: u64, interval_ms: u64) -> bool {
     read_session_entry_fast(key).is_some_and(|entry| {
-        entry.pending.is_empty()
+        let nothing_waits = match subagent {
+            None => entry.pending.is_empty(),
+            Some(agent_id) => {
+                !entry
+                    .pending
+                    .iter()
+                    .any(|notice| is_for_a_run_of(&entry, notice, agent_id))
+                    && blocking_notices(&entry, agent_id).is_empty()
+            }
+        };
+        nothing_waits
             && !entry
                 .lent
                 .iter()
@@ -2618,6 +2834,8 @@ impl NoticeToShow {
 /// [`notice_for_hook`] for a hook that prints its answer later (the
 /// tool-call hook, Antigravity pre-invocation, or Codex mid-run-notices):
 /// notices stay lent until [`NoticeToShow::printed`] runs after stdout write.
+/// A subagent's hook leaves the session's notices to its main agent
+/// ([`claim_for_subagent`]).
 pub(crate) fn notice_to_show(input: &Value, cwd: &str, editor: &str) -> Option<NoticeToShow> {
     if !mid_run_notices_enabled() {
         return None;
@@ -2625,13 +2843,14 @@ pub(crate) fn notice_to_show(input: &Value, cwd: &str, editor: &str) -> Option<N
     let key = session_state_key(input, cwd);
     let now_ms = now_unix_ms();
     let interval_ms = poll_interval_ms();
-    if nothing_for_hook(&key, now_ms, interval_ms) {
+    let subagent = super::run_progress::Actor::of(input).agent_id;
+    if nothing_for_hook(&key, subagent, now_ms, interval_ms) {
         return None;
     }
     let pid = std::process::id();
     let host_sid = common::host_session_key(input);
     let api_sid = host_sid.as_deref().and_then(session_api_session_id);
-    let (notices, start_poll, first_poll) = update_session_entry_for_hook(input, &key, |entry| {
+    let claim = |entry: &mut MidRunSessionState| {
         if entry.host_session_id.is_none() {
             entry.host_session_id = host_sid;
         }
@@ -2639,21 +2858,38 @@ pub(crate) fn notice_to_show(input: &Value, cwd: &str, editor: &str) -> Option<N
             entry.api_session_id = api_sid;
         }
         entry.editor = Some(editor.to_string());
-        let claimed = claim_for_hook(entry, now_ms, interval_ms, cwd);
-        entry.lent.extend(claimed.0.iter().map(|notice| LentNotice {
+        let (notices, copy, (start_poll, first_poll)) = match subagent {
+            Some(agent_id) => {
+                let (own, copy) = claim_for_subagent(entry, agent_id, now_ms);
+                (own, copy, claim_poll(entry, now_ms, interval_ms, cwd))
+            }
+            None => {
+                let (notices, start, first) = claim_for_hook(entry, now_ms, interval_ms, cwd);
+                (notices, None, (start, first))
+            }
+        };
+        entry.lent.extend(notices.iter().map(|notice| LentNotice {
             notice: notice.clone(),
             pid,
             at_unix_ms: now_ms,
         }));
-        claimed
-    })?;
+        (notices, copy, start_poll, first_poll)
+    };
+    let (notices, copy, start_poll, first_poll) =
+        update_session_entry_for_hook(input, &key, claim)?;
     if start_poll {
         start_background_poll(input, cwd, &key, editor, first_poll);
     }
-    if notices.is_empty() {
+    if notices.is_empty() && copy.is_none() {
         return None;
     }
-    let text = notices.join("\n\n");
+    let shown: Vec<&str> = notices.iter().chain(&copy).map(String::as_str).collect();
+    let text = shown.join("\n\n");
+    if notices.is_empty() {
+        // A copy is nobody's receipt: the notice still waits for its agent.
+        let printed: Record = std::sync::Arc::new(|| {});
+        return Some(NoticeToShow { text, printed });
+    }
     let input_bg = input.clone();
     let cwd_bg = cwd.to_string();
     let editor_bg = editor.to_string();
@@ -2769,6 +3005,9 @@ fn poll_request_body(
     if first_poll {
         if let Some(summary) = initial_task_summary(input, cwd) {
             body.insert("task_summary".into(), Value::String(summary));
+            if !common::keeps_transcripts(input, cwd) {
+                body.insert("transcripts_off".into(), Value::Bool(true));
+            }
         }
     }
     // What the Agent Hub shows of the session: the tool it is about to use
@@ -2790,9 +3029,61 @@ fn poll_request_body(
     Value::Object(body)
 }
 
+/// The session works under the id `api_session_id`, which `init` gave it or
+/// `context` was called with: the API hears at once, in a poll that names both
+/// ids, which session of the client that is. It knew the session by the
+/// client's id alone (from the prompt hook), and until the next poll the Agent
+/// Hub showed one agent twice. Nothing for an id it was told of before.
+pub(crate) fn session_was_named(input: &Value, cwd: &str, api_session_id: &str) {
+    if !mid_run_notices_enabled()
+        || common::host_session_key(input).as_deref() == Some(api_session_id)
+    {
+        return;
+    }
+    let key = session_state_key(input, cwd);
+    let known =
+        |entry: &MidRunSessionState| entry.told_session_ids.iter().any(|id| id == api_session_id);
+    // Every `context` call names the id it works under: one small read.
+    if read_session_entry_fast(&key).as_ref().is_some_and(known) {
+        return;
+    }
+    let now_ms = now_unix_ms();
+    let named = update_session_entry_for_hook(input, &key, |entry| {
+        if known(entry) {
+            return None;
+        }
+        push_bounded(
+            &mut entry.told_session_ids,
+            api_session_id.to_string(),
+            MAX_TOLD_SESSION_IDS,
+        );
+        entry.api_session_id = Some(api_session_id.to_string());
+        let editor = entry.editor.clone().unwrap_or_else(|| {
+            if super::input_is_codex(input) {
+                "codex".to_string()
+            } else {
+                "claude".to_string()
+            }
+        });
+        // Due now, whenever the last one was.
+        let (_, first_poll) = claim_poll(entry, now_ms, 0, cwd);
+        Some((editor, first_poll))
+    });
+    if let Some((editor, first_poll)) = named.flatten() {
+        let mut input = input.clone();
+        input[NAMED_SESSION_KEY] = Value::String(api_session_id.to_string());
+        start_background_poll(&input, cwd, &key, &editor, first_poll);
+    }
+}
+
+/// The field of a poll's input that holds the API session id to name, when it
+/// may be another than the one recorded for the session.
+const NAMED_SESSION_KEY: &str = "contextstream_session_id";
+
 /// Hook payload fields the background poll needs to resolve the session's
 /// scope, identity, and first task summary.
 const POLL_JOB_INPUT_KEYS: &[&str] = &[
+    NAMED_SESSION_KEY,
     "session_id",
     "sessionId",
     "conversation_id",
@@ -2804,6 +3095,8 @@ const POLL_JOB_INPUT_KEYS: &[&str] = &[
     "agent_title",
     "agentTitle",
     "tool_name",
+    "transcripts_enabled",
+    "save_transcript",
     "cwd",
     "workspacePaths",
 ];
@@ -3008,6 +3301,7 @@ pub async fn run_background_confirm() -> anyhow::Result<()> {
     }
     if resolved.config.is_configured() {
         flush_pending_delivered_confirms(
+            Writer::Session,
             key,
             &resolved.config,
             resolved
@@ -3021,8 +3315,13 @@ pub async fn run_background_confirm() -> anyhow::Result<()> {
 }
 
 /// Flush any queued `pending_delivered_confirm` notice IDs for session `key`.
-async fn flush_pending_delivered_confirms(key: &str, config: &ApiConfig, session_id: Option<&str>) {
-    let ids = update_session_entry(key, |entry| {
+async fn flush_pending_delivered_confirms(
+    writer: Writer,
+    key: &str,
+    config: &ApiConfig,
+    session_id: Option<&str>,
+) {
+    let ids = write_session_entry(writer, key, None, |entry| {
         std::mem::take(&mut entry.pending_delivered_confirm)
     })
     .unwrap_or_default();
@@ -3032,7 +3331,7 @@ async fn flush_pending_delivered_confirms(key: &str, config: &ApiConfig, session
     let confirmed = mark_notices_delivered(config, &ids, session_id).await;
     if !confirmed {
         // Put them back for the next poll so a transient network blip doesn't lose confirmation.
-        let _ = update_session_entry(key, |entry| {
+        let _ = write_session_entry(writer, key, None, |entry| {
             for id in ids {
                 push_bounded(&mut entry.pending_delivered_confirm, id, MAX_DELIVERED_IDS);
             }
@@ -3086,15 +3385,11 @@ pub async fn run_background_poll() -> anyhow::Result<()> {
                     entry.api_session_id = resolved.coordination_session_id.clone();
                 }
                 entry.editor = Some(editor.to_string());
-                let (rendered, _) = filter_and_record_polled_context(entry, &raw_context, complete);
-                if let Some(rendered) = rendered {
-                    entry.pending.push(rendered);
-                    let excess = entry.pending.len().saturating_sub(MAX_PENDING_NOTICES);
-                    entry.pending.drain(0..excess);
-                }
+                queue_polled_context(entry, &raw_context, complete);
             });
         }
         flush_pending_delivered_confirms(
+            Writer::Session,
             key,
             &config,
             resolved
@@ -3225,9 +3520,26 @@ async fn mark_notices_delivered(
     }
 }
 
+/// How long after a session's last hook the watcher still asks for it.
+const WATCH_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Whether the watcher asks what waits for a session: one of its hooks ran in
+/// the last [`WATCH_WINDOW`]. A state from before that was written down goes
+/// by the file's age once; the watcher's own write starts its window.
+fn watcher_asks_for(entry: &MidRunSessionState, file_age: Option<Duration>, now_ms: u64) -> bool {
+    if entry.last_hook_unix_ms == 0 {
+        return file_age.is_some_and(|age| age <= WATCH_WINDOW);
+    }
+    now_ms.saturating_sub(entry.last_hook_unix_ms) <= WATCH_WINDOW.as_millis() as u64
+}
+
 /// Periodic coordination catch-up for `contextstream-mcp watch`: refreshes
 /// recently active local sessions on this device so idle/waking sessions find
 /// cross-device notices waiting immediately on their next hook or tool call.
+///
+/// It says nothing about whether the session is still open, and tells the
+/// API so (`catch_up`): the Agent Hub showed closed sessions at work for as
+/// long as this went on asking for them.
 pub async fn poll_active_sessions_for_watch() {
     if !mid_run_notices_enabled() {
         return;
@@ -3240,7 +3552,6 @@ pub async fn poll_active_sessions_for_watch() {
     };
     let now = SystemTime::now();
     let now_ms = now_unix_ms();
-    let active_window = Duration::from_secs(15 * 60);
     let interval_ms = poll_interval_ms();
 
     let mut polled = 0usize;
@@ -3252,13 +3563,13 @@ pub async fn poll_active_sessions_for_watch() {
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let recent = entry
+        let file_age = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age <= active_window);
-        if !recent {
+            .and_then(|modified| now.duration_since(modified).ok());
+        // No hook of a session leaves its file older than its window.
+        if file_age.is_none_or(|age| age > WATCH_WINDOW) {
             continue;
         }
         let Some(key) = path
@@ -3271,7 +3582,11 @@ pub async fn poll_active_sessions_for_watch() {
         let Some(state) = read_session_entry(&path) else {
             continue;
         };
-        if !poll_is_due(&state, now_ms, interval_ms) && state.pending_delivered_confirm.is_empty() {
+        if !watcher_asks_for(&state, file_age, now_ms) {
+            continue;
+        }
+        let ask = catch_up_is_due(&state, now_ms, interval_ms);
+        if !ask && state.pending_delivered_confirm.is_empty() {
             continue;
         }
         let cwd = state.cwd.as_deref().unwrap_or_default();
@@ -3294,8 +3609,8 @@ pub async fn poll_active_sessions_for_watch() {
             continue;
         }
         polled += 1;
-        if poll_is_due(&state, now_ms, interval_ms) {
-            let body = poll_request_body(
+        if ask {
+            let mut body = poll_request_body(
                 &fake_input,
                 cwd,
                 &key,
@@ -3304,33 +3619,31 @@ pub async fn poll_active_sessions_for_watch() {
                 false,
                 state.last_cursor.as_deref(),
             );
+            body["catch_up"] = Value::Bool(true);
             if let Some((raw_context, complete, next_cursor)) =
                 fetch_poll_context(&resolved.config, &body).await
             {
-                let _ = update_session_entry(&key, |entry| {
-                    entry.last_poll_unix_ms = now_unix_ms();
+                let _ = write_session_entry(Writer::Watcher, &key, None, |entry| {
+                    entry.last_catch_up_unix_ms = now_unix_ms();
                     if let Some(cursor) = next_cursor {
                         entry.last_cursor = Some(cursor);
                     }
-                    let (rendered, _) =
-                        filter_and_record_polled_context(entry, &raw_context, complete);
-                    if let Some(rendered) = rendered {
-                        entry.pending.push(rendered);
-                        let excess = entry.pending.len().saturating_sub(MAX_PENDING_NOTICES);
-                        entry.pending.drain(0..excess);
-                    }
+                    queue_polled_context(entry, &raw_context, complete);
                 });
             }
         }
-        flush_pending_delivered_confirms(
-            &key,
-            &resolved.config,
-            resolved
-                .coordination_session_id
-                .as_deref()
-                .or(resolved.host_session_id.as_deref()),
-        )
-        .await;
+        if !state.pending_delivered_confirm.is_empty() {
+            flush_pending_delivered_confirms(
+                Writer::Watcher,
+                &key,
+                &resolved.config,
+                resolved
+                    .coordination_session_id
+                    .as_deref()
+                    .or(resolved.host_session_id.as_deref()),
+            )
+            .await;
+        }
     }
 }
 
@@ -4114,6 +4427,50 @@ mod tests {
             extract_heading_agent_name("# cc-eng: engineer for contextcode\nMore details"),
             Some("cc-eng".to_string())
         );
+    }
+
+    /// Whoever starts an agent in a scratch folder names it in its brief. A
+    /// person's own message in a checkout has headings too, and "# Checkout"
+    /// became the agent's name for everybody.
+    #[test]
+    fn a_heading_names_an_agent_only_in_a_folder_of_its_own() {
+        with_temp_home(|| {
+            let named = |cwd: &str, input: Value| derive_agent_name(&input, cwd);
+            let prompt = serde_json::json!({"prompt": "# Checkout: make it faster\nIt takes 3 s."});
+            for checkout in [
+                "/home/dev/code/shop",
+                "/home/dev/code/shop/.claude/worktrees/checkout",
+                "/tmp/clones/shop/.claude/worktrees/checkout",
+            ] {
+                assert_eq!(named(checkout, prompt.clone()), None, "{checkout}");
+            }
+            assert_eq!(
+                named("/tmp/scratchpad/run-7", prompt).as_deref(),
+                Some("checkout")
+            );
+
+            // The same for a brief: one in a checkout is a document of it.
+            let folders = tempfile::Builder::new()
+                .prefix("work")
+                .tempdir()
+                .expect("a folder");
+            let brief = |folder: &Path| {
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::write(folder.join("brief.md"), "# cc-qa: checks the cart\n").unwrap();
+                named(folder.to_str().unwrap(), serde_json::json!({}))
+            };
+            let own = folders.path().join("scratchpad/run-8");
+            assert_eq!(brief(&own).as_deref(), Some("cc-qa"));
+            let worktree = folders.path().join("shop/.claude/worktrees/cart");
+            assert_eq!(brief(&worktree), None);
+
+            // A name that was given counts everywhere.
+            let given = serde_json::json!({"agent_name": "cc-eng", "prompt": "# Checkout"});
+            assert_eq!(
+                named("/home/dev/code/shop", given).as_deref(),
+                Some("cc-eng")
+            );
+        });
     }
 
     #[test]
@@ -5054,6 +5411,7 @@ mod tests {
             Some(ReportedRun {
                 run_id: RUN_A.to_string(),
                 workspace_id: None,
+                reported_by: None,
             })
         );
         assert!(!finding.ended);
@@ -5073,6 +5431,7 @@ mod tests {
             Some(ReportedRun {
                 run_id: RUN_B.to_string(),
                 workspace_id: Some(WORKSPACE_A.to_string()),
+                reported_by: None,
             })
         );
 
@@ -5154,6 +5513,7 @@ mod tests {
             reported: Some(ReportedRun {
                 run_id,
                 workspace_id: None,
+                reported_by: None,
             }),
             ended,
             shown: Vec::new(),
@@ -5581,6 +5941,498 @@ mod tests {
                 .pending_delivered_confirm
                 .contains(&notice_id.to_string()));
         });
+    }
+
+    /// The session's notices are its main agent's. A subagent's tool call took
+    /// them, whoever it was that ran next, and the agent they were sent to
+    /// never read them.
+    #[test]
+    fn a_subagent_leaves_the_sessions_notices_to_its_main_agent() {
+        with_temp_home(|| {
+            let cwd = "/repo/subagents";
+            let main = serde_json::json!({"session_id": "with-subagents"});
+            let sub = |id: &str| serde_json::json!({"session_id": "with-subagents", "agent_id": id, "agent_type": "Explore"});
+            let key = session_state_key(&main, cwd);
+            assert_eq!(key, session_state_key(&sub("sub-1"), cwd));
+            let (info, blocking) = (
+                "22222222-2222-4222-8222-222222222222",
+                "33333333-3333-4333-8333-333333333333",
+            );
+            let (run_of_main, run_of_sub) = (
+                "44444444-4444-4444-8444-444444444444",
+                "55555555-5555-4555-8555-555555555555",
+            );
+            let pointer = |run: &str| {
+                format!("[CONTEXTSTREAM LIVE NOTICE] A person sent this run a message (delivery_id=d). Read it now with progress(action=\"get\", run_id=\"{run}\"): it comes with how to confirm it.")
+            };
+            let _ = update_session_entry(&key, |entry| {
+                entry.last_poll_unix_ms = now_unix_ms();
+                queue_polled_context(
+                    entry,
+                    &format!(
+                        "[COORDINATION] (info) from Engineering/shop: The cart was renamed. — ack via coordination(action=\"ack\", notice_id=\"{info}\")\n[COORDINATION] (blocking) from Engineering/shop: Stop editing the checkout. — ack via coordination(action=\"ack\", notice_id=\"{blocking}\")"
+                    ),
+                    false,
+                );
+                entry.pending.push(pointer(run_of_main));
+                entry.pending.push(pointer(run_of_sub));
+                entry.reported_runs = vec![
+                    ReportedRun {
+                        run_id: run_of_main.into(),
+                        ..Default::default()
+                    },
+                    ReportedRun {
+                        run_id: run_of_sub.into(),
+                        reported_by: Some("sub-1".into()),
+                        ..Default::default()
+                    },
+                ];
+            });
+
+            // Its own run's message, and a copy of what stops the work.
+            let shown = notice_to_show(&sub("sub-1"), cwd, "claude").expect("for sub-1");
+            assert!(shown.text.contains(run_of_sub), "{}", shown.text);
+            assert!(shown.text.contains("Stop editing the checkout"));
+            assert!(shown.text.contains("For the agent that started you"));
+            assert!(!shown.text.contains("The cart was renamed"));
+            assert!(!shown.text.contains(run_of_main));
+            shown.confirm_printed(&sub("sub-1"), cwd, "claude");
+            assert!(notice_to_show(&sub("sub-1"), cwd, "claude").is_none());
+
+            // Each subagent is shown the copy once, and only that.
+            let other = notice_to_show(&sub("sub-2"), cwd, "claude").expect("for sub-2");
+            assert!(other.text.contains("Stop editing the checkout"));
+            assert!(!other.text.contains("run_id="));
+            other.confirm_printed(&sub("sub-2"), cwd, "claude");
+            assert!(notice_to_show(&sub("sub-2"), cwd, "claude").is_none());
+
+            // Nothing of it counts as delivered, and all the rest still waits.
+            let state = read_session_entry_fast(&key).expect("state");
+            assert!(state.pending_delivered_confirm.is_empty());
+            assert!(state.lent.is_empty());
+            let read = notice_to_show(&main, cwd, "claude").expect("for the main agent");
+            for text in [
+                "The cart was renamed",
+                "Stop editing the checkout",
+                run_of_main,
+            ] {
+                assert!(read.text.contains(text), "{text} in {}", read.text);
+            }
+            assert!(!read.text.contains(run_of_sub));
+            assert!(!read.text.contains("For the agent that started you"));
+            read.confirm_printed(&main, cwd, "claude");
+            let state = read_session_entry_fast(&key).expect("state");
+            assert_eq!(state.pending_delivered_confirm, [info, blocking]);
+            assert!(notice_to_show(&main, cwd, "claude").is_none());
+        });
+    }
+
+    /// A notice a subagent took and never printed comes back, as any does.
+    #[test]
+    fn a_subagent_that_printed_nothing_leaves_its_own_runs_message_too() {
+        with_temp_home(|| {
+            let cwd = "/repo/subagents";
+            let sub = serde_json::json!({"session_id": "unprinted", "agent_id": "sub-1"});
+            let key = session_state_key(&sub, cwd);
+            let run = "55555555-5555-4555-8555-555555555555";
+            let _ = update_session_entry(&key, |entry| {
+                entry.last_poll_unix_ms = now_unix_ms();
+                entry
+                    .pending
+                    .push(format!("[CONTEXTSTREAM LIVE NOTICE] run_id=\"{run}\""));
+                entry.reported_runs = vec![ReportedRun {
+                    run_id: run.into(),
+                    reported_by: Some("sub-1".into()),
+                    ..Default::default()
+                }];
+            });
+            assert!(notice_to_show(&sub, cwd, "claude").is_some());
+            assert!(notice_to_show(&sub, cwd, "claude").is_none());
+            let _ = update_session_entry(&key, |entry| entry.lent[0].at_unix_ms = 0);
+            assert!(notice_to_show(&sub, cwd, "claude").is_some());
+        });
+    }
+
+    /// The API counts what `context` showed as delivered to the session. When
+    /// a subagent made the call, the main agent has not read it.
+    #[test]
+    fn what_context_showed_a_subagent_waits_for_the_main_agent() {
+        with_temp_home(|| {
+            let cwd = "/repo/subagents";
+            let main = serde_json::json!({"session_id": "context-in-a-subagent"});
+            let sub =
+                serde_json::json!({"session_id": "context-in-a-subagent", "agent_id": "sub-1"});
+            let key = session_state_key(&main, cwd);
+            let notice = |id: &str| {
+                format!("[COORDINATION] (info) from Engineering/shop: News {id}. — ack via coordination(action=\"ack\", notice_id=\"{id}\")")
+            };
+            let answer = |id: &str| serde_json::json!({"content": [{"type": "text", "text": format!("[CONTEXTSTREAM] ok\n{}", notice(id))}]});
+            let (first, second, third) = (
+                "66666666-6666-4666-8666-666666666666",
+                "77777777-7777-4777-8777-777777777777",
+                "88888888-8888-4888-8888-888888888888",
+            );
+            let _ = update_session_entry(&key, |entry| {
+                entry.last_poll_unix_ms = now_unix_ms();
+                entry.baselined_static = true;
+            });
+
+            // What another tool's answer quotes to a subagent is no notice.
+            record_tool_result_delivery(&sub, cwd, "memory", &answer(first));
+            assert!(notice_to_show(&main, cwd, "claude").is_none());
+
+            record_tool_result_delivery(&sub, cwd, "context", &answer(second));
+            // The next poll returns it once more: it still waits once.
+            let _ = update_session_entry(&key, |entry| {
+                queue_polled_context(entry, &notice(second), false)
+            });
+            let read = notice_to_show(&main, cwd, "claude").expect("for the main agent");
+            assert_eq!(read.text.matches(&format!("News {second}")).count(), 1);
+            read.confirm_printed(&main, cwd, "claude");
+
+            // The main agent read its own call's answer: nothing waits.
+            record_tool_result_delivery(&main, cwd, "context", &answer(third));
+            let _ = update_session_entry(&key, |entry| {
+                queue_polled_context(entry, &notice(third), false)
+            });
+            assert!(notice_to_show(&main, cwd, "claude").is_none());
+        });
+    }
+
+    /// `init` gives the session its id: the API hears at once whose it is,
+    /// and again after a compaction, which gives it another.
+    #[test]
+    fn a_session_says_both_its_ids_as_soon_as_init_gives_it_one() {
+        with_temp_home(|| {
+            let cwd = "/repo/named";
+            let input = serde_json::json!({"session_id": "client-id"});
+            let key = session_state_key(&input, cwd);
+            let state = || read_session_entry_fast(&key).expect("state");
+            let polled_at = |at: u64| {
+                let _ = update_session_entry(&key, |entry| entry.last_poll_unix_ms = at);
+            };
+            session_was_named(&input, cwd, "api-1");
+            assert_eq!(state().api_session_id.as_deref(), Some("api-1"));
+            assert!(state().last_poll_unix_ms > 0 && state().checked_in_summary);
+            // The same id again asks nothing.
+            polled_at(7);
+            session_was_named(&input, cwd, "api-1");
+            assert_eq!(state().last_poll_unix_ms, 7);
+            // Another one asks at once, however lately the last poll was.
+            polled_at(now_unix_ms() - 1_000);
+            let before = state().last_poll_unix_ms;
+            session_was_named(&input, cwd, "api-2");
+            assert_eq!(state().api_session_id.as_deref(), Some("api-2"));
+            assert!(state().last_poll_unix_ms > before);
+            // `context` may go on under the first one, and a caller may pass
+            // the client's own: the API knows both.
+            polled_at(9);
+            session_was_named(&input, cwd, "api-1");
+            session_was_named(&input, cwd, "client-id");
+            assert_eq!(state().last_poll_unix_ms, 9);
+            assert_eq!(state().told_session_ids, ["api-1", "api-2"]);
+        });
+    }
+
+    /// The poll after `context` says the id that call worked under. The one
+    /// recorded for the session, which a resume asks for, may be another.
+    #[test]
+    fn a_poll_names_the_session_it_was_started_for() {
+        with_temp_home(|| {
+            let cwd = "/repo/named";
+            let mut input = serde_json::json!({"session_id": "client-id"});
+            super::super::durable_capture::record_session_scope(
+                "client-id",
+                cwd,
+                Uuid::from_u128(1),
+                None,
+                Some("from-init"),
+            );
+            let named = |input: &Value| resolve_hook_scope(input, cwd).coordination_session_id;
+            assert_eq!(named(&input).as_deref(), Some("from-init"));
+            input[NAMED_SESSION_KEY] = Value::String("from-context".into());
+            assert_eq!(named(&input).as_deref(), Some("from-context"));
+            assert!(
+                POLL_JOB_INPUT_KEYS.contains(&NAMED_SESSION_KEY),
+                "the poll's own process is told it"
+            );
+            input[NAMED_SESSION_KEY] = Value::String("no plain token".into());
+            assert_eq!(named(&input).as_deref(), Some("from-init"));
+        });
+    }
+
+    /// The prompt hook and `context` print what the API has for the session,
+    /// and so does the next poll: what the agent has read of it came again
+    /// with its next tool call.
+    #[test]
+    fn a_notice_the_agent_has_read_does_not_come_again() {
+        with_temp_home(|| {
+            let cwd = "/repo/read";
+            let input = serde_json::json!({"session_id": "reads-once"});
+            let key = session_state_key(&input, cwd);
+            let (first, second, third) = (
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+                "33333333-3333-4333-8333-333333333333",
+            );
+            let notice = |id: &str| {
+                format!("[COORDINATION] (info) from Engineering/shop: News {id}. — ack via coordination(action=\"ack\", notice_id=\"{id}\")")
+            };
+            let state = || read_session_entry_fast(&key).expect("state");
+            let _ = update_session_entry(&key, |entry| {
+                entry.last_poll_unix_ms = now_unix_ms();
+                entry.baselined_static = true;
+                queue_polled_context(entry, &notice(first), false);
+                queue_polled_context(
+                    entry,
+                    &format!("{}\n{}", notice(second), notice(third)),
+                    false,
+                );
+            });
+            assert_eq!(state().pending.len(), 2);
+
+            // The prompt hook printed the first and the second.
+            record_prompt_delivery(
+                &input,
+                cwd,
+                &format!("[CONTEXTSTREAM] ok\n{}\n{}", notice(first), notice(second)),
+                None,
+            );
+            assert_eq!(state().pending.len(), 1);
+            let lent = notice_to_show(&input, cwd, "claude").expect("the third");
+            assert!(lent.text.contains(third), "{}", lent.text);
+            for read in [first, second] {
+                assert!(!lent.text.contains(read), "{}", lent.text);
+            }
+
+            // Its hook ended without printing it, and `context` showed it.
+            let answer = serde_json::json!({"content": [{"type": "text", "text": notice(third)}]});
+            record_tool_result_delivery(&input, cwd, "context", &answer);
+            assert!(state().lent.is_empty());
+            let _ = update_session_entry(&key, |entry| {
+                queue_polled_context(entry, &notice(third), false)
+            });
+            assert!(notice_to_show(&input, cwd, "claude").is_none());
+        });
+    }
+
+    /// What a run is asked, and a notice that wasn't shown, stay.
+    #[test]
+    fn only_what_was_shown_goes_out_of_a_waiting_notice() {
+        let line = |id: &str| {
+            format!("[COORDINATION] News {id}. — ack via coordination(action=\"ack\", notice_id=\"{id}\")")
+        };
+        let (read, unread) = (
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+        );
+        let shown = [read.to_string()];
+        let both = format!(
+            "[CONTEXTSTREAM LIVE NOTICE]\n{}\n{}",
+            line(read),
+            line(unread)
+        );
+        let left = without_shown(&both, &shown).expect("the unread one");
+        assert!(left.contains(unread) && !left.contains(read), "{left}");
+        assert!(left.starts_with("[CONTEXTSTREAM LIVE NOTICE]"), "{left}");
+        assert_eq!(
+            without_shown(
+                &format!("[CONTEXTSTREAM LIVE NOTICE]\n{}", line(read)),
+                &shown
+            ),
+            None
+        );
+        let for_a_run = "[CONTEXTSTREAM LIVE NOTICE] A person sent this run a message.";
+        assert_eq!(without_shown(for_a_run, &shown).as_deref(), Some(for_a_run));
+        // A rule has no id: it is known by its own line.
+        let rule = "[PREFERENCE] Answer in short sentences";
+        let by_line = [block_token(rule)];
+        assert_eq!(without_shown(rule, &by_line), None);
+        assert_eq!(without_shown(rule, &shown).as_deref(), Some(rule));
+    }
+
+    /// A poll of a hook is what tells the API that the session is at work.
+    /// It waited its turn whenever the watcher had just asked, and a session
+    /// at work looked quiet.
+    #[test]
+    fn the_watcher_never_puts_off_a_poll_of_the_sessions_hooks() {
+        let now = 1_000_000_000_000u64;
+        let asked = |by_a_hook: u64, by_the_watcher: u64| MidRunSessionState {
+            last_poll_unix_ms: now - by_a_hook * 1_000,
+            last_catch_up_unix_ms: now - by_the_watcher * 1_000,
+            ..Default::default()
+        };
+        assert!(poll_is_due(&asked(40, 1), now, 35_000));
+        assert!(!catch_up_is_due(&asked(40, 1), now, 35_000));
+        // The watcher asks for nobody whose hooks have just asked.
+        assert!(!catch_up_is_due(&asked(1, 90), now, 35_000));
+        assert!(catch_up_is_due(&asked(40, 45), now, 35_000));
+    }
+
+    /// The watcher's own write kept the state's file young, so it asked for
+    /// a closed session for as long as the machine was on.
+    #[test]
+    fn the_watcher_leaves_a_session_whose_hooks_stopped() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let now = 1_000_000_000_000u64;
+        let since = |n: u64| MidRunSessionState {
+            last_hook_unix_ms: now - n * 60_000,
+            ..Default::default()
+        };
+        assert!(watcher_asks_for(&since(14), Some(minutes(0)), now));
+        assert!(!watcher_asks_for(&since(16), Some(minutes(0)), now));
+        // A state an earlier version wrote: by the file, once.
+        let unknown = MidRunSessionState::default();
+        assert!(watcher_asks_for(&unknown, Some(minutes(14)), now));
+        assert!(!watcher_asks_for(&unknown, Some(minutes(16)), now));
+        assert!(!watcher_asks_for(&unknown, None, now));
+
+        with_temp_home(|| {
+            let key = "0123456789abcdef".repeat(4);
+            let key = key.as_str();
+            let _ = write_session_entry(Writer::Watcher, key, None, |_| ());
+            let started = read_session_entry_fast(key)
+                .expect("state")
+                .last_hook_unix_ms;
+            assert!(started > 0, "an unknown time starts with the first write");
+            let _ = write_session_entry(Writer::Session, key, None, |_| ());
+            let _ = update_session_entry(key, |_| ());
+            std::thread::sleep(Duration::from_millis(5));
+            let by_a_hook = read_session_entry_fast(key)
+                .expect("state")
+                .last_hook_unix_ms;
+            let _ = write_session_entry(Writer::Watcher, key, None, |entry| {
+                entry.last_poll_unix_ms = 1
+            });
+            let after = read_session_entry_fast(key).expect("state");
+            assert_eq!(after.last_poll_unix_ms, 1);
+            assert_eq!(after.last_hook_unix_ms, by_a_hook);
+        });
+    }
+
+    /// What the watcher asks for a session says that it is the watcher's, and
+    /// a session whose hooks stopped is asked for no more.
+    #[test]
+    fn the_watcher_says_who_it_is_and_asks_for_open_sessions_only() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sent, bodies) = std::sync::mpsc::channel::<Value>();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 8192];
+                while let Ok(read) = stream.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let Ok(body) = serde_json::from_str::<Value>(body) else {
+                        continue;
+                    };
+                    let _ = sent.send(body);
+                    let answer = r#"{"data": {"context": "[CONTEXTSTREAM] ok"}}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    break;
+                }
+            }
+        });
+        with_temp_home(|| {
+            let names = [
+                "CONTEXTSTREAM_API_URL",
+                "CONTEXTSTREAM_API_KEY",
+                "CONTEXTSTREAM_WORKSPACE_ID",
+            ];
+            let before: Vec<_> = names.iter().map(std::env::var_os).collect();
+            std::env::set_var(names[0], &url);
+            std::env::set_var(names[1], "loopback-test-key");
+            std::env::set_var(names[2], "11111111-1111-4111-8111-111111111111");
+
+            let cwd = tempfile::tempdir().expect("a folder");
+            let cwd = cwd.path().to_str().unwrap();
+            let session = |id: &str, last_hook: u64| {
+                let input = serde_json::json!({"session_id": id});
+                let key = session_state_key(&input, cwd);
+                let _ = write_session_entry(Writer::Watcher, &key, None, |entry| {
+                    entry.host_session_id = Some(id.to_string());
+                    entry.cwd = Some(cwd.to_string());
+                    entry.last_hook_unix_ms = last_hook;
+                });
+                key
+            };
+            let now = now_unix_ms();
+            let open = session("open", now - 60_000);
+            let closed = session("closed", now - 20 * 60_000);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(poll_active_sessions_for_watch());
+
+            for (name, value) in names.iter().zip(before) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let asked: Vec<Value> = bodies.try_iter().collect();
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(asked[0]["session_id"], "open");
+            assert_eq!(asked[0]["hook_type"], "mid_run_poll");
+            assert_eq!(asked[0]["catch_up"], true);
+            let state = |key: &str| read_session_entry_fast(key).expect("state");
+            assert!(state(&open).last_catch_up_unix_ms >= now);
+            assert_eq!(state(&open).last_poll_unix_ms, 0, "no hook of it asked");
+            assert_eq!(state(&open).last_hook_unix_ms, now - 60_000);
+            assert_eq!(state(&closed).last_catch_up_unix_ms, 0);
+        });
+    }
+
+    /// Off for transcripts is off for the title the API makes of a request.
+    #[test]
+    fn the_first_poll_says_that_transcripts_are_off() {
+        let resolved = ResolvedHookScope {
+            config: ApiConfig {
+                api_url: "https://api.example.com".into(),
+                api_key: "key".into(),
+                workspace_id: None,
+                project_id: None,
+            },
+            effective_folder_path: "/repo".into(),
+            host_session_id: Some("client-id".into()),
+            coordination_session_id: None,
+            agent_name: None,
+            agent_title: None,
+        };
+        let key = "0123456789abcdef0123456789abcdef";
+        let body = |input: Value, first: bool| {
+            poll_request_body(&input, "/repo", key, "claude", &resolved, first, None)
+        };
+        let off = body(
+            serde_json::json!({"prompt": "Rename the cart", "transcripts_enabled": false}),
+            true,
+        );
+        assert_eq!(off["task_summary"], "Rename the cart");
+        assert_eq!(off["transcripts_off"], true);
+        let on = body(
+            serde_json::json!({"prompt": "Rename the cart", "transcripts_enabled": true}),
+            true,
+        );
+        assert!(on.get("transcripts_off").is_none());
+        // Without the request there is nothing to say.
+        let later = body(
+            serde_json::json!({"prompt": "Rename the cart", "transcripts_enabled": false}),
+            false,
+        );
+        assert!(later.get("task_summary").is_none() && later.get("transcripts_off").is_none());
     }
 
     #[test]

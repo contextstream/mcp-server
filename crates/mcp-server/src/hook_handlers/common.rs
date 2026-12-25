@@ -699,6 +699,20 @@ fn transcript_hook_config(
 ) -> TranscriptHookConfig {
     let (api_key, api_url) = prompt_hook_credentials(cwd);
 
+    let save_transcript_default = saves_transcripts(cwd, hook_override_env, default_enabled);
+
+    TranscriptHookConfig {
+        api_key,
+        api_url: api_url.trim_end_matches('/').to_string(),
+        workspace_id,
+        project_id,
+        save_transcript_default,
+    }
+}
+
+/// Whether a hook run in `cwd` saves transcripts, as the environment and the
+/// editors' ContextStream entries say.
+fn saves_transcripts(cwd: &str, hook_override_env: &str, default_enabled: bool) -> bool {
     let env_hook_override = (!hook_override_env.is_empty())
         .then(|| std::env::var(hook_override_env).ok())
         .flatten()
@@ -728,7 +742,7 @@ fn transcript_hook_config(
     //      or `configure --hook-transcripts off` at `--scope=global`, `--scope=project`,
     //      or `--scope=all`), resolve to `false`.
     //    - Next, any explicit `true` entry, otherwise `default_enabled`.
-    let save_transcript_default = if let Some(explicit_env) = env_policy {
+    if let Some(explicit_env) = env_policy {
         explicit_env
     } else if let Some(hook_specific) = project_snapshots
         .iter()
@@ -749,15 +763,22 @@ fn transcript_hook_config(
         } else {
             default_enabled
         }
-    };
-
-    TranscriptHookConfig {
-        api_key,
-        api_url: api_url.trim_end_matches('/').to_string(),
-        workspace_id,
-        project_id,
-        save_transcript_default,
     }
+}
+
+/// Whether the prompts of the session `input` names are kept in a transcript:
+/// the hook's own word (`transcripts_enabled` / `save_transcript`), or else
+/// the settings the prompt hook goes by. What a person has turned off there,
+/// the API is asked not to keep in another way (`transcripts_off`): it makes
+/// the title of the session's card in the Agent Hub from its request.
+pub(crate) fn keeps_transcripts(input: &Value, cwd: &str) -> bool {
+    input
+        .get("transcripts_enabled")
+        .and_then(Value::as_bool)
+        .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
+        .unwrap_or_else(|| {
+            saves_transcripts(cwd, "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT", true)
+        })
 }
 
 /// Say in the hook's log, at debug level (`RUST_LOG=mcp_server=debug`), where

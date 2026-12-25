@@ -1,6 +1,6 @@
-//! What the prompt hook sends the Agent Hub about a session (2457ccfb): the
-//! branch of the checkout the session works in, and nothing a person turned
-//! off.
+//! What the hooks send the Agent Hub about a session (2457ccfb): the branch
+//! of the checkout the session works in, both of its ids as soon as it has
+//! them, and nothing a person turned off.
 //!
 //! Each test runs the hook binary the way Claude Code or Codex does, in a
 //! home of its own, against a local API that keeps every request's body.
@@ -123,13 +123,22 @@ fn run_prompt_hook(
     env: &[(&str, &str)],
     limit: Duration,
 ) -> Option<std::process::Output> {
+    run_hook("user-prompt-submit", home, cwd, api_url, input, env, limit)
+}
+
+/// [`run_prompt_hook`] for the hook `name`.
+fn run_hook(
+    name: &str,
+    home: &Path,
+    cwd: &Path,
+    api_url: &str,
+    input: &Value,
+    env: &[(&str, &str)],
+    limit: Duration,
+) -> Option<std::process::Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
     command
-        .args([
-            "hook",
-            "user-prompt-submit",
-            "--contextstream-managed-hook=v1",
-        ])
+        .args(["hook", name, "--contextstream-managed-hook=v1"])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
@@ -362,4 +371,243 @@ fn a_codex_prompt_hook_ends_in_a_checkout_whose_head_is_a_fifo() {
     assert!(output.status.success());
     let body = prompt_body(&bodies);
     assert!(body.get("git_branch").is_none(), "{body:#}");
+}
+
+/// The API makes the title of a session's card from its request, for the
+/// person alone. Where they turned transcripts off, in the environment or in
+/// the editor's ContextStream entry, the hook says so with the request.
+#[test]
+fn the_prompt_hook_says_that_transcripts_are_off() {
+    let asked = |home_setup: &dyn Fn(&Path), env: &[(&str, &str)]| {
+        let checkout = checkout();
+        home_setup(&checkout.home);
+        let (api_url, bodies) = recording_api();
+        run_prompt_hook(
+            &checkout.home,
+            &checkout.repo,
+            &api_url,
+            &claude_prompt(&checkout.repo, "Explain this module."),
+            env,
+            Duration::from_secs(10),
+        )
+        .expect("the prompt hook ends");
+        prompt_body(&bodies)
+    };
+    let entry = |home: &Path, value: &str| {
+        std::fs::write(
+            home.join(".claude.json"),
+            json!({"mcpServers": {"contextstream": {
+                "command": "contextstream-mcp",
+                "env": {"CONTEXTSTREAM_TRANSCRIPTS_ENABLED": value},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+
+    let by_env = asked(&|_| (), &[("CONTEXTSTREAM_TRANSCRIPTS_ENABLED", "false")]);
+    assert_eq!(by_env["transcripts_off"], true, "{by_env:#}");
+    assert_eq!(by_env["task_summary"], "Explain this module.");
+    let by_entry = asked(&|home| entry(home, "false"), &[]);
+    assert_eq!(by_entry["transcripts_off"], true, "{by_entry:#}");
+    let on = asked(&|home| entry(home, "true"), &[]);
+    assert!(on.get("transcripts_off").is_none(), "{on:#}");
+    // No request leaves with the hook: there is nothing to say of it.
+    let silent = asked(
+        &|home| entry(home, "false"),
+        &[("CONTEXTSTREAM_COORDINATION_CHECKIN", "false")],
+    );
+    assert!(silent.get("task_summary").is_none(), "{silent:#}");
+    assert!(silent.get("transcripts_off").is_none(), "{silent:#}");
+}
+
+/// The prompt hook knows the client's id of the session alone, and `init`
+/// ContextStream's: until a call named both, the Hub showed one agent on two
+/// cards. The hook after `init` asks at once, and again after a compaction,
+/// which gives the session another id.
+#[test]
+fn the_hook_after_init_names_both_ids_of_the_session_at_once() {
+    let checkout = checkout();
+    let (api_url, bodies) = recording_api();
+    let init = |session: &str| {
+        let output = run_hook(
+            "post-tool-use",
+            &checkout.home,
+            &checkout.repo,
+            &api_url,
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "hub-session",
+                "cwd": checkout.repo,
+                "tool_name": "mcp__contextstream__init",
+                "tool_input": {"folder_path": checkout.repo},
+                "tool_response": [{"type": "text", "text": json!({
+                    "workspace_id": WORKSPACE_ID,
+                    "project_id": PROJECT_ID,
+                    "session_id": session,
+                }).to_string()}],
+            }),
+            &[],
+            Duration::from_secs(20),
+        )
+        .expect("the hook ends");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    // The poll runs in a process of its own.
+    let polls = |of: &str| -> Vec<Value> {
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| {
+                body["hook_type"] == "mid_run_poll" && body["coordination_session_id"] == of
+            })
+            .cloned()
+            .collect()
+    };
+    let the_poll = |of: &str| {
+        let started = Instant::now();
+        loop {
+            if let Some(body) = polls(of).first() {
+                return body.clone();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no poll names {of}: {:?}",
+                bodies.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let (before, after) = (
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    );
+    for session in [before, after] {
+        init(session);
+        let body = the_poll(session);
+        assert_eq!(body["session_id"], "hub-session", "{body:#}");
+        assert_eq!(body["host_session_id"], "hub-session", "{body:#}");
+        assert_eq!(body["workspace_id"], WORKSPACE_ID, "{body:#}");
+        // A hook of the session asks here, not its machine's watcher.
+        assert!(body.get("catch_up").is_none(), "{body:#}");
+    }
+    // The same id again asks nothing.
+    init(after);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(polls(after).len(), 1);
+}
+
+/// A session may never call `init`, or go on under an older id than the one
+/// `init` gave last. The agent that `context` works for is then known by an
+/// id its hooks had not said, and stood on the Hub as a second one.
+#[test]
+fn the_hook_after_context_names_the_id_that_call_worked_under() {
+    let checkout = checkout();
+    let (api_url, bodies) = recording_api();
+    let hook = |session: &str, tool: &str, input: Value, answer: String| {
+        let output = run_hook(
+            "post-tool-use",
+            &checkout.home,
+            &checkout.repo,
+            &api_url,
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": session,
+                "cwd": checkout.repo,
+                "tool_name": format!("mcp__contextstream__{tool}"),
+                "tool_input": input,
+                "tool_response": [{"type": "text", "text": answer}],
+            }),
+            &[],
+            Duration::from_secs(20),
+        )
+        .expect("the hook ends");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let scope_line = |more: &str| {
+        format!(
+            "contextstream-scope: tool=context workspace_id={WORKSPACE_ID} project_id={PROJECT_ID}{more}"
+        )
+    };
+    // The ids a session's polls named, once there are `count` of them.
+    let named = |session: &str, count: usize| -> Vec<Value> {
+        let started = Instant::now();
+        loop {
+            let ids: Vec<Value> = bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|body| body["hook_type"] == "mid_run_poll" && body["session_id"] == session)
+                .map(|body| body["coordination_session_id"].clone())
+                .collect();
+            if ids.len() >= count {
+                return ids;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{session} named {ids:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // The id a resume of the session asks for.
+    let kept = |session: &str| {
+        let output = run_hook(
+            "on-save-intent",
+            &checkout.home,
+            &checkout.repo,
+            &api_url,
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": session,
+                "cwd": checkout.repo,
+                "prompt": "resume",
+            }),
+            // With reminders on, the prompt hook gives this answer instead.
+            &[("CONTEXTSTREAM_REMINDER_ENABLED", "false")],
+            Duration::from_secs(20),
+        )
+        .expect("the hook ends");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    let (first, second) = (
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    );
+    let ask = json!({"user_message": "go on"});
+
+    // No `init`: the line of `context` names the session, once.
+    let its_line = scope_line(&format!(" session_id={first}"));
+    hook("no-init", "context", ask.clone(), its_line.clone());
+    assert_eq!(named("no-init", 1), [first]);
+    assert!(kept("no-init").contains(first));
+    hook("no-init", "context", ask, its_line);
+
+    // `init` gave the second id; the agent goes on with the first.
+    let answer = json!({
+        "workspace_id": WORKSPACE_ID, "project_id": PROJECT_ID, "session_id": second,
+    });
+    hook("goes-on", "init", json!({}), answer.to_string());
+    assert_eq!(named("goes-on", 1), [second]);
+    let given = json!({"user_message": "go on", "session_id": first});
+    hook("goes-on", "context", given.clone(), scope_line(""));
+    assert_eq!(named("goes-on", 2), [second, first]);
+    let resumed = kept("goes-on");
+    assert!(
+        resumed.contains(second) && !resumed.contains(first),
+        "a resume asks for the id of the last `init`: {resumed}"
+    );
+    hook("goes-on", "context", given, scope_line(""));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(named("no-init", 1).len(), 1);
+    assert_eq!(named("goes-on", 2).len(), 2);
 }

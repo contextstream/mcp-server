@@ -86,6 +86,7 @@ impl Fixture {
             workspace_id: self.workspace,
             project_id: Some(self.project),
             session: "sess".to_string(),
+            session_id: Some("cs-session".to_string()),
             agent: agent_identity(
                 Some("cinder".to_string()),
                 Some("claude-code".to_string()),
@@ -544,6 +545,7 @@ fn the_status_follows_what_the_call_says() {
         json!({
             "workspace_id": fixture.workspace,
             "project_id": fixture.project,
+            "session_id": "cs-session",
             "source_run_id": "sess:session",
             "agent": {"name": "cinder", "runtime": "mcp", "client": "claude-code"},
             "heartbeat_s": 30,
@@ -651,6 +653,20 @@ fn a_step_or_milestone_sent_as_an_object_is_read_as_one_not_stored_as_its_json()
     );
     // And an object with no label is still refused, in the same words.
     assert!(step_argument(Some(&json!("{\"detail\":\"src/lexer.rs\"}"))).is_err());
+}
+
+/// The Agent Hub knows whose run it is by the session that reports it.
+#[test]
+fn a_report_names_the_contextstream_session_it_comes_from() {
+    let fixture = Fixture::new();
+    let body = report_of(&fixture, json!({"step": "Running the tests"})).body;
+    assert_eq!(body["session_id"], "cs-session");
+    let without = ReportContext {
+        session_id: None,
+        ..fixture.context()
+    };
+    let report = build_report(&input(json!({"step": "Running the tests"})), &without);
+    assert!(report.expect("a report").body.get("session_id").is_none());
 }
 
 #[test]

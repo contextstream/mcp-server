@@ -4364,21 +4364,26 @@ impl ToolHandler for InitTool {
         let is_http = self.client.config().await.is_http_transport;
         if let Some(session_id) = effective_init_session.clone() {
             if resolved_workspace_id.is_some() {
-                spawn_coordination_check_in(
-                    &self.client,
-                    is_http,
-                    resolved_workspace_id,
-                    resolved_project_id,
-                    session_id.clone(),
-                    input
-                        .context_hint
-                        .as_deref()
-                        .and_then(coordination_task_summary),
-                    folder_path_owned.as_deref(),
-                    init_coord_state.coordination_agent_id.clone(),
-                    init_coord_state.agent_title.clone(),
-                    init_coord_state.agent_role.clone(),
-                );
+                // A start the agent did not ask for has an id that its hooks
+                // do not know: checked in, it stood beside the agent's own
+                // card as a second agent. `context` checks in and names it.
+                if !is_unseen_start() {
+                    spawn_coordination_check_in(
+                        &self.client,
+                        is_http,
+                        resolved_workspace_id,
+                        resolved_project_id,
+                        session_id.clone(),
+                        input
+                            .context_hint
+                            .as_deref()
+                            .and_then(coordination_task_summary),
+                        folder_path_owned.as_deref(),
+                        init_coord_state.coordination_agent_id.clone(),
+                        init_coord_state.agent_title.clone(),
+                        init_coord_state.agent_role.clone(),
+                    );
+                }
 
                 // Deliver pending coordination notices on Turn 1 (rules instruct
                 // agents not to also call context() when init(context_hint=...) runs).
@@ -6028,6 +6033,8 @@ struct ContextWireTokenizerPolicy {
     structured_asked: bool,
     /// Whose session the answer goes to, when that is known.
     session_key: Option<String>,
+    /// The session the call worked under, when the caller did not name one.
+    unnamed_session: Option<String>,
 }
 
 impl ContextWireTokenizerPolicy {
@@ -6058,7 +6065,9 @@ fn context_session_key(caller: Option<&str>, session_id: Option<&str>) -> Option
 }
 
 /// The line a `context` answer ends with: the workspace and project it was
-/// answered for, and the related projects when they changed.
+/// answered for, the related projects when they changed, and the session of a
+/// caller that named none. The hooks have only that line to learn it from
+/// when the agent never called `init`.
 fn context_scope_line(structured: &Value, policy: &ContextWireTokenizerPolicy) -> String {
     let resolved = |key: &str| {
         structured
@@ -6076,6 +6085,7 @@ fn context_scope_line(structured: &Value, policy: &ContextWireTokenizerPolicy) -
     crate::domains::scope_line::ScopeLine {
         workspace_id: resolved("workspace_id"),
         project_id: resolved("project_id"),
+        session_id: policy.unnamed_session.clone(),
         related_project_ids,
         ..Default::default()
     }
@@ -8264,7 +8274,7 @@ fn spawn_coordination_check_in(
                 transport: Some(identity.transport.to_string()),
                 repo_name,
                 status: Some("working".to_string()),
-                current_activity: task_summary.clone(),
+                // The person's message: never what the agent says it does.
                 task_summary,
                 metadata,
                 ..Default::default()
@@ -8326,6 +8336,13 @@ fn spawn_mark_notices_delivered(
             )
             .await;
     });
+}
+
+/// The message as the hint of the quick `init` inside `context`. Without a
+/// session id the API starts a session for that one call, and the person's
+/// words would become the title of an agent that is not there.
+fn quick_init_hint(session_id: Option<&str>, user_message: &str) -> Option<String> {
+    session_id.map(|_| user_message.to_string())
 }
 
 /// Short single-line task summary for the coordination check-in.
@@ -9105,6 +9122,12 @@ impl ToolHandler for ContextTool {
                 super::atlas_warm_cache::current_user_scope_token().as_deref(),
                 context_session_id.as_deref(),
             ),
+            unnamed_session: context_session_id.clone().filter(|_| {
+                input
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|given| given.trim().is_empty())
+            }),
         };
 
         // Resolve folder path from request/session, and fall back to cwd when
@@ -9203,8 +9226,11 @@ impl ToolHandler for ContextTool {
                         repository_url: mcp_session::current_repository_canonical_url(fp)
                             .ok()
                             .flatten(),
-                        session_id: mcp_client::get_task_mcp_session_id(),
-                        context_hint: Some(user_message_for_relevance.clone()),
+                        session_id: context_session_id.clone(),
+                        context_hint: quick_init_hint(
+                            context_session_id.as_deref(),
+                            &user_message_for_relevance,
+                        ),
                         include_recent_memory: Some(false),
                         include_decisions: Some(false),
                         allow_no_workspace: Some(true),
@@ -10214,8 +10240,11 @@ impl ToolHandler for ContextTool {
                                 repository_url: mcp_session::current_repository_canonical_url(fp)
                                     .ok()
                                     .flatten(),
-                                session_id: mcp_client::get_task_mcp_session_id(),
-                                context_hint: Some(user_message_for_relevance.clone()),
+                                session_id: context_session_id.clone(),
+                                context_hint: quick_init_hint(
+                                    context_session_id.as_deref(),
+                                    &user_message_for_relevance,
+                                ),
                                 include_recent_memory: Some(false),
                                 include_decisions: Some(false),
                                 allow_no_workspace: Some(true),

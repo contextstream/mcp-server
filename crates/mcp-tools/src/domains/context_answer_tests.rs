@@ -620,6 +620,7 @@ struct Call {
     workspace: Uuid,
     project: Uuid,
     api: MockApi,
+    session: Arc<mcp_session::SessionManager>,
     tool: ContextTool,
 }
 
@@ -671,7 +672,7 @@ impl Call {
         ));
         let tool = ContextTool::new(
             client,
-            session,
+            session.clone(),
             index_keeper,
             mcp_types::atlas_layer::noop_layer(),
         );
@@ -679,6 +680,7 @@ impl Call {
             workspace,
             project,
             api,
+            session,
             tool,
         }
     }
@@ -747,6 +749,23 @@ async fn an_agent_is_given_what_it_has_to_know_on_every_transport_and_budget() {
                 "{bytes} bytes at {max_tokens}"
             );
         }
+    }
+}
+
+/// The hooks know a session by its client's id. Where the agent never called
+/// `init`, the line `context` ends with is all that tells them under which id
+/// the API has it. A caller that named the session knows it already.
+#[tokio::test]
+async fn context_names_the_session_to_a_caller_that_named_none() {
+    let wire = WireResponseContext::stdio_jsonrpc(Some(json!(7)), None, None);
+    let call = Call::prepare(&[], "low").await;
+    let own = call.session.state().await.session_id;
+    assert!(own.is_some(), "the session has an id of its own");
+    for (given, named) in [("session-1", None), ("", own.clone()), ("session-1", None)] {
+        let answer = call.ask(&wire, given, json!({})).await;
+        let given_text = given_to_the_model(&answer, &wire);
+        let line = ScopeLine::parse_context(&given_text).expect("the scope line");
+        assert_eq!(line.session_id, named, "asked with {given:?}");
     }
 }
 

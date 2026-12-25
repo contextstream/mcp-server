@@ -24,7 +24,8 @@
 //! ```
 //!
 //! It names the related projects only when they are not the ones this session
-//! was told last, since it is written on every turn. The two readers
+//! was told last, and the session only when the call named none, since it is
+//! written on every turn. The two readers
 //! ([`ScopeLine::parse`] for `init`, [`ScopeLine::parse_context`]) do not take
 //! each other's line: most of a `context` text is stored text, where a line of
 //! an earlier `init` can stand.

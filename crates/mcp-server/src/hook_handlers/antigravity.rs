@@ -541,7 +541,7 @@ pub async fn handle_post_tool_use() -> Result<()> {
                 .or_else(|| call.get("result"))
                 .or_else(|| call.get("response"))
             {
-                mid_run_notices::record_tool_result_delivery(&input, &cwd, response);
+                mid_run_notices::record_tool_result_delivery(&input, &cwd, cs_tool, response);
                 if matches!(cs_tool.as_str(), "init" | "context") {
                     record_antigravity_session_scope(&input, &cwd, cs_tool, response);
                 }

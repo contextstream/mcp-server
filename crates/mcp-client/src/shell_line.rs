@@ -33,6 +33,8 @@ pub struct Command {
     pub folder: String,
     /// How it ended, where the line's exit status says so.
     pub ok: Option<bool>,
+    /// It is a script of somebody's own: `./quick.sh`, `python3 tools/all.py`.
+    pub script: bool,
 }
 
 /// The commands of `line`, which ended well or badly as a whole (`ok`). `None`:
@@ -580,25 +582,28 @@ fn line_inside(program: &Program, outside: Told) -> Option<(String, Told)> {
 /// `scripts/retry.sh unit "npm test"`, `ssh box 'npm test'`. Whether it ran, and
 /// whether the script ended as it did, only the script knows.
 fn line_handed_over(program: &Program) -> Option<String> {
-    let is_a_script = |word: &str| {
+    let takes_lines = program.name == "ssh" || is_a_script(program);
+    let last = program.words.last().filter(|_| takes_lines)?;
+    let line = value(last);
+    (program.words.len() > 1 && line.trim().contains(char::is_whitespace)).then_some(line)
+}
+
+fn is_a_script(program: &Program) -> bool {
+    let named_so = |word: &str| {
         let word = value(word);
         [".sh", ".bash", ".py"]
             .iter()
             .any(|end| word.ends_with(end))
     };
-    let takes_lines = match program.name.as_str() {
-        "ssh" => true,
+    match program.name.as_str() {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "python" | "python3" => {
             let mut words = program.words.iter().skip(1);
             words
                 .find(|word| !word.starts_with('-'))
-                .is_some_and(|word| is_a_script(word))
+                .is_some_and(|word| named_so(word))
         }
-        name => is_a_script(name),
-    };
-    let last = program.words.last().filter(|_| takes_lines)?;
-    let line = value(last);
-    (program.words.len() > 1 && line.trim().contains(char::is_whitespace)).then_some(line)
+        name => named_so(name),
+    }
 }
 
 /// These do not fail, or fail so seldom that the other command of the line did.
@@ -797,6 +802,7 @@ fn read_line(
                 plain: program.plain(),
                 folder: folder.clone(),
                 ok,
+                script: is_a_script(program),
             });
         }
     }

@@ -1,5 +1,5 @@
 //! Session-scoped workspace hook settings. Only the configured API can receive a call.
-use crate::shell_line;
+use crate::{script_output, shell_line};
 use reqwest::{redirect::Policy, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -162,6 +162,7 @@ impl Lines<'_> {
             // Whatever it was, nobody can tell what its status is about.
             return class.map(|_| vec![whole(None)]);
         };
+        let script = commands.iter().any(|command| command.script);
         let mut parts = Vec::new();
         for command in commands {
             if let Some(class) = self.class_of(&command.plain) {
@@ -171,6 +172,10 @@ impl Lines<'_> {
                     command_sha256: digest(&format!("{}{}", command.folder, command.text)),
                 });
             }
+        }
+        // What a script printed says which check it ran, and not how that ended.
+        if script && class.is_some_and(|id| self.class_of(line).as_deref() != Some(id)) {
+            parts.push(whole(None));
         }
         // What a status says is mostly of the last ones.
         parts.drain(..parts.len().saturating_sub(MOST_PARTS));
@@ -277,11 +282,29 @@ impl HookRules {
             .map(|c| c.id.as_str())
     }
 
+    /// The class of the check that a script says it ran, where the rules have
+    /// it and the server takes what a line ran.
+    fn check_of_a_script(&self, command: &str, stdout: &str) -> Option<&str> {
+        if stdout.is_empty() || !self.takes("parts") {
+            return None;
+        }
+        let named = script_output::check_named_in(stdout)?;
+        let class = self.classes.iter().find(|class| class.id == named)?;
+        let commands = shell_line::commands(command, Some(true))?;
+        commands
+            .iter()
+            .any(|command| command.script)
+            .then_some(&class.id)
+    }
+
     /// A fixed local predicate checks a bounded prefix of standard output.
     /// Neither the text nor a number is copied into the returned class.
     /// In particular, workspace patterns never run on the output.
     pub fn class_with_stdout(&self, command: &str, stdout: &str) -> Option<&str> {
         if let Some(id) = self.class_of(command) {
+            return Some(id);
+        }
+        if let Some(id) = self.check_of_a_script(command, stdout) {
             return Some(id);
         }
         let class = self.numeric_output_class.as_ref()?;
@@ -447,6 +470,46 @@ mod tests {
             rules(json!({})).class_with_stdout("show data", "21 ms"),
             None
         );
+    }
+
+    #[test]
+    fn a_script_that_names_its_check_ran_one_without_a_result() {
+        let some = json!({"takes":["parts"], "classes":[
+            {"id":"lint_masked","patterns":["^gofmt$"]}, {"id":"p","patterns":["^push$"]}]});
+        let r = rules(some.clone());
+        let said = "rustfmt 0 region 0 on private";
+        for line in [
+            "./quick.sh .",
+            "bash $TOOLS/quick.sh .",
+            "cd web && python3 all.py; date",
+        ] {
+            assert_eq!(r.class_with_stdout(line, said), Some("lint_masked"));
+            let mut lines = r.lines().unwrap();
+            let parts = lines.parts(line, Some("lint_masked"), Some(true)).unwrap();
+            assert_eq!(parts.len(), 1, "{line}");
+            assert_eq!(
+                (parts[0].class.as_str(), parts[0].ok),
+                ("lint_masked", None)
+            );
+        }
+        // Beside a command that has a class of its own.
+        let mut lines = r.lines().unwrap();
+        let both = lines
+            .parts("./quick.sh && push", Some("lint_masked"), Some(true))
+            .unwrap();
+        let both: Vec<_> = both
+            .iter()
+            .map(|part| (part.class.as_str(), part.ok))
+            .collect();
+        assert_eq!(both, [("p", Some(true)), ("lint_masked", None)]);
+        // A text about a check, another check, and a server that does not take it.
+        for line in ["cat quick.sh", "rg clippy", "echo ./quick.sh"] {
+            assert_eq!(r.class_with_stdout(line, said), None, "{line}");
+        }
+        assert_eq!(r.class_with_stdout("./quick.sh", "12 passed"), None);
+        let mut older = some;
+        older["takes"] = json!([]);
+        assert_eq!(rules(older).class_with_stdout("./quick.sh", said), None);
     }
 
     #[test]

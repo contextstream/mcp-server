@@ -147,6 +147,15 @@ pub struct Machine {
     pub sudo_log: PathBuf,
 }
 
+/// What a release's binary does when it is started as an editor starts a
+/// server: see [`Machine::release_that_serves`].
+fn serves_after(first: &str) -> String {
+    format!(
+        "  '') echo serves >> \"$HOME/new-binary-calls.log\"; {first}; CONTEXTSTREAM_DISABLE_SELF_UPDATE=1 exec {} ;;\n",
+        quoted(env!("CARGO_BIN_EXE_contextstream-mcp"))
+    )
+}
+
 impl Machine {
     pub fn new() -> Self {
         let root = tempfile::tempdir().expect("root");
@@ -209,10 +218,61 @@ impl Machine {
         checksums: Checksums,
         seconds: u32,
     ) -> PathBuf {
+        self.publish(version, checksums, &format!("sleep {seconds};"), "")
+    }
+
+    /// [`Machine::release`], whose binary, started as an editor starts a
+    /// server (with no arguments), logs `serves`, runs the shell command
+    /// `first` and goes on as the binary under test in the same process. That
+    /// one installs nothing over itself.
+    pub fn release_that_serves(&self, version: &str, first: &str) -> PathBuf {
+        self.publish(version, Checksums::Right, "", &serves_after(first))
+    }
+
+    /// [`Machine::release_that_serves`], which is not installed before
+    /// [`Machine::let_it_install`].
+    pub fn release_that_waits(&self, version: &str) -> PathBuf {
+        self.publish(
+            version,
+            Checksums::Right,
+            &format!(
+                "until [ -e {} ]; do sleep 0.02; done;",
+                quoted(&self.may_install().to_string_lossy())
+            ),
+            &serves_after(":"),
+        )
+    }
+
+    pub fn let_it_install(&self) {
+        std::fs::write(self.may_install(), "").expect("let it install");
+    }
+
+    fn may_install(&self) -> PathBuf {
+        self.root.path().join("may-install")
+    }
+
+    /// [`Machine::release`], whose binary can be installed and not started:
+    /// the installation's last step takes away its right to be run.
+    pub fn release_that_cannot_be_started(&self, version: &str) -> PathBuf {
+        self.publish(
+            version,
+            Checksums::Right,
+            "",
+            "  update-rules) printf '%s\\n' \"$*\" >> \"$HOME/new-binary-calls.log\"; case \"$2\" in --scope=project) chmod a-x \"$0\" ;; esac ;;\n",
+        )
+    }
+
+    fn publish(
+        &self,
+        version: &str,
+        checksums: Checksums,
+        before_the_version: &str,
+        more_cases: &str,
+    ) -> PathBuf {
         use sha2::Digest;
         let base = self.root.path().join(format!("release-{version}"));
         let body = format!(
-            "#!/bin/sh\n# {}\ncase \"$1\" in\n  --version) sleep {seconds}; echo '{BINARY} {version}' ;;\n  *) printf '%s\\n' \"$*\" >> \"$HOME/new-binary-calls.log\" ;;\nesac\n",
+            "#!/bin/sh\n# {}\ncase \"$1\" in\n  --version) {before_the_version} echo '{BINARY} {version}' ;;\n{more_cases}  *) printf '%s\\n' \"$*\" >> \"$HOME/new-binary-calls.log\" ;;\nesac\n",
             "padding ".repeat(200)
         );
         let summed = match checksums {

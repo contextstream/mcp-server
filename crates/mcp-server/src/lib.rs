@@ -32,6 +32,7 @@ pub mod config;
 pub mod connect;
 pub mod first_session;
 pub mod guest_trial;
+pub mod handover;
 pub mod helper_update;
 pub mod hook_handlers;
 pub mod hooks;

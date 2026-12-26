@@ -1412,6 +1412,8 @@ struct QueuedToolCall {
     /// The name the client gave itself at initialize, when it gave one.
     client_name: Option<String>,
     announces_tool_changes: bool,
+    /// Keeps the call in hand until it is answered (`transport::stdio_feed`).
+    held: Option<crate::transport::stdio_feed::Held>,
 }
 
 /// Run the stdio transport for JSON-RPC.
@@ -1430,20 +1432,56 @@ async fn run_stdio_transport(
     telemetry: AgenticTelemetry,
     limited: bool,
 ) -> Result<()> {
-    use crate::transport::stdio_peer::{read_client, LineWriter, StdioPeer};
+    use crate::handover::Handshake;
+    use crate::transport::stdio_peer::{read_client, ClientLine, LineWriter, StdioPeer};
+
+    // Started as the update of the program before it, in the middle of a
+    // session (`handover`): its client says nothing of that session again.
+    let taken_over = crate::handover::take();
+    let next_request = taken_over
+        .as_ref()
+        .map_or(1, |note| note.next_request.max(1));
+    let said_before = taken_over
+        .as_ref()
+        .map(|note| note.handshake.lines())
+        .unwrap_or_default();
+    if let Some(note) = taken_over {
+        info!("Going on with the session of the release before this one");
+        note.resume(&client, &session).await;
+    }
 
     let writer = Arc::new(LineWriter::new(tokio::io::stdout()));
-    let peer = Arc::new(StdioPeer::new(writer.clone()));
-    let (queue, mut incoming) = tokio::sync::mpsc::channel::<String>(64);
+    let peer = Arc::new(StdioPeer::starting_at(writer.clone(), next_request));
+    let (queue, mut incoming) = tokio::sync::mpsc::channel::<ClientLine>(64);
+    for line in said_before {
+        let _ = queue.send(line).await;
+    }
+    let handshake = Arc::new(std::sync::Mutex::new(Handshake::default()));
     // Started where the session's folder is unknown, the server learns it
     // from a client that declares roots (`transport::stdio_roots`).
     let roots_changed = Arc::new(tokio::sync::Notify::new());
     let mut client_roots = crate::transport::stdio_roots::ClientRoots::new(roots_changed.clone());
+    #[cfg(unix)]
+    let (input, in_hand, exchange) = {
+        let in_hand = Arc::new(crate::transport::stdio_feed::InHand::default());
+        let exchange = crate::handover::Exchange {
+            in_hand: in_hand.clone(),
+            handshake: handshake.clone(),
+            writer: writer.clone(),
+            peer: peer.clone(),
+        };
+        let input = crate::transport::stdio_feed::stdin(in_hand.clone())?;
+        (input, Some(in_hand), exchange)
+    };
+    // Elsewhere an update waits for the next start of the server.
+    #[cfg(not(unix))]
+    let (input, in_hand) = (tokio::io::stdin(), None);
     tokio::spawn(read_client(
-        BufReader::new(tokio::io::stdin()),
+        BufReader::new(input),
         peer.pending(),
         queue,
         roots_changed,
+        in_hand,
     ));
 
     let shared = SharedStack::new(StdioStack {
@@ -1486,12 +1524,14 @@ async fn run_stdio_transport(
     // Without the stdio one (`SessionKey::Local`) every cache of a caller is
     // bypassed: each tool call asked the API for its project, its workspace
     // and its account again.
-    let tool_call_task = mcp_client::spawn_with_task_context(run_stdio_tool_calls(
+    let tool_call_task = mcp_client::spawn_lasting_with_task_context(run_stdio_tool_calls(
         queued_calls,
         shared.clone(),
         switch.clone(),
         writer.clone(),
         peer.clone(),
+        #[cfg(unix)]
+        exchange,
     ));
     let mut tokenizer_warmup = TokenizerWarmup::new();
     // Whether this client was told `tools.listChanged` at initialize.
@@ -1505,6 +1545,13 @@ async fn run_stdio_transport(
     let mut client_name: Option<String> = None;
 
     while let Some(line) = incoming.recv().await {
+        // `held` keeps the message in hand until this turn of the loop ends,
+        // or until the call it is has been answered.
+        let ClientLine {
+            text: line,
+            silent,
+            held,
+        } = line;
         let stack = shared.current();
         let StdioStack {
             registry,
@@ -1569,6 +1616,12 @@ async fn run_stdio_transport(
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = client_name.clone();
         }
         client_roots.note(method, &params);
+        if legacy_initialize || method == Some("notifications/initialized") {
+            handshake
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .note(method, &params);
+        }
         if is_tool_call || method == Some("tools/list") {
             // A client still naming its roots is waited for, once, so that a
             // session in an off folder lists no tools from the start.
@@ -1586,6 +1639,7 @@ async fn run_stdio_transport(
                 client_protocol: client_protocol.clone(),
                 client_name: client_name.clone(),
                 announces_tool_changes,
+                held,
             };
             if tool_calls.send(call).await.is_err() {
                 // The tool-call task ended: it could no longer write to the client.
@@ -1626,7 +1680,7 @@ async fn run_stdio_transport(
         }
 
         // Don't write empty responses (e.g. for notifications)
-        if !response.is_empty() {
+        if !response.is_empty() && !silent {
             let mut observed_wire = response.as_bytes().to_vec();
             observed_wire.push(b'\n');
             mcp_tools::wire_tokens::observe_final_wire_bytes(
@@ -1697,8 +1751,35 @@ async fn run_stdio_tool_calls(
     switch: Option<Arc<LimitedSwitch>>,
     writer: Arc<crate::transport::stdio_peer::LineWriter<tokio::io::Stdout>>,
     peer: Arc<crate::transport::stdio_peer::StdioPeer<tokio::io::Stdout>>,
+    #[cfg(unix)] exchange: crate::handover::Exchange,
 ) -> Result<()> {
-    while let Some(call) = calls.recv().await {
+    #[cfg(unix)]
+    let mut update_installed: Option<std::time::Instant> = None;
+    loop {
+        // An update that was installed in the background takes over between
+        // two calls, once nothing of the client is in hand: a call that
+        // arrives first is answered first.
+        #[cfg(unix)]
+        let call = if domains::update_is_installed() {
+            let installed = *update_installed.get_or_insert_with(std::time::Instant::now);
+            let stack = shared.current();
+            tokio::select! {
+                biased;
+                call = calls.recv() => call,
+                () = exchange.run(&stack.client, &stack.session, installed) => {
+                    // It could not be started: this program goes on.
+                    update_installed = None;
+                    continue;
+                }
+            }
+        } else {
+            calls.recv().await
+        };
+        #[cfg(not(unix))]
+        let call = calls.recv().await;
+        let Some(call) = call else {
+            break;
+        };
         let stack = shared.current();
         let StdioStack {
             registry,
@@ -1713,6 +1794,7 @@ async fn run_stdio_tool_calls(
             client_protocol,
             client_name,
             announces_tool_changes,
+            held,
         } = call;
         let wire_observation = mcp_tools::wire_tokens::WireTokenObservation::default();
         let request_id = request.get("id").cloned();
@@ -1781,12 +1863,13 @@ async fn run_stdio_tool_calls(
             }
         }
 
-        // After flushing the response, check if a background auto-update completed.
-        // If so, exec() the new binary to apply the update in this session.
-        // exec() replaces the process image but preserves file descriptors (stdin/stdout),
-        // so the MCP stdio connection stays alive seamlessly.
+        // All that the client is told for this call was written.
+        drop(held);
+
+        // Here an update takes effect with the next start of the server only: say so.
+        #[cfg(not(unix))]
         if domains::should_exec_after_update() {
-            exec_updated_binary();
+            tracing::warn!("In-session update via exec() is only supported on Unix. Restart the MCP process to apply the update.");
         }
     }
     Ok(())
@@ -1800,12 +1883,10 @@ pub fn record_process_start() {
     PROCESS_START.get_or_init(std::time::Instant::now);
 }
 
-/// Replace the current process with the updated binary.
-/// Uses Unix exec() which preserves stdin/stdout file descriptors,
-/// keeping the MCP stdio pipe alive across the update.
 /// The binary to exec after an update: on Linux, once the update has renamed
 /// the new binary over the running one, current_exe() names
 /// "<path> (deleted)", which does not exist; the new file is at `<path>`.
+#[cfg(any(unix, test))]
 fn binary_to_exec(current_exe: std::path::PathBuf) -> std::path::PathBuf {
     let stripped = current_exe
         .to_string_lossy()
@@ -1814,7 +1895,15 @@ fn binary_to_exec(current_exe: std::path::PathBuf) -> std::path::PathBuf {
     stripped.unwrap_or(current_exe)
 }
 
-fn exec_updated_binary() {
+/// Replace the current process with the updated binary.
+/// Uses Unix exec() which preserves stdin/stdout file descriptors,
+/// keeping the MCP stdio pipe alive across the update. The new program finds
+/// `note` in the variable `note_env` (`handover`, the only caller, which knows
+/// when this may be done). Returns only when it was not done.
+#[cfg(unix)]
+pub(crate) fn exec_updated_binary(note_env: &str, note: Option<String>) {
+    use std::os::unix::process::CommandExt;
+
     let binary = match std::env::current_exe() {
         Ok(path) => binary_to_exec(path),
         Err(e) => {
@@ -1844,23 +1933,20 @@ fn exec_updated_binary() {
         "Applying in-session update: exec the new binary"
     );
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let args: Vec<String> = std::env::args().collect();
-        let mut cmd = std::process::Command::new(&binary);
-        if args.len() > 1 {
-            cmd.args(&args[1..]);
-        }
-        // exec() replaces this process — this line never returns on success
-        let err = cmd.exec();
-        tracing::error!("exec() failed: {}", err);
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(std::env::args_os().skip(1));
+    if let Some(note) = note {
+        cmd.env(note_env, note);
     }
-
-    #[cfg(not(unix))]
-    {
-        tracing::warn!("In-session update via exec() is only supported on Unix. Restart the MCP process to apply the update.");
-    }
+    // exec() replaces this process — this line never returns on success
+    let err = cmd.exec();
+    // Trying it put SIGPIPE back to ending the process (as the new program
+    // expects to find it). This program goes on, and writing to a connection
+    // that was closed must stay an error it handles.
+    // SAFETY: only the disposition of one signal is set, to what Rust's
+    // runtime had set it to when this process started.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    tracing::error!("exec() failed: {}", err);
 }
 
 fn harness_from_initialize_params(params: &serde_json::Value) -> Option<HarnessId> {

@@ -9,6 +9,7 @@ use mcp_client::{
 };
 use mcp_types::{AccountContextSnapshot, AccountModePreference, ExecutionMode};
 use mcp_types::{Config, SessionKey};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -62,7 +63,8 @@ pub struct ChildProjectInfo {
 }
 
 /// Relation type between the active folder and another project in the workspace graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProjectRelationKind {
     Current,
     Parent,
@@ -82,7 +84,7 @@ impl ProjectRelationKind {
 }
 
 /// Unified relationship record for parent/child/sibling/current project routing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelatedProjectInfo {
     pub project_id: String,
     pub name: String,
@@ -127,7 +129,13 @@ impl PressureLevel {
 }
 
 /// Session state.
-#[derive(Debug, Clone)]
+///
+/// A local server that updated itself in the middle of a session also hands it
+/// to the new release that goes on in its process
+/// ([`SessionManager::resume`]), so a field keeps its name and its meaning. One
+/// the other release does not know has its default there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionState {
     /// Session ID
     pub session_id: Option<String>,
@@ -1143,6 +1151,16 @@ impl SessionManager {
         self.client.set_defaults(workspace_id, project_id).await;
     }
 
+    /// Go on with `state`, the session of the program this one took over from:
+    /// the client noticed nothing and starts no new session. Everything stays
+    /// as it was, unlike with [`Self::initialize_with_session_id`]: also a
+    /// person's choice not to save the conversation.
+    pub async fn resume(&self, state: SessionState) {
+        let (workspace_id, project_id) = (state.workspace_id, state.project_id);
+        *self.state_for_current().write().await = state;
+        self.client.set_defaults(workspace_id, project_id).await;
+    }
+
     /// Update active workspace/project scope without resetting session identity.
     pub async fn update_scope(
         &self,
@@ -1623,6 +1641,68 @@ mod tests {
             unpoisoned(&session.start).as_mut().unwrap().at = long_ago;
             assert!(!taken("too-old", Some("/repo")).await);
         }
+    }
+
+    /// Every field is named here, so that a new one is thought of too: what a
+    /// program does not hand on, a session loses when its server updates itself.
+    #[tokio::test]
+    async fn a_session_is_resumed_as_it_was() {
+        use mcp_types::atlas_layer::AtlasRemoteCapabilities;
+
+        let related = RelatedProjectInfo {
+            project_id: Uuid::new_v4().to_string(),
+            name: "shop".to_string(),
+            path: "/work/shop".to_string(),
+            relation: ProjectRelationKind::Sibling,
+        };
+        let state = SessionState {
+            session_id: Some("ours".to_string()),
+            api_session_id: Some("theirs".to_string()),
+            workspace_id: Some(Uuid::new_v4()),
+            project_id: Some(Uuid::new_v4()),
+            folder_path: Some("/repo".to_string()),
+            grounding_handle: Some("handle".to_string()),
+            started_at: Utc::now(),
+            conversation_turns: 3,
+            session_tokens: 4_000,
+            initialized: true,
+            last_high_pressure_at: Some(Utc::now()),
+            last_high_pressure_tokens: Some(90_000),
+            context_restored: true,
+            transcript_capture_enabled: Some(false),
+            default_search_mode: Some("keyword".to_string()),
+            project_relations: HashMap::from([("shop".to_string(), related)]),
+            atlas_remote_capabilities: Some(AtlasRemoteCapabilities {
+                enabled: true,
+                products: Vec::new(),
+            }),
+            account_mode_preference: AccountModePreference::Team,
+            active_execution_mode: ExecutionMode::Team,
+            account_context: Some(AccountContextSnapshot {
+                account_type: "team".to_string(),
+                ..AccountContextSnapshot::default()
+            }),
+            team_context_degraded: true,
+            last_account_user_id: Some(Uuid::new_v4()),
+            coordination_agent_id: Some("agent".to_string()),
+            agent_title: Some("Lead Architect".to_string()),
+            agent_role: Some("architect".to_string()),
+        };
+        let written = serde_json::to_value(&state).expect("written");
+        let read: SessionState = serde_json::from_value(written.clone()).expect("read");
+
+        let session = test_session_manager();
+        session.resume(read).await;
+        let resumed = serde_json::to_value(session.state().await).expect("state");
+        assert_eq!(resumed, written);
+        // None of it is the value a new session has.
+        let new = serde_json::to_value(SessionState::default()).expect("state");
+        for (field, value) in written.as_object().expect("fields") {
+            assert_ne!(&new[field], value, "{field}");
+        }
+        let config = session.client.config().await;
+        assert_eq!(config.default_workspace_id, state.workspace_id);
+        assert_eq!(config.default_project_id, state.project_id);
     }
 
     #[tokio::test]

@@ -19,6 +19,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
+use super::stdio_feed::{Held, InHand};
+
 type Answer = std::result::Result<Value, String>;
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Answer>>>>;
 
@@ -41,6 +43,13 @@ impl<W: AsyncWrite + Unpin + Send> LineWriter<W> {
         writer.write_all(b"\n").await?;
         writer.flush().await
     }
+
+    /// Lets no line be written while the guard lives; none is half written
+    /// then.
+    #[cfg(unix)]
+    pub(crate) async fn hold(&self) -> tokio::sync::MutexGuard<'_, W> {
+        self.inner.lock().await
+    }
 }
 
 /// The client, for requests and notifications a tool call sends.
@@ -52,11 +61,24 @@ pub(crate) struct StdioPeer<W> {
 
 impl<W> StdioPeer<W> {
     pub(crate) fn new(writer: Arc<LineWriter<W>>) -> Self {
+        Self::starting_at(writer, 1)
+    }
+
+    /// A peer whose requests are numbered from `next_id` on: a client that
+    /// answers a request of the program before this one (`crate::handover`)
+    /// does not answer one of this program's.
+    pub(crate) fn starting_at(writer: Arc<LineWriter<W>>, next_id: u64) -> Self {
         Self {
             writer,
             pending: Arc::new(Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(next_id),
         }
+    }
+
+    /// The number the next request to the client gets.
+    #[cfg(unix)]
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id.load(Ordering::Relaxed)
     }
 
     /// Where the reader delivers the client's answers.
@@ -158,6 +180,16 @@ pub(crate) fn as_answer(message: &Value) -> Option<(String, Answer)> {
     ))
 }
 
+/// A message of the client, for the loop that handles them.
+pub(crate) struct ClientLine {
+    pub(crate) text: String,
+    /// It is handled and nothing is written in answer: the client said it to
+    /// the program before this one (`crate::handover`).
+    pub(crate) silent: bool,
+    /// In hand until it is dealt with: dropped once its answer is written.
+    pub(crate) held: Option<Held>,
+}
+
 /// What is queued for a line that is not UTF-8: no JSON, so it is answered as
 /// a parse error.
 const NOT_UTF8: &str = "\u{fffd}";
@@ -165,12 +197,14 @@ const NOT_UTF8: &str = "\u{fffd}";
 /// Read the client's lines until it closes stdin: answers to this server's requests go to
 /// `pending`, every other non-empty line to `queue`. A client that says its roots changed
 /// is also told to `roots_changed` at once, for a listing that waits for its roots while
-/// the loop is busy with it (`transport::stdio_roots`).
+/// the loop is busy with it (`transport::stdio_roots`). With `in_hand`, which counted what
+/// `reader` reads, each line is in hand until it is dealt with (`transport::stdio_feed`).
 pub(crate) async fn read_client<R: AsyncBufRead + Unpin>(
     reader: R,
     pending: Pending,
-    queue: mpsc::Sender<String>,
+    queue: mpsc::Sender<ClientLine>,
     roots_changed: Arc<tokio::sync::Notify>,
+    in_hand: Option<Arc<InHand>>,
 ) {
     let mut reader = reader;
     let mut bytes = Vec::new();
@@ -178,14 +212,15 @@ pub(crate) async fn read_client<R: AsyncBufRead + Unpin>(
         // Read as bytes: a line that is not UTF-8 is one bad message, which
         // the loop answers with a parse error, not the end of the session.
         bytes.clear();
-        match reader.read_until(b'\n', &mut bytes).await {
+        let read = match reader.read_until(b'\n', &mut bytes).await {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(read) => read,
             Err(error) => {
                 debug!(%error, "stdio: reading the client stopped");
                 break;
             }
-        }
+        };
+        let held = in_hand.as_ref().map(|in_hand| in_hand.hold(read));
         // Never repaired into a message the client did not send.
         let line = std::str::from_utf8(&bytes).unwrap_or(NOT_UTF8).trim();
         if line.is_empty() {
@@ -216,7 +251,12 @@ pub(crate) async fn read_client<R: AsyncBufRead + Unpin>(
         {
             roots_changed.notify_one();
         }
-        if queue.send(line.to_string()).await.is_err() {
+        let line = ClientLine {
+            text: line.to_string(),
+            silent: false,
+            held,
+        };
+        if queue.send(line).await.is_err() {
             break;
         }
     }
@@ -268,6 +308,7 @@ mod tests {
             peer.pending(),
             queue_tx,
             roots_changed.clone(),
+            None,
         ));
 
         // The question is answered below; its limit only catches a hang, not
@@ -307,7 +348,7 @@ mod tests {
 
         let answer = asking.await.unwrap();
         assert_eq!(answer, Ok(json!({"action": "decline"})));
-        let queued = queue_rx.recv().await.unwrap();
+        let queued = queue_rx.recv().await.unwrap().text;
         assert!(queued.contains("\"ping\""));
         assert!(peer.pending().lock().unwrap().is_empty());
 
@@ -319,7 +360,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), roots_changed.notified())
             .await
             .expect("the change is said");
-        let queued = queue_rx.recv().await.unwrap();
+        let queued = queue_rx.recv().await.unwrap().text;
         assert!(queued.contains("roots/list_changed"));
 
         // A notification goes out as one line.
@@ -340,7 +381,7 @@ mod tests {
     #[tokio::test]
     async fn a_line_that_is_not_utf8_is_one_bad_message_and_the_next_is_read() {
         let (mut client_out, server_in) = tokio::io::duplex(1024);
-        let (queue_tx, mut queue_rx) = mpsc::channel::<String>(4);
+        let (queue_tx, mut queue_rx) = mpsc::channel::<ClientLine>(4);
         let (server_out, _client_in) = tokio::io::duplex(1024);
         let peer = StdioPeer::new(Arc::new(LineWriter::new(server_out)));
         tokio::spawn(read_client(
@@ -348,18 +389,20 @@ mod tests {
             peer.pending(),
             queue_tx,
             Arc::new(tokio::sync::Notify::new()),
+            None,
         ));
         client_out
             .write_all(b"\xff\xfe\n{\"id\":1}\r\n{\"id\":2}")
             .await
             .unwrap();
         drop(client_out);
-        let bad = queue_rx.recv().await.expect("the bad line is answered");
+        let mut next = async || queue_rx.recv().await.map(|line| line.text);
+        let bad = next().await.expect("the bad line is answered");
         assert!(serde_json::from_str::<Value>(&bad).is_err(), "{bad}");
-        assert_eq!(queue_rx.recv().await.as_deref(), Some("{\"id\":1}"));
+        assert_eq!(next().await.as_deref(), Some("{\"id\":1}"));
         // A last line without its newline is read too, as before.
-        assert_eq!(queue_rx.recv().await.as_deref(), Some("{\"id\":2}"));
-        assert_eq!(queue_rx.recv().await, None);
+        assert_eq!(next().await.as_deref(), Some("{\"id\":2}"));
+        assert_eq!(next().await, None);
     }
 
     #[tokio::test]

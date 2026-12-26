@@ -1035,6 +1035,13 @@ fn has_given_up(prefix: &str) -> bool {
     kept.iter().any(|(key, _, _)| key.starts_with(&wanted))
 }
 
+/// Whether a result waits for a caller that gave up on it and may ask again.
+pub fn keeps_given_up_results() -> bool {
+    let mut kept = given_up();
+    kept.retain(|(_, at, _)| at.elapsed() < GIVEN_UP_TTL);
+    !kept.is_empty()
+}
+
 fn take_given_up(key: &str) -> Option<ToolResult> {
     let mut kept = given_up();
     kept.retain(|(_, at, _)| at.elapsed() < GIVEN_UP_TTL);

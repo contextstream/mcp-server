@@ -354,6 +354,18 @@ impl LocalActiveGate {
         }
     }
 
+    /// Whether the session is in an off folder, as its refused `init` showed.
+    #[cfg(unix)]
+    pub(crate) fn session_was_refused(&self) -> bool {
+        self.session_refused.load(Ordering::SeqCst)
+    }
+
+    /// The program before this one refused the session's `init`
+    /// (`crate::handover`), and the session is still where it was.
+    pub(crate) fn note_session_refused(&self) {
+        self.session_refused.store(true, Ordering::SeqCst);
+    }
+
     /// A call that was not refused has been answered. An `init` that named a
     /// folder (all of them on, or it would have been refused) and succeeded
     /// puts the session in an on folder again.

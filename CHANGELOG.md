@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **An update in the middle of a session loses no call.** A local install fetches a new version in the background and goes on as that version without a restart. What your client had sent at that moment could be lost: the call got no answer and no error, and the client waited. The new version now takes over once everything that was asked is answered, and it answers what comes in meanwhile. It waits for an upload to your index and for a sign-in in the browser that is under way, ten minutes at most.
+  - The session goes on as it was. After such an update the server began a new one by itself, and a choice not to save the conversation (`save_exchange: false`) was gone, so later exchanges could be saved again. The new version now knows that choice, the session's workspace, project and folder, the run that `progress` reports, and whether ContextStream is off in that folder.
+  - The version that is replaced does this. It holds for updates from this version on, not yet for the update to it. On Windows an update takes effect with the next start, as before.
+
 ## 1.0.217
 
 - **A recall no longer waits for its evidence at the end.** `session(action="recall")`, `session(action="ground")` and a full `context` look for decisions and documents beside the recall, and then ask the API for the passages of them that you may see. That last request waited for the recall, though it needs nothing from it. It now goes out as soon as the decisions and documents are known. `ground` also read other agents' messages, your feeds and the last commits one after the other at the end; they are read beside the recall now. An answer holds what it held before, in the same order.

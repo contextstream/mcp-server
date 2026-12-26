@@ -43,11 +43,11 @@ use mcp_types::{
     tool::{ToolAnnotations, ToolCategory, ToolMetadata, ToolResult},
     Error, Result,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -201,6 +201,8 @@ struct RunMemo {
     run_id: Option<String>,
     /// The heartbeat task keeping the run alive, by its generation.
     beat: Option<u64>,
+    /// What that task sends.
+    heartbeat: Option<Value>,
     /// The run was reported and has not been finished since.
     open: bool,
     /// When the agent last reported on the run.
@@ -216,6 +218,7 @@ impl RunMemo {
         Self {
             run_id: None,
             beat: None,
+            heartbeat: None,
             open: false,
             reported_at: Instant::now(),
             sending: Arc::new(tokio::sync::Mutex::new(())),
@@ -600,6 +603,7 @@ impl ProgressTool {
             Heartbeat::Timer(_) => Some(GENERATION.fetch_add(1, Ordering::Relaxed)),
             Heartbeat::None => None,
         };
+        let body = heartbeat_body(report_body);
         let sending = {
             let mut runs = lock(&self.runs);
             let memo = runs.entry(key.to_string()).or_insert_with(RunMemo::new);
@@ -607,6 +611,7 @@ impl ProgressTool {
                 memo.run_id = run_id;
             }
             memo.beat = generation;
+            memo.heartbeat = generation.map(|_| body.clone());
             memo.open = true;
             memo.reported_at = Instant::now();
             let sending = memo.sending.clone();
@@ -631,13 +636,12 @@ impl ProgressTool {
         let (Heartbeat::Timer(every), Some(generation)) = (heartbeat, generation) else {
             return;
         };
-        let body = heartbeat_body(report_body);
         let runs = self.runs.clone();
         let client = self.client.clone();
         let key = key.to_string();
         // Detached, with the caller's identity, so the agent's turn never
         // waits on it. It ends with the process.
-        mcp_client::spawn_with_task_context(async move {
+        mcp_client::spawn_lasting_with_task_context(async move {
             let mut failures = 0_u32;
             loop {
                 tokio::time::sleep(every).await;
@@ -679,6 +683,41 @@ impl ProgressTool {
                 }
             }
         });
+    }
+
+    /// The runs remembered here, the one reported last at the end.
+    fn kept(&self) -> Vec<KeptRun> {
+        let mut runs: Vec<KeptRun> = lock(&self.runs)
+            .iter()
+            .map(|(key, memo)| KeptRun {
+                key: key.clone(),
+                run_id: memo.run_id.clone(),
+                open: memo.open,
+                idle_seconds: memo.reported_at.elapsed().as_secs(),
+                heartbeat: memo.heartbeat.clone().filter(|_| memo.beat.is_some()),
+            })
+            .collect();
+        runs.sort_by_key(|run| std::cmp::Reverse(run.idle_seconds));
+        runs
+    }
+
+    /// Remember a run as the program before this one did ([`resume_runs`]),
+    /// and keep it alive where that one did.
+    fn resume(&self, run: KeptRun) {
+        if let Some(body) = &run.heartbeat {
+            let heartbeat = self
+                .heartbeat
+                .unwrap_or_else(|| Heartbeat::for_transport(false));
+            self.keep_alive(&run.key, None, body, heartbeat, false);
+        }
+        let mut runs = lock(&self.runs);
+        let memo = runs.entry(run.key).or_insert_with(RunMemo::new);
+        memo.run_id = run.run_id;
+        memo.open = run.open;
+        if let Some(at) = Instant::now().checked_sub(Duration::from_secs(run.idle_seconds)) {
+            memo.reported_at = at;
+        }
+        forget_oldest(&mut runs);
     }
 
     /// The id of the run this session reported under the call's `run_key`
@@ -1322,7 +1361,75 @@ pub fn register_progress_tools(
     client: ContextStreamClient,
     session: Arc<SessionManager>,
 ) {
-    registry.register(TOOL_NAME, Arc::new(ProgressTool::new(client, session)));
+    let tool = Arc::new(ProgressTool::new(client, session));
+    *local_tool() = Arc::downgrade(&tool);
+    registry.register(TOOL_NAME, tool);
+}
+
+// ============================================================================
+// Runs that outlive the program
+// ============================================================================
+
+/// The tool this process serves (its last registry's), for [`kept_runs`] and
+/// [`resume_runs`]: only a local server uses them, and it serves one session.
+fn local_tool() -> MutexGuard<'static, Weak<ProgressTool>> {
+    static TOOL: Mutex<Weak<ProgressTool>> = Mutex::new(Weak::new());
+    TOOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What a local server knows of its session's runs, for the release that goes
+/// on in its process after an update. Without it the session's next report
+/// would open a second run, and the first would stall. The other release may
+/// be a later one: a field keeps its name and its meaning.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptRuns {
+    /// What stands for the session in its run keys ([`session_part`]).
+    session: Option<String>,
+    runs: Vec<KeptRun>,
+}
+
+/// One run of [`KeptRuns`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct KeptRun {
+    key: String,
+    run_id: Option<String>,
+    open: bool,
+    /// How long ago the agent last reported on it.
+    idle_seconds: u64,
+    /// What keeps it alive on a timer; none when nothing does.
+    heartbeat: Option<Value>,
+}
+
+/// The runs of the session this local server serves.
+pub fn kept_runs() -> KeptRuns {
+    KeptRuns {
+        session: Some(local_session_part().to_string()),
+        runs: local_tool()
+            .upgrade()
+            .map(|tool| tool.kept())
+            .unwrap_or_default(),
+    }
+}
+
+/// Go on with the runs of the program this local server took over from.
+/// Called before the first tool call: afterwards the session has a part of its
+/// own, and nothing is taken.
+pub fn resume_runs(kept: KeptRuns) {
+    let session = kept.session.filter(|part| {
+        (1..=64).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    let Some(session) = session else {
+        return;
+    };
+    if local_session_part_is(session) {
+        if let Some(tool) = local_tool().upgrade() {
+            for run in kept.runs {
+                tool.resume(run);
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1626,10 +1733,7 @@ pub(crate) fn run_key_of(given: Option<&str>, session: &str, ticket_id: Option<U
 /// it is.
 pub(crate) fn session_part(is_http: bool) -> String {
     if !is_http {
-        static PROCESS: OnceLock<String> = OnceLock::new();
-        return PROCESS
-            .get_or_init(|| Uuid::new_v4().simple().to_string())
-            .clone();
+        return local_session_part().to_string();
     }
     let caller = caller_of_request();
     if let Some(id) = mcp_client::get_task_mcp_session_id().filter(|id| !id.trim().is_empty()) {
@@ -1657,6 +1761,19 @@ pub(crate) fn session_part(is_http: bool) -> String {
         // No credential at all (see above).
         None => "mcp".to_string(),
     }
+}
+
+/// The session part of a local server's process: made once, or the one of the
+/// program it took over from ([`resume_runs`]).
+static LOCAL_SESSION_PART: OnceLock<String> = OnceLock::new();
+
+fn local_session_part() -> &'static str {
+    LOCAL_SESSION_PART.get_or_init(|| Uuid::new_v4().simple().to_string())
+}
+
+/// Make `part` this process's session part, unless it has another one.
+fn local_session_part_is(part: String) -> bool {
+    LOCAL_SESSION_PART.get_or_init(|| part.clone()) == &part
 }
 
 /// Who is calling the hosted gateway, for a session part. Every request that

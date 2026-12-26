@@ -1172,6 +1172,7 @@ fn main() -> Result<()> {
 
     // Process-environment writes happen here, before any runtime (and so any
     // other thread) exists.
+    mcp_server::handover::receive();
     if let Some(mode) = cli.account_mode {
         std::env::set_var(
             "CONTEXTSTREAM_ACCOUNT_MODE",

@@ -1052,6 +1052,62 @@ async fn a_local_server_keeps_a_reported_run_alive_until_it_is_finished() {
     );
 }
 
+/// A local server that updated itself goes on in its own process as another
+/// program: the agent's next report belongs to the same run.
+#[tokio::test]
+async fn a_run_goes_on_under_the_program_that_takes_over() {
+    let fixture = Fixture::new();
+    let api = Api::start(vec![(
+        "POST /api/v1/run-progress/report",
+        200,
+        fixture.answer("working", &[]),
+    )])
+    .await;
+    let kept_by = |tool: &ProgressTool| -> Vec<KeptRun> {
+        let written = serde_json::to_string(&tool.kept()).expect("written");
+        serde_json::from_str(&written).expect("read")
+    };
+    // Far from its next beat: every beat below is of the new program.
+    let seldom = Heartbeat::Timer(Duration::from_secs(3600));
+    let old = fixture.tool(&api.base_url).with_heartbeat(seldom);
+    old.execute(json!({"step": "Reading the parser", "ticket_id": fixture.ticket}))
+        .await
+        .expect("report");
+    let kept = kept_by(&old);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].run_id, Some(fixture.run.to_string()));
+
+    let often = Heartbeat::Timer(Duration::from_millis(30));
+    let new = fixture.tool(&api.base_url).with_heartbeat(often);
+    for run in kept {
+        new.resume(run);
+    }
+    let requests = progress_requests_once(&api, 3).await;
+    let report = &requests[0].body;
+    for beat in &requests[1..] {
+        assert!(beat.body.get("step").is_none(), "{:?}", beat.body);
+        for same in ["agent", "heartbeat_s", "project_id", "source_run_id"] {
+            assert_eq!(beat.body[same], report[same], "{same}");
+        }
+    }
+    // A report that names no run goes to the one that was open, and ends it.
+    new.execute(json!({"status": "completed", "summary": "Fixed."}))
+        .await
+        .expect("finish");
+    let last = api.requests().last().expect("a request").body.clone();
+    assert_eq!(last["status"], "completed");
+    assert_eq!(last["source_run_id"], report["source_run_id"]);
+
+    // A run that was finished is not kept alive again.
+    let sent = progress_requests(&api).len();
+    let third = fixture.tool(&api.base_url).with_heartbeat(often);
+    for run in kept_by(&new) {
+        third.resume(run);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(progress_requests(&api).len(), sent);
+}
+
 #[tokio::test]
 async fn a_heartbeat_stops_when_the_api_says_the_run_is_over() {
     let fixture = Fixture::new();

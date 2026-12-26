@@ -17,6 +17,7 @@
 //!
 //! Stdio only. The hosted HTTP gateway never registers this tool.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -138,6 +139,34 @@ struct BrowserFlow {
     verification_uri: String,
     interval: u64,
     started_at: Instant,
+    _under_way: Arc<SignIn>,
+}
+
+/// How many browser sign-ins were started here and not ended.
+static SIGN_INS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one of [`SIGN_INS`] until its [`BrowserFlow`] is dropped.
+#[derive(Debug)]
+struct SignIn;
+
+impl SignIn {
+    fn begin() -> Arc<Self> {
+        SIGN_INS.fetch_add(1, Ordering::SeqCst);
+        Arc::new(Self)
+    }
+}
+
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        SIGN_INS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether the user may be signing in in the browser. Only this process knows
+/// the code that ends it, so an update waits (`crate::handover`).
+#[cfg(unix)]
+pub(crate) fn sign_in_is_under_way() -> bool {
+    SIGN_INS.load(Ordering::SeqCst) > 0
 }
 
 #[derive(Debug, Deserialize)]
@@ -462,6 +491,7 @@ impl AccountTool {
             verification_uri: response.verification_uri.clone(),
             interval: response.interval.max(1),
             started_at: Instant::now(),
+            _under_way: SignIn::begin(),
         };
         *self.flow.lock().await = Some(flow.clone());
         // This stdio server runs on the user's machine, so it can open the

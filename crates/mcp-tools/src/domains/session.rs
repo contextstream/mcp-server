@@ -673,7 +673,9 @@ fn spawn_init_background_ingest(
     let path_chars = folder_path.chars().count();
     let path_for_success = folder_path.clone();
     let path_for_rollback = folder_path;
-    tokio::spawn(async move {
+    // Counted as work under way from here on: an update of this server waits
+    // for it to begin its upload, and then for the upload.
+    mcp_client::spawn_with_task_context(async move {
         let project = match client.get_project_fresh(project_id).await {
             Ok(project) => project,
             Err(error) => {
@@ -1694,6 +1696,18 @@ fn concise_tool_text_enabled() -> bool {
         // Default ON so users don't get flooded with tool chatter.
         Err(_) => true,
     })
+}
+
+/// Whether a background auto-update completed that this process does not run
+/// yet ([`should_exec_after_update`] is true).
+pub fn update_is_installed() -> bool {
+    AUTO_UPDATE_COMPLETED.load(Ordering::SeqCst)
+}
+
+/// This process was just started as the update of the one before it: the next
+/// look for a newer release is due after the usual while.
+pub fn note_update_applied() {
+    let _ = should_schedule_auto_update_check();
 }
 
 /// Returns true (once) if a background auto-update completed and the process

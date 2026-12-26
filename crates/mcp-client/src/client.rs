@@ -735,6 +735,16 @@ pub fn project_ingest_running_here(project_id: Uuid) -> bool {
         .is_some()
 }
 
+/// Whether an ingest of any project is running in this process now.
+pub fn any_project_ingest_running_here() -> bool {
+    PROJECT_INGESTS_IN_FLIGHT.get().is_some_and(|in_flight| {
+        !in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    })
+}
+
 /// Holds a project's ingest lease until dropped, so a test of a caller can stand
 /// for an ingest that is already running. Not for product code: an ingest takes
 /// its lease itself.
@@ -1859,10 +1869,51 @@ pub fn capture_task_context() -> TaskContextSnapshot {
     }
 }
 
+/// How many tasks of [`spawn_with_task_context`] have not ended.
+static BACKGROUND_TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts one of [`BACKGROUND_TASKS`] until it is dropped, with its task.
+struct BackgroundTask;
+
+impl BackgroundTask {
+    fn new() -> Self {
+        BACKGROUND_TASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for BackgroundTask {
+    fn drop(&mut self) {
+        BACKGROUND_TASKS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether work that a call started with [`spawn_with_task_context`] still
+/// runs: a local server that is about to go on as another program gives it a
+/// moment to end.
+pub fn background_tasks_running() -> bool {
+    BACKGROUND_TASKS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 /// Spawn best-effort work while preserving the current request's complete
 /// task-local identity. This helper is intentionally the only supported path
 /// for detached `ContextStreamClient` calls from shared transports.
 pub fn spawn_with_task_context<Fut, T>(future: Fut) -> tokio::task::JoinHandle<T>
+where
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let running = BackgroundTask::new();
+    spawn_lasting_with_task_context(async move {
+        let _running = running;
+        future.await
+    })
+}
+
+/// [`spawn_with_task_context`] for a task that goes on as long as its session
+/// or its process does: nobody waits for its end
+/// ([`background_tasks_running`]).
+pub fn spawn_lasting_with_task_context<Fut, T>(future: Fut) -> tokio::task::JoinHandle<T>
 where
     Fut: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,

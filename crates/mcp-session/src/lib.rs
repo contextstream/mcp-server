@@ -19,4 +19,6 @@ pub use checkout_identity::{
     CheckoutRepositoryLayout, GitExcludeTarget, RepositoryFingerprint, RepositoryRemoteIdentity,
     ValidatedCheckoutBinding,
 };
-pub use manager::{ChildProjectInfo, ProjectRelationKind, RelatedProjectInfo, SessionManager};
+pub use manager::{
+    ChildProjectInfo, ProjectRelationKind, RelatedProjectInfo, SessionManager, SessionState,
+};

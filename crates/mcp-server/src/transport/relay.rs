@@ -40,7 +40,7 @@
 
 use crate::active_gate::{self, LocalActiveGate};
 use crate::hook_handlers::mcp_headers::ActiveHeader;
-use crate::transport::stdio_peer::{read_client, LineWriter, StdioPeer};
+use crate::transport::stdio_peer::{read_client, ClientLine, LineWriter, StdioPeer};
 use crate::transport::stdio_roots::ClientRoots;
 use base64::Engine as _;
 use mcp_client::folder_active::ACTIVE_HEADER;
@@ -1108,7 +1108,7 @@ pub async fn run() -> anyhow::Result<()> {
     let gate = active_gate::install(LocalActiveGate::from_process());
     let writer = Arc::new(LineWriter::new(tokio::io::stdout()));
     let peer = Arc::new(StdioPeer::new(writer.clone()));
-    let (queue, mut incoming) = tokio::sync::mpsc::channel::<String>(64);
+    let (queue, mut incoming) = tokio::sync::mpsc::channel::<ClientLine>(64);
     let roots_changed = Arc::new(tokio::sync::Notify::new());
     let mut client_roots = ClientRoots::new(roots_changed.clone());
     tokio::spawn(read_client(
@@ -1116,6 +1116,7 @@ pub async fn run() -> anyhow::Result<()> {
         peer.pending(),
         queue,
         roots_changed,
+        None,
     ));
     let relay = Arc::new(Relay::new(gate, writer));
     let mut recheck = tokio::time::interval(RECHECK_EVERY);
@@ -1131,7 +1132,7 @@ pub async fn run() -> anyhow::Result<()> {
                 // is answered here without waiting is still written.
                 tokio::select! {
                     biased;
-                    _ = take(&relay, line, &mut client_roots, peer.as_ref()) => {}
+                    _ = take(&relay, line.text, &mut client_roots, peer.as_ref()) => {}
                     _ = input_ended(&incoming) => break,
                 }
             }
@@ -1142,7 +1143,7 @@ pub async fn run() -> anyhow::Result<()> {
 }
 
 /// Resolves once the client's input has ended (the reader has stopped).
-async fn input_ended(incoming: &tokio::sync::mpsc::Receiver<String>) {
+async fn input_ended(incoming: &tokio::sync::mpsc::Receiver<ClientLine>) {
     while !incoming.is_closed() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

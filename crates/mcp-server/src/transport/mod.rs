@@ -3,6 +3,7 @@
 pub mod http;
 pub mod relay;
 pub mod stdio;
+pub(crate) mod stdio_feed;
 pub(crate) mod stdio_peer;
 pub(crate) mod stdio_roots;
 

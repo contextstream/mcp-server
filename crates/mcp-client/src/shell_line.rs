@@ -576,6 +576,31 @@ fn line_inside(program: &Program, outside: Told) -> Option<(String, Told)> {
     }
 }
 
+/// The line that a script or another machine was given to run, in quotes:
+/// `scripts/retry.sh unit "npm test"`, `ssh box 'npm test'`. Whether it ran, and
+/// whether the script ended as it did, only the script knows.
+fn line_handed_over(program: &Program) -> Option<String> {
+    let is_a_script = |word: &str| {
+        let word = value(word);
+        [".sh", ".bash", ".py"]
+            .iter()
+            .any(|end| word.ends_with(end))
+    };
+    let takes_lines = match program.name.as_str() {
+        "ssh" => true,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "python" | "python3" => {
+            let mut words = program.words.iter().skip(1);
+            words
+                .find(|word| !word.starts_with('-'))
+                .is_some_and(|word| is_a_script(word))
+        }
+        name => is_a_script(name),
+    };
+    let last = program.words.last().filter(|_| takes_lines)?;
+    let line = value(last);
+    (program.words.len() > 1 && line.trim().contains(char::is_whitespace)).then_some(line)
+}
+
 /// These do not fail, or fail so seldom that the other command of the line did.
 fn never_fails(name: &str) -> bool {
     matches!(
@@ -757,6 +782,13 @@ fn read_line(
             }
             read.truncate(known);
         }
+        if let Some(inside) = line_handed_over(program).filter(|_| deeper > 0) {
+            let known = read.len();
+            let nothing = Told::default();
+            if read_line(&inside, None, nothing, &folder, deeper - 1, read).is_none() {
+                read.truncate(known);
+            }
+        }
         if program.name == "cd" {
             folder = format!("{folder}{} && ", program.text());
         } else {
@@ -931,6 +963,38 @@ mod tests {
             "npm test & wait",
             &[("npm test", None, None), ("wait", PASSED, FAILED)],
         );
+    }
+
+    #[test]
+    fn a_line_that_a_script_was_given_is_told_of_without_an_end() {
+        for script in [
+            "scripts/retry.sh unit",
+            "bash scripts/retry.sh unit",
+            "bash -x \"$TOOLS/retry.sh\" . unit",
+            "python3 -B tools/remote.py --cpus 8",
+            "ssh box",
+        ] {
+            let line = format!("{script} 'npm test'");
+            is(&line, &[("npm test", None, None), (&line, PASSED, FAILED)]);
+        }
+        // Each command of it, and never one that was not asked for.
+        is(
+            "./retry.sh 'cd web && npm test | tail' > out.txt",
+            &[
+                ("cd web && npm test", None, None),
+                ("cd web && tail", None, None),
+                ("./retry.sh 'cd web && npm test | tail'", PASSED, FAILED),
+            ],
+        );
+        for line in [
+            "echo 'npm test'",
+            "git commit -m 'npm test'",
+            "./retry.sh npm",
+            "./retry.sh 'npm'",
+            "npm run retry.sh 'npm test'",
+        ] {
+            is(line, &[(line, PASSED, FAILED)]);
+        }
     }
 
     #[test]

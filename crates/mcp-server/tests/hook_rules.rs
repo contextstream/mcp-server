@@ -416,7 +416,14 @@ impl Home {
         let mut numbers = Vec::new();
         for call in calls {
             let turn = &call["turn"];
-            let sent: Vec<Value> = uploads.iter().flat_map(|body| ids(body, turn)).collect();
+            // Each once, as the server keeps them: a sender that cannot note in
+            // time that an entry was taken sends it again under its id.
+            let mut sent: Vec<Value> = Vec::new();
+            for id in uploads.iter().flat_map(|body| ids(body, turn)) {
+                if !sent.contains(&id) {
+                    sent.push(id);
+                }
+            }
             assert!(!sent.is_empty());
             assert_eq!(ids(call, turn), sent, "the call at the end of turn {turn}");
             numbers.push(turn.as_u64().unwrap());

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.222
+
+- **With conversation saving switched off, or for a conversation that you said not to save, hooks no longer store the text of an error.** The text of a failed tool call or turn can quote what a command printed or what a file holds. The event now says which tool failed and the kind of error, such as `permission`, `timeout` or `exit_1`.
+
 ## 1.0.221
 
 - **What you say about saving a conversation holds for that conversation.** Tell your agent not to save it, or to save it, and it passes that on once, with `save_exchange` on a `context` call. That used to hold only as long as the server that heard it remembered it, and the hooks never heard of it: where they are installed, they went on saving what was said. ContextStream now keeps your word with the conversation. It holds after a restart, after a compaction and in your other clients, and the hooks go by it.

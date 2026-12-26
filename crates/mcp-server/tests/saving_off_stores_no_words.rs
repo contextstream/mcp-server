@@ -390,15 +390,26 @@ async fn a_stop_checkpoint_holds_no_reply() {
 async fn a_failed_stop_holds_no_reply() {
     let event = event_follows_the_switch(
         "stop-failure",
-        json!({"hook_event_name": "StopFailure", "error": "rate_limit", "error_details": "429",
+        json!({"hook_event_name": "StopFailure", "error": "rate_limit",
+            "error_details": format!("429 {TOOL}: too many"),
             "last_assistant_message": format!("{REPLY}: they are rounded")}),
         REPLY,
         "Stop failure: rate_limit",
     )
     .await;
     assert_eq!(event["error"], "rate_limit");
-    assert_eq!(event["error_details"], "429");
+    assert_eq!(event["error_details"], Value::Null);
     assert_eq!(event["last_assistant_message"], Value::Null);
+
+    // An editor that says what went wrong where others name the kind of it.
+    let event = event_follows_the_switch(
+        "stop-failure",
+        json!({"hook_event_name": "StopFailure", "error": format!("{TOOL} was refused")}),
+        TOOL,
+        "Stop failure: unknown",
+    )
+    .await;
+    assert_eq!(event["error"], "unknown");
 }
 
 /// What a subagent answered comes from its own file or, where that has no
@@ -506,35 +517,92 @@ async fn a_permission_request_says_the_tool_only() {
 }
 
 /// A failed `context` call was given the person's message, a failed agent
-/// call what the agent asked of it.
+/// call what the agent asked of it. The error can quote a file, or what a
+/// command printed: the event says the kind of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_tool_call_says_the_tool_and_the_error_only() {
-    for (tool, given, word) in [
+async fn a_failed_tool_call_says_the_tool_and_the_kind_of_error_only() {
+    for (tool, given, error, kind, word) in [
         (
             "mcp__contextstream__context",
             json!({"user_message": format!("{PROMPT}: how are prices rounded?")}),
+            "Connection closed".to_string(),
+            "error",
             PROMPT,
         ),
         (
             "Agent",
             json!({"prompt": format!("{TOOL}: look at the prices")}),
+            "Request timed out".to_string(),
+            "timeout",
             TOOL,
+        ),
+        (
+            "Bash",
+            json!({"command": "cat prices"}),
+            format!("Exit code 3\n{SUBAGENT}: 12.50"),
+            "exit_3",
+            SUBAGENT,
+        ),
+        (
+            "Edit",
+            json!({"file_path": "prices"}),
+            format!("{NOTICE} is not a price"),
+            "error",
+            NOTICE,
         ),
     ] {
         let event = event_follows_the_switch(
             "post-tool-use-failure",
             json!({"hook_event_name": "PostToolUseFailure", "tool_name": tool,
-                "tool_use_id": "t1", "tool_input": given, "error": "Connection closed"}),
+                "tool_use_id": "t1", "tool_input": given, "error": error}),
             word,
             &format!("Tool failure: {tool}"),
         )
         .await;
         assert_eq!(event["tool_name"], tool);
         assert_eq!(event["tool_use_id"], "t1");
-        assert_eq!(event["error"], "Connection closed");
+        assert_eq!(event["error"], kind);
+        assert_eq!(
+            event["fingerprint"],
+            format!("{}:{kind}", tool.to_lowercase())
+        );
         assert_eq!(event["occurrence_count"], 1);
         assert_eq!(event["tool_input"], Value::Null);
     }
+}
+
+/// The hook warns an agent of a call that fails again and again. What it
+/// counts by stays on this machine, and there too it holds no words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failures_are_told_apart_without_their_words() {
+    let machine = Machine::new().await;
+    machine.run("post-tool-use", &says(false), None).await;
+    let counted = || {
+        let counted = machine.home.join(".contextstream/hook-failure-counts.json");
+        let text = std::fs::read_to_string(counted).unwrap();
+        let kept: Value = serde_json::from_str(&text).unwrap();
+        (text, kept["counts"].as_object().unwrap().len())
+    };
+    for (error, kinds) in [
+        (format!("{TOOL} is not a price"), 1),
+        (format!("{NOTICE} is not a price"), 2),
+        (format!("{TOOL} is not a price"), 2),
+    ] {
+        machine
+            .run(
+                "post-tool-use-failure",
+                &json!({"hook_event_name": "PostToolUseFailure", "tool_name": "Edit",
+                    "tool_input": {"file_path": "prices"}, "error": error}),
+                None,
+            )
+            .await;
+        let (text, counted) = counted();
+        assert_eq!(counted, kinds, "{text}");
+        for word in WORDS {
+            assert!(!text.contains(word), "{text}");
+        }
+    }
+    assert_eq!(machine.stored_words(), Vec::<String>::new());
 }
 
 /// What an editor sends `hook`, with something said in every field that can
@@ -586,7 +654,8 @@ fn everything(hook: &str, machine: &Machine) -> Value {
         "tool_input": {"prompt": tool, "description": tool, "user_message": prompt,
             "command": "git status", "plan": tool, "questions": [{"question": tool}]},
         "tool_response": {"content": [{"type": "text", "text": answer}]},
-        "error": "Connection closed",
+        "error": tool,
+        "error_details": tool,
         "agent_id": "a1",
         "agent_type": "Explore",
         "title": notice,

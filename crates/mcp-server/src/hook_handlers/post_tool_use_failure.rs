@@ -86,24 +86,36 @@ pub async fn handle() -> Result<()> {
         .unwrap_or("");
 
     let fingerprint = failure_fingerprint(tool_name, &error_text);
-    let count = increment_failure_counter(
-        &failure_session_key(&input, &cwd),
-        &fingerprint,
-        &error_text,
-        now_unix_ms(),
-    );
+    let session = failure_session_key(&input, &cwd);
+    // An error can quote what a command printed, a file or a message. Where
+    // an event may hold no words it says the kind of error in its place, and
+    // the counter tells one error from another by a digest.
+    let words = keeps_words(&input, &cwd);
+    let count = if words {
+        increment_failure_counter(&session, &fingerprint, &error_text, now_unix_ms())
+    } else {
+        let digest = super::durable_capture::sha256_hex(fingerprint.as_bytes());
+        increment_failure_counter(&session, &digest[..16], "", now_unix_ms())
+    };
 
     if config.is_configured() {
-        let tool_input = keeps_words(&input, &cwd).then(|| {
+        let tool_input = words.then(|| {
             input
                 .get("tool_input")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}))
         });
+        let (error, fingerprint) = if words {
+            (error_text, fingerprint)
+        } else {
+            let kind = failure_kind(&error_text).unwrap_or_else(|| "error".to_string());
+            let fingerprint = format!("{}:{kind}", tool_name.to_lowercase());
+            (kind, fingerprint)
+        };
         let content = serde_json::json!({
             "tool_name": tool_name,
             "tool_use_id": if tool_use_id.is_empty() { Value::Null } else { Value::String(tool_use_id.to_string()) },
-            "error": error_text,
+            "error": error,
             "fingerprint": fingerprint,
             "occurrence_count": count,
             "tool_input": tool_input,
@@ -199,31 +211,8 @@ fn failure_fingerprint(tool_name: &str, error_text: &str) -> String {
 }
 
 fn failure_class(tool: &str, error_text: &str) -> String {
-    let lower = error_text.to_lowercase();
-    if lower.contains("token") && (lower.contains("exceed") || lower.contains("maximum")) {
-        return "token_limit".into();
-    }
-    if lower.contains("no matches found") || lower.contains("nomatch") {
-        return "no_match".into();
-    }
-    if lower.contains("permission") || lower.contains("denied") || lower.contains("not allowed") {
-        return "permission".into();
-    }
-    if lower.contains("401") || lower.contains("unauthorized") {
-        return "auth".into();
-    }
-    if lower.contains("404") || lower.contains("not found") {
-        return "not_found".into();
-    }
-    if lower.contains("timeout") || lower.contains("timed out") {
-        return "timeout".into();
-    }
-    if lower.contains("exit code") {
-        // bash:exit_N without path/command body
-        if let Some(code) = extract_exit_code(&lower) {
-            return format!("exit_{code}");
-        }
-        return "exit".into();
+    if let Some(kind) = failure_kind(error_text) {
+        return kind;
     }
     // Fallback: tool + scrubbed first 8 tokens (no absolute paths).
     let scrubbed = scrub_paths(error_text);
@@ -238,6 +227,38 @@ fn failure_class(tool: &str, error_text: &str) -> String {
     } else {
         compact
     }
+}
+
+/// The kind of an error, where its text shows one: a name of ours, which
+/// quotes nothing of the text.
+fn failure_kind(error_text: &str) -> Option<String> {
+    let lower = error_text.to_lowercase();
+    if lower.contains("token") && (lower.contains("exceed") || lower.contains("maximum")) {
+        return Some("token_limit".into());
+    }
+    if lower.contains("no matches found") || lower.contains("nomatch") {
+        return Some("no_match".into());
+    }
+    if lower.contains("permission") || lower.contains("denied") || lower.contains("not allowed") {
+        return Some("permission".into());
+    }
+    if lower.contains("401") || lower.contains("unauthorized") {
+        return Some("auth".into());
+    }
+    if lower.contains("404") || lower.contains("not found") {
+        return Some("not_found".into());
+    }
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return Some("timeout".into());
+    }
+    if lower.contains("exit code") {
+        // bash:exit_N without path/command body
+        return Some(match extract_exit_code(&lower) {
+            Some(code) => format!("exit_{code}"),
+            None => "exit".into(),
+        });
+    }
+    None
 }
 
 fn extract_exit_code(lower: &str) -> Option<i32> {
@@ -486,6 +507,22 @@ mod tests {
             "Exit code 1 found: /home/alice/projects/example-app/src/app/api/route.ts",
         );
         assert_eq!(fp, "bash:exit_1");
+    }
+
+    #[test]
+    fn the_kind_of_an_error_quotes_nothing_of_its_text() {
+        for (error, kind) in [
+            ("Exit code 2\nplumtree: no such price", Some("exit_2")),
+            ("plumtree: permission denied", Some("permission")),
+            ("plumtree timed out", Some("timeout")),
+            ("plumtree is not a price", None),
+        ] {
+            assert_eq!(failure_kind(error).as_deref(), kind, "{error}");
+        }
+        assert_eq!(
+            failure_class("edit", "plumtree is not a price"),
+            "plumtree is not a price"
+        );
     }
 
     #[test]

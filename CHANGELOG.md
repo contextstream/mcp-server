@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.224
 
 - **What was done while you did not want a conversation saved stays out of the journal upload, also when you change your mind at once.** If you said "don't save this" and then "save it again" before an upload was due, the next upload still held the tool calls in between: their kinds, times and hashes, never a command or its output. This concerns the session journal, which is off as shipped.
 - **An HTTP server that you run yourself takes 32 requests at once instead of 8.** The first tool list of each caller waits for the ContextStream API, so several clients that started together could be told "Server busy". `MCP_MAX_CONCURRENT_REQUESTS` sets another number, as before.

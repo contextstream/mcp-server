@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.216
 
 - **`graph` answers about a file when you send its path.** `graph(action="dependencies")` with a path and no `target_type` asked for a function of that name, found nothing, and called the file "likely low-risk" to edit. A path is now asked for as a file. `impact` and `usages` did the same with paths that begin with a capital letter, such as `App.tsx`. When the graph holds no link for a target, the answer now says that this does not show that nothing uses it.
 - **`workspace(action="get")` and `project(action="get")` always read from the API.** They show the name and details as they are now, also when somebody changed them elsewhere a moment ago.

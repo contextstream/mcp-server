@@ -2136,11 +2136,16 @@ async fn call_api_tool(
     }
     let tools = hosted_tools::http::tools(&state.client).await;
     let tool = tools.iter().find(|tool| tool.name == name)?;
+    // Only a resolved call needs the session. A miss ends with the list.
+    restore_scope(&state.session).await;
+    let mut params = json!({"name": name, "arguments": arguments});
+    let _ =
+        mcp_tools::domains::progress::sign_of_life(&state.client, &state.session, &params).await;
     let result = Box::pin(hosted_tools::run(
         &state.client,
         &state.session,
         tool,
-        arguments.clone(),
+        params["arguments"].take(),
     ))
     .await;
     // Both routes carry the API's structuredContent and the definition's title.
@@ -3707,6 +3712,12 @@ fn names_workspace(arguments: &Value) -> bool {
     named.is_some_and(|id| Uuid::parse_str(id.trim()).is_ok())
 }
 
+async fn restore_scope(session: &SessionManager) {
+    if let Some(outcome) = session.restore_scope().await {
+        metrics::counter!("mcp_session_scope_restore_total", "outcome" => outcome).increment(1);
+    }
+}
+
 /// Runs a tool call with the scope of its session: restored first when the
 /// session is new to this process, and given to the API afterwards when the
 /// call changed it (`SessionManager::restore_scope`, `keep_scope`).
@@ -3724,9 +3735,7 @@ async fn in_its_scope<T>(
         return call.await;
     }
     if !names_workspace {
-        if let Some(outcome) = state.session.restore_scope().await {
-            metrics::counter!("mcp_session_scope_restore_total", "outcome" => outcome).increment(1);
-        }
+        restore_scope(&state.session).await;
     }
     let answer = call.await;
     let refused = mcp_client::session_scope::current().map_or(0, |s| s.take_refused_saves());

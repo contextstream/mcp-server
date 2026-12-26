@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **With conversation saving switched off, hooks no longer store the text of replies.** Nor do they store what a notification says, or what a permission request or a failed tool call was given. `docs/data-handling.md` says what a hook's event can hold.
 - **A search right behind an edit finds the edit.** Where hooks are installed, the hook ahead of a ContextStream search waits until what was just changed is uploaded. An edit is uploaded by a process of its own. A search that came before that process had begun saw nothing to wait for and searched the old text: 4 times of 30 in a test that edits a file and searches at once. The hook now looks once more when it finds a change that something else is uploading, and waits for that. The same test then found the edit 160 times of 160.
 - **The hook ahead of a search has less to do.** It read the list of changed files five times and looked up the folder's settings, also when nothing had changed. It now reads the list twice and stops there: 29 instead of 52 ms with a list of 770 kB, and 11 instead of 17 ms with a short one.
 

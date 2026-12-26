@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::common::{extract_cwd, load_config, post_memory_event};
+use super::common::{extract_cwd, keeps_words, load_config, post_memory_event};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 const FAILURE_COUNTERS_FILE: &str = ".contextstream/hook-failure-counts.json";
@@ -88,13 +88,19 @@ pub async fn handle() -> Result<()> {
     );
 
     if config.is_configured() {
+        let tool_input = keeps_words(&input, &cwd).then(|| {
+            input
+                .get("tool_input")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}))
+        });
         let content = serde_json::json!({
             "tool_name": tool_name,
             "tool_use_id": if tool_use_id.is_empty() { Value::Null } else { Value::String(tool_use_id.to_string()) },
             "error": error_text,
             "fingerprint": fingerprint,
             "occurrence_count": count,
-            "tool_input": input.get("tool_input").cloned().unwrap_or_else(|| serde_json::json!({})),
+            "tool_input": tool_input,
             "timestamp": chrono::Utc::now().to_rfc3339(),
         });
 

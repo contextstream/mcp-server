@@ -772,13 +772,61 @@ fn saves_transcripts(cwd: &str, hook_override_env: &str, default_enabled: bool) 
 /// the API is asked not to keep in another way (`transcripts_off`): it makes
 /// the title of the session's card in the Agent Hub from its request.
 pub(crate) fn keeps_transcripts(input: &Value, cwd: &str) -> bool {
+    keeps(input, cwd, "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT")
+}
+
+/// Whether the replies of the session `input` names are kept, as the Stop
+/// hook goes by. What an agent answered is in no event, plan or task where
+/// they are not.
+pub(crate) fn keeps_replies(input: &Value, cwd: &str) -> bool {
+    keeps(input, cwd, "CONTEXTSTREAM_STOP_SAVE_TRANSCRIPT")
+}
+
+fn keeps(input: &Value, cwd: &str, hook_override_env: &str) -> bool {
     input
         .get("transcripts_enabled")
         .and_then(Value::as_bool)
         .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
-        .unwrap_or_else(|| {
-            saves_transcripts(cwd, "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT", true)
+        .unwrap_or_else(|| saves_transcripts(cwd, hook_override_env, true))
+}
+
+/// Whether an event may hold what a tool was given or a notification says.
+/// Either can quote a prompt (`context` is given the person's message) or
+/// what an agent said (a question to the person, a plan to approve).
+pub(crate) fn keeps_words(input: &Value, cwd: &str) -> bool {
+    keeps_transcripts(input, cwd) && keeps_replies(input, cwd)
+}
+
+/// What a hook was given, as an event may hold it: whole, or only which
+/// hook, tool, kind and session it was, where the event may hold no words
+/// ([`keeps_words`]) and for an account call, whose input has verification
+/// codes and personal data in it.
+pub(crate) fn input_for_event(input: &Value, cwd: &str) -> Value {
+    const NAMES: [&str; 8] = [
+        "hook_event_name",
+        "session_id",
+        "permission_mode",
+        "notification_type",
+        "tool_name",
+        "tool_use_id",
+        "agent_id",
+        "agent_type",
+    ];
+    let account_call = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(is_account_setup_tool);
+    if !account_call && keeps_words(input, cwd) {
+        return input.clone();
+    }
+    NAMES
+        .iter()
+        .filter_map(|name| {
+            let value = input.get(*name)?.as_str()?;
+            Some((name.to_string(), Value::from(value)))
         })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// Say in the hook's log, at debug level (`RUST_LOG=mcp_server=debug`), where
@@ -1042,8 +1090,11 @@ pub async fn post_memory_event(config: &ApiConfig, title: &str, content: Value, 
         "event_type".to_string(),
         Value::String("operation".to_string()),
     );
-    payload.insert("title".to_string(), Value::String(title.to_string()));
-    payload.insert("content".to_string(), Value::String(content.to_string()));
+    payload.insert("title".to_string(), scrub_credential_tokens(title).into());
+    payload.insert(
+        "content".to_string(),
+        scrub_credential_values(content).to_string().into(),
+    );
     payload.insert("importance".to_string(), Value::String("low".to_string()));
     payload.insert("source_type".to_string(), Value::String("hook".to_string()));
     payload.insert(
@@ -1074,10 +1125,10 @@ pub async fn create_plan(config: &ApiConfig, title: &str, description: &str) -> 
     }
 
     let mut payload = serde_json::Map::new();
-    payload.insert("title".to_string(), Value::String(title.to_string()));
+    payload.insert("title".to_string(), scrub_credential_tokens(title).into());
     payload.insert(
         "description".to_string(),
-        Value::String(description.to_string()),
+        scrub_credential_tokens(description).into(),
     );
     payload.insert(
         "tags".to_string(),
@@ -1117,9 +1168,12 @@ pub async fn create_task(
     }
 
     let mut payload = serde_json::Map::new();
-    payload.insert("title".to_string(), Value::String(title.to_string()));
+    payload.insert("title".to_string(), scrub_credential_tokens(title).into());
     if let Some(desc) = description {
-        payload.insert("description".to_string(), Value::String(desc.to_string()));
+        payload.insert(
+            "description".to_string(),
+            scrub_credential_tokens(desc).into(),
+        );
     }
     if let Some(plan_id) = plan_id {
         payload.insert("plan_id".to_string(), Value::String(plan_id.to_string()));
@@ -1164,12 +1218,12 @@ pub async fn update_task_status(
     let mut payload = serde_json::Map::new();
     payload.insert("status".to_string(), Value::String(status.to_string()));
     if let Some(title) = title {
-        payload.insert("title".to_string(), Value::String(title.to_string()));
+        payload.insert("title".to_string(), scrub_credential_tokens(title).into());
     }
     if let Some(description) = description {
         payload.insert(
             "description".to_string(),
-            Value::String(description.to_string()),
+            scrub_credential_tokens(description).into(),
         );
     }
 
@@ -1260,6 +1314,22 @@ pub fn scrub_credential_tokens(text: &str) -> String {
     scrub_claim_fragments(&scrub_key_tokens(text))
 }
 
+/// [`scrub_credential_tokens`] for each text in `value`, before it is
+/// written as JSON: there the `n` of an escaped line break stands right
+/// before a key that begins a line, which then no longer looks like one.
+fn scrub_credential_values(value: Value) -> Value {
+    match value {
+        Value::String(text) => scrub_credential_tokens(&text).into(),
+        Value::Array(items) => items.into_iter().map(scrub_credential_values).collect(),
+        Value::Object(entries) => entries
+            .into_iter()
+            .map(|(key, value)| (key, scrub_credential_values(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other,
+    }
+}
+
 /// `#h=<base64url>` (a guest trial's claim link) → `#h=[redacted]`.
 fn scrub_claim_fragments(text: &str) -> String {
     const MARK: &str = "#h=";
@@ -1284,6 +1354,9 @@ fn scrub_claim_fragments(text: &str) -> String {
 }
 
 fn scrub_key_tokens(text: &str) -> String {
+    if !text.contains("cbiq_") && !text.contains("cbst_") {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;

@@ -186,6 +186,14 @@ pub(crate) fn extract_verbatim_user_prompt(input: &Value) -> Option<String> {
 /// Scrub secrets and cap a transcript message (prompt or assistant reply) at
 /// 16 KiB on a UTF-8 character boundary. Preserves `b41b705` behaviour.
 pub(crate) fn prepare_transcript_message(text: &str, input: &Value) -> Option<String> {
+    mask_message(text, input)
+        .map(|text| cap_transcript_message(&text, MAX_TRANSCRIPT_MESSAGE_BYTES))
+}
+
+/// `text` as it may be stored: its credentials masked and, where the session
+/// `input` names set an account up, its codes and phone numbers too. `None`
+/// for blank text.
+pub(crate) fn mask_message(text: &str, input: &Value) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -205,14 +213,7 @@ pub(crate) fn prepare_transcript_message(text: &str, input: &Value) -> Option<St
         scrub_credential_tokens(trimmed)
     };
     let scrubbed = scrubbed.trim();
-    if scrubbed.is_empty() {
-        return None;
-    }
-
-    Some(cap_transcript_message(
-        scrubbed,
-        MAX_TRANSCRIPT_MESSAGE_BYTES,
-    ))
+    (!scrubbed.is_empty()).then(|| scrubbed.to_string())
 }
 
 /// Bound `text` to at most `max_bytes` UTF-8 bytes, cutting on a character

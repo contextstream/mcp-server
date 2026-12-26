@@ -262,16 +262,23 @@ fn transcript_append_bodies(captured: &Mutex<Vec<CapturedRequest>>) -> Vec<Value
         .collect()
 }
 
-fn has_stop_checkpoint(captured: &Mutex<Vec<CapturedRequest>>) -> bool {
-    captured.lock().unwrap().iter().any(|req| {
-        req.method == "POST"
-            && req.path == "/api/v1/memory/events"
-            && serde_json::from_str::<Value>(&req.body)
-                .ok()
-                .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_string))
-                .as_deref()
-                == Some("Stop checkpoint")
+/// The reply in the Stop checkpoint that was posted, `None` without one.
+fn checkpoint_reply(captured: &Mutex<Vec<CapturedRequest>>) -> Option<Value> {
+    captured.lock().unwrap().iter().find_map(|req| {
+        if req.method != "POST" || req.path != "/api/v1/memory/events" {
+            return None;
+        }
+        let event: Value = serde_json::from_str(&req.body).ok()?;
+        if event["title"] != "Stop checkpoint" {
+            return None;
+        }
+        let content: Value = serde_json::from_str(event["content"].as_str()?).ok()?;
+        Some(content["last_assistant_message"].clone())
     })
+}
+
+fn has_stop_checkpoint(captured: &Mutex<Vec<CapturedRequest>>) -> bool {
+    checkpoint_reply(captured).is_some()
 }
 
 fn has_any_transcript_request(captured: &Mutex<Vec<CapturedRequest>>) -> bool {
@@ -468,9 +475,10 @@ async fn stop_hook_skips_transcript_when_disabled() {
             "{label}: must not call /api/v1/transcripts, got {:?}",
             *captured.lock().unwrap()
         );
-        assert!(
-            has_stop_checkpoint(&captured),
-            "{label}: Stop checkpoint event must still be posted"
+        assert_eq!(
+            checkpoint_reply(&captured),
+            Some(Value::Null),
+            "{label}: the checkpoint is still posted, without the reply"
         );
     }
 
@@ -486,7 +494,7 @@ async fn stop_hook_skips_transcript_when_disabled() {
             "payload {key}=false must not call /api/v1/transcripts, got {:?}",
             *captured.lock().unwrap()
         );
-        assert!(has_stop_checkpoint(&captured));
+        assert_eq!(checkpoint_reply(&captured), Some(Value::Null));
     }
 
     // 3. Hosted MCP header opt-outs.
@@ -500,7 +508,7 @@ async fn stop_hook_skips_transcript_when_disabled() {
             "headers ({transcripts}, {hook_transcripts}) must not call /api/v1/transcripts, got {:?}",
             *captured.lock().unwrap()
         );
-        assert!(has_stop_checkpoint(&captured));
+        assert_eq!(checkpoint_reply(&captured), Some(Value::Null));
     }
 
     assert!(!queue::path(&sandbox.home, "sess-disabled-1").exists());
@@ -547,6 +555,11 @@ async fn stop_hook_caps_long_assistant_reply_on_utf8_boundary() {
         .expect("truncated content should end with ellipsis");
     assert!(!prefix.is_empty());
     assert!(prefix.chars().all(|ch| ch == '\u{E9}'));
+    assert_eq!(
+        checkpoint_reply(&captured).unwrap(),
+        long_reply,
+        "the checkpoint holds the whole reply"
+    );
 
     server_handle.abort();
 }
@@ -582,6 +595,7 @@ async fn stop_hook_scrubs_credentials_and_setup_secrets() {
         content,
         "Key [redacted-credential] and token [redacted-credential] for issue 123456."
     );
+    assert_eq!(checkpoint_reply(&captured).unwrap(), content);
 
     // Account-setup session: also scrub 6-digit verification codes, phone numbers, and device codes.
     let transcript_path: PathBuf = sandbox.repo.join("setup-transcript.jsonl");
@@ -622,6 +636,7 @@ async fn stop_hook_scrubs_credentials_and_setup_secrets() {
     assert!(content.contains("[phone]"), "{content}");
     assert!(content.contains("[device-code]"), "{content}");
     assert!(content.contains("[redacted-credential]"), "{content}");
+    assert_eq!(checkpoint_reply(&captured).unwrap(), content);
 
     server_handle.abort();
 }

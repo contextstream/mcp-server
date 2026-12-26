@@ -21,7 +21,9 @@ use super::common::{
 };
 use super::hosted_hook::{stop_call, StopBody};
 use super::journal;
-use super::transcript_capture::{append_assistant_reply, prepare_transcript_message};
+use super::transcript_capture::{
+    append_assistant_reply, cap_transcript_message, mask_message, MAX_TRANSCRIPT_MESSAGE_BYTES,
+};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 /// How long the Stop hook takes at most in Claude Code, which stops it at
@@ -164,11 +166,18 @@ pub async fn handle() -> Result<()> {
             .or_else(|| input.get("stop_reason"))
             .and_then(|v| v.as_str())
             .unwrap_or("response_complete");
-        let last_assistant_message = input
+        let save_transcript = input
+            .get("transcripts_enabled")
+            .and_then(Value::as_bool)
+            .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
+            .unwrap_or(transcript_config.save_transcript_default);
+        // Like the transcript, the checkpoint holds no secrets of the reply,
+        // and no reply at all where the conversation is not saved.
+        let reply = input
             .get("last_assistant_message")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .filter(|_| save_transcript)
+            .and_then(|reply| prepare_assistant_reply(reply, &input));
 
         let content = serde_json::json!({
             "session_id": session_id,
@@ -178,14 +187,8 @@ pub async fn handle() -> Result<()> {
             "tool_name": input.get("tool_name").and_then(|v| v.as_str()),
             "model": input.get("model").and_then(|v| v.as_str()),
             "stop_hook_active": input.get("stop_hook_active").and_then(|v| v.as_bool()),
-            "last_assistant_message": last_assistant_message,
+            "last_assistant_message": reply,
         });
-
-        let save_transcript = input
-            .get("transcripts_enabled")
-            .and_then(Value::as_bool)
-            .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
-            .unwrap_or(transcript_config.save_transcript_default);
 
         let checkpoint_fut = post_memory_event(
             &config,
@@ -194,16 +197,10 @@ pub async fn handle() -> Result<()> {
             &["hook", "stop", "checkpoint"],
         );
         let transcript_fut = async {
-            if !save_transcript {
-                return;
+            if let Some(reply) = &reply {
+                let reply = cap_transcript_message(reply, MAX_TRANSCRIPT_MESSAGE_BYTES);
+                append_assistant_reply(&transcript_config, &input, &reply).await;
             }
-            let Some(reply) = last_assistant_message else {
-                return;
-            };
-            let Some(prepared) = prepare_assistant_reply(reply, &input) else {
-                return;
-            };
-            append_assistant_reply(&transcript_config, &input, &prepared).await;
         };
 
         let presence_fut = report_coordination_idle(&config, &input, &cwd);
@@ -448,9 +445,9 @@ async fn report_coordination_idle(config: &ApiConfig, input: &Value, cwd: &str) 
         .await;
 }
 
-/// Scrub secrets and cap an assistant reply before appending it to a transcript.
+/// Scrub secrets from an assistant reply before it is saved.
 fn prepare_assistant_reply(reply: &str, input: &Value) -> Option<String> {
-    prepare_transcript_message(reply, input)
+    mask_message(reply, input)
 }
 
 #[cfg(test)]

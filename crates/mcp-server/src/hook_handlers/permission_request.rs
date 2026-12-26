@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use super::common::{extract_cwd, load_config, post_memory_event};
+use super::common::{extract_cwd, input_for_event, load_config, post_memory_event};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 /// Handle the PermissionRequest hook.
@@ -22,7 +22,7 @@ pub async fn handle() -> Result<()> {
 
     if config.is_configured() {
         let content = serde_json::json!({
-            "request": input,
+            "request": input_for_event(&input, &cwd),
             "captured_at": chrono::Utc::now().to_rfc3339(),
         });
 

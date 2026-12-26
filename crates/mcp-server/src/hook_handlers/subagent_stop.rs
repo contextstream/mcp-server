@@ -1,6 +1,8 @@
 //! SubagentStop hook handler.
 //!
 //! Captures subagent outcomes. For Plan agents, extracts and persists plans/tasks.
+//! Where the conversation is not saved, the outcome is that the subagent
+//! ended: its answer is stored neither in the event nor as a plan.
 
 use anyhow::Result;
 use serde_json::Value;
@@ -8,8 +10,10 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::common::{
-    create_plan, create_task, extract_cwd, load_config, post_memory_event, truncate_with_ellipsis,
+    create_plan, create_task, extract_cwd, keeps_replies, load_config, post_memory_event,
+    truncate_with_ellipsis,
 };
+use super::transcript_capture::mask_message;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 const MAX_PLAN_DESCRIPTION_LEN: usize = 12_000;
@@ -48,40 +52,30 @@ pub async fn handle() -> Result<()> {
         ParsedTranscript::default()
     };
 
-    let summary_text = if transcript.assistant_messages.is_empty() {
-        extract_summary_from_input(&input)
-            .or_else(|| {
-                input
-                    .get("last_assistant_message")
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(String::from)
-            })
-            .unwrap_or_else(|| "(No assistant output found in subagent transcript.)".to_string())
-    } else {
-        transcript.assistant_messages.join("\n\n")
-    };
+    let answer = keeps_replies(&input, &cwd).then(|| subagent_answer(&transcript, &input));
 
-    if agent_type.eq_ignore_ascii_case("plan") {
-        handle_plan_agent(&config, agent_id, &summary_text, &transcript, &input).await;
-    } else {
-        let content = serde_json::json!({
-            "agent_type": agent_type,
-            "agent_id": agent_id,
-            "summary": truncate(&summary_text, 4000),
-            "assistant_message_count": transcript.assistant_messages.len(),
-            "tool_call_count": transcript.tool_call_count,
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-        });
+    match answer {
+        Some(answer) if agent_type.eq_ignore_ascii_case("plan") => {
+            handle_plan_agent(&config, agent_id, &answer, &transcript, &input).await;
+        }
+        answer => {
+            let content = serde_json::json!({
+                "agent_type": agent_type,
+                "agent_id": agent_id,
+                "summary": answer.map(|answer| truncate(&answer, 4000)),
+                "assistant_message_count": transcript.assistant_messages.len(),
+                "tool_call_count": transcript.tool_call_count,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+            });
 
-        post_memory_event(
-            &config,
-            &format!("Subagent finished: {}", agent_type),
-            content,
-            &["hook", "subagent_stop", agent_type],
-        )
-        .await;
+            post_memory_event(
+                &config,
+                &format!("Subagent finished: {}", agent_type),
+                content,
+                &["hook", "subagent_stop", agent_type],
+            )
+            .await;
+        }
     }
 
     // Clean up active subagent state (tracked by SubagentStart)
@@ -89,6 +83,31 @@ pub async fn handle() -> Result<()> {
 
     write_stdout_json(&HookOutput::empty())?;
     Ok(())
+}
+
+/// What the subagent answered: the messages of its own session file, else
+/// what the hook was given. Its secrets are masked either way.
+fn subagent_answer(transcript: &ParsedTranscript, input: &Value) -> String {
+    if !transcript.assistant_messages.is_empty() {
+        return transcript.assistant_messages.join("\n\n");
+    }
+    extract_summary_from_input(input)
+        .or_else(|| {
+            input
+                .get("last_assistant_message")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(String::from)
+        })
+        .and_then(|answer| {
+            if transcript.account_setup {
+                Some(super::common::scrub_setup_secrets(&answer))
+            } else {
+                mask_message(&answer, input)
+            }
+        })
+        .unwrap_or_else(|| "(No assistant output found in subagent transcript.)".to_string())
 }
 
 async fn handle_plan_agent(
@@ -155,6 +174,8 @@ async fn handle_plan_agent(
 struct ParsedTranscript {
     assistant_messages: Vec<String>,
     tool_call_count: usize,
+    /// The subagent itself called the account tool.
+    account_setup: bool,
 }
 
 fn parse_transcript(path: &str) -> ParsedTranscript {
@@ -207,6 +228,7 @@ fn parse_transcript(path: &str) -> ParsedTranscript {
     ParsedTranscript {
         assistant_messages,
         tool_call_count,
+        account_setup: setup_flow,
     }
 }
 

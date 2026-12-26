@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 
-use super::common::{extract_cwd, load_config, post_memory_event};
+use super::common::{extract_cwd, input_for_event, load_config, post_memory_event};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 /// Handle the Notification hook.
@@ -14,15 +14,15 @@ pub async fn handle() -> Result<()> {
     let config = load_config(&cwd);
 
     if config.is_configured() {
-        let title = input
-            .get("title")
-            .or_else(|| input.get("message"))
-            .and_then(|v| v.as_str())
+        let notification = input_for_event(&input, &cwd);
+        let title = ["title", "message", "notification_type"]
+            .iter()
+            .find_map(|key| notification.get(*key)?.as_str())
             .map(|s| format!("Notification: {}", s))
             .unwrap_or_else(|| "Notification event".to_string());
 
         let content = serde_json::json!({
-            "notification": input,
+            "notification": notification,
             "captured_at": chrono::Utc::now().to_rfc3339(),
         });
 

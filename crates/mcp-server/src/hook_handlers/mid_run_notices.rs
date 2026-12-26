@@ -3808,11 +3808,12 @@ pub async fn attach_to_tool_result(
         return;
     };
     let session_state = session.state().await;
-    let session_id = session_state
-        .api_session_id
-        .clone()
-        .or(session_state.session_id.clone());
-    if hooks_deliver_notices_for_session(&cwd, session_id.as_deref(), HOOKS_LIVE_WINDOW) {
+    let session_id = mcp_tools::domains::current_session_id(Some(session)).await;
+    // Hooks know a session by its client's id, and by no other where the client
+    // runs none after a tool call.
+    let host = mcp_client::host_session::current().map(|host| host.id);
+    let asked = host.as_deref().or(session_id.as_deref());
+    if hooks_deliver_notices_for_session(&cwd, asked, HOOKS_LIVE_WINDOW) {
         return;
     }
     if NOTICE_CARRYING_TOOLS.contains(&tool_name) {
@@ -3876,6 +3877,7 @@ pub async fn attach_to_tool_result(
             "folder_path": folder,
             "consume_notices": false,
         });
+        mcp_client::host_session::name_in(&mut body);
         if let Some(workspace_id) = session_state.workspace_id {
             body["workspace_id"] = Value::String(workspace_id.to_string());
         }

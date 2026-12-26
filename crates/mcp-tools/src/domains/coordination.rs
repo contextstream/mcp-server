@@ -425,6 +425,31 @@ impl CoordinationTool {
         super::scope::current_session_id(self.session.as_deref()).await
     }
 
+    /// The ids a check-in as `session_id` gives of the client's session and of
+    /// that one's parent. An agent writes them from memory (`said`), and its
+    /// client knows them, so the client's word goes first where the agent
+    /// checks itself in. A check-in under another id, or one that names a
+    /// parent the client knows nothing of, may be somebody else's: the agent
+    /// speaks for a worker of its own, and the ids are as it wrote them. A
+    /// subagent speaks for nobody else. It may have been told the id of the
+    /// session it works for, and must not check in as that one.
+    async fn host_session_of(
+        &self,
+        session_id: &str,
+        said: Option<String>,
+        said_parent: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let Some(host) = mcp_client::host_session::current() else {
+            return (said, said_parent);
+        };
+        let own = self.resolve_session_id(None).await;
+        let is_itself = own.as_deref() == Some(session_id) || host.id == session_id;
+        if host.parent.is_none() && (!is_itself || said_parent.is_some()) {
+            return (said, said_parent);
+        }
+        (Some(host.id), host.parent)
+    }
+
     async fn resolve_caller_context(
         &self,
         explicit_title: Option<&str>,
@@ -707,6 +732,13 @@ impl ToolHandler for CoordinationTool {
                                 .into(),
                         )
                     })?;
+                let (host_session_id, parent_session_id) = self
+                    .host_session_of(
+                        &session_id,
+                        clean_nonempty(input.host_session_id.as_deref()),
+                        clean_nonempty(input.parent_session_id.as_deref()),
+                    )
+                    .await;
                 let mut metadata = input
                     .metadata
                     .clone()
@@ -741,8 +773,8 @@ impl ToolHandler for CoordinationTool {
                         agent_id: target_agent_id,
                         agent_key: clean_nonempty(input.agent_key.as_deref()),
                         session_id: session_id.clone(),
-                        host_session_id: clean_nonempty(input.host_session_id.as_deref()),
-                        parent_session_id: clean_nonempty(input.parent_session_id.as_deref()),
+                        host_session_id,
+                        parent_session_id,
                         title: identity.title.clone(),
                         role: resolved_role.clone(),
                         aliases: input.aliases.clone().unwrap_or_default(),
@@ -3200,6 +3232,118 @@ mod tests {
         }
         assert_eq!(bodies[2]["current_activity"], "Running the tests");
         assert_eq!(bodies[2]["task_summary"], "The cart gets a new name");
+    }
+
+    /// An agent writes its client's id from memory, or takes its parent's from
+    /// what it was told; its client knows. For somebody else it speaks itself.
+    #[tokio::test]
+    async fn an_agent_that_checks_itself_in_is_the_session_its_client_names() {
+        use mcp_client::host_session::{run_with, HostSession};
+        let named = |id: &str, parent: Option<&str>| {
+            Some(HostSession {
+                id: id.to_string(),
+                parent: parent.map(str::to_string),
+            })
+        };
+        let root = || named("root", None);
+        let subagent = || named("sub", Some("root"));
+        let cases = [
+            // Its client says nothing: as the agent wrote it.
+            (None, json!({}), (None, None)),
+            (
+                None,
+                json!({"host_session_id": "said", "parent_session_id": "p"}),
+                (Some("said"), Some("p")),
+            ),
+            // It checks itself in, whatever it calls itself.
+            (root(), json!({}), (Some("root"), None)),
+            (
+                root(),
+                json!({"session_id": "cs-1", "host_session_id": "said"}),
+                (Some("root"), None),
+            ),
+            (
+                root(),
+                json!({"session_id": "root", "host_session_id": "said"}),
+                (Some("root"), None),
+            ),
+            (
+                subagent(),
+                json!({"host_session_id": "root", "parent_session_id": "cs-0"}),
+                (Some("sub"), Some("root")),
+            ),
+            (
+                subagent(),
+                json!({"session_id": "cs-0"}),
+                (Some("sub"), Some("root")),
+            ),
+            // It checks in a worker of its own, or says who started it.
+            (root(), json!({"session_id": "worker-1"}), (None, None)),
+            (
+                root(),
+                json!({"session_id": "worker-1", "parent_session_id": "cs-1"}),
+                (None, Some("cs-1")),
+            ),
+            (
+                root(),
+                json!({"parent_session_id": "the-one-that-started-it"}),
+                (None, Some("the-one-that-started-it")),
+            ),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = mcp_types::Config {
+            api_url: format!("http://{}/api/v1", listener.local_addr().unwrap()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let expected = cases.len();
+        let served = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut bodies = Vec::new();
+            while bodies.len() < expected {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 16 * 1024];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                let (_, body) = request.split_once("\r\n\r\n").expect("a body");
+                bodies.push(serde_json::from_str::<Value>(body).expect("JSON"));
+                let answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":{}}";
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(mcp_session::SessionManager::new(client.clone(), config));
+        session
+            .initialize_named_or_given(
+                Some(Uuid::new_v4()),
+                Some(Uuid::new_v4()),
+                None,
+                None,
+                Some("cs-1".to_string()),
+                None,
+            )
+            .await;
+        let tool = CoordinationTool::new(client).with_session(session);
+        let mut wanted = Vec::new();
+        for (host, given, ids) in cases {
+            let mut call = json!({"action": "check_in"});
+            for (key, value) in given.as_object().unwrap() {
+                call[key] = value.clone();
+            }
+            wanted.push((call.clone(), ids));
+            run_with(host, tool.execute(call))
+                .await
+                .expect("checked in");
+        }
+        for (body, (call, ids)) in served.await.unwrap().iter().zip(wanted) {
+            let said = |field: &str| body.get(field).and_then(Value::as_str);
+            assert_eq!(
+                (said("host_session_id"), said("parent_session_id")),
+                ids,
+                "{call}"
+            );
+        }
     }
 
     #[tokio::test]

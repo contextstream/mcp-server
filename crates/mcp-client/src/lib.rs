@@ -34,6 +34,7 @@ pub mod grant_store;
 pub mod harness_readiness;
 pub mod harness_remote;
 pub mod hook_rules;
+pub mod host_session;
 pub mod hosted_tools;
 pub mod http;
 pub mod ingest_guard;

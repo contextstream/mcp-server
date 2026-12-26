@@ -48,11 +48,11 @@ fn parse_scope_uuid(
 }
 
 /// The ContextStream session this server's calls belong to: the one the API
-/// gave at `init`, else the one the transport keeps, else the token of the
-/// connection. A token is no session, but the hosted gateway asks for the
-/// messages of a connection under it, so an answer to what was sent with it
-/// comes back there.
-pub(crate) async fn current_session_id(session: Option<&SessionManager>) -> Option<String> {
+/// gave at `init`, else the client's own where it names it, else the one the
+/// transport keeps, else the token of the connection. A token is no session,
+/// but the hosted gateway asks for the messages of a connection under it, so
+/// an answer to what was sent with it comes back there.
+pub async fn current_session_id(session: Option<&SessionManager>) -> Option<String> {
     session_id_given(session)
         .await
         .or_else(mcp_client::client_session::current)
@@ -68,18 +68,25 @@ pub(crate) async fn known_session_id(session: Option<&SessionManager>) -> Option
         .or_else(session_of_this_connection)
 }
 
+/// The id a transport gave the connection (`Mcp-Session-Id`) stands for the
+/// session as long as nothing better is known. Where the client says which
+/// session of its own the call comes from (`mcp_client::host_session`), that
+/// is better: its hooks know that session, and nobody knows the connection.
 async fn session_id_given(session: Option<&SessionManager>) -> Option<String> {
+    let connection = mcp_client::get_task_mcp_session_id();
+    let host = mcp_client::host_session::current().map(|host| host.id);
     if let Some(session) = session {
         let state = session.state().await;
         if let Some(id) = state
             .api_session_id
             .or(state.session_id)
             .filter(|id| !id.trim().is_empty())
+            .filter(|id| host.is_none() || Some(id) != connection.as_ref())
         {
             return Some(id);
         }
     }
-    mcp_client::get_task_mcp_session_id()
+    host.or(connection)
 }
 
 /// Most connections [`CONNECTIONS`] keeps, and for how long after the last

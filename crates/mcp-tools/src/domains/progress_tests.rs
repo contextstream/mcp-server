@@ -1877,6 +1877,58 @@ async fn on_the_hosted_gateway_a_report_names_the_session_its_connection_checked
     assert_eq!(by_key, None);
 }
 
+/// A transport's id for a connection is nobody's session. It stood for one
+/// where nothing better was known, and an agent whose client opens a
+/// connection for each subagent became as many agents.
+#[tokio::test]
+async fn a_call_belongs_to_the_session_its_client_names_before_its_connections_own_id() {
+    use super::super::scope::{current_session_id, known_session_id};
+    use mcp_client::host_session::{run_with, HostSession};
+
+    const CONNECTION: &str = "mcp-session-1";
+    let on_the_connection = |named: Option<&str>, session: Arc<SessionManager>| {
+        let host = named.map(|id| HostSession {
+            id: id.to_string(),
+            parent: None,
+        });
+        mcp_client::run_with_mcp_session_id(CONNECTION.to_string(), || {
+            run_with(host, async move {
+                let current = current_session_id(Some(&session)).await;
+                assert_eq!(current, known_session_id(Some(&session)).await);
+                current
+            })
+        })
+    };
+    let started = |as_session: Option<&'static str>| async move {
+        let (_, session) = client_and_session("http://127.0.0.1:9", Uuid::new_v4(), None);
+        if let Some(id) = as_session {
+            session
+                .initialize_named_or_given(None, None, None, None, Some(id.to_string()), None)
+                .await;
+        }
+        session
+    };
+    for (started_as, named, expected) in [
+        (None, None, CONNECTION),
+        (None, Some("the-clients"), "the-clients"),
+        // `init` without an id keeps the connection's.
+        (Some(CONNECTION), None, CONNECTION),
+        (Some(CONNECTION), Some("the-clients"), "the-clients"),
+        // The API's own goes before both.
+        (Some("cs-1"), None, "cs-1"),
+        (Some("cs-1"), Some("the-clients"), "cs-1"),
+    ] {
+        let session =
+            mcp_client::run_with_mcp_session_id(CONNECTION.to_string(), || started(started_as))
+                .await;
+        assert_eq!(
+            on_the_connection(named, session).await.as_deref(),
+            Some(expected),
+            "{started_as:?} {named:?}"
+        );
+    }
+}
+
 #[test]
 fn only_a_session_part_that_is_one_session_has_one_open_run() {
     assert!(is_one_session("3f2b0c9a4d5e4f6a8b7c6d5e4f3a2b1c", false));

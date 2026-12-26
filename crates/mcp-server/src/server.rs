@@ -1831,9 +1831,12 @@ async fn run_stdio_tool_calls(
         // initialize-era session named it at initialize.
         let client_name =
             mcp_tools::client_identity::client_name_from_params(&params).or(client_name);
-        let response = mcp_tools::client_identity::run_with_client_name(
-            client_name,
-            mcp_tools::peer::run_with_call_peer(call_peer, handled),
+        let response = mcp_client::host_session::run_with(
+            mcp_client::host_session::HostSession::of_call(&params),
+            mcp_tools::client_identity::run_with_client_name(
+                client_name,
+                mcp_tools::peer::run_with_call_peer(call_peer, handled),
+            ),
         )
         .await;
 

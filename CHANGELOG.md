@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A Codex session is one agent in the Agent Hub.** It stood there twice: its hooks named it by Codex's id, the tools by another one. Each subagent was one more card, often one that said nothing. The tools now name the session as Codex does. A subagent names itself and the session it works for, and stands inside that session's card. The hosted server does this for you; a local install does it from this version on. There, a message from another agent also no longer comes twice, once from the hook and once with a tool's answer.
+
 ## 1.0.219
 
 - **With conversation saving switched off, hooks no longer store the text of replies.** Nor do they store what a notification says, or what a permission request or a failed tool call was given. `docs/data-handling.md` says what a hook's event can hold.

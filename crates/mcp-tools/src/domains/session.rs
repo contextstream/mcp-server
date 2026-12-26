@@ -8303,6 +8303,9 @@ fn spawn_coordination_check_in(
             .map(str::to_string)
     });
     let harness = crate::client_identity::current_client_name();
+    let (host_session_id, parent_session_id) = mcp_client::host_session::current()
+        .map(|host| (host.id, host.parent))
+        .unzip();
     let client = client.clone();
     mcp_client::spawn_with_task_context(async move {
         let result = client
@@ -8311,6 +8314,8 @@ fn spawn_coordination_check_in(
                 project_id,
                 agent_id,
                 session_id,
+                host_session_id,
+                parent_session_id: parent_session_id.flatten(),
                 title,
                 role,
                 device_id: identity.device_id,

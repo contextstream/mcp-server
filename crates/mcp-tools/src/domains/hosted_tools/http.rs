@@ -11,7 +11,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::OnceCell;
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
+
+/// Leave time for the cell to remember a timeout before the waiter gives up.
+const READ_BUDGET: Duration = LISTING_BUDGET.saturating_sub(Duration::from_millis(100));
 
 /// Check the original attachments. The stdio parser drops ones it does not know.
 fn runs_over_http(item: &Value, transport: Transport) -> bool {
@@ -87,10 +90,7 @@ pub async fn tools(client: &ContextStreamClient) -> Arc<Vec<HostedTool>> {
     let read = entry.tools.get_or_init(|| async {
         // A workspace can have an empty list of its own. This answer must
         // hold for every session using the credential.
-        let answer = client
-            .hosted_tools_catalog(None, LISTING_BUDGET)
-            .await
-            .ok()?;
+        let answer = client.hosted_tools_catalog(None, READ_BUDGET).await.ok()?;
         match answer.status {
             200..=299 => Some(Arc::new(parse_catalog_where(&answer.data, runs_over_http))),
             403 | 404 => Some(Arc::default()),

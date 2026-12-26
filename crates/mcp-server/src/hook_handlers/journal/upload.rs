@@ -81,9 +81,32 @@ impl UploadEntry {
 
     /// Whether this was done while the conversation was not saved. The end of
     /// the turn before has this turn's number, and is nothing that was done.
-    pub(crate) fn was_unsaved(&self, state: &JournalState) -> bool {
+    fn was_unsaved(&self, state: &JournalState) -> bool {
         self.kind != "tool" && self.seq <= state.unsaved_seq
     }
+}
+
+/// Whether any part of the turn in hand was not saved. `entries` are its
+/// newest ([`turn_entries`]): of a longer turn, what was left out last is
+/// looked up.
+pub(crate) fn turn_was_unsaved(dir: &Path, entries: &[UploadEntry], now: &JournalState) -> bool {
+    entries.iter().any(|entry| entry.was_unsaved(now))
+        || (now.unsaved_seq > 0
+            && entries.len() == BATCH
+            && first_entry_from(dir, now.unsaved_seq)
+                .is_some_and(|left| left.turn == now.turn && left.tool != super::TURN_ENDED))
+}
+
+/// The first entry from `seq` on that the journal still holds.
+fn first_entry_from(dir: &Path, seq: u64) -> Option<JournalEntry> {
+    [OLDER_ENTRIES_FILE, ENTRIES_FILE].iter().find_map(|name| {
+        let file = open_entries(&dir.join(name)).ok()??;
+        BufReader::new(file)
+            .split(b'\n')
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_slice::<JournalEntry>(&line).ok())
+            .find(|entry| entry.seq >= seq)
+    })
 }
 
 /// What an upload says beside its entries.
@@ -255,6 +278,9 @@ async fn send_all(key: &str, dir: &Path, input: &Value) -> Option<u64> {
                 // No entry was sent since an upload said so: that holds on.
                 said = current.unsaved_seq == after && after > cache.after_seq;
                 current = leave_out(dir)?;
+            } else {
+                // It may be saved again only since the entries were counted.
+                current.unsaved_seq = state(dir)?.unsaved_seq;
             }
             saving.transcripts_off = current.unsaved_seq > after;
         }
@@ -301,6 +327,25 @@ fn leave_out(dir: &Path) -> Option<JournalState> {
     })
 }
 
+/// The session is about to be saved again: what it recorded until now is left
+/// out ([`leave_out`]). The server hears of it with the next upload, unless one
+/// said so already and no entry was sent since. `rules_after` is where the
+/// session's rules begin, when they are known.
+pub(crate) fn leave_out_until_now(key: &str, rules_after: Option<u64>) {
+    let Some(dir) = super::session_dir(key).filter(|dir| state(dir).is_some()) else {
+        return;
+    };
+    // Said once in a long while, and it has to hold: wait for other hooks.
+    let wait = Duration::from_secs(2);
+    with_locked_json_within(&dir.join(STATE_FILE), wait, |s: &mut JournalState| {
+        let said = s.unsaved_seq == s.sent_seq && rules_after.is_some_and(|from| s.sent_seq > from);
+        s.unsaved_seq = s.seq;
+        if said {
+            s.sent_seq = s.seq;
+        }
+    });
+}
+
 /// The entries up to `seq` wait no longer.
 fn taken(dir: &Path, seq: u64) -> Option<()> {
     with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {
@@ -325,6 +370,7 @@ async fn send_batches(
 
 #[cfg(test)]
 mod tests {
+    use super::super::TURN_ENDED;
     use super::*;
     use serde_json::json;
     #[test]
@@ -368,5 +414,44 @@ mod tests {
             ..JournalState::default()
         };
         assert_eq!(seqs(turn_entries(dir.path(), "s", 0, &now, &rules)), [1, 3]);
+    }
+
+    /// A turn can have more entries than a call holds.
+    #[test]
+    fn a_long_turn_is_called_unsaved_for_its_first_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = HookRules::default();
+        // The turn before ended with the second entry, which has this turn's
+        // number.
+        let line = |seq: u64| {
+            let (turn, tool) = match seq {
+                1 => (0, "Bash"),
+                2 => (1, TURN_ENDED),
+                _ => (1, "Bash"),
+            };
+            let kind = if seq == 2 { "other" } else { "shell" };
+            json!({"seq":seq,"turn":turn,"kind":kind,"tool":tool}).to_string() + "\n"
+        };
+        let last = 3 + BATCH as u64;
+        std::fs::write(
+            dir.path().join(ENTRIES_FILE),
+            (1..=last).map(line).collect::<String>(),
+        )
+        .unwrap();
+        for (unsaved_seq, unsaved) in [(0, false), (1, false), (2, false), (3, true), (4, true)] {
+            let now = JournalState {
+                seq: last,
+                turn: 1,
+                unsaved_seq,
+                ..JournalState::default()
+            };
+            let entries = turn_entries(dir.path(), "s", 0, &now, &rules).unwrap();
+            assert_eq!((entries.len(), entries[0].seq), (BATCH, 4));
+            assert_eq!(
+                turn_was_unsaved(dir.path(), &entries, &now),
+                unsaved,
+                "{unsaved_seq}"
+            );
+        }
     }
 }

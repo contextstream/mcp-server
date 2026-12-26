@@ -436,6 +436,47 @@ async fn what_waited_while_it_was_not_saved_is_never_sent() {
     }
 }
 
+/// The person has the conversation saved again before an upload was due. What
+/// was done in between is left out all the same, the API hears once that it
+/// was not saved, and the call at stop says it of the turn. A server that does
+/// not take the word gets what it got before.
+#[tokio::test]
+async fn what_was_done_until_it_is_saved_again_is_never_sent() {
+    for (takes, off) in [(json!(["saving"]), true), (json!([]), false)] {
+        for (uploaded_meanwhile, interrupted) in [(false, false), (true, false), (false, true)] {
+            let case = format!("{takes} {uploaded_meanwhile} {interrupted}");
+            let home = Home::new(takes.clone()).await;
+            home.person_says(false).await;
+            home.ran("echo one").await;
+            if uploaded_meanwhile {
+                home.hook("journal-send", json!({})).await;
+            }
+            home.ran("echo two").await;
+            if interrupted {
+                // No hook runs at the end of such a turn.
+                let next = json!({"hook_event_name":"UserPromptSubmit","prompt":"save it again"});
+                home.hook("user-prompt-submit", next).await;
+            }
+            // The word may be repeated with every call.
+            home.person_says(true).await;
+            home.ran("echo three").await;
+            home.person_says(true).await;
+            home.turn_ended(json!({}), &[]).await;
+            assert_eq!(told(&home.sent("/stop")[0]), (vec![1, 2, 3], off), "{case}");
+            let expected = match (off, uploaded_meanwhile) {
+                (true, _) => vec![(vec![], true), (vec![3, 4], false)],
+                (false, false) => vec![(vec![1, 2, 3, 4], false)],
+                (false, true) => vec![(vec![1], false), (vec![2, 3, 4], false)],
+            };
+            assert_eq!(home.uploads(), expected, "{case}");
+
+            home.ran("echo four").await;
+            home.turn_ended(json!({}), &[]).await;
+            assert_eq!(told(&home.sent("/stop")[1]), (vec![4, 5], false), "{case}");
+        }
+    }
+}
+
 /// It is said once, until an entry was sent again.
 #[tokio::test]
 async fn that_it_is_not_saved_is_not_said_again_with_every_step() {

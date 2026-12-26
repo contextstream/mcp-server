@@ -125,6 +125,11 @@ pub(crate) fn note_call(input: &Value, tool_name: &str, tool_input: &Value, fail
         return;
     };
     if let Some(path) = state_path() {
+        // Before the word is kept: no upload may go by it with what was done
+        // until now.
+        if save && is_not_saved(input) {
+            super::hook_rules::saved_again(input);
+        }
         note_at(&path, input, save, now_unix_ms());
     }
 }
@@ -183,7 +188,14 @@ fn note_at(path: &Path, input: &Value, save: bool, now: i64) {
 /// `input` (`saving`), when `asked_with` was all the hook knew of it.
 pub(crate) fn answered(input: &Value, asked_with: Option<&Choice>, saving: &Value) {
     if let Some(path) = state_path() {
-        answered_at(&path, input, asked_with, saving, now_unix_ms());
+        let now = now_unix_ms();
+        // As in [`note_call`]: the word was taken back in another client.
+        if asked_with.is_some_and(|known| !known.save)
+            && after_answer(asked_with, saving, now).is_some_and(|choice| choice.save)
+        {
+            super::hook_rules::saved_again(input);
+        }
+        answered_at(&path, input, asked_with, saving, now);
     }
 }
 

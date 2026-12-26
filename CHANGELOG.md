@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **What was done while you did not want a conversation saved stays out of the journal upload, also when you change your mind at once.** If you said "don't save this" and then "save it again" before an upload was due, the next upload still held the tool calls in between: their kinds, times and hashes, never a command or its output. This concerns the session journal, which is off as shipped.
+
 ## 1.0.223
 
 - **Tools the ContextStream API defines are also listed over HTTP.** You can call them from a hosted connection when the API runs them without a stream or an attachment. Tools such as `check` still need a local connection.

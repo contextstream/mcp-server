@@ -110,8 +110,8 @@ pub(crate) struct JournalState {
     /// ([`Self::unsaved_seq`]), initially zero.
     pub sent_seq: u64,
     /// The last entry there was when an upload was due and the conversation
-    /// was not saved. What waited then is never sent, also once it is saved
-    /// again.
+    /// was not saved, or when the person had it saved again. What waited then
+    /// is never sent.
     #[serde(skip_serializing_if = "none_unsaved")]
     pub unsaved_seq: u64,
     /// Stop responses printed as blocks during the current turn.

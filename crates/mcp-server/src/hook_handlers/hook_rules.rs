@@ -214,6 +214,25 @@ pub(super) fn send_journal(key: &str) {
     }
 }
 
+/// The person is about to have the conversation of `input` saved again. No
+/// upload holds what was done until now, also where none was due while it was
+/// not saved. A server that does not take the word gets its uploads as before.
+pub(super) fn saved_again(input: &Value) {
+    if !enabled() || !journal::enabled() {
+        return;
+    }
+    let Some(key) = common::host_session_key(input) else {
+        return;
+    };
+    let rules = load(&key).map(|(cache, _)| cache);
+    if rules
+        .as_ref()
+        .is_none_or(|cache| cache.rules.takes_saving())
+    {
+        journal::upload::leave_out_until_now(&key, rules.map(|cache| cache.after_seq));
+    }
+}
+
 /// The input of the session's sender. What this hook's own `input` says of the
 /// conversation, beside its settings, holds there too ([`Cache::saving`]).
 fn sender_job(key: &str, cwd: &str, input: &Value) -> Value {

@@ -566,10 +566,10 @@ The journal upload and the hosted hook call at stop go by the editor's session i
 - **That it is not saved:** `transcripts_off`, where you said not to save the conversation, and where transcripts are
   off for your messages or for the replies. The requests of a conversation that is saved do not have the field.
 - **The upload** of a conversation that is not saved holds no tool call. It goes out once while that lasts, not with
-  every step. What waited at that time is not uploaded later either; what is done once the conversation is saved again
-  is.
-- **The call at stop** holds the entries of its turn also then, because its answer goes by them. It says that the
-  conversation is not saved, also when that was so for a part of the turn only.
+  every step. What waited at that time is not uploaded later either, nor what waits when you have the conversation saved
+  again; what is done from then on is.
+- **The call at stop** holds the entries of its turn and the agent's final reply also then, because its answer goes by
+  them. It says that the conversation is not saved, also when that was so for a part of the turn only.
 - **To whom and when:** the ContextStream API that gave the rules, under your own key, with each of the two requests
   while the rules hold. A server that does not list `saving` is told none of this and gets both requests as before,
   whether or not the conversation is saved.
@@ -835,7 +835,7 @@ kept for on or off by folder are listed under
   compactions and edits), for each file read or edited when it was last read and the SHA-256 of its last edit, and for
   each failing command, by a digest, how many times it failed since it last succeeded. With workspace hook rules on it
   also holds the ids of the last eight runs the session reported, with a digest of the account and workspace they were
-  reported under, and, once an upload left entries out because the conversation is not saved, the number of the last of
+  reported under, and, once entries were left out because the conversation was not saved, the number of the last of
   them. `entries.jsonl` holds one line,
   with its time and the tool's name, for each file read (the file's path), edit (its path and SHA-256), shell command
   (the command, whether it succeeded, its exit status and how long the editor says it took; none of the three for a

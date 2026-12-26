@@ -303,7 +303,7 @@ async fn hosted_answer(
     // A turn that was not saved in part is called unsaved.
     let mut saving = cache.saving(key, input);
     if let Some(saving) = &mut saving {
-        saving.transcripts_off |= entries.iter().any(|entry| entry.was_unsaved(&current));
+        saving.transcripts_off |= journal::upload::turn_was_unsaved(&dir, &entries, &current);
     }
     let message = super::common::scrub_credential_tokens(
         input

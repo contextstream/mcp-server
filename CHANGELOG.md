@@ -2,7 +2,7 @@
 
 ## 1.0.223
 
-- Tools the ContextStream API defines are also listed over HTTP. The hosted server can call those the API runs without a stream or an attachment.
+- **Tools the ContextStream API defines are also listed over HTTP.** You can call them from a hosted connection when the API runs them without a stream or an attachment. Tools such as `check` still need a local connection.
 
 ## 1.0.222
 

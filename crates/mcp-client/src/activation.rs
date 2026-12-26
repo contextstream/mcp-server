@@ -148,8 +148,9 @@ fn installation_state_persistence_enabled() -> bool {
     }
 }
 
-/// Whether usage metadata (the runtime fields on `init` and the activation
-/// events) may be sent. `CONTEXTSTREAM_ACTIVATION_EVENTS=off` turns both off;
+/// Whether usage metadata (the runtime fields on `init`, the activation
+/// events and the hooks' rule reports) may be sent.
+/// `CONTEXTSTREAM_ACTIVATION_EVENTS=off` turns all of it off;
 /// `CONTEXTSTREAM_ACTIVATION_SCHEMA_VERSION=0` is the original opt-out and
 /// still works.
 pub fn activation_enabled() -> bool {

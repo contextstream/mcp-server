@@ -74,6 +74,17 @@ struct Timed {
 
 /// [`tool_hook`], timed as the editor sees it.
 fn timed_tool_hook(home: &Path, cwd: &Path, api: &str, input: &Value) -> Timed {
+    timed_tool_hook_with(home, cwd, api, input, &[])
+}
+
+/// The same, with `settings` in the hook's environment.
+fn timed_tool_hook_with(
+    home: &Path,
+    cwd: &Path,
+    api: &str,
+    input: &Value,
+    settings: &[(&str, &str)],
+) -> Timed {
     let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"))
         .args(["hook", "pre-tool-use"])
@@ -90,6 +101,7 @@ fn timed_tool_hook(home: &Path, cwd: &Path, api: &str, input: &Value) -> Timed {
             "11111111-1111-4111-8111-111111111111",
         )
         .env("CONTEXTSTREAM_CLIENT", "claude")
+        .envs(settings.iter().copied())
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -267,4 +279,64 @@ fn review4_the_init_gates_compliance_event_reaches_the_api() {
         "the init gate's block was never reported; the API saw {:?}",
         seen.lock().unwrap()
     );
+}
+
+/// The switch that ends usage metadata ends the hooks' rule reports as well,
+/// and the rule still holds. The privacy document names the reports, where
+/// they go and the switch.
+#[test]
+fn the_switch_for_usage_metadata_ends_the_rule_reports_and_the_document_names_them() {
+    for (settings, reports) in [
+        (&[][..], true),
+        (&[("CONTEXTSTREAM_ACTIVATION_EVENTS", "on")][..], true),
+        (&[("CONTEXTSTREAM_ACTIVATION_EVENTS", "off")][..], false),
+        (
+            &[("CONTEXTSTREAM_ACTIVATION_SCHEMA_VERSION", "0")][..],
+            false,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        init_gate_up(home.path());
+        let (api, seen) = recording_api();
+        let ran = timed_tool_hook_with(
+            home.path(),
+            &cwd,
+            &api,
+            &json!({
+                "session_id": "compliance-session",
+                "hook_event_name": "PreToolUse",
+                "cwd": cwd,
+                "tool_name": "mcp__github__list_issues",
+                "tool_input": { "repo": "acme/api" },
+            }),
+            settings,
+        );
+        assert!(
+            ran.printed.contains("\"deny\""),
+            "{settings:?}: {:?}",
+            ran.printed
+        );
+        assert_eq!(
+            event_seen(&seen, Duration::from_secs(3)),
+            reports,
+            "{settings:?}: the API saw {:?}",
+            seen.lock().unwrap()
+        );
+    }
+    let document = include_str!("../../../docs/data-handling.md");
+    let row = document
+        .lines()
+        .find(|line| line.starts_with("| Hook rule reports |"))
+        .expect("a row for the reports");
+    for named in [
+        "/api/v1/analytics/compliance/events",
+        "CONTEXTSTREAM_ACTIVATION_EVENTS=off",
+        "session ID",
+        "the tool's name",
+        "model",
+    ] {
+        assert!(row.contains(named), "{named}: {row}");
+    }
 }

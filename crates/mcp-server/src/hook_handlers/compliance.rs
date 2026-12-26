@@ -436,8 +436,12 @@ pub async fn run_detached_send() -> anyhow::Result<()> {
 ///
 /// Nothing is sent from the hook's process: the event waits until the
 /// hook's answer is printed, and is then handed to a detached process
-/// ([`hand_off_sent`]).
+/// ([`hand_off_sent`]). Where usage metadata is switched off
+/// (`CONTEXTSTREAM_ACTIVATION_EVENTS=off`) there is no report either.
 pub fn emit(config: &ApiConfig, event: ComplianceEvent) {
+    if !mcp_client::activation::activation_enabled() {
+        return;
+    }
     let Some(payload) = build_payload(config, &event) else {
         return;
     };

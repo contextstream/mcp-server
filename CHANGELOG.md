@@ -13,6 +13,7 @@
 - **The card ahead of an edit names decisions first.** It shows each decision with its id, leaves out those that no longer stand, and gives the reason where the server sends one.
 - **Agents say whether they followed a decision.** `memory(action="decision_action", decision_action="kept"` or `"broken", decision_id="...", reason="...")`, with the pull request's address in `url`. People see it on the decision's page. It changes nothing of the decision itself. The card ahead of an edit asks for it.
 - **`questions(action="tables")` counts as a read** in the hooks.
+- **The hooks' rule reports are documented, and one switch ends them.** Where hooks are installed, the hook before a tool call reports which ContextStream rule it applied and whether it was kept, with the tool's name and, for ContextStream's own tools, the action called. It sends no message, no other arguments and no paths. `docs/data-handling.md` and setup's privacy notice did not name these reports, and `CONTEXTSTREAM_ACTIVATION_EVENTS=off` did not stop them. Both now name them, and the switch ends them. The rules themselves work as before.
 
 ## 1.0.217
 

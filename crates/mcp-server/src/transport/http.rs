@@ -33,6 +33,7 @@ use mcp_client::{
     run_with_tool_surface_profile, ContextStreamClient,
 };
 use mcp_session::SessionManager;
+use mcp_tools::domains::hosted_tools;
 use mcp_tools::ToolRegistry;
 use mcp_types::config::{ConfigOverride, OutputFormat, ToolSurfaceProfile, Toolset};
 use mcp_types::{
@@ -2031,6 +2032,35 @@ async fn handle_initialize(State(state): State<HttpState>) -> impl IntoResponse 
     }
 }
 
+/// The registry is shared. Only the response to this request gets the
+/// additional definitions, read alongside the other listings.
+async fn with_http_listing(
+    state: &HttpState,
+    registry: &ToolRegistry,
+    category: Option<&str>,
+    tools: &mut Vec<Value>,
+) {
+    if registry.is_review_credential_only() {
+        return;
+    }
+    let ((), definitions) = tokio::join!(
+        with_slipstream_listing(registry, &state.client, &state.session, category, tools),
+        async {
+            // API definitions have no category.
+            if category.is_none() && crate::server::lists_hosted_tools(registry) {
+                hosted_tools::http::tools(&state.client, &state.session).await
+            } else {
+                Arc::default()
+            }
+        }
+    );
+    for tool in definitions.iter() {
+        if !registry.is_known_name(&tool.name) {
+            crate::server::insert_sorted(tools, tool.list_entry());
+        }
+    }
+}
+
 /// Handle list tools request.
 async fn handle_list_tools(
     State(state): State<HttpState>,
@@ -2041,16 +2071,7 @@ async fn handle_list_tools(
     }
     let registry = effective_registry(&state).await;
     let mut tools = contextstream_tools_list(&registry, params.category.as_deref());
-    if !registry.is_review_credential_only() {
-        with_slipstream_listing(
-            &registry,
-            &state.client,
-            &state.session,
-            params.category.as_deref(),
-            &mut tools,
-        )
-        .await;
-    }
+    with_http_listing(&state, &registry, params.category.as_deref(), &mut tools).await;
 
     Json(serde_json::json!({ "tools": tools }))
 }
@@ -3630,15 +3651,8 @@ async fn handle_list_tools_method(
         }
     };
 
-    // The shared cache holds what every caller sees; Slipstream depends on the caller's
-    // workspace and is added per request (except in review-credential mode).
-    if !registry.is_review_credential_only() {
-        if let Some(tools) = response
-            .get_mut("tools")
-            .and_then(|tools| tools.as_array_mut())
-        {
-            with_slipstream_listing(&registry, &state.client, &state.session, None, tools).await;
-        }
+    if let Some(tools) = response.get_mut("tools").and_then(Value::as_array_mut) {
+        with_http_listing(state, &registry, None, tools).await;
     }
 
     Ok(response)

@@ -1060,7 +1060,7 @@ async fn questions_listing_entry(
     Some(contextstream_tool_list_entry(tool))
 }
 
-fn insert_sorted(tools: &mut Vec<serde_json::Value>, entry: serde_json::Value) {
+pub(crate) fn insert_sorted(tools: &mut Vec<serde_json::Value>, entry: serde_json::Value) {
     tools.push(entry);
     tools.sort_by(|left, right| {
         left.get("name")

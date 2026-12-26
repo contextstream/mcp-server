@@ -3698,6 +3698,7 @@ async fn handle_call_tool_method(
         .unwrap_or_default()
         .to_string();
     let named = params.get("arguments").is_some_and(names_workspace);
+    let host = mcp_client::host_session::HostSession::of_call(&params);
     // Boxed: a tool call's future is large, and this wraps it once more.
     let call = Box::pin(call_tool_method(
         state,
@@ -3707,7 +3708,8 @@ async fn handle_call_tool_method(
         strict_protocol_errors,
         registry_override,
     ));
-    in_its_scope(state, &tool, named, call).await
+    let call = in_its_scope(state, &tool, named, call);
+    mcp_client::host_session::run_with(host, call).await
 }
 
 async fn call_tool_method(
@@ -4996,12 +4998,7 @@ async fn attach_http_mid_run_notices(
         return;
     };
     let session_state = session.state().await;
-    let session_id = session_state
-        .api_session_id
-        .clone()
-        .or(session_state.session_id.clone())
-        .or_else(mcp_client::get_task_mcp_session_id)
-        .or_else(mcp_client::client_session::current);
+    let session_id = mcp_tools::domains::current_session_id(Some(session)).await;
     let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
         return;
     };
@@ -5076,6 +5073,7 @@ async fn attach_http_mid_run_notices(
         if let Some(name) = mcp_tools::client_identity::current_client_name() {
             body["client_name"] = serde_json::json!(name);
         }
+        mcp_client::host_session::name_in(&mut body);
         if let Some(pid) = session_state.project_id {
             body["project_id"] = serde_json::json!(pid);
         }

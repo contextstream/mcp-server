@@ -8870,6 +8870,57 @@ mod init_scope_resolution_tests {
         assert!(bodies[0].get("current_activity").is_none(), "{}", bodies[0]);
     }
 
+    /// The check-in that goes along with a start names the session as its
+    /// client does, so that it is the agent the hooks told the API of.
+    #[tokio::test]
+    async fn a_start_checks_in_as_the_session_its_client_names() {
+        use mcp_client::host_session::{run_with, HostSession};
+
+        let (workspace_id, project_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let mock = ScopeMock::spawn(move |line, body| {
+            if line.starts_with("POST /api/v1/session/init") {
+                let mut answer = init_answer(workspace_id, project_id, "shop");
+                answer["session_id"] = body["session_id"].clone();
+                (200, answer)
+            } else if line.starts_with("POST /api/v1/coordination/check-in") {
+                (200, json!({"ok": true}))
+            } else {
+                (404, json!({"error": "not found"}))
+            }
+        })
+        .await;
+        let named = |id: &str, parent: Option<&str>| {
+            Some(HostSession {
+                id: id.to_string(),
+                parent: parent.map(str::to_string),
+            })
+        };
+        let cases = [
+            (None, None, None),
+            (named("the-session", None), Some("the-session"), None),
+            (
+                named("a-subagent", Some("the-session")),
+                Some("a-subagent"),
+                Some("the-session"),
+            ),
+        ];
+        for (at, (session, id, parent)) in cases.into_iter().enumerate() {
+            let (client, manager) = mock.client_and_session();
+            let input = json!({
+                "workspace_id": workspace_id, "project_id": project_id,
+                "session_id": format!("cs-{at}"), "auto_update": false,
+            });
+            run_with(session, InitTool::new(client, manager).execute(input))
+                .await
+                .expect("init");
+            let bodies = check_ins(&mock, at + 1).await;
+            let said = |field: &str| bodies[at].get(field).and_then(Value::as_str);
+            assert_eq!(said("session_id"), Some(format!("cs-{at}").as_str()));
+            assert_eq!(said("host_session_id"), id, "{}", bodies[at]);
+            assert_eq!(said("parent_session_id"), parent, "{}", bodies[at]);
+        }
+    }
+
     /// The requests of a client on the stateless contract share nothing but
     /// their connection: what it calls after `init` or `context` belongs to
     /// the session these named.

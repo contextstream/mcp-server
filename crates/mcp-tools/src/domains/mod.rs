@@ -96,6 +96,7 @@ pub use media::*;
 pub use memory::*;
 pub use project::*;
 pub use reminder::*;
+pub use scope::current_session_id;
 pub use search::*;
 pub use session::*;
 pub use skill::*;

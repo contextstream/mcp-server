@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Hooks replace access tokens in captured text before sending it.** Tokens with an issuer's own mark, JSON web tokens and private key blocks become `[redacted-credential]`.
+- **A Codex session is one agent in the Agent Hub.** It stood there twice: its hooks named it by Codex's id, the tools by another one. Each subagent was one more card, often one that said nothing. The tools now name the session as Codex does. A subagent names itself and the session it works for, and stands inside that session's card. The hosted server does this for you; a local install does it from this version on. There, a message from another agent also no longer comes twice, once from the hook and once with a tool's answer.
 
 ## 1.0.219
 

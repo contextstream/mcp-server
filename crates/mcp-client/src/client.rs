@@ -1829,6 +1829,9 @@ pub struct TaskContextSnapshot {
     config_override: Option<ConfigOverride>,
     mcp_session_id: Option<String>,
     client_session: Option<String>,
+    /// The session its client says the call comes from
+    /// (`crate::host_session`).
+    host_session: Option<crate::host_session::HostSession>,
     agent_handle: Option<String>,
     agent_title: Option<String>,
     device_headers: Option<crate::agent_handle::DeviceHeaders>,
@@ -1857,6 +1860,7 @@ pub fn capture_task_context() -> TaskContextSnapshot {
         config_override: get_task_config_override(),
         mcp_session_id: get_task_mcp_session_id(),
         client_session: crate::client_session::current(),
+        host_session: crate::host_session::current(),
         agent_handle: crate::agent_handle::header_handle(),
         agent_title: crate::agent_handle::header_title(),
         device_headers: crate::agent_handle::header_device_headers(),
@@ -1960,6 +1964,9 @@ where
             let inner = scoped;
             scoped =
                 Box::pin(async move { run_with_mcp_session_id(mcp_session_id, || inner).await });
+        }
+        if let Some(host_session) = context.host_session {
+            scoped = Box::pin(crate::host_session::run_with(Some(host_session), scoped));
         }
         if let Some(client_session) = context.client_session {
             let inner = scoped;
@@ -17583,6 +17590,7 @@ impl ContextStreamClient {
             body["session_id"] = serde_json::json!(sid);
             body["coordination_session_id"] = serde_json::json!(sid);
         }
+        crate::host_session::name_in(&mut body);
         let identity = crate::agent_handle::resolve_caller_identity(
             is_http,
             folder_path,
@@ -25169,6 +25177,7 @@ impl ContextParams {
         if let Some(v) = self.turn_number {
             obj.insert("turn_number".into(), serde_json::json!(v));
         }
+        crate::host_session::name_in(&mut body);
         strip_nulls(body)
     }
 }
@@ -25540,6 +25549,7 @@ impl SessionInitParams {
                 json["configured_clients"] = serde_json::json!(runtime.configured_clients);
             }
         }
+        crate::host_session::name_in(&mut json);
         strip_nulls(json)
     }
 }
@@ -32609,6 +32619,59 @@ mod tests {
             let expected = (at >= 6).then_some(serde_json::Value::Bool(true));
             assert_eq!(said, expected, "{at}: {}", head.lines().next().unwrap());
             assert!(raw.contains("Rename the cart"), "{raw}");
+        }
+    }
+
+    /// The hooks name a session by its client's id. `init` and `context` named
+    /// it by another alone, and the API took one session for two agents.
+    #[tokio::test]
+    async fn init_and_context_name_the_session_their_client_names() {
+        use crate::host_session::{run_with, HostSession};
+        async fn ask(client: ContextStreamClient) {
+            let _ = client.session_init(SessionInitParams::default()).await;
+            let _ = client
+                .session_init_quick(SessionInitParams::default())
+                .await;
+            let _ = client.context_smart(ContextParams::default()).await;
+            let _ = client
+                .context_fast_for_checkout(None, None, Some("s"), None, None)
+                .await;
+            let _ = client
+                .context_fast_overlay(None, None, Some("s"), None, None)
+                .await;
+        }
+        let ok = || ("200 OK", serde_json::json!({"ok": true}).to_string());
+        let (client, server) =
+            client_with_http_sequence((0..15).map(|_| ok()).collect::<Vec<_>>()).await;
+        let session = |id: &str, parent: Option<&str>| {
+            Some(HostSession {
+                id: id.to_string(),
+                parent: parent.map(str::to_string),
+            })
+        };
+        ask(client.clone()).await;
+        run_with(session("the-session", None), ask(client.clone())).await;
+        // What a call goes on with in the background is the same session's.
+        run_with(session("a-subagent", Some("the-session")), async {
+            spawn_with_task_context(ask(client.clone())).await
+        })
+        .await
+        .expect("asked");
+        for (at, raw) in server.await.expect("server").iter().enumerate() {
+            let (head, body) = raw.split_once("\r\n\r\n").expect("a body");
+            let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
+            let said = |field: &str| body.get(field).and_then(serde_json::Value::as_str);
+            let expected = [
+                (None, None),
+                (Some("the-session"), None),
+                (Some("a-subagent"), Some("the-session")),
+            ][at / 5];
+            assert_eq!(
+                (said("host_session_id"), said("parent_session_id")),
+                expected,
+                "{at}: {}",
+                head.lines().next().unwrap()
+            );
         }
     }
 

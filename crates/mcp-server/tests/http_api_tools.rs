@@ -879,3 +879,66 @@ async fn only_a_resolved_call_reads_the_kept_scope() {
     assert_eq!(seen[1].body["workspace_id"], json!(workspace));
     assert!(seen.iter().all(|r| r.key == s.key));
 }
+
+#[tokio::test]
+async fn a_list_leaves_an_empty_home_empty() {
+    const CHILD: &str = "HTTP_LIST_TEST_HOME";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_list_leaves_an_empty_home_empty"])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+        return;
+    }
+    let s = Server::new().await;
+    let bytes = s.list(&s.key).await;
+    assert!(lists_echo(&bytes));
+    assert!(
+        !entries(&serde_json::from_slice::<Value>(&bytes).unwrap()["result"])
+            .iter()
+            .any(|tool| tool["name"] == "check")
+    );
+    s.counts(1, 0, 1);
+}
+
+#[tokio::test]
+async fn simultaneous_sessions_share_an_empty_list_for_five_minutes() {
+    let mut s = Server::new().await;
+    // Leave out the registry's other reads to count just the one in flight.
+    s.state.registry = Arc::new(mcp_tools::ToolRegistry::new(&s.state.client.config().await));
+    s.app = create_router(s.state.clone());
+    {
+        let mut api = s.api.lock().unwrap();
+        api.list = json!({"tools":[]});
+        api.delay = Duration::from_millis(50);
+    }
+    let original = s.list("").await;
+    let lists = (0..8).map(|n| {
+        s.send(
+            rpc_request("tools/list", json!({}), false, Some(&n.to_string())),
+            &s.key,
+        )
+    });
+    for (status, _, bytes) in futures::future::join_all(lists).await {
+        assert_eq!(status, StatusCode::OK);
+        assert!(bytes == original);
+    }
+    s.counts(1, 0, 0);
+    s.api.lock().unwrap().list = catalog();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(299)).await;
+    assert!(s.list(&s.key).await == original);
+    s.counts(0, 0, 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    assert!(lists_echo(&s.list(&s.key).await));
+    s.counts(1, 0, 0);
+}

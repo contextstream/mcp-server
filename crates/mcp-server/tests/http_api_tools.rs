@@ -704,7 +704,9 @@ async fn logs_and_call_reports_keep_only_labels() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(log.reopen().unwrap())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    // This integration test binary has one subscriber, including the tasks
+    // that report a completed call after the request has returned.
+    tracing::subscriber::set_global_default(subscriber).unwrap();
     let ws = Uuid::new_v4().to_string();
     for (status, outcome) in [(StatusCode::OK, "ok"), (StatusCode::FORBIDDEN, "error")] {
         s.api.lock().unwrap().call_status = status;
@@ -743,7 +745,7 @@ async fn logs_and_call_reports_keep_only_labels() {
     let log = std::fs::read_to_string(log.path()).unwrap();
     assert!(log.contains("tool call timing"));
     assert!(!log.contains("-marker"));
-    s.counts(1, 2, 2);
+    s.counts(1, 2, 0);
 }
 
 #[tokio::test]

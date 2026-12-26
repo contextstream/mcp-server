@@ -1440,6 +1440,12 @@ async fn serve_mcp_streamable(
         } else {
             None
         };
+    let registered_call = tool_name.as_deref().is_some_and(|name| {
+        request_registry
+            .as_ref()
+            .unwrap_or(&state.registry)
+            .is_known_name(name)
+    });
     let call_client_name = (request.method == "tools/call")
         .then(|| tool_call_client_name(&headers, &request.params))
         .flatten();
@@ -1524,7 +1530,7 @@ async fn serve_mcp_streamable(
                                     // session's open runs, where the gateway
                                     // is told to keep them alive. Started,
                                     // never waited on.
-                                    if !review_cred_only && tool_name.as_deref().is_some_and(|name| state.registry.is_known_name(name)) {
+                                    if !review_cred_only && registered_call {
                                         let _ = mcp_tools::domains::progress::sign_of_life(
                                             &state.client,
                                             &state.session,
@@ -1624,7 +1630,7 @@ async fn serve_mcp_streamable(
     // An unknown name only looked up a definition. No tool ran.
     let called = tool_name
         .as_deref()
-        .filter(|name| result.is_ok() || state.registry.is_known_name(name));
+        .filter(|_| result.is_ok() || registered_call);
     if let (Some(name), Some(ws)) = (called, workspace_id_for_stream) {
         let elapsed_ms = tool_call_started.elapsed().as_millis() as u64;
         let action = tool_action.as_deref().unwrap_or("other");
@@ -1649,11 +1655,13 @@ async fn serve_mcp_streamable(
             event.provider = Some("mcp_http".to_string());
             event.latency_ms = Some(elapsed_ms);
             event.degraded = Some(call_failure.is_some());
-            let client = state.client.clone();
-            // Keeps the request's caller, so the event names who made the call.
+            // API tools report labels only. No further API requests for the event.
+            let client = registered_call.then(|| state.client.clone());
             mcp_client::spawn_with_task_context(async move {
-                event.actor_user_id =
-                    mcp_tools::domains::caller_access::caller_user_id(&client).await;
+                if let Some(client) = client {
+                    event.actor_user_id =
+                        mcp_tools::domains::caller_access::caller_user_id(&client).await;
+                }
                 if let Err(e) = signals.emit(event).await {
                     debug!(
                         error = %e,

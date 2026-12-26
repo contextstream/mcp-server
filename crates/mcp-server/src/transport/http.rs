@@ -88,6 +88,13 @@ pub struct RequestSlots {
     unproven: tokio::sync::Semaphore,
 }
 
+/// How many requests a server takes at once, by `MCP_MAX_CONCURRENT_REQUESTS`.
+/// Most of them wait for the API, as the first `tools/list` of each caller
+/// does: a few clients that start together need more than one slot each.
+fn slots_by(setting: Option<&str>) -> usize {
+    setting.and_then(|slots| slots.parse().ok()).unwrap_or(32)
+}
+
 /// One request's place, free again when dropped.
 struct RequestSlot<'a> {
     _any: tokio::sync::SemaphorePermit<'a>,
@@ -874,12 +881,9 @@ pub async fn run_http_server(
         require_auth,
         telemetry: AgenticTelemetry::new(client, session),
         tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
-        concurrency_semaphore: Arc::new(RequestSlots::new(
-            std::env::var("MCP_MAX_CONCURRENT_REQUESTS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(8),
-        )),
+        concurrency_semaphore: Arc::new(RequestSlots::new(slots_by(
+            std::env::var("MCP_MAX_CONCURRENT_REQUESTS").ok().as_deref(),
+        ))),
         metrics_handle: Some(metrics_handle),
     };
 
@@ -12954,6 +12958,18 @@ mod initialize_key_tests {
         }
         assert_eq!(others.len(), 6);
         others.abort_all();
+    }
+
+    #[test]
+    fn a_server_without_the_setting_takes_32_requests_at_once() {
+        for (setting, slots) in [
+            (None, 32),
+            (Some("many"), 32),
+            (Some("8"), 8),
+            (Some("64"), 64),
+        ] {
+            assert_eq!(slots_by(setting), slots, "{setting:?}");
+        }
     }
 
     #[test]

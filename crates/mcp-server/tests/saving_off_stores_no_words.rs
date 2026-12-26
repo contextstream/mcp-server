@@ -9,7 +9,7 @@
 
 use axum::{
     body::Bytes,
-    http::{Method, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
     routing::any,
     Json, Router,
 };
@@ -23,7 +23,10 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -84,6 +87,10 @@ struct Machine {
     home: PathBuf,
     repo: PathBuf,
     url: String,
+    /// What its hooks sign in with, and no other machine's do. A process that
+    /// a hook left behind may still send when its test has ended, and by then
+    /// its machine's port can be this one's.
+    key: String,
     asked: Arc<Mutex<Vec<Asked>>>,
     /// What the API answers a request for context about saving, if anything.
     saving: Arc<Mutex<Option<Value>>>,
@@ -139,10 +146,18 @@ impl Machine {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let saving = Arc::new(Mutex::new(None));
-        let (takes, answers) = (asked.clone(), saving.clone());
-        let app = Router::new().fallback(any(move |method: Method, uri: Uri, body: Bytes| {
+        static MACHINES: AtomicUsize = AtomicUsize::new(0);
+        let key = format!("cs_test_{}", MACHINES.fetch_add(1, Ordering::Relaxed));
+        let (takes, answers, own_key) = (asked.clone(), saving.clone(), key.clone());
+        let app = Router::new().fallback(any(move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
             let (takes, answers) = (takes.clone(), answers.clone());
+            let of_another = headers
+                .get("x-api-key")
+                .is_some_and(|key| key.as_bytes() != own_key.as_bytes());
             async move {
+                if of_another {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
                 let call = format!("{method} {}", uri.path());
                 takes.lock().unwrap().push(Asked {
                     call: call.clone(),
@@ -150,14 +165,14 @@ impl Machine {
                     text: format!("{uri} {}", String::from_utf8_lossy(&body)),
                 });
                 let saving: Option<Value> = answers.lock().unwrap().clone();
-                Json(if call == "GET /api/v1/transcripts" {
+                Ok(Json(if call == "GET /api/v1/transcripts" {
                     json!({"success": true, "data": {"items": [], "total": 0}})
                 } else if let Some(saving) = saving.filter(|_| call == CONTEXT) {
                     json!({"success": true, "data": {"context": "[CONTEXTSTREAM]", "saving": saving}})
                 } else {
                     json!({"success": true, "data": {"id": RECORD, "items": [],
                             "workspace_id": WORKSPACE, "project_id": PROJECT}})
-                })
+                }))
             }
         }));
         let server = tokio::spawn(async move {
@@ -168,6 +183,7 @@ impl Machine {
             home,
             repo,
             url,
+            key,
             asked,
             saving,
             coaches: false,
@@ -241,7 +257,7 @@ impl Machine {
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("CONTEXTSTREAM_API_KEY", "cs_test_none")
+            .env("CONTEXTSTREAM_API_KEY", &self.key)
             .env("CONTEXTSTREAM_API_URL", &self.url)
             .env("CONTEXTSTREAM_WATCH", "0")
             .env("CONTEXTSTREAM_COACHING_TURNS", "1")

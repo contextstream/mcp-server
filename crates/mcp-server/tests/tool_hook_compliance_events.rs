@@ -336,6 +336,9 @@ fn the_switch_for_usage_metadata_ends_the_rule_reports_and_the_document_names_th
         "session ID",
         "the tool's name",
         "model",
+        "`is_enforceable` (`true`)",
+        "`runtime_id` (`contextstream-mcp`)",
+        "`evidence_source` (`managed_hook`)",
     ] {
         assert!(row.contains(named), "{named}: {row}");
     }

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.219
 
 - **With conversation saving switched off, hooks no longer store the text of replies.** Nor do they store what a notification says, or what a permission request or a failed tool call was given. `docs/data-handling.md` says what a hook's event can hold.
 - **Reply texts that hooks store have ContextStream keys masked, as transcripts do.**

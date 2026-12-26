@@ -4,7 +4,8 @@
 //! (incremental changed-file indexing, stale/aging re-ingestion) behind a
 //! single `tick()` call that any tool handler can invoke.  Throttle state is
 //! shared across all callers via `Arc<IndexKeeper>`, so concurrent tool
-//! invocations never double-trigger expensive re-index operations.
+//! invocations never double-trigger expensive re-index operations.  What a
+//! gateway asks a caller's own machine for is throttled for each caller.
 
 use mcp_client::{ContextStreamClient, IngestLocalParams};
 use mcp_session::SessionManager;
@@ -12,9 +13,10 @@ use mcp_types::{
     acceleration_layer::{AccelerationLayer, AccelerationSignalKind},
     atlas_layer::{AtlasLayer, AtlasStreamEventKind},
 };
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Resolve the workspace authorized by the checkout-local binding and reject
@@ -180,6 +182,10 @@ fn keep_warm_aging_threshold_secs() -> i64 {
     )
 }
 
+/// A checkout whose sync bridge was asked for a refresh: who asked, the
+/// workspace, the project, and the locator of the folder on its machine.
+type AskedCheckout = (String, Uuid, Uuid, String);
+
 /// Proactive index-maintenance service shared across tool handlers.
 ///
 /// All methods are non-blocking: heavy work is `tokio::spawn`-ed and throttled
@@ -194,6 +200,10 @@ pub struct IndexKeeper {
     last_aging_refresh: Mutex<Option<Instant>>,
     last_registry_prune: Mutex<Option<Instant>>,
     last_duplicate_merge: Mutex<Option<Instant>>,
+    /// When a sync bridge was last asked to refresh a checkout that is not on
+    /// this process's disk. A gateway serves many people, so each of them has
+    /// their own: nobody's request stands for another's.
+    asked_bridges: Arc<Mutex<HashMap<AskedCheckout, Instant>>>,
     /// MongoDB-free acceleration layer. The Signal provider emits
     /// non-canonical file-change hints to server telemetry
     /// pipelines; tool correctness never depends on these events.
@@ -220,6 +230,7 @@ impl IndexKeeper {
             last_aging_refresh: Mutex::new(None),
             last_registry_prune: Mutex::new(None),
             last_duplicate_merge: Mutex::new(None),
+            asked_bridges: Arc::default(),
             acceleration_layer,
             atlas_layer,
         }
@@ -715,46 +726,14 @@ impl IndexKeeper {
             // the exact tenant/project/checkout before any bytes are read.
             workspace_id?
         };
-        let should_fire = Self::should_fire(
-            &self.last_scope_repair_reingest,
-            SCOPE_REPAIR_REINGEST_INTERVAL_SECS,
-        );
-
         if !path_is_local {
-            if should_fire {
-                let client = self.client.clone();
-                let path = path.to_string();
-                // Asked under the caller's own credential, never the process's.
-                mcp_client::spawn_with_task_context(async move {
-                    if let Err(error) = client
-                        .request_project_refresh(
-                            project_id,
-                            workspace_id,
-                            Some(&path),
-                            false,
-                            "search.checkout_scope_refresh",
-                        )
-                        .await
-                    {
-                        tracing::debug!(
-                            project_id = %project_id,
-                            "hosted checkout refresh request failed: {}",
-                            error
-                        );
-                    }
-                });
-                return Some(
-                    "[INDEX_CHECKOUT_REFRESH] Hosted MCP asked the registered sync bridge to refresh this checkout overlay; current canonical results remain usable."
-                        .to_string(),
-                );
-            }
-            return Some(
-                "[INDEX_CHECKOUT_REFRESH] This checkout overlay already has a hosted bridge refresh request in progress; current canonical results remain usable."
-                    .to_string(),
-            );
+            return Some(self.ask_bridge_to_refresh(workspace_id, project_id, path));
         }
 
-        if should_fire {
+        if Self::should_fire(
+            &self.last_scope_repair_reingest,
+            SCOPE_REPAIR_REINGEST_INTERVAL_SECS,
+        ) {
             let client = self.client.clone();
             let path_for_log = path.to_string();
             let path_for_success = path.to_string();
@@ -836,6 +815,52 @@ impl IndexKeeper {
                 path
             ))
         }
+    }
+
+    /// Ask the caller's sync bridge to refresh their checkout, at most once in
+    /// [`SCOPE_REPAIR_REINGEST_INTERVAL_SECS`] for one checkout of one caller.
+    fn ask_bridge_to_refresh(&self, workspace_id: Uuid, project_id: Uuid, path: &str) -> String {
+        let checkout = mcp_client::current_client_cache_identity()
+            .zip(ContextStreamClient::checkout_routing_scope(path))
+            .map(|(caller, at)| (caller, workspace_id, project_id, at.checkout_locator));
+        if let Some(checkout) = &checkout {
+            let interval = Duration::from_secs(SCOPE_REPAIR_REINGEST_INTERVAL_SECS);
+            let mut asked = self.asked_bridges.lock().unwrap();
+            asked.retain(|_, at| at.elapsed() < interval);
+            if asked.contains_key(checkout) {
+                return "[INDEX_CHECKOUT_REFRESH] This checkout overlay already has a hosted bridge refresh request in progress; current canonical results remain usable."
+                    .to_string();
+            }
+            asked.insert(checkout.clone(), Instant::now());
+        }
+        let client = self.client.clone();
+        let asked = self.asked_bridges.clone();
+        let path = path.to_string();
+        // Asked under the caller's own credential, never the process's.
+        mcp_client::spawn_with_task_context(async move {
+            if let Err(error) = client
+                .request_project_refresh(
+                    project_id,
+                    workspace_id,
+                    Some(&path),
+                    false,
+                    "search.checkout_scope_refresh",
+                )
+                .await
+            {
+                tracing::debug!(
+                    project_id = %project_id,
+                    "hosted checkout refresh request failed: {}",
+                    error
+                );
+                // Nothing is in progress then: the next search asks again.
+                if let Some(checkout) = checkout {
+                    asked.lock().unwrap().remove(&checkout);
+                }
+            }
+        });
+        "[INDEX_CHECKOUT_REFRESH] Hosted MCP asked the registered sync bridge to refresh this checkout overlay; current canonical results remain usable."
+            .to_string()
     }
 
     /// Re-ingest the validated local project twin without deleting any other
@@ -1500,6 +1525,119 @@ pub fn spawn_keep_warm_daemon(client: ContextStreamClient) {
 /// scans that wait for a ready index, not by the keeper.
 fn keeper_sees_index_ready(path: &str) -> bool {
     ContextStreamClient::local_index_is_fresh(path)
+}
+
+#[cfg(test)]
+mod asked_bridge_tests {
+    use super::*;
+    use crate::domains::request_probe::RequestProbe;
+    use mcp_types::{AuthOverride, Config};
+
+    const ASKED: &str = "asked the registered sync bridge";
+    const UNDER_WAY: &str = "already has a hosted bridge refresh request in progress";
+
+    /// A gateway's keeper: it has no checkout on its own disk.
+    fn keeper(api: &RequestProbe) -> IndexKeeper {
+        let config = Config {
+            api_url: api.base_url.clone(),
+            is_http_transport: true,
+            allow_header_auth: true,
+            ..Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        IndexKeeper::new(
+            client,
+            session,
+            mcp_types::atlas_layer::noop_layer(),
+            mcp_types::acceleration_layer::noop_acceleration_layer(),
+        )
+    }
+
+    /// A search of `caller` in the folder `path` of `machine`: what it is told.
+    async fn told(
+        keeper: &IndexKeeper,
+        caller: &str,
+        machine: Uuid,
+        project: Uuid,
+        path: &str,
+    ) -> String {
+        let credential = AuthOverride {
+            api_key: Some(caller.to_string()),
+            ..AuthOverride::default()
+        };
+        mcp_client::run_with_auth_override(credential, || {
+            mcp_client::run_with_caller_cache_identity(format!("caller:{caller}"), || {
+                mcp_client::run_with_installation_id(machine, || async {
+                    keeper
+                        .maybe_trigger_scope_repair_reingest(
+                            Some(Uuid::nil()),
+                            Some(project),
+                            Some(path),
+                            "/indexed/elsewhere",
+                        )
+                        .expect("a note")
+                })
+            })
+        })
+        .await
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    #[tokio::test]
+    async fn each_caller_is_told_of_their_own_refresh_request() {
+        let api = RequestProbe::start().await;
+        let keeper = keeper(&api);
+        let (desk, laptop) = (Uuid::new_v4(), Uuid::new_v4());
+        let (ours, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let path = "/no-such-folder-here/work/app";
+        assert!(told(&keeper, "ada", desk, ours, path).await.contains(ASKED));
+        assert!(told(&keeper, "ada", desk, ours, path)
+            .await
+            .contains(UNDER_WAY));
+        // The same folder of somebody else, of another machine or project, and
+        // another folder: nobody has asked for those.
+        for (caller, machine, project, path) in [
+            ("ben", desk, ours, path),
+            ("ada", laptop, ours, path),
+            ("ada", desk, other, path),
+            ("ada", desk, ours, "/no-such-folder-here/work/lib"),
+        ] {
+            let note = told(&keeper, caller, machine, project, path).await;
+            assert!(note.contains(ASKED), "{caller} {path}: {note}");
+            let note = told(&keeper, caller, machine, project, path).await;
+            assert!(note.contains(UNDER_WAY), "{caller} {path}: {note}");
+        }
+        until("five requests", || api.request_lines().len() == 5).await;
+    }
+
+    #[tokio::test]
+    async fn a_refresh_request_that_failed_is_asked_again() {
+        let api = RequestProbe::answering_status("404 Not Found", "{}").await;
+        let keeper = keeper(&api);
+        let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let path = "/no-such-folder-here/work/app";
+        assert!(told(&keeper, "ada", machine, project, path)
+            .await
+            .contains(ASKED));
+        until("the failure is noticed", || {
+            keeper.asked_bridges.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(told(&keeper, "ada", machine, project, path)
+            .await
+            .contains(ASKED));
+        until("the second request", || api.request_lines().len() == 2).await;
+    }
 }
 
 #[cfg(test)]

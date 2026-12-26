@@ -5512,11 +5512,11 @@ async fn run_http_server(host: &str, port: u16) -> Result<()> {
         session.register_session_refresh_hook().await;
     }
 
-    // The same registry the stdio server and the per-request HTTP registries use
+    // Built as the stdio server's and every other registry of this server
     // (server::build_registry). A list of its own here drifted: answer, feed, vcs,
     // capsule, chart and async_job were never added, so a fresh gateway listed six
-    // tools fewer than a per-request registry, and tools/list depended on which kind
-    // of request filled its cache first.
+    // tools fewer than those, and tools/list depended on which kind of request
+    // filled its cache first.
     let registry = server::build_registry(&config, client.clone(), session.clone());
 
     let tool_count = registry.len();

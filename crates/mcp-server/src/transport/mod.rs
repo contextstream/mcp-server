@@ -1,6 +1,7 @@
 //! Transport implementations for the MCP server.
 
 pub mod http;
+mod ready_registries;
 pub mod relay;
 pub mod stdio;
 pub(crate) mod stdio_feed;

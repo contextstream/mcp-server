@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **An HTTP server answers each tool call about 11 ms sooner.** With the 2026-07-28 version of the protocol, the server described all of its tools again for every `tools/list` and `tools/call` before it did anything else. It now has them ready, one set for each kind of connection. A local install over stdio always had.
+- **A hosted search asks your machine to refresh your checkout, whatever others just asked for.** On the older versions of the protocol, one such request a minute stood for all callers: the others were told that theirs was already under way. Each caller and checkout now has their own, and a request that failed is made again with the next search.
+
 ## 1.0.224
 
 - **What was done while you did not want a conversation saved stays out of the journal upload, also when you change your mind at once.** If you said "don't save this" and then "save it again" before an upload was due, the next upload still held the tool calls in between: their kinds, times and hashes, never a command or its output. This concerns the session journal, which is off as shipped.

@@ -64,7 +64,7 @@ impl StudioGate {
         Self::default()
     }
 
-    /// The gate every registry shares (the hosted gateway builds a registry per request).
+    /// The gate every registry shares (a gateway has one for each kind of request).
     pub fn global() -> Arc<Self> {
         static GATE: OnceLock<Arc<StudioGate>> = OnceLock::new();
         GATE.get_or_init(|| Arc::new(Self::new())).clone()

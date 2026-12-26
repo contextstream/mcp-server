@@ -172,6 +172,7 @@ impl Server {
             jwt_secret: Some(Uuid::new_v4().to_string()),
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Default::default(),
+            ready_registries: Default::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
@@ -313,6 +314,52 @@ fn check_result(result: &Value) {
     assert_eq!(
         result["structuredContent"],
         json!({"value":"structured-marker"})
+    );
+}
+
+/// A server describes its tools once for all its callers. What a call asks the
+/// API for goes out under the credential that call came with.
+#[tokio::test]
+async fn callers_of_one_server_each_ask_under_their_own_credential() {
+    let mut s = Server::new().await;
+    // As the hosted gateway runs: only the API can verify a bearer token.
+    s.state.jwt_secret = None;
+    s.app = create_router(s.state.clone());
+    s.api.lock().unwrap().delay = Duration::from_millis(20);
+    let callers = ["ada-key", "Bearer ben.browser.token", "eve-key"];
+    let calls: Vec<(&str, Uuid, bool)> = (0..18)
+        .map(|n| (callers[n % 3], Uuid::new_v4(), n % 4 != 1))
+        .collect();
+    let ask = |&(credential, doc, stateless): &(&'static str, Uuid, bool)| {
+        let params =
+            json!({"name":"memory_read","arguments":{"action":"get_doc","doc_id":doc.to_string()}});
+        s.send(
+            rpc_request("tools/call", params, stateless, None),
+            credential,
+        )
+    };
+    // As many at the same time as the server has places for.
+    for at_once in calls.chunks(5) {
+        for (status, _, _) in futures::future::join_all(at_once.iter().map(ask)).await {
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+    let seen = s.take();
+    for (credential, doc, _) in &calls {
+        let asked: Vec<&Seen> = seen
+            .iter()
+            .filter(|request| request.path.contains(&doc.to_string()))
+            .collect();
+        assert!(!asked.is_empty(), "nobody asked for {doc}: {seen:?}");
+        assert!(
+            asked.iter().all(|request| request.key == *credential),
+            "{credential}: {asked:?}"
+        );
+    }
+    assert!(
+        seen.iter()
+            .all(|request| callers.contains(&request.key.as_str())),
+        "{seen:?}"
     );
 }
 

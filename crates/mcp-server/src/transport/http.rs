@@ -5,6 +5,7 @@
 //! - CORS support
 //! - SSE for streaming responses
 
+use super::ready_registries::ReadyRegistries;
 use crate::agentic_telemetry::{
     AgenticTelemetry, AgenticTelemetryInput, ManagedHarnessRuntimeIdentity,
 };
@@ -71,6 +72,9 @@ pub struct HttpState {
     pub require_auth: bool,
     pub telemetry: AgenticTelemetry,
     pub tools_list_cache: Arc<RwLock<HashMap<String, Value>>>,
+    /// The registries of requests that do not use `registry`: those of the
+    /// stateless protocol, and of connections with a tool surface of their own.
+    pub ready_registries: Arc<ReadyRegistries>,
     pub concurrency_semaphore: Arc<RequestSlots>,
     /// Prometheus rendering handle. `Clone`-cheap (Arc inside).
     /// Installed once in `run_http_server`'s caller (`main.rs::run_http_server`)
@@ -881,6 +885,7 @@ pub async fn run_http_server(
         require_auth,
         telemetry: AgenticTelemetry::new(client, session),
         tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+        ready_registries: Arc::default(),
         concurrency_semaphore: Arc::new(RequestSlots::new(slots_by(
             std::env::var("MCP_MAX_CONCURRENT_REQUESTS").ok().as_deref(),
         ))),
@@ -2403,6 +2408,14 @@ fn apply_review_credential_config_isolation(config: &mut Config) {
     config.context_pack_enabled = false;
 }
 
+/// The registry for these settings, ready since the first request that asked
+/// for its kind.
+fn ready_registry(state: &HttpState, config: &Config) -> Arc<ToolRegistry> {
+    state.ready_registries.get(config, || {
+        build_registry(config, state.client.clone(), state.session.clone())
+    })
+}
+
 async fn effective_registry(state: &HttpState) -> Arc<ToolRegistry> {
     let review_cred_only = mcp_client::get_task_auth_override()
         .is_some_and(|a| a.is_review_credential_only())
@@ -2411,11 +2424,7 @@ async fn effective_registry(state: &HttpState) -> Arc<ToolRegistry> {
     if review_cred_only {
         let mut config = effective_config(state).await;
         apply_review_credential_config_isolation(&mut config);
-        return Arc::new(build_registry(
-            &config,
-            state.client.clone(),
-            state.session.clone(),
-        ));
+        return ready_registry(state, &config);
     }
 
     let Some(override_config) = get_task_config_override() else {
@@ -2427,16 +2436,12 @@ async fn effective_registry(state: &HttpState) -> Arc<ToolRegistry> {
     }
 
     let config = effective_config(state).await;
-    Arc::new(build_registry(
-        &config,
-        state.client.clone(),
-        state.session.clone(),
-    ))
+    ready_registry(state, &config)
 }
 
-/// Build the tool surface from request-local configuration for the stateless
-/// transport. This prevents initialize-era clients from racing modern
-/// requests through the shared registry's mutable compatibility profile.
+/// The tool surface of a request of the stateless protocol, from the request's
+/// own configuration. It never is `state.registry`, so a surface set on that
+/// one does not reach these requests.
 async fn stateless_request_registry(
     state: &HttpState,
     force_full_surface: bool,
@@ -2452,11 +2457,7 @@ async fn stateless_request_registry(
     } else if force_full_surface {
         config.tool_surface_profile = ToolSurfaceProfile::Default;
     }
-    Arc::new(build_registry(
-        &config,
-        state.client.clone(),
-        state.session.clone(),
-    ))
+    ready_registry(state, &config)
 }
 
 fn tool_result_response(result: mcp_types::tool::ToolResult) -> Value {
@@ -5952,6 +5953,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
@@ -6042,6 +6044,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
@@ -6334,6 +6337,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         }
@@ -6527,6 +6531,60 @@ mod tests {
             cache_identity_a,
             derive_http_caller_cache_identity(Some("different-subject"), None)
         );
+    }
+
+    /// The tools are described once for each kind of request, not again for
+    /// every call of the stateless protocol.
+    #[tokio::test]
+    async fn stateless_requests_of_one_kind_share_one_registry() {
+        let state = create_protocol_test_state();
+        let full = stateless_request_registry(&state, true).await;
+        assert!(!Arc::ptr_eq(&full, &state.registry));
+
+        // A connection that asked for fewer tools has a registry of its own.
+        let light = || ConfigOverride {
+            toolset: Some(Toolset::Light),
+            ..ConfigOverride::default()
+        };
+        let fewer =
+            run_with_config_override(light(), || stateless_request_registry(&state, true)).await;
+        assert!(!Arc::ptr_eq(&fewer, &full));
+        let again =
+            run_with_config_override(light(), || stateless_request_registry(&state, true)).await;
+        assert!(Arc::ptr_eq(&fewer, &again));
+        let listed = |registry: &Arc<ToolRegistry>| {
+            let state = state.clone();
+            let registry = registry.clone();
+            async move {
+                handle_list_tools_method(&state, Some(registry))
+                    .await
+                    .expect("tools/list")["tools"]
+                    .as_array()
+                    .expect("tools")
+                    .len()
+            }
+        };
+        assert!(listed(&fewer).await < listed(&full).await);
+
+        // A review credential shares nothing with anybody.
+        let review = || AuthOverride {
+            capsule_credential: Some("review-credential".to_string()),
+            ..AuthOverride::default()
+        };
+        let first =
+            run_with_auth_override(review(), || stateless_request_registry(&state, true)).await;
+        let second =
+            run_with_auth_override(review(), || stateless_request_registry(&state, true)).await;
+        assert!(!Arc::ptr_eq(&first, &second) && !Arc::ptr_eq(&first, &full));
+        assert_eq!(
+            first.default_tool_surface_profile(),
+            ToolSurfaceProfile::ReviewCredential
+        );
+
+        // None of them changed what everybody else gets.
+        let after = stateless_request_registry(&state, true).await;
+        assert!(Arc::ptr_eq(&full, &after));
+        assert_eq!(after.tool_surface_profile(), ToolSurfaceProfile::Default);
     }
 
     #[tokio::test]
@@ -7348,6 +7406,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
@@ -7814,6 +7873,7 @@ mod tests {
                 require_auth,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+                ready_registries: Arc::default(),
                 concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
@@ -8577,6 +8637,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+                ready_registries: Arc::default(),
                 concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
@@ -8602,6 +8663,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+                ready_registries: Arc::default(),
                 concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
@@ -8627,6 +8689,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+                ready_registries: Arc::default(),
                 concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
@@ -9458,6 +9521,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+                ready_registries: Arc::default(),
                 concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             };
@@ -9482,6 +9546,7 @@ mod tests {
                 require_auth: false,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+                ready_registries: Arc::default(),
                 concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             };
@@ -10111,6 +10176,7 @@ mod tests {
                 require_auth,
                 telemetry: AgenticTelemetry::new(client, session),
                 tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+                ready_registries: Arc::default(),
                 concurrency_semaphore: Arc::new(RequestSlots::new(8)),
                 metrics_handle: None,
             }
@@ -10749,6 +10815,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
@@ -10908,6 +10975,7 @@ mod tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
@@ -11161,6 +11229,7 @@ mod initialize_key_tests {
             require_auth: true,
             telemetry: AgenticTelemetry::new(client, session.clone()),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(slots)),
             metrics_handle: None,
         });
@@ -11751,6 +11820,7 @@ mod initialize_key_tests {
             require_auth: false,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         });
@@ -13385,6 +13455,7 @@ mod review_credential_http_tests {
             require_auth: true,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         };
@@ -13758,6 +13829,7 @@ mod off_folder_tests {
             require_auth: true,
             telemetry: AgenticTelemetry::new(client, session),
             tools_list_cache: Arc::new(RwLock::new(HashMap::new())),
+            ready_registries: Arc::default(),
             concurrency_semaphore: Arc::new(RequestSlots::new(8)),
             metrics_handle: None,
         })

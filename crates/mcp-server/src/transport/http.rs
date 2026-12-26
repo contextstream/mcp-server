@@ -2060,7 +2060,7 @@ async fn with_http_listing(
         async {
             // API definitions have no category.
             if category.is_none() && crate::server::lists_hosted_tools(registry) {
-                hosted_tools::http::tools(&state.client, &state.session).await
+                hosted_tools::http::tools(&state.client).await
             } else {
                 Arc::default()
             }
@@ -2134,7 +2134,7 @@ async fn call_api_tool(
     if registry.is_known_name(name) || !crate::server::lists_hosted_tools(registry) {
         return None;
     }
-    let tools = hosted_tools::http::tools(&state.client, &state.session).await;
+    let tools = hosted_tools::http::tools(&state.client).await;
     let tool = tools.iter().find(|tool| tool.name == name)?;
     let result = Box::pin(hosted_tools::run(
         &state.client,

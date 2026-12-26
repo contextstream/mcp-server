@@ -122,8 +122,9 @@ when the API runs them without a stream or an attachment. It keeps the list
 per credential for up to five minutes. Each call sends the arguments unchanged
 with the request's credential. The API decides each call.
 
-The tool catalog request carries the workspace ID when known. The initial
-call sends the tool arguments, workspace scope when known, and the repository
+The hosted server asks for the list without a workspace ID. A local server
+includes the workspace ID when known. On either connection, the initial call
+sends the tool arguments, workspace scope when known, and the repository
 identity for a streamed check. The stream uses a token for that call. Your API
 key authenticates the HTTP request. The client opens the API's WebSocket
 address without following redirects. The stream also carries the run details

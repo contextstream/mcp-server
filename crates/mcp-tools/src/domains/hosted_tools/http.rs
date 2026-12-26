@@ -2,12 +2,11 @@
 //! separately from stdio, where a failed refresh keeps the last good list.
 
 use super::{
-    off_by, parse_catalog_where, workspace_of, HostedTool, Transport, ENV_SWITCH, KNOWN_TTL,
-    LISTING_BUDGET, MAX_ENTRIES, UNREACHABLE_RETRY,
+    off_by, parse_catalog_where, HostedTool, Transport, ENV_SWITCH, KNOWN_TTL, LISTING_BUDGET,
+    MAX_ENTRIES, UNREACHABLE_RETRY,
 };
 use crate::domains::progress::credential_digest;
 use mcp_client::{ContextStreamClient, SentCredential};
-use mcp_session::SessionManager;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -73,7 +72,7 @@ fn listing(key: &str) -> Arc<Listing> {
 
 /// Definitions for this HTTP request, keyed by precisely the credential
 /// sent to the API, independent of the session and the registry.
-pub async fn tools(client: &ContextStreamClient, session: &SessionManager) -> Arc<Vec<HostedTool>> {
+pub async fn tools(client: &ContextStreamClient) -> Arc<Vec<HostedTool>> {
     if off_by(std::env::var(ENV_SWITCH).ok().as_deref()) {
         return Arc::default();
     }
@@ -86,9 +85,10 @@ pub async fn tools(client: &ContextStreamClient, session: &SessionManager) -> Ar
     };
     let entry = listing(&key);
     let read = entry.tools.get_or_init(|| async {
-        let workspace = workspace_of(client, session).await;
+        // A workspace can have an empty list of its own. This answer must
+        // hold for every session using the credential.
         let answer = client
-            .hosted_tools_catalog(workspace.as_deref(), LISTING_BUDGET)
+            .hosted_tools_catalog(None, LISTING_BUDGET)
             .await
             .ok()?;
         match answer.status {

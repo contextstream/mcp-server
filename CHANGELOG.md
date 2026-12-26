@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Hooks replace access tokens in captured text before sending it.** Tokens with an issuer's own mark, JSON web tokens and private key blocks become `[redacted-credential]`.
+
 ## 1.0.219
 
 - **With conversation saving switched off, hooks no longer store the text of replies.** Nor do they store what a notification says, or what a permission request or a failed tool call was given. `docs/data-handling.md` says what a hook's event can hold.

@@ -1472,8 +1472,8 @@ fn is_harness_notification(prompt: &str) -> bool {
         || prompt.contains("SYSTEM NOTIFICATION - NOT USER INPUT")
 }
 
-/// The turn's prompt as a single line, capped at the 500 characters the server
-/// keeps for a coordination summary. A harness notification is no summary:
+/// The turn's prompt as a single line, its credentials masked, capped at the
+/// 500 characters the server keeps for a coordination summary. A harness notification is no summary:
 /// the server keeps the session's last one. Sent as the task, "background
 /// command completed (exit code 0)" made unrelated agents look alike, and the
 /// coordination judge paired them on it.
@@ -1482,7 +1482,8 @@ fn prompt_task_summary(input: &Value) -> Option<String> {
     if is_harness_notification(prompt) {
         return None;
     }
-    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let masked = super::common::scrub_credential_tokens(prompt);
+    let collapsed = masked.split_whitespace().collect::<Vec<_>>().join(" ");
     (!collapsed.is_empty()).then(|| collapsed.chars().take(500).collect())
 }
 
@@ -1608,6 +1609,12 @@ mod tests {
         assert_eq!(prompt_task_summary(&serde_json::json!({})), None);
         let long = serde_json::json!({"prompt": "word ".repeat(300)});
         assert_eq!(prompt_task_summary(&long).unwrap().chars().count(), 500);
+        // Masked before the cut: what 500 characters leave of a token may no
+        // longer look like one.
+        let token = format!("{}{}", "ghp_", "a7Kq2Zr9".repeat(5));
+        let cut = serde_json::json!({"prompt": format!("{}{token}", "word ".repeat(97))});
+        let summary = prompt_task_summary(&cut).unwrap();
+        assert!(summary.ends_with("word [redacted-crede"), "{summary}");
         let notification = serde_json::json!({"prompt": "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"Rust gate\" completed (exit code 0)</summary>\n</task-notification>"});
         assert_eq!(prompt_task_summary(&notification), None);
     }

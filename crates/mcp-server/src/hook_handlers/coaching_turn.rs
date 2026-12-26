@@ -228,7 +228,7 @@ fn remember_reply_at(
     reply: &str,
     wait: Option<Duration>,
 ) {
-    let reply = prefix_within_bytes(reply.trim(), MAX_KEPT_BYTES).to_string();
+    let reply = kept(reply.trim());
     if reply.is_empty() {
         return;
     }
@@ -316,7 +316,7 @@ fn note_unsettled_send_at(
     let _ = with_state_within(path, now, Some(wait), |state| {
         if let Some(entry) = state.sessions.get_mut(session) {
             if entry.pending_reply.as_deref() == Some(reply) && entry.sent_with.is_none() {
-                entry.sent_with = Some(prefix_within_bytes(message, MAX_KEPT_BYTES).to_string());
+                entry.sent_with = Some(kept(message));
                 entry.updated_at = now.to_rfc3339();
             }
         }
@@ -388,12 +388,21 @@ pub struct Turn<'a> {
     pub assistant_message: &'a str,
 }
 
+/// `text` as it is kept and sent: its credentials masked, then cut.
+fn kept(text: &str) -> String {
+    prefix_within_bytes(
+        &super::common::scrub_credential_tokens(text),
+        MAX_KEPT_BYTES,
+    )
+    .to_string()
+}
+
 fn request_body(destination: &Destination<'_>, turn: &Turn<'_>) -> Value {
     let mut body = serde_json::json!({
         "session_id": turn.session_id,
         "turn_number": turn.turn_number,
-        "user_message": prefix_within_bytes(turn.user_message, MAX_KEPT_BYTES),
-        "assistant_message": prefix_within_bytes(turn.assistant_message, MAX_KEPT_BYTES),
+        "user_message": kept(turn.user_message),
+        "assistant_message": kept(turn.assistant_message),
     });
     if let Some(workspace_id) = destination.workspace_id {
         body["workspace_id"] = Value::String(workspace_id.to_string());

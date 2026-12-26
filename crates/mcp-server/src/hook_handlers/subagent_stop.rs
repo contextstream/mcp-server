@@ -11,7 +11,7 @@ use std::path::Path;
 
 use super::common::{
     create_plan, create_task, extract_cwd, keeps_replies, load_config, post_memory_event,
-    truncate_with_ellipsis,
+    scrub_credential_tokens, truncate_with_ellipsis,
 };
 use super::transcript_capture::mask_message;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
@@ -313,7 +313,7 @@ fn extract_tasks_from_input(input: &Value) -> Vec<String> {
     if let Some(array) = input.get("tasks").and_then(|value| value.as_array()) {
         for item in array {
             if let Some(text) = item.as_str() {
-                let normalized = normalize_task_line(text);
+                let normalized = normalize_task_line(&scrub_credential_tokens(text));
                 if !normalized.is_empty() {
                     tasks.push(normalized);
                 }
@@ -326,7 +326,7 @@ fn extract_tasks_from_input(input: &Value) -> Vec<String> {
                 .or_else(|| item.get("name"))
                 .and_then(|value| value.as_str())
             {
-                let normalized = truncate(text.trim(), 220);
+                let normalized = truncate(scrub_credential_tokens(text).trim(), 220);
                 if !normalized.is_empty() {
                     tasks.push(normalized);
                 }
@@ -341,7 +341,7 @@ fn extract_tasks_from_input(input: &Value) -> Vec<String> {
     {
         for item in array {
             if let Some(text) = item.as_str() {
-                let normalized = normalize_task_line(text);
+                let normalized = normalize_task_line(&scrub_credential_tokens(text));
                 if !normalized.is_empty() {
                     tasks.push(normalized);
                 }

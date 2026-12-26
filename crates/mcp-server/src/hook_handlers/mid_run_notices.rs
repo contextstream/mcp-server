@@ -2212,22 +2212,19 @@ pub(crate) fn reset_prompt_standing_window(input: &Value, cwd: &str) {
     let _ = update_session_entry(&key, forget_standing_window);
 }
 
+/// What the session was asked, or its brief: one line of at most 500
+/// characters, its credentials masked.
 fn initial_task_summary(input: &Value, cwd: &str) -> Option<String> {
-    for key in ["prompt", "lastUserInput"] {
-        if let Some(raw) = input.get(key).and_then(Value::as_str) {
-            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !collapsed.is_empty() {
-                return Some(collapsed.chars().take(500).collect());
-            }
-        }
-    }
-    if let Some(brief) = read_brief_snippet(cwd) {
-        let collapsed = brief.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() {
-            return Some(collapsed.chars().take(500).collect());
-        }
-    }
-    None
+    let summary = |text: &str| {
+        let masked = common::scrub_credential_tokens(text);
+        let collapsed = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!collapsed.is_empty()).then(|| collapsed.chars().take(500).collect::<String>())
+    };
+    ["prompt", "lastUserInput"]
+        .iter()
+        .filter_map(|key| input.get(*key).and_then(Value::as_str))
+        .find_map(summary)
+        .or_else(|| read_brief_snippet(cwd).as_deref().and_then(summary))
 }
 
 /// `hook mid-run-notices`: the `PreToolUse` hook setup installs for Codex,

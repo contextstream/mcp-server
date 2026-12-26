@@ -1050,6 +1050,7 @@ async fn capture_plan_inner(
     plan_file_path: Option<&str>,
     host_session_id: Option<&str>,
 ) -> Option<PlanCapture> {
+    let plan_markdown = &scrub_credential_tokens(plan_markdown);
     let parsed = parse_plan_markdown(plan_markdown);
     let sha = sha256_hex(plan_markdown.as_bytes());
     let key = sha256_hex(plan_file_path.unwrap_or(&parsed.title).as_bytes());

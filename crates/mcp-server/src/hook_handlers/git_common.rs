@@ -408,7 +408,7 @@ pub fn parse_commit_log(raw: &str) -> Option<CommitInfo> {
     Some(CommitInfo {
         sha,
         committed_at: next_field(),
-        message: next_field(),
+        message: next_field().map(|subject| super::common::scrub_credential_tokens(&subject)),
         ..Default::default()
     })
 }
@@ -924,6 +924,16 @@ mod tests {
             Some("2026-06-19T10:00:00+00:00")
         );
         assert_eq!(info.message.as_deref(), Some("Add analytical engine"));
+    }
+
+    #[test]
+    fn a_commit_subject_holds_no_access_token() {
+        let token = format!("{}{}", "ghp_", "a7Kq2Zr9".repeat(5));
+        let raw = format!("abc1234\u{1f}2026-12-01T00:00:00Z\u{1f}Drop {token} from CI");
+        assert_eq!(
+            parse_commit_log(&raw).unwrap().message.as_deref(),
+            Some("Drop [redacted-credential] from CI")
+        );
     }
 
     #[test]

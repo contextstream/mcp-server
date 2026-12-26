@@ -1,7 +1,8 @@
 //! Where the person has switched conversation saving off, no hook stores what
 //! they or an agent said: in no transcript, and in no event, plan or task
 //! made from it. An event still says which hook, tool and kind it was. Where
-//! saving is on, an event masks what a saved conversation masks.
+//! saving is on, an event masks what a saved conversation masks, and no hook
+//! sends an access token.
 //!
 //! The built binary, run as an editor runs it, with a stand-in API.
 #![cfg(unix)]
@@ -203,6 +204,7 @@ impl Machine {
             .env("CONTEXTSTREAM_API_KEY", "cs_test_none")
             .env("CONTEXTSTREAM_API_URL", &self.url)
             .env("CONTEXTSTREAM_WATCH", "0")
+            .env("CONTEXTSTREAM_COACHING_TURNS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -619,6 +621,215 @@ async fn no_hook_at_all_stores_words_where_saving_is_off() {
         .map(|(hook, _, off)| (hook, off.stored_words()))
         .collect();
     assert!(stored.is_empty(), "stored where saving is off: {stored:#?}");
+}
+
+/// What every token below is made of, and how each begins: also a part that a
+/// cut left of one is found by it.
+const TOKEN_BODY: &str = "a7Kq2Zr9";
+const TOKEN_START: &str = "a7Kq";
+
+/// Access tokens of several issuers and a private key, made up, one behind
+/// the other for longer than any text that is sent: every cut to a length
+/// falls in the middle of them.
+fn tokens() -> String {
+    let title = ["PRIVATE", "KEY"].join(" ");
+    let mut one_of_each: Vec<String> = [("ghp_", 5), ("sk-ant-", 6), ("npm_", 5), ("sk-", 6)]
+        .into_iter()
+        .map(|(mark, times)| format!("{mark}{}", TOKEN_BODY.repeat(times)))
+        .collect();
+    let line = TOKEN_BODY.repeat(8);
+    one_of_each.push(format!(
+        "\n-----BEGIN {title}-----\n{line}\n{line}\n-----END {title}-----\n"
+    ));
+    one_of_each.join(" ").repeat(48)
+}
+
+/// `value` with [`tokens`] behind each of [`WORDS`] in it.
+fn with_tokens(value: &Value) -> Value {
+    match value {
+        Value::String(text) => match WORDS.into_iter().find(|word| text.contains(word)) {
+            Some(word) => json!(text.replacen(word, &format!("{word} {}", tokens()), 1)),
+            None => value.clone(),
+        },
+        Value::Array(items) => items.iter().map(with_tokens).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| (name.clone(), with_tokens(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        _ => value.clone(),
+    }
+}
+
+impl Machine {
+    /// One whose session files hold [`tokens`] too.
+    async fn with_tokens() -> Self {
+        let machine = Self::new().await;
+        for file in ["session.jsonl", "subagent.jsonl"] {
+            let path = machine.home.join(file);
+            let lines: Vec<String> = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|line| with_tokens(&serde_json::from_str(line).unwrap()).to_string())
+                .collect();
+            std::fs::write(path, lines.join("\n")).unwrap();
+        }
+        machine
+    }
+
+    /// The requests that hold a part of a token.
+    fn sent_tokens(&self) -> Vec<String> {
+        self.asked()
+            .iter()
+            .filter_map(|asked| {
+                let at = asked.text.find(TOKEN_START)?;
+                let from = asked.text[..at]
+                    .char_indices()
+                    .rev()
+                    .nth(60)
+                    .map_or(0, |(from, _)| from);
+                Some(format!("{}: {}", asked.call, &asked.text[from..at]))
+            })
+            .collect()
+    }
+
+    /// Wait for a request that `wanted` is true of: some are sent by a
+    /// process of their own.
+    async fn wait_for(&self, what: &str, wanted: impl Fn(&Asked) -> bool) -> Asked {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(asked) = self.asked().into_iter().find(&wanted) {
+                return asked;
+            }
+            assert!(Instant::now() < until, "{what}: {:?}", self.asked());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+const MASK: &str = "[redacted-credential]";
+
+/// Whatever a hook is given, and wherever it cuts it, no part of an access
+/// token leaves the machine. What stands beside the token is sent as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_hook_at_all_sends_an_access_token() {
+    let hooks: Vec<String> = HOOKS
+        .iter()
+        .map(|(name, _)| name.to_string())
+        .chain(HookHost::ALL.into_iter().flat_map(|host| {
+            HostEvent::ALL
+                .into_iter()
+                .map(move |event| host.hook_name(event))
+        }))
+        .collect();
+    let ran: Vec<(String, Machine)> = futures::stream::iter(hooks)
+        .map(|hook| async move {
+            let machine = Machine::with_tokens().await;
+            let input = with_tokens(&everything(&hook, &machine));
+            machine.run(&hook, &input, None).await;
+            (hook, machine)
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    for (hook, machine) in &ran {
+        if stores_words(hook) {
+            machine
+                .wait_for(hook, |asked| {
+                    asked.holds(MASK) && WORDS.iter().any(|word| asked.holds(word))
+                })
+                .await;
+        }
+    }
+    let sent: Vec<_> = ran
+        .iter()
+        .filter(|(_, machine)| !machine.sent_tokens().is_empty())
+        .map(|(hook, machine)| (hook, machine.sent_tokens()))
+        .collect();
+    assert!(sent.is_empty(), "sent a token: {sent:#?}");
+}
+
+/// An approved plan is saved with its steps, a session's brief is what its
+/// first request for notices says it is about, a tool's error is stored, and
+/// a reply is sent with the prompt that answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plans_briefs_errors_and_answered_replies_hold_no_access_token() {
+    let plan = Machine::new().await;
+    let text = format!(
+        "# {TOOL} {0}\n\n## Steps\n\n1. {TOOL} {0}\n2. then the rest\n",
+        tokens()
+    );
+    plan.run(
+        "post-tool-use",
+        &json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode",
+            "tool_input": {"plan": text}, "tool_response": {"plan": text}}),
+        None,
+    )
+    .await;
+    let saved = plan
+        .wait_for("the plan", |asked| asked.call == "POST /api/v1/plans")
+        .await;
+    assert!(saved.holds(TOOL) && saved.holds(MASK), "{saved:?}");
+    assert_eq!(plan.sent_tokens(), Vec::<String>::new());
+
+    let brief = Machine::new().await;
+    std::fs::write(
+        brief.repo.join("brief.md"),
+        format!("{NOTICE} {}", tokens()),
+    )
+    .unwrap();
+    brief
+        .run(
+            "mid-run-notices",
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": "git status"}}),
+            None,
+        )
+        .await;
+    let asked = brief
+        .wait_for("the brief", |asked| asked.holds(NOTICE))
+        .await;
+    assert!(asked.holds(MASK), "{asked:?}");
+    assert_eq!(brief.sent_tokens(), Vec::<String>::new());
+
+    let failed = Machine::new().await;
+    failed
+        .run(
+            "post-tool-use-failure",
+            &json!({"hook_event_name": "PostToolUseFailure", "tool_name": "Bash",
+                "tool_input": {"command": format!("deploy {}", tokens())},
+                "error": format!("{TOOL} {}", tokens())}),
+            None,
+        )
+        .await;
+    assert!(failed.events()[0].1.to_string().contains(MASK));
+    assert_eq!(failed.sent_tokens(), Vec::<String>::new());
+
+    // The prompt comes after the reply: `stop` keeps it for that.
+    for (reply, prompt) in [
+        ("stop", "user-prompt-submit"),
+        ("codex-notify", "codex-notify"),
+    ] {
+        let turn = Machine::new().await;
+        for hook in [reply, prompt] {
+            let input = with_tokens(&everything(hook, &turn));
+            turn.run(hook, &input, None).await;
+        }
+        let sent = turn
+            .wait_for("the turn", |asked| {
+                asked.body["user_message"].is_string()
+                    && asked.body["assistant_message"].is_string()
+            })
+            .await;
+        for (field, word) in [("user_message", PROMPT), ("assistant_message", REPLY)] {
+            let text = sent.body[field].as_str().unwrap();
+            assert!(
+                text.contains(word) && text.contains(MASK),
+                "{field}: {text}"
+            );
+        }
+        assert_eq!(turn.sent_tokens(), Vec::<String>::new(), "{prompt}");
+    }
 }
 
 const KEY: &str = "cbiq_madeup_1";

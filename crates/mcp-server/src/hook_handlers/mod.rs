@@ -3,6 +3,7 @@
 //! Each handler reads JSON from stdin, processes it, and writes JSON to stdout.
 //! These replace the previous bash/curl scripts with fast, native Rust handlers.
 
+mod access_tokens;
 pub(crate) mod answer;
 pub mod antigravity;
 mod capsule_intent;

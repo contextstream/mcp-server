@@ -130,7 +130,7 @@ fn socket_path(host_session: &str) -> Option<PathBuf> {
 pub(super) fn init_arguments(config: &ApiConfig, cwd: &str, prompt: &str) -> Value {
     let mut args = json!({
         "folder_path": cwd,
-        "context_hint": prompt,
+        "context_hint": super::common::scrub_credential_tokens(prompt),
         "auto_index": false,
         "auto_update": false,
         "skip_project_creation": true,
@@ -608,6 +608,11 @@ mod tests {
         assert_eq!(
             args["context_hint"],
             "Where is the retry policy configured?"
+        );
+        let token = format!("{}{}", "ghp_", "a7Kq2Zr9".repeat(5));
+        assert_eq!(
+            init_arguments(&config, "/work", &format!("push with {token}"))["context_hint"],
+            "push with [redacted-credential]"
         );
         assert_eq!(args["workspace_id"], "11111111-1111-4111-8111-111111111111");
         assert!(args.get("project_id").is_none(), "{args}");

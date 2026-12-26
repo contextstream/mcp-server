@@ -1101,7 +1101,7 @@ pub async fn post_memory_event(config: &ApiConfig, title: &str, content: Value, 
         "tags".to_string(),
         Value::Array(
             tags.iter()
-                .map(|t| Value::String((*t).to_string()))
+                .map(|t| Value::String(scrub_credential_tokens(t)))
                 .collect(),
         ),
     );
@@ -1308,10 +1308,14 @@ fn is_boundary(c: Option<char>) -> bool {
 }
 
 /// Redact credential-shaped tokens that must never be persisted anywhere:
-/// API keys (`cbiq_…`), setup tokens (`cbst_…`), and the one-time secret in a
-/// guest claim link's fragment (`…/claim#h=<secret>`).
+/// API keys (`cbiq_…`), setup tokens (`cbst_…`), the one-time secret in a
+/// guest claim link's fragment (`…/claim#h=<secret>`), and the access tokens
+/// and private keys of other issuers ([`super::access_tokens`]).
+///
+/// Every text a hook sends goes through this, before it is cut to a length:
+/// what a cut leaves of a token may no longer look like one.
 pub fn scrub_credential_tokens(text: &str) -> String {
-    scrub_claim_fragments(&scrub_key_tokens(text))
+    super::access_tokens::mask_access_tokens(&scrub_claim_fragments(&scrub_key_tokens(text)))
 }
 
 /// [`scrub_credential_tokens`] for each text in `value`, before it is

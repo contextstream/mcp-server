@@ -1391,7 +1391,8 @@ async fn create_transcript_with_retries(
 fn message_payload(message: &PendingTranscriptMessage) -> Value {
     let mut payload = serde_json::json!({
         "role": message.role,
-        "content": message.content,
+        // Again: a message may have waited since an older version queued it.
+        "content": scrub_credential_tokens(&message.content),
         "timestamp": message.timestamp,
     });
     if let Some(tool_calls) = &message.tool_calls {

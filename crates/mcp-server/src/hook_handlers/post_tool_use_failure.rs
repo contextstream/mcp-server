@@ -48,7 +48,8 @@ pub async fn handle() -> Result<()> {
         return Ok(());
     }
 
-    let error_text = extract_error_text(&input);
+    // Masked before its first words become the failure's class, which is sent.
+    let error_text = super::common::scrub_credential_tokens(&extract_error_text(&input));
     // A shell command that failed goes in the session's journal, which is
     // kept on this machine and only where it is turned on (`journal`).
     if let (Some(session), Some(command)) = (

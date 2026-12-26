@@ -214,6 +214,9 @@ pub(crate) struct MidRunSessionState {
     /// it as new.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub self_authored_titles: Vec<String>,
+    /// What the session's person ordered it to do on the Agent Hub.
+    #[serde(default, skip_serializing_if = "super::orders::Ordered::is_empty")]
+    pub ordered: super::orders::Ordered,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -241,7 +244,7 @@ fn lent_notice_is_back(lent: &LentNotice, now_ms: u64) -> bool {
 }
 
 #[cfg(unix)]
-fn process_is_running(pid: u32) -> bool {
+pub(super) fn process_is_running(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -254,7 +257,7 @@ fn process_is_running(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn process_is_running(_pid: u32) -> bool {
+pub(super) fn process_is_running(_pid: u32) -> bool {
     true
 }
 
@@ -323,6 +326,39 @@ fn drop_shown(entry: &mut MidRunSessionState, shown: &[String]) {
         .retain(|lent| without_shown(&lent.notice, shown).is_some());
 }
 
+/// The agent is about to be shown the notice `id`, whatever waits for its next
+/// tool call. `false`: it was shown it before. A poll records a notice when it
+/// fetches it, so one that still waits was not shown.
+pub(super) fn take_unshown(entry: &mut MidRunSessionState, id: &str) -> bool {
+    let is_it = |block: String| block_token(&block) == id;
+    let was_fetched = entry.delivered_notice_ids.iter().any(|known| known == id);
+    let still_waits = entry
+        .pending
+        .iter()
+        .chain(entry.lent.iter().map(|lent| &lent.notice))
+        .flat_map(|notice| tagged_blocks(notice))
+        .any(is_it);
+    push_bounded(
+        &mut entry.delivered_notice_ids,
+        id.to_string(),
+        MAX_DELIVERED_IDS,
+    );
+    drop_shown(entry, &[id.to_string()]);
+    still_waits || !was_fetched
+}
+
+/// The agent was shown the notices `ids`, and the API could not be told: the
+/// next poll tells it.
+pub(super) fn confirm_later(entry: &mut MidRunSessionState, ids: &[String]) {
+    for id in ids {
+        push_bounded(
+            &mut entry.pending_delivered_confirm,
+            id.clone(),
+            MAX_DELIVERED_IDS,
+        );
+    }
+}
+
 /// A run the session reported with `progress`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReportedRun {
@@ -365,14 +401,14 @@ fn sessions_dir() -> Option<PathBuf> {
     state_dir().map(|dir| dir.join("mid-run-notices"))
 }
 
-fn session_path(key: &str) -> Option<PathBuf> {
+pub(super) fn session_path(key: &str) -> Option<PathBuf> {
     // Keys are sha256 hex; anything else never names a file.
     (key.len() == 64 && key.chars().all(|c| c.is_ascii_hexdigit()))
         .then(|| sessions_dir().map(|dir| dir.join(format!("{key}.json"))))
         .flatten()
 }
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -398,7 +434,7 @@ pub(crate) fn mid_run_notices_enabled() -> bool {
         .is_ok_and(|value| value.trim().eq_ignore_ascii_case("false"))
 }
 
-fn push_bounded(vec: &mut Vec<String>, item: String, max_len: usize) {
+pub(super) fn push_bounded(vec: &mut Vec<String>, item: String, max_len: usize) {
     if !vec.contains(&item) {
         if vec.len() >= max_len {
             let drain = vec.len() + 1 - max_len;
@@ -421,7 +457,7 @@ fn read_session_entry(path: &Path) -> Option<MidRunSessionState> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn read_session_entry_fast(key: &str) -> Option<MidRunSessionState> {
+pub(super) fn read_session_entry_fast(key: &str) -> Option<MidRunSessionState> {
     read_session_entry(&session_path(key)?)
 }
 
@@ -438,7 +474,7 @@ fn update_session_entry<T>(
 /// session-start and prompt hooks wait as released). `None`, and nothing
 /// changed, when another process holds the state past that: the hook records
 /// or shows nothing this time, and what waits is left for the next hook.
-fn update_session_entry_for_hook<T>(
+pub(super) fn update_session_entry_for_hook<T>(
     input: &Value,
     key: &str,
     update: impl FnOnce(&mut MidRunSessionState) -> T,
@@ -450,7 +486,7 @@ fn update_session_entry_for_hook<T>(
 /// [`update_session_entry`] for a hook with a time limit: with `wait`, `None`
 /// and nothing changed when another process holds the session's state for
 /// longer than that.
-fn update_session_entry_within<T>(
+pub(super) fn update_session_entry_within<T>(
     key: &str,
     wait: Option<Duration>,
     update: impl FnOnce(&mut MidRunSessionState) -> T,
@@ -460,16 +496,17 @@ fn update_session_entry_within<T>(
 
 /// Who writes a session's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Writer {
+pub(super) enum Writer {
     /// The session: a hook of it, a process one started, or its server.
     Session,
-    /// The catch-up of `contextstream-mcp watch`. When the session last wrote
+    /// The catch-up of `contextstream-mcp watch`, and what waits beside a
+    /// session to wake it (`super::orders`). When the session last wrote
     /// stays as it is; a state from before that was written down counts from
     /// now, so the watcher leaves it after its window at most.
     Watcher,
 }
 
-fn write_session_entry<T>(
+pub(super) fn write_session_entry<T>(
     writer: Writer,
     key: &str,
     wait: Option<Duration>,
@@ -2242,6 +2279,10 @@ pub async fn handle_notice_hook() -> anyhow::Result<()> {
         .get("tool_name")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // Its person stopped it on the Agent Hub: no call goes on.
+    if let Some(refused) = super::orders::refusal(&input, &cwd).await {
+        return super::write_stdout_json(&refused);
+    }
     super::run_progress::tool_started(&input, &cwd, tool);
     if let Some(args) = input.get("tool_input") {
         observe_tool_args(&input, &cwd, args);
@@ -3120,6 +3161,8 @@ fn start_background_poll(input: &Value, cwd: &str, key: &str, editor: &str, firs
         "state_key": key,
         "editor": editor,
         "first_poll": first_poll,
+        // Only the hook knows which client runs it.
+        "carries": super::orders::Carries::of(input).map(super::orders::Carries::word),
         "input": Value::Object(fields),
     });
     spawn_detached_hook(BACKGROUND_POLL_HOOK, &job);
@@ -3359,21 +3402,34 @@ pub async fn run_background_poll() -> anyhow::Result<()> {
     let resolved = resolve_hook_scope(&input, cwd);
     let config = resolved.config.clone();
     if config.is_configured() {
-        let prior_cursor = read_session_entry_fast(key).and_then(|e| e.last_cursor);
-        let body = poll_request_body(
+        let prior = read_session_entry_fast(key).unwrap_or_default();
+        let mut body = poll_request_body(
             &input,
             cwd,
             key,
             editor,
             &resolved,
             first_poll,
-            prior_cursor.as_deref(),
+            prior.last_cursor.as_deref(),
         );
-        if let Some((raw_context, complete, next_cursor)) = fetch_poll_context(&config, &body).await
-        {
+        let asked = now_unix_ms();
+        // What the session's client does with a stop, for a session with an id
+        // of its client's: what holds it must hold no other in its folder.
+        let carries = job
+            .get("carries")
+            .and_then(Value::as_str)
+            .and_then(super::orders::Carries::from_word)
+            .filter(|_| resolved.host_session_id.is_some());
+        if let Some(body) = body.as_object_mut() {
+            prior.ordered.says(carries, asked).add_to(body);
+        }
+        if let Some(polled) = fetch_poll_context(&config, &body).await {
             let _ = update_session_entry(key, |entry| {
-                if let Some(cursor) = next_cursor {
+                if let Some(cursor) = polled.next_cursor {
                     entry.last_cursor = Some(cursor);
+                }
+                if let Some(orders) = &polled.orders {
+                    super::orders::polled(entry, orders, asked);
                 }
                 if entry.host_session_id.is_none() {
                     entry.host_session_id = resolved.host_session_id.clone();
@@ -3382,7 +3438,7 @@ pub async fn run_background_poll() -> anyhow::Result<()> {
                     entry.api_session_id = resolved.coordination_session_id.clone();
                 }
                 entry.editor = Some(editor.to_string());
-                queue_polled_context(entry, &raw_context, complete);
+                queue_polled_context(entry, &polled.context, polled.complete);
             });
         }
         flush_pending_delivered_confirms(
@@ -3401,12 +3457,19 @@ pub async fn run_background_poll() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The hook context text, whether it is complete (served from the API's
-/// context cache rather than its cache-miss fallback), and optional cursor.
-async fn fetch_poll_context(
-    config: &ApiConfig,
-    body: &Value,
-) -> Option<(String, bool, Option<String>)> {
+/// What the API answers a poll.
+struct Polled {
+    /// The hook context text.
+    context: String,
+    /// Whether it was served from the API's context cache rather than its
+    /// cache-miss fallback.
+    complete: bool,
+    next_cursor: Option<String>,
+    /// What the session's person ordered it to do, where the poll asked.
+    orders: Option<Vec<super::orders::Order>>,
+}
+
+async fn fetch_poll_context(config: &ApiConfig, body: &Value) -> Option<Polled> {
     let response = super::api_http_client()
         .post(format!("{}/api/v1/context/hook", config.api_url))
         .header("X-API-Key", &config.api_key)
@@ -3429,7 +3492,13 @@ async fn fetch_poll_context(
                 .or_else(|| d.get("cursor"))
         })
         .and_then(json_cursor_string);
-    Some((context, complete, next_cursor))
+    let orders = payload.get("data").and_then(super::orders::Order::all_in);
+    Some(Polled {
+        context,
+        complete,
+        next_cursor,
+        orders,
+    })
 }
 
 fn json_cursor_string(value: &Value) -> Option<String> {
@@ -3453,7 +3522,7 @@ fn hook_context_of(payload: &Value) -> Option<(String, bool)> {
 /// Two-phase `delivered` confirmation sent ONLY AFTER a hook printed the notice.
 /// Never auto-acks; includes `workspace_id`, `device_id`, and `session_id`
 /// (honoring #309 workspace home-primary routing).
-async fn mark_notices_delivered(
+pub(super) async fn mark_notices_delivered(
     config: &ApiConfig,
     notice_ids: &[String],
     session_id: Option<&str>,
@@ -3617,15 +3686,13 @@ pub async fn poll_active_sessions_for_watch() {
                 state.last_cursor.as_deref(),
             );
             body["catch_up"] = Value::Bool(true);
-            if let Some((raw_context, complete, next_cursor)) =
-                fetch_poll_context(&resolved.config, &body).await
-            {
+            if let Some(polled) = fetch_poll_context(&resolved.config, &body).await {
                 let _ = write_session_entry(Writer::Watcher, &key, None, |entry| {
                     entry.last_catch_up_unix_ms = now_unix_ms();
-                    if let Some(cursor) = next_cursor {
+                    if let Some(cursor) = polled.next_cursor {
                         entry.last_cursor = Some(cursor);
                     }
-                    queue_polled_context(entry, &raw_context, complete);
+                    queue_polled_context(entry, &polled.context, polled.complete);
                 });
             }
         }
@@ -3679,6 +3746,7 @@ fn prune_stale_sessions() {
         if age().is_some_and(|age| age > MAX_SESSION_AGE) {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("lock"));
+            let _ = std::fs::remove_file(super::orders::seat_of(&path));
             let _ = std::fs::remove_file(standing_reset_marker(&path));
         }
     }

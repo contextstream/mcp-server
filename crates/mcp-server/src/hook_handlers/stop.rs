@@ -111,8 +111,10 @@ pub async fn handle() -> Result<()> {
         workspace_id: transcript_config.workspace_id.clone(),
         project_id: transcript_config.project_id.clone(),
     };
-    // The turn is over: this session's runs wait on a person.
+    // The turn is over: this session's runs wait on a person, and it can be
+    // woken from the Agent Hub.
     super::run_progress::turn_ended(&input, &cwd);
+    super::orders::reply_over(&input, &cwd);
     // Keep the reply for the coaching loop; the next prompt hook sends it
     // with the person's answer (see `coaching_turn`). Kept before anything
     // goes over the network, so that a slow API does not cost it. Not of a

@@ -65,6 +65,14 @@ pub struct HookCommand {
     /// Timeout in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+
+    /// Runs in the background, and wakes the session when it ends with 2.
+    #[serde(
+        rename = "asyncRewake",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub async_rewake: Option<bool>,
 }
 
 /// Complete hooks configuration matching Claude Code settings.json "hooks" key.
@@ -1877,6 +1885,11 @@ struct ClaudeHookSpec {
 }
 
 impl ClaudeHookSpec {
+    /// Whether the hook runs in the background and wakes the session.
+    fn wakes(&self) -> bool {
+        self.hook_name == crate::hook_handlers::WAIT_HOOK
+    }
+
     /// The matcher setup writes for this hook. For the PostToolUse hook that is
     /// `matcher` plus every ContextStream tool whose answer the hooks read
     /// (`run_progress::ANSWERS_READ`), from that one list: a tool the hook
@@ -1904,6 +1917,15 @@ struct JsonHookSpec {
     timeout: u64,
     matcher: Option<&'static str>,
     show_output: Option<bool>,
+}
+
+/// The hooks that setup writes for Claude Code on this kind of machine. What
+/// wakes a session does not run on Windows (`hook_handlers::orders`), so it is
+/// not set up there.
+fn claude_hook_specs(windows: bool) -> impl Iterator<Item = &'static ClaudeHookSpec> {
+    CLAUDE_HOOK_SPECS
+        .iter()
+        .filter(move |spec| !(windows && spec.wakes()))
 }
 
 const CLAUDE_HOOK_SPECS: &[ClaudeHookSpec] = &[
@@ -1955,6 +1977,15 @@ const CLAUDE_HOOK_SPECS: &[ClaudeHookSpec] = &[
         matcher: None,
         hook_name: "user-prompt-submit",
         timeout: 5,
+    },
+    // Waits beside the session, in the background, for what wakes it once it
+    // rests. It starts with each prompt and one stays per session: a stop
+    // hook would miss a session whose reply was interrupted or stopped.
+    ClaudeHookSpec {
+        event: ClaudeHookEvent::UserPromptSubmit,
+        matcher: None,
+        hook_name: crate::hook_handlers::WAIT_HOOK,
+        timeout: crate::hook_handlers::WAIT_LIMIT_S,
     },
     ClaudeHookSpec {
         event: ClaudeHookEvent::SessionStart,
@@ -2339,6 +2370,7 @@ fn claude_hook_handler_marked(
             command: super::codex_hooks::normalize_windows_executable_path(binary),
             args: Some(args),
             timeout: Some(timeout),
+            async_rewake: None,
         };
     }
     let command = hook_command_for_platform(binary, hook_name, false);
@@ -2355,6 +2387,7 @@ fn claude_hook_handler_marked(
         },
         args: None,
         timeout: Some(timeout),
+        async_rewake: None,
     }
 }
 
@@ -2442,15 +2475,17 @@ fn push_claude_hook(
     windows: bool,
     remote_checks: bool,
 ) {
+    let mut handler = claude_hook_handler_marked(
+        binary,
+        spec.hook_name,
+        spec.timeout,
+        windows,
+        remote_checks && spec.event == ClaudeHookEvent::PreToolUse,
+    );
+    handler.async_rewake = spec.wakes().then_some(true);
     let entry = HookEntry {
         matcher: spec.full_matcher(),
-        hooks: vec![claude_hook_handler_marked(
-            binary,
-            spec.hook_name,
-            spec.timeout,
-            windows,
-            remote_checks && spec.event == ClaudeHookEvent::PreToolUse,
-        )],
+        hooks: vec![handler],
     };
 
     match spec.event {
@@ -2702,7 +2737,7 @@ fn generate_contextstream_hooks_with(
     remote_checks: bool,
 ) -> ClaudeHooksConfig {
     let mut config = ClaudeHooksConfig::default();
-    for spec in CLAUDE_HOOK_SPECS {
+    for spec in claude_hook_specs(windows) {
         push_claude_hook(&mut config, *spec, binary, windows, remote_checks);
     }
     config
@@ -3080,7 +3115,7 @@ fn validate_claude_hook_specs_for_platform(
         }
     }
 
-    for spec in CLAUDE_HOOK_SPECS {
+    for spec in claude_hook_specs(windows) {
         let matches = hooks
             .get(claude_hook_event_name(spec.event))
             .and_then(Value::as_array)
@@ -3097,6 +3132,8 @@ fn validate_claude_hook_specs_for_platform(
                                             == Some("command")
                                             && command.get("timeout").and_then(Value::as_u64)
                                                 == Some(spec.timeout)
+                                            && command.get("asyncRewake").and_then(Value::as_bool)
+                                                == spec.wakes().then_some(true)
                                             && claude_handler_current_hook_name(command, windows)
                                                 == Some(spec.hook_name)
                                     })
@@ -3117,10 +3154,10 @@ fn validate_claude_hook_specs_for_platform(
             ));
         }
     }
-    if owned != CLAUDE_HOOK_SPECS.len() {
+    let required = claude_hook_specs(windows).count();
+    if owned != required {
         return Err(format!(
-            "found {owned} owned hook commands but the current schema requires {}",
-            CLAUDE_HOOK_SPECS.len()
+            "found {owned} owned hook commands but the current schema requires {required}"
         ));
     }
     Ok(owned)
@@ -3886,6 +3923,7 @@ mod tests {
                 ),
                 args: None,
                 timeout: Some(10),
+                async_rewake: None,
             }],
         };
 
@@ -3901,6 +3939,7 @@ mod tests {
                 command: "echo user hook".to_string(),
                 args: None,
                 timeout: None,
+                async_rewake: None,
             }],
         };
 
@@ -4388,7 +4427,7 @@ mod tests {
         let after = json!({ "hooks": Value::Object(hooks) });
         assert_eq!(
             validate_managed_hook_config(&Editor::ClaudeCode, &after).unwrap(),
-            CLAUDE_HOOK_SPECS.len()
+            claude_hook_specs(cfg!(windows)).count()
         );
     }
 
@@ -4399,7 +4438,7 @@ mod tests {
         });
         assert_eq!(
             validate_managed_hook_config(&Editor::ClaudeCode, &claude).unwrap(),
-            CLAUDE_HOOK_SPECS.len()
+            claude_hook_specs(cfg!(windows)).count()
         );
 
         let mut cursor = json!({
@@ -4697,10 +4736,13 @@ mod tests {
     #[test]
     fn test_user_prompt_submit_installs_one_prompt_hook() {
         let hooks = generate_contextstream_hooks(None);
+        // What waits to wake the session runs beside it, and answers nothing.
         let commands: Vec<&str> = hooks
             .user_prompt_submit
             .iter()
-            .flat_map(|entry| entry.hooks.iter().map(|hook| hook.command.as_str()))
+            .flat_map(|entry| entry.hooks.iter())
+            .filter(|hook| hook.async_rewake.is_none())
+            .map(|hook| hook.command.as_str())
             .collect();
 
         // `user-prompt-submit` carries the save routing; a second
@@ -6011,7 +6053,7 @@ mod windows_hook_shell_tests {
         let value: Value = serde_json::from_str(&json).expect("parse");
         let hooks = value.as_object().expect("hooks object");
         let handlers = handlers_of(hooks);
-        assert_eq!(handlers.len(), CLAUDE_HOOK_SPECS.len());
+        assert_eq!(handlers.len(), claude_hook_specs(true).count());
         for handler in &handlers {
             assert_eq!(handler["command"], WIN_BINARY);
             assert!(claude_handler_current_hook_name(handler, true).is_some());
@@ -6019,8 +6061,45 @@ mod windows_hook_shell_tests {
         }
         assert_eq!(
             validate_claude_hook_specs_for_platform(hooks, &win_managed(), true),
-            Ok(CLAUDE_HOOK_SPECS.len())
+            Ok(claude_hook_specs(true).count())
         );
+    }
+
+    #[test]
+    fn what_wakes_a_session_runs_beside_it_and_not_on_windows() {
+        let waiters = |windows| -> Vec<Value> {
+            let config = generate_contextstream_hooks_for_platform("contextstream-mcp", windows);
+            let hooks = serde_json::to_value(config).expect("serialize");
+            handlers_of(hooks.as_object().unwrap())
+                .into_iter()
+                .filter(|handler| handler.get("asyncRewake").is_some())
+                .collect()
+        };
+        assert!(waiters(true).is_empty());
+        let waiters = waiters(false);
+        assert_eq!(waiters.len(), 1, "{waiters:#?}");
+        assert_eq!(waiters[0]["asyncRewake"], true);
+        assert_eq!(waiters[0]["timeout"], 12 * 60 * 60);
+        assert!(waiters[0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(" hook wait-for-orders "));
+    }
+
+    /// One that lost its mark would hold each prompt until it ends.
+    #[test]
+    fn a_waiter_that_does_not_run_beside_the_session_is_not_current() {
+        let managed = PathBuf::from("contextstream-mcp");
+        let config = generate_contextstream_hooks_for_platform("contextstream-mcp", false);
+        let mut hooks = serde_json::to_value(config).expect("serialize");
+        let hooks = hooks.as_object_mut().unwrap();
+        assert!(validate_claude_hook_specs_for_platform(hooks, &managed, false).is_ok());
+        for group in hooks["UserPromptSubmit"].as_array_mut().unwrap() {
+            for handler in group["hooks"].as_array_mut().unwrap() {
+                handler.as_object_mut().unwrap().remove("asyncRewake");
+            }
+        }
+        assert!(validate_claude_hook_specs_for_platform(hooks, &managed, false).is_err());
     }
 
     #[test]
@@ -6050,7 +6129,7 @@ mod windows_hook_shell_tests {
             let managed = PathBuf::from(binary);
             assert_eq!(
                 validate_claude_hook_specs_for_platform(hooks, &managed, windows),
-                Ok(CLAUDE_HOOK_SPECS.len()),
+                Ok(claude_hook_specs(windows).count()),
                 "{value:#}"
             );
             let mut marked = Vec::new();
@@ -6168,13 +6247,13 @@ mod windows_hook_shell_tests {
 
         assert_eq!(
             validate_claude_hook_specs_for_platform(&hooks, &win_managed(), true),
-            Ok(CLAUDE_HOOK_SPECS.len())
+            Ok(claude_hook_specs(true).count())
         );
         let owned: Vec<Value> = handlers_of(&hooks)
             .into_iter()
             .filter(|handler| is_owned_claude_handler_for_platform(handler, &win_managed(), true))
             .collect();
-        assert_eq!(owned.len(), CLAUDE_HOOK_SPECS.len());
+        assert_eq!(owned.len(), claude_hook_specs(true).count());
         assert!(owned
             .iter()
             .all(|handler| handler["command"] == WIN_BINARY && handler.get("args").is_some()));
@@ -6213,9 +6292,9 @@ mod windows_hook_shell_tests {
         migrate_windows(&mut hooks);
         assert_eq!(
             validate_claude_hook_specs_for_platform(&hooks, &win_managed(), true),
-            Ok(CLAUDE_HOOK_SPECS.len())
+            Ok(claude_hook_specs(true).count())
         );
-        assert_eq!(handlers_of(&hooks).len(), CLAUDE_HOOK_SPECS.len());
+        assert_eq!(handlers_of(&hooks).len(), claude_hook_specs(true).count());
     }
 
     #[test]
@@ -6290,7 +6369,7 @@ mod windows_hook_shell_tests {
         let value: Value = serde_json::from_str(&after_first).unwrap();
         assert_eq!(
             validate_managed_hook_config(&Editor::ClaudeCode, &value),
-            Ok(CLAUDE_HOOK_SPECS.len())
+            Ok(claude_hook_specs(cfg!(windows)).count())
         );
         assert!(after_first.contains("echo mine"));
         assert!(!repaired_again);

@@ -3002,6 +3002,13 @@ pub async fn handle() -> Result<()> {
     let tool = extract_tool_name(&input);
     let tool_input = extract_tool_input(&input);
     let cwd = extract_cwd(&input);
+    // The session's person stopped it on the Agent Hub. That goes ahead of
+    // every rule here, and of the deadline, which could answer with an allow.
+    if matches!(editor, EditorFormat::Claude) {
+        if let Some(refused) = super::orders::refusal(&input, &cwd).await {
+            return super::write_stdout_json(&refused);
+        }
+    }
     let mcp_server_name = extract_mcp_server_name(&input);
     let normalized_contextstream_tool = normalize_contextstream_tool_name(&tool);
     let tool_lower = tool.to_ascii_lowercase();

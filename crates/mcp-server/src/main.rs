@@ -1181,7 +1181,14 @@ fn main() -> Result<()> {
     }
 
     setup::account_switch::allow_switch(cli.switch_account);
-    setup_logging(cli.verbose, cli.quiet);
+    // What the waiter writes to stderr is what its agent reads: no log there.
+    let is_waiter = matches!(
+        &cli.command,
+        Some(Commands::Hook { name, .. }) if name == mcp_server::hook_handlers::WAIT_HOOK
+    );
+    if !is_waiter {
+        setup_logging(cli.verbose, cli.quiet);
+    }
     restore_default_sigpipe(&cli.command);
     exit_on_unwritable_output(&cli.command);
     silence_stdout_when_quiet(cli.quiet, &cli.command);

@@ -594,6 +594,9 @@ struct ApiConfig {
     /// What the person said about saving this conversation, as the hooks know
     /// it (`super::save_choice`).
     said: Option<super::save_choice::Choice>,
+    /// What the hooks do with a stop from the Agent Hub, and when the person
+    /// last typed (`super::orders`).
+    orders: super::orders::Says,
 }
 
 /// The hook context as the prompt hook has it.
@@ -783,6 +786,13 @@ pub async fn handle() -> Result<()> {
         super::mid_run_notices::hook_state_wait(&input)
             .map(|wait| wait_before_answer(deadline, wait)),
     );
+    // Whatever they stopped on the Agent Hub before goes on now.
+    let orders = super::orders::prompt_submitted(
+        &input,
+        &extract_cwd(&input),
+        super::mid_run_notices::hook_state_wait(&input)
+            .map(|wait| wait_before_answer(deadline, wait)),
+    );
 
     if !reminder_enabled {
         answer::give(empty_answer(editor));
@@ -817,6 +827,7 @@ pub async fn handle() -> Result<()> {
     let effective_folder = resolved_scope.effective_folder_path;
     config.session_id = extract_session_id(&input);
     config.said = super::save_choice::said(&input);
+    config.orders = orders;
     if coordination_checkin_enabled() {
         config.task_summary = prompt_task_summary(&input);
         config.coordination_session_id = config
@@ -1456,6 +1467,7 @@ fn hook_context_body(
         Value::String(mcp_client::agent_handle::local_device_os().to_string()),
     );
     body.insert("consume_notices".to_string(), Value::Bool(false));
+    config.orders.add_to(&mut body);
 
     body
 }
@@ -1504,6 +1516,7 @@ async fn fetch_hook_context(
     let url = format!("{}/api/v1/context/hook", config.api_url);
     let client = super::client_name(input);
     let body = hook_context_body(config, editor, client, cwd, working_dir);
+    let asked = super::mid_run_notices::now_unix_ms();
 
     let response = super::api_http_client()
         .post(&url)
@@ -1525,6 +1538,12 @@ async fn fetch_hook_context(
         let (input, said) = (input.clone(), config.said.clone());
         answer::after_the_answer(Arc::new(move || {
             super::save_choice::answered(&input, said.as_ref(), &saving);
+        }));
+    }
+    if let Some(orders) = super::orders::Order::all_in(payload) {
+        let (input, working_dir) = (input.clone(), working_dir.to_string());
+        answer::after_the_answer(Arc::new(move || {
+            super::orders::answered(&input, &working_dir, &orders, asked);
         }));
     }
     let mut context = payload
@@ -1563,6 +1582,7 @@ fn load_config(cwd: &str) -> ApiConfig {
         agent_title: None,
         transcripts_off: false,
         said: None,
+        orders: super::orders::Says::default(),
     }
 }
 
@@ -1646,6 +1666,7 @@ mod tests {
             agent_title: None,
             transcripts_off: false,
             said: None,
+            orders: crate::hook_handlers::orders::Says::default(),
         };
         let body = hook_context_body(&config, EditorFormat::Claude, None, "/repo", "/repo");
         assert!(!body.contains_key("task_summary"));
@@ -1693,6 +1714,7 @@ mod tests {
             agent_title: None,
             transcripts_off: false,
             said: None,
+            orders: crate::hook_handlers::orders::Says::default(),
         };
         let repo = root.path().to_str().unwrap();
         let body = hook_context_body(&config, EditorFormat::Claude, None, repo, repo);

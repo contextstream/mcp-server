@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -3231,22 +3232,34 @@ pub async fn drain_now_sync(root: &str, budget: Duration) {
     if root.is_empty() {
         return;
     }
-    let filter = PathBuf::from(root);
+    drain_before_a_search(PathBuf::from(root), budget, SEARCH_DRAIN_LIMIT).await;
+}
+
+/// [`drain_now_sync`] of the checkouts under `filter`, all within `limit`.
+async fn drain_before_a_search(filter: PathBuf, budget: Duration, limit: Duration) {
     // One deadline for the wait and the drain: each with a budget of its own,
     // they ran 5.5 s, past the 5 s a client gives the hook this runs in.
-    let deadline = Instant::now() + SEARCH_DRAIN_LIMIT;
+    let deadline = Instant::now() + limit;
+    let left = || deadline.saturating_duration_since(Instant::now());
     // An edit's upload runs beside the session (`post_tool_use`'s detached
     // sender). A search that follows the edit waits here for it, so it still
-    // finds what was just written.
-    wait_for_uploads_in_flight(&filter, SEARCH_DRAIN_LIMIT).await;
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return;
+    // finds what was just written. That sender needs a moment to start: one
+    // that started during the drain is waited for as well, and the drain,
+    // which sent nothing beside it, runs once more.
+    for _ in 0..2 {
+        wait_for_uploads_in_flight(&filter, left()).await;
+        if left().is_zero() {
+            return;
+        }
+        let scope = filter.clone();
+        let found = off_runtime(budget.min(left()), move || async move {
+            drain_tracked_roots(Some(&scope), true).await
+        })
+        .await;
+        if found != Some(true) || !an_upload_is_in_flight(&filter).await {
+            return;
+        }
     }
-    off_runtime(budget.min(left), move || async move {
-        drain_tracked_roots(Some(&filter), true).await;
-    })
-    .await;
 }
 
 /// How often a wait for an upload in flight looks at the ledger again.
@@ -3270,26 +3283,34 @@ const IN_FLIGHT_LEDGER_WAIT: Duration = Duration::from_millis(40);
 /// reservation whose process is gone does not count; the next drain releases
 /// it.
 fn uploads_in_flight_at_path(state_path: &Path, filter: &Path) -> bool {
-    let ledger = match lock_dirty_ledger(state_path, IN_FLIGHT_LEDGER_WAIT) {
-        Ok(lock) => access_dirty_ledger(state_path, lock, |ledger| (ledger.clone(), false)),
-        Err(error) if lock_conflict(&error) => return true,
+    match lock_dirty_ledger(state_path, IN_FLIGHT_LEDGER_WAIT) {
+        // Read, but what the read applied could not be saved: not known either.
+        Ok(lock) => access_dirty_ledger(state_path, lock, |ledger| {
+            (uploads_in_flight(ledger, filter), false)
+        })
+        .unwrap_or(true),
+        Err(error) if lock_conflict(&error) => true,
         // A ledger that no process can lock holds no reservation either.
-        Err(_) => return false,
-    };
-    // Read, but what the read applied could not be saved: not known either.
-    let Some(ledger) = ledger else {
-        return true;
-    };
+        Err(_) => false,
+    }
+}
+
+fn uploads_in_flight(ledger: &Value, filter: &Path) -> bool {
     let Some(workspaces) = ledger.get("workspaces").and_then(Value::as_object) else {
         return false;
     };
     workspaces.keys().any(|root| {
-        let root_path = Path::new(root);
-        (root_path.starts_with(filter) || filter.starts_with(root_path))
-            && pending_submissions_for_root(&ledger, root)
+        overlaps(root, filter)
+            && pending_submissions_for_root(ledger, root)
                 .iter()
                 .any(|submission| submission.reserved && !submission.abandoned)
     })
+}
+
+/// Whether the checkout `root` lies under `filter` or above it.
+fn overlaps(root: &str, filter: &Path) -> bool {
+    let root = Path::new(root);
+    root.starts_with(filter) || filter.starts_with(root)
 }
 
 /// Wait, at most `budget`, until no process is sending edits of a checkout
@@ -3313,6 +3334,15 @@ async fn wait_for_uploads_in_flight_at_path(
         }
         tokio::time::sleep(IN_FLIGHT_POLL.min(budget - waited)).await;
     }
+}
+
+async fn an_upload_is_in_flight(filter: &Path) -> bool {
+    let (state_path, scope) = (dirty_ledger_path(), filter.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        state_path.is_some_and(|path| uploads_in_flight_at_path(&path, &scope))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn wait_for_uploads_in_flight(filter: &Path, budget: Duration) -> Duration {
@@ -3356,6 +3386,16 @@ pub async fn flush_best_effort(root: &str, budget: Duration) {
     .await;
 }
 
+/// Whether a drain of `root` has more to do than to send the edits in the
+/// ledger: a submission to follow up, or a file that the live index saw and
+/// that changed on disk since (one `stat` for each).
+fn more_to_do(ledger: &Value, root: &str) -> bool {
+    !pending_submissions_for_root(ledger, root).is_empty()
+        || observed_for_root(ledger, root)
+            .iter()
+            .any(|(path, seen)| disk_fingerprint(Path::new(path)).0 != *seen)
+}
+
 /// Drain pending edits for tracked roots, optionally limited to roots related
 /// to `root_filter` (ancestor-or-descendant of it). `force_sync` forces the
 /// synchronous commit lane for every batch regardless of size (used by the
@@ -3363,33 +3403,45 @@ pub async fn flush_best_effort(root: &str, budget: Duration) {
 /// and larger sets ride the 202 fast path.
 ///
 /// Best-effort: per-root failures are skipped, and the ledger is only rewritten
-/// when entries were actually committed.
-async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
+/// when entries were actually committed. Returns whether it found anything to
+/// do.
+async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) -> bool {
     let Ok(Some(ledger)) = mcp_client::wait_deadline::spawn_blocking(read_dirty_ledger).await
     else {
-        return;
+        return false;
     };
 
     let roots = parse_dirty_ledger(&ledger);
     if roots.is_empty() {
-        return;
+        return false;
     }
+    let ledger = Arc::new(ledger);
 
     let mut budget = MAX_DRAIN_FILES_PER_TURN;
+    let mut found = false;
 
-    for (root, _) in roots {
+    for (root, entries) in roots {
         if budget == 0 {
             break;
         }
 
         // Scope filter: only roots that overlap the requested filter (the edit
         // root may be the project root, or a subdirectory of it).
-        if let Some(filter) = root_filter {
-            let root_path = Path::new(&root);
-            if !root_path.starts_with(filter) && !filter.starts_with(root_path) {
+        if root_filter.is_some_and(|filter| !overlaps(&root, filter)) {
+            continue;
+        }
+
+        // Most looks find nothing to send. The folder's settings, a client and
+        // three more reads of the whole ledger are for those that do.
+        if entries.is_empty() {
+            let (ledger, root) = (Arc::clone(&ledger), root.clone());
+            let more_to_do =
+                mcp_client::wait_deadline::spawn_blocking(move || more_to_do(&ledger, &root)).await;
+            if matches!(more_to_do, Ok(false)) {
                 continue;
             }
         }
+        found = true;
 
         // Resolve credentials + project for this tracked root (env -> config
         // files), exactly as the PostToolUse ingest path does.
@@ -3598,6 +3650,7 @@ async fn drain_tracked_roots(root_filter: Option<&Path>, force_sync: bool) {
         })
         .await;
     }
+    found
 }
 
 async fn post_ingest_batch(
@@ -3654,6 +3707,8 @@ async fn post_ingest_batch(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -5549,6 +5604,84 @@ esac"#,
         );
     }
 
+    /// The sender of an edit takes a moment to start. A search right behind
+    /// the edit may look for uploads in flight before that, and find when it
+    /// comes to send the edit that it cannot: the edit is taken, or a full
+    /// upload lets no other in. It waits for that upload as for one that it
+    /// saw at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_waits_for_an_upload_that_starts_while_it_drains() {
+        if !in_a_process_with_a_stand_in_git(
+            "a_search_waits_for_an_upload_that_starts_while_it_drains",
+            r#"dir="$CONTEXTSTREAM_LOCK_WAITS_TEST_DIR"
+if [ -e "$dir/armed" ]; then
+  : > "$dir/reached"
+  while [ ! -e "$dir/open" ]; do sleep 0.01; done
+fi"#,
+        ) {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(STAND_IN_TEST_DIR).unwrap());
+        let (root, project, workspace) = bound_checkout_at(
+            &dir.join("repo"),
+            Some("https://example.com/acme/widgets.git"),
+        );
+        let edited = live_path(&root, "lib.rs");
+        std::fs::write(&edited, "pub fn edited() {}\n").unwrap();
+        let edit = record_hook_dirty_paths_at_path(
+            &dirty_ledger_path().unwrap(),
+            &BTreeMap::from([(root.clone(), vec![edited])]),
+            &HashSet::from([root.clone()]),
+        );
+        let long = Duration::from_secs(60);
+        for (mode, versions) in [
+            (PendingSubmissionMode::Targeted, edit),
+            (PendingSubmissionMode::Full, BTreeMap::new()),
+        ] {
+            let upload = mode.as_str();
+            for file in ["reached", "open"] {
+                let _ = std::fs::remove_file(dir.join(file));
+            }
+            std::fs::write(dir.join("armed"), "").unwrap();
+            let ended = Arc::new(AtomicBool::new(false));
+            let search = {
+                let (root, ended) = (PathBuf::from(&root), Arc::clone(&ended));
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(drain_before_a_search(root, long, long));
+                    ended.load(Ordering::SeqCst)
+                })
+            };
+            let give_up = Instant::now() + long;
+            while !dir.join("reached").exists() {
+                assert!(
+                    !search.is_finished() && Instant::now() < give_up,
+                    "{upload}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The search has looked, and its drain waits for git to read the
+            // checkout's binding.
+            let reservation = reserve_pending_submission(
+                &root, project, workspace, &versions, "hook", mode, None, None, true,
+            )
+            .expect("the edit's own upload starts");
+            std::fs::write(dir.join("open"), "").unwrap();
+            // Time for a search that would not wait to go ahead.
+            let look = Instant::now() + Duration::from_millis(500);
+            while !search.is_finished() && Instant::now() < look {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ended.store(true, Ordering::SeqCst);
+            assert!(cancel_pending_submission(&root, &reservation));
+            assert!(search.join().unwrap(), "ahead of the {upload} upload");
+        }
+    }
+
     // Tickets 0176c376 and 72415ca7: a real git repository in a temporary
     // directory, and a ledger of the test's own beside it.
 
@@ -5807,6 +5940,47 @@ esac"#,
         // Sent again, it is not queued a third time.
         live_drain_sent(&ledger, &root);
         assert!(recheck_observed_at_path(&ledger, &root).is_empty());
+    }
+
+    /// Where nothing waits and nothing changed, a drain ends after its first
+    /// read of the ledger. What it does beyond the edits recorded there is
+    /// still due.
+    #[tokio::test]
+    async fn a_drain_goes_on_only_where_something_changed_or_is_under_way() {
+        let more = |ledger: &Path, root: &str| {
+            more_to_do(&read_dirty_ledger_at_path(ledger).unwrap(), root)
+        };
+        let (_dir, root, ledger) = live_checkout(&[("a.rs", "fn a() {}\n")]);
+        assert!(!more(&ledger, &root), "nothing was edited yet");
+        let edited = live_path(&root, "a.rs");
+        std::fs::write(&edited, "fn session_edit() {}\n").unwrap();
+        record_hook_dirty_paths_at_path(
+            &ledger,
+            &BTreeMap::from([(root.clone(), vec![edited.clone()])]),
+            &HashSet::from([root.clone()]),
+        );
+        live_drain_sent(&ledger, &root);
+        assert!(!more(&ledger, &root), "sent, and unchanged since");
+        assert!(!more(&ledger, "/elsewhere"));
+
+        // Restored from a terminal, sent again, then deleted.
+        live_git(Path::new(&root), &["restore", "."]);
+        assert!(more(&ledger, &root), "restored");
+        assert_eq!(
+            recheck_observed_at_path(&ledger, &root),
+            vec![edited.clone()]
+        );
+        live_drain_sent(&ledger, &root);
+        assert!(!more(&ledger, &root), "sent again");
+        std::fs::remove_file(&edited).unwrap();
+        assert!(more(&ledger, &root), "deleted");
+
+        // An upload that a process has under way, or left behind.
+        let (project, workspace) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (_dir, ledger, versions) = ticket_f5d0441c_ledger();
+        assert!(!more(&ledger, "/checkout"));
+        ticket_f5d0441c_reserve(&ledger, project, workspace, &versions).expect("reserved");
+        assert!(more(&ledger, "/checkout"), "an upload is under way");
     }
 
     /// Ticket 72415ca7: an untracked file the live index sent and that was

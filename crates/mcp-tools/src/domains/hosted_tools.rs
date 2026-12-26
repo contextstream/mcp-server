@@ -46,6 +46,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+pub mod http;
+
 /// How long a listing waits for the caller's definitions.
 pub const LISTING_BUDGET: Duration = Duration::from_millis(2500);
 /// How long the check after a tool call waits for them.
@@ -131,6 +133,13 @@ fn valid_name(name: &str) -> bool {
 /// valid name, a description and an object input schema, or with a transport
 /// this client doesn't know, is left out, as is a repeated name.
 pub fn parse_catalog(data: &Value) -> Vec<HostedTool> {
+    parse_catalog_where(data, |_, _| true)
+}
+
+fn parse_catalog_where(
+    data: &Value,
+    include: impl Fn(&Value, Transport) -> bool,
+) -> Vec<HostedTool> {
     let mut tools: Vec<HostedTool> = Vec::new();
     for item in data
         .get("tools")
@@ -170,7 +179,7 @@ pub fn parse_catalog(data: &Value) -> Vec<HostedTool> {
             "stream" => Transport::Stream,
             _ => continue,
         };
-        if tools.iter().any(|tool| tool.name == name) {
+        if !include(item, transport) || tools.iter().any(|tool| tool.name == name) {
             continue;
         }
         tools.push(HostedTool {

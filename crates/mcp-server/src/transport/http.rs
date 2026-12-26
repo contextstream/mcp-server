@@ -745,6 +745,7 @@ pub(crate) fn cors_layer() -> CorsLayer {
 
 /// Create the HTTP router.
 pub fn create_router(state: HttpState) -> Router {
+    mcp_tools::domains::progress::watch_api_answers();
     let cors = cors_layer();
 
     let api_routes = Router::new()
@@ -864,11 +865,6 @@ pub async fn run_http_server(
     if mcp_tools::wire_tokens::exact_tokenizer_required() {
         mcp_tools::wire_tokens::warm_o200k();
     }
-    // Where the gateway is told to keep runs alive, a sign of life goes out
-    // only under a credential the API was seen to accept. As shipped (the
-    // setting unset) this does nothing.
-    mcp_tools::domains::progress::watch_for_signs_of_life();
-
     let state = HttpState {
         registry,
         client: client.clone(),

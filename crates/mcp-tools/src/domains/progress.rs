@@ -2209,14 +2209,17 @@ fn signs_workspaces() -> &'static [Uuid] {
     })
 }
 
-/// Called once when the hosted gateway starts. Where the gateway keeps runs
-/// alive ([`SIGNS_WORKSPACES_ENV`] names a workspace), it starts to note
-/// which credentials the API accepts ([`Accepted`]); as shipped (the setting
-/// unset) this does nothing, and nothing is noted.
-pub fn watch_for_signs_of_life() {
-    if !signs_workspaces().is_empty() {
-        mcp_client::observe_api_answers(api_answered);
-    }
+/// Observe refusals on every API route. Only keep track of accepted
+/// credentials where the server sends signs of life.
+pub fn watch_api_answers() {
+    mcp_client::observe_api_answers(|credential, answer| {
+        if matches!(answer, mcp_client::ApiAnswer::Refuses) {
+            super::hosted_tools::http::forget(credential);
+        }
+        if !signs_workspaces().is_empty() {
+            api_answered(credential, answer);
+        }
+    });
 }
 
 /// The hosted gateway's sign of life for the tool call in hand (`params` of
@@ -2627,7 +2630,7 @@ pub(crate) fn user_digest(user: Uuid) -> String {
 }
 
 /// An answer of the API said something about a caller's own credential (the
-/// client tells, once [`watch_for_signs_of_life`] asked it to).
+/// client tells, once [`watch_api_answers`] asked it to).
 pub(crate) fn api_answered(
     credential: mcp_client::SentCredential<'_>,
     answer: mcp_client::ApiAnswer,

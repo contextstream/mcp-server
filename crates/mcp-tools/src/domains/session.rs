@@ -3500,12 +3500,13 @@ impl ToolHandler for InitTool {
         let api_session_id = api_session_id_from(&result);
         let folder_path_owned = input.folder_path.clone();
         self.session
-            .initialize_with_session_id(
+            .initialize_named_or_given(
                 resolved_workspace_id,
                 resolved_project_id,
                 input.folder_path.or(carried_folder_path),
                 default_search_mode,
-                init_session_id.clone().or_else(|| api_session_id.clone()),
+                init_session_id.clone(),
+                api_session_id.clone(),
             )
             .await;
         self.session

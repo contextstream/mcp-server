@@ -1126,15 +1126,54 @@ impl SessionManager {
         default_search_mode: Option<String>,
         session_id: Option<String>,
     ) {
-        let session_id = session_id
-            .and_then(|value| {
-                let trimmed = value.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            })
-            .or_else(get_task_mcp_session_id)
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.initialize_named_or_given(
+            workspace_id,
+            project_id,
+            folder_path,
+            default_search_mode,
+            session_id,
+            None,
+        )
+        .await;
+    }
+
+    /// [`Self::initialize_with_session_id`] for an `init` that named
+    /// `session_id`, or that named none and was `given` one by the API.
+    ///
+    /// The choice whether to save a conversation holds until it ends, and an
+    /// `init` need not begin a new one: agents call it again after a
+    /// compaction. One that names the session it is in changes nothing about
+    /// the choice. One that names none may be either, so "do not save" stays
+    /// until somebody says otherwise. Only another session's id begins a new
+    /// one.
+    pub async fn initialize_named_or_given(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        folder_path: Option<String>,
+        default_search_mode: Option<String>,
+        session_id: Option<String>,
+        given: Option<String>,
+    ) {
+        let not_blank = |id: String| {
+            let trimmed = id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let named = session_id
+            .and_then(not_blank)
+            .or_else(get_task_mcp_session_id);
         let handle = self.state_for_current();
         let mut state = handle.write().await;
+        // `init` shows the API's id, so an agent may name the session by it.
+        let own_ids = [&state.session_id, &state.api_session_id];
+        let save_choice = match &named {
+            Some(_) if own_ids.contains(&&named) => state.transcript_capture_enabled,
+            Some(_) => None,
+            None => state.transcript_capture_enabled.filter(|save| !save),
+        };
+        let session_id = named
+            .or_else(|| given.and_then(not_blank))
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         state.workspace_id = workspace_id;
         state.project_id = project_id;
         state.folder_path = folder_path;
@@ -1143,7 +1182,7 @@ impl SessionManager {
         state.started_at = Utc::now();
         state.session_id = Some(session_id);
         state.api_session_id = None;
-        state.transcript_capture_enabled = None;
+        state.transcript_capture_enabled = save_choice;
         state.default_search_mode = default_search_mode;
 
         // Update client defaults
@@ -1742,6 +1781,64 @@ mod tests {
             .await;
         })
         .await;
+    }
+
+    /// Agents call `init` again in the middle of a conversation, after a
+    /// compaction for one. Until 1.0.217 that forgot a person's choice, and
+    /// the next exchange was saved.
+    #[tokio::test]
+    async fn an_init_in_the_middle_of_a_conversation_keeps_the_choice_to_save_it() {
+        let named = |id: &str| Some(id.to_string());
+        for (chosen, init_names, api_gives, kept) in [
+            (Some(false), named("mine"), None, Some(false)),
+            (Some(false), named(" mine "), named("other"), Some(false)),
+            (Some(true), named("mine"), None, Some(true)),
+            (Some(false), named("the API's"), None, Some(false)),
+            // No session is named: it may be the same conversation.
+            (Some(false), None, None, Some(false)),
+            (Some(false), named("  "), named("new"), Some(false)),
+            (Some(true), None, named("new"), None),
+            // Another session.
+            (Some(false), named("new"), None, None),
+            (Some(true), named("new"), None, None),
+            (None, named("mine"), None, None),
+            (None, None, None, None),
+        ] {
+            let case = format!("{chosen:?}, init names {init_names:?}, given {api_gives:?}");
+            let session = test_session_manager();
+            session
+                .initialize_with_session_id(None, None, None, None, named("mine"))
+                .await;
+            session.set_api_session_id(named("the API's")).await;
+            assert_eq!(session.transcript_capture_enabled().await, None, "{case}");
+            session.set_transcript_capture_enabled(chosen).await;
+            session
+                .initialize_named_or_given(None, None, None, None, init_names, api_gives)
+                .await;
+            assert_eq!(session.transcript_capture_enabled().await, kept, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_init_takes_the_id_it_names_before_the_one_it_is_given() {
+        let id = |id: &str| Some(id.to_string());
+        for (named, given, taken) in [
+            (id(" mine "), id("given"), Some("mine")),
+            (None, id(" given "), Some("given")),
+            (id("  "), id("given"), Some("given")),
+            (None, id("  "), None),
+            (None, None, None),
+        ] {
+            let session = test_session_manager();
+            session
+                .initialize_named_or_given(None, None, None, None, named, given)
+                .await;
+            let session_id = session.state().await.session_id.expect("an id");
+            match taken {
+                Some(taken) => assert_eq!(session_id, taken),
+                None => assert!(Uuid::parse_str(&session_id).is_ok(), "{session_id}"),
+            }
+        }
     }
 
     #[tokio::test]

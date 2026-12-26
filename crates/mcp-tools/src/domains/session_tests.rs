@@ -7898,6 +7898,38 @@ async fn init_keeps_the_session_id_the_caller_sent() {
     );
 }
 
+/// "Don't save this conversation" holds until it ends, also when the agent
+/// calls `init` again in the middle of it.
+#[tokio::test]
+async fn a_second_init_keeps_the_choice_not_to_save_the_conversation() {
+    let (address, server) = spawn_resume_mock(Some(json!({
+        "workspace_id": Uuid::new_v4(),
+        "session_id": "api-assigned-session",
+    })))
+    .await;
+    let mut config = TestFixtures::test_config();
+    config.api_url = format!("http://{address}");
+    let client = ContextStreamClient::new(config.clone());
+    let session = Arc::new(SessionManager::new(client.clone(), config));
+    let init = InitTool::new(client, session.clone());
+    let first = json!({"auto_update": false});
+    init.execute(first).await.expect("the first init");
+    session.set_transcript_capture_enabled(Some(false)).await;
+    for (id, kept) in [
+        (None, Some(false)),
+        (Some("api-assigned-session"), Some(false)),
+        (Some("another-session"), None),
+    ] {
+        let mut again = json!({"auto_update": false, "is_post_compact": true});
+        if let Some(id) = id {
+            again["session_id"] = json!(id);
+        }
+        init.execute(again).await.expect("a later init");
+        assert_eq!(session.transcript_capture_enabled().await, kept, "{id:?}");
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn resume_says_so_when_it_could_not_leave_the_callers_own_session_out() {
     for action in ["resume_list", "resume"] {

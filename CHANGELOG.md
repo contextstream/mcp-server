@@ -5,6 +5,7 @@
 - **An update in the middle of a session loses no call.** A local install fetches a new version in the background and goes on as that version without a restart. What your client had sent at that moment could be lost: the call got no answer and no error, and the client waited. The new version now takes over once everything that was asked is answered, and it answers what comes in meanwhile. It waits for an upload to your index and for a sign-in in the browser that is under way, ten minutes at most.
   - The session goes on as it was. After such an update the server began a new one by itself, and a choice not to save the conversation (`save_exchange: false`) was gone, so later exchanges could be saved again. The new version now knows that choice, the session's workspace, project and folder, the run that `progress` reports, and whether ContextStream is off in that folder.
   - The version that is replaced does this. It holds for updates from this version on, not yet for the update to it. On Windows an update takes effect with the next start, as before.
+- **A second `init` keeps your choice not to save a conversation.** Agents call `init` again in the middle of one, after a compaction for example. That forgot `save_exchange: false`, and later exchanges could be saved again. The choice now stays until you say otherwise, or until `init` names another session.
 
 ## 1.0.217
 

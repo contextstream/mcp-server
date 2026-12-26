@@ -986,12 +986,10 @@ pub async fn enrich_frame_diagnostics_within(
 
 /// The checkout a call is about: the session's folder, else this process's.
 async fn checkout_folder(session: &SessionManager) -> Option<std::path::PathBuf> {
-    session
-        .state()
-        .await
-        .folder_path
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
+    if let Some(folder) = session.state().await.folder_path {
+        return Some(folder.into());
+    }
+    mcp_client::own_folder(&session.client().config().await)
 }
 
 /// Why a snapshot a tool asked for was not taken, in words the caller reads.

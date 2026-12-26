@@ -2953,11 +2953,9 @@ async fn handle_request_dispatch(
                         .map(String::from);
                     let explicitly_supplied = explicit_folder.is_some();
 
-                    let folder_path = explicit_folder.or_else(|| {
-                        std::env::current_dir()
-                            .ok()
-                            .map(|p| p.to_string_lossy().to_string())
-                    });
+                    let own_folder = mcp_client::own_folder(&client.config().await);
+                    let folder_path = explicit_folder
+                        .or_else(|| Some(own_folder?.to_string_lossy().into_owned()));
 
                     let auto_index =
                         should_auto_init_index(folder_path.as_deref(), explicitly_supplied);

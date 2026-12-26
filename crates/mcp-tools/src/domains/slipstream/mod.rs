@@ -1092,11 +1092,12 @@ pub(crate) async fn listing_workspace(
     if let Some(workspace_id) = config.default_workspace_id {
         return Some(workspace_id);
     }
-    let folder = state.folder_path.or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .map(|path| path.to_string_lossy().into_owned())
-    })?;
+    let folder = match state.folder_path {
+        Some(folder) => folder,
+        None => mcp_client::own_folder(&config)?
+            .to_string_lossy()
+            .into_owned(),
+    };
     mcp_session::auto_init::resolve_workspace(&folder)
         .await
         .map(|mapping| mapping.workspace_id)

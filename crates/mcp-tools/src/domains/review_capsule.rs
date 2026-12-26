@@ -1431,13 +1431,11 @@ pub async fn build_review_capsule_request(
     project_id: Uuid,
     workspace_id: Option<Uuid>,
     name: Option<String>,
-    folder_hint: Option<&str>,
+    folder: Option<PathBuf>,
 ) -> Result<(CreateReviewCapsuleRequest, PathBuf)> {
-    let search_dir = match folder_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_dir()
-            .map_err(|e| Error::Validation(format!("Cannot determine current directory: {e}")))?,
-    };
+    let search_dir = folder.ok_or_else(|| {
+        Error::Validation("folder_path is required: no current directory is known".to_string())
+    })?;
     if !search_dir.exists() {
         return Err(Error::Validation(format!(
             "folder_path '{}' does not exist",
@@ -2036,7 +2034,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
-            Some(root.to_str().unwrap()),
+            Some(root.to_path_buf()),
         )
         .await
         .expect("packaged review capsule");
@@ -2111,7 +2109,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
-            Some(root.to_str().unwrap()),
+            Some(root.to_path_buf()),
         )
         .await
         .unwrap_err();
@@ -2128,7 +2126,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
-            Some(root.to_str().unwrap()),
+            Some(root.to_path_buf()),
         )
         .await
         .expect("two_dot works on disjoint history");
@@ -2169,7 +2167,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
-            Some(root.to_str().unwrap()),
+            Some(root.to_path_buf()),
         )
         .await
         .expect("build review capsule");
@@ -2230,7 +2228,7 @@ mod tests {
             Uuid::new_v4(),
             None,
             None,
-            Some(root.to_str().unwrap()),
+            Some(root.to_path_buf()),
         )
         .await
         .unwrap_err();
@@ -2394,7 +2392,7 @@ diff --git a/src_a.txt b/aaa.txt\n@@ -1 +1 @@\n+aaa\n";
             Uuid::new_v4(),
             None,
             None,
-            Some(root.to_str().unwrap()),
+            Some(root.to_path_buf()),
         )
         .await
         .expect("packaged review capsule");
@@ -2444,7 +2442,7 @@ diff --git a/src_a.txt b/aaa.txt\n@@ -1 +1 @@\n+aaa\n";
             Uuid::new_v4(),
             None,
             None,
-            Some(root.to_str().unwrap()),
+            Some(root.to_path_buf()),
         )
         .await
         .expect("packaged reverse rename capsule");

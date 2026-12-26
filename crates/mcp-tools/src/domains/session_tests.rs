@@ -8997,6 +8997,70 @@ mod init_scope_resolution_tests {
         assert_eq!(named().await.as_deref(), Some("the-next-one"));
     }
 
+    /// A hosted gateway runs in a folder of its own, which is nobody's
+    /// project. `context` took it for the caller's: agents read that no project
+    /// matches a folder they had never named. Without one the API still finds
+    /// the account's workspace.
+    #[tokio::test]
+    async fn a_hosted_context_never_names_the_gateways_own_folder() {
+        const FOUND: &str = "66666666-6666-4666-8666-666666666666";
+        let own = std::env::current_dir().expect("a folder");
+        let own = own.to_str().expect("text").to_string();
+        for (hosted, named, expected) in [
+            (true, None, None),
+            (true, Some("/home/ann/shop"), Some("/home/ann/shop")),
+            (false, None, Some(own.as_str())),
+        ] {
+            let mock = ScopeMock::spawn(|line, _| {
+                if line.starts_with("POST /api/v1/session/init") {
+                    (200, json!({"workspace_id": FOUND}))
+                } else {
+                    (404, json!({"error": "not found"}))
+                }
+            })
+            .await;
+            let mut config = TestFixtures::test_config();
+            config.api_url = format!("http://{}", mock.address);
+            config.default_workspace_id = None;
+            config.default_project_id = None;
+            config.is_http_transport = hosted;
+            let client = ContextStreamClient::new(config.clone());
+            let session = Arc::new(SessionManager::new(client.clone(), config));
+            let index_keeper = create_mock_index_keeper_from(&client, &session);
+            let tool = ContextTool::new(
+                client,
+                session,
+                index_keeper,
+                mcp_types::atlas_layer::noop_layer(),
+            );
+            let mut call = json!({"user_message": "Rename the cart", "session_id": "session-1"});
+            if let Some(folder) = named {
+                call["folder_path"] = json!(folder);
+            }
+            // What it answers is not the point: this API has no context to give.
+            let _ = tool.execute(call).await;
+
+            let calls = mock.calls();
+            let bodies = mock.requests.lock().unwrap().clone();
+            let sent = |path: &str| {
+                let request = bodies.iter().find(|(line, _)| line.ends_with(path));
+                let (_, body) = request.unwrap_or_else(|| panic!("no {path}: {calls:?}"));
+                body.clone()
+            };
+            let start = sent("/session/init");
+            let context = sent("/context/smart");
+            for body in [&start, &context] {
+                let folder = body.get("folder_path").and_then(Value::as_str);
+                assert_eq!(folder, expected, "hosted: {hosted}, {body}");
+            }
+            assert_eq!(context["workspace_id"], FOUND, "hosted: {hosted}");
+            if hosted {
+                let all = format!("{bodies:?}");
+                assert!(!all.contains(&own), "{all}");
+            }
+        }
+    }
+
     /// `context` finds a scope it does not know with a quick start. Without a
     /// session id the API made up a session for that one call and named it by
     /// the person's words: an agent on the Hub that nobody had started.

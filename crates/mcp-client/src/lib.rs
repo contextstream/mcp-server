@@ -248,8 +248,8 @@ pub use client::{
 };
 pub use client::{folder_readable_here, session_init_withholds_project_creation};
 pub use client::{
-    local_files_denied, local_folder_exists, runtime_self_update_disabled, set_local_files_denied,
-    set_runtime_self_update_disabled,
+    local_files_denied, local_folder_exists, own_folder, runtime_self_update_disabled,
+    set_local_files_denied, set_runtime_self_update_disabled,
 };
 pub use deliveries::{Delivery, DeliveryActor, DeliveryReader};
 pub use ingest_guard::{

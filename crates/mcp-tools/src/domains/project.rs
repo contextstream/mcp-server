@@ -3682,14 +3682,15 @@ impl ToolHandler for ProjectTool {
                 Ok(ToolResult::with_structured(format!("Found {count} team projects."), result))
             }
             "recent_changes" => {
-                if !self.client.config().await.local_files_allowed() {
+                let config = self.client.config().await;
+                if !config.local_files_allowed() {
                     return Err(Error::Validation(
                         "project(action=\"recent_changes\") is disabled on the hosted MCP gateway because it reads the gateway host's own git repository. Run it from a local MCP client. (A self-hosted local gateway may set CONTEXTSTREAM_HTTP_LOCAL_FILES=allow.)"
                             .to_string(),
                     ));
                 }
                 let repo_path = folder_path.clone()
-                    .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string()))
+                    .or_else(|| Some(mcp_client::own_folder(&config)?.to_string_lossy().into_owned()))
                     .ok_or_else(|| {
                     Error::Validation(
                         "folder_path (or path) is required for recent_changes. Call init(...) first or pass path explicitly."

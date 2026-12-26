@@ -986,8 +986,19 @@ fn folder_scope_mismatches_project(
     has_indicator && !has_match
 }
 
-async fn current_dir_for_project(target_project_id: Uuid) -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
+/// The remote of the repository that `folder` is a checkout of.
+fn repository_url_of(folder: Option<&str>) -> Option<String> {
+    mcp_session::current_repository_canonical_url(folder?)
+        .ok()
+        .flatten()
+}
+
+/// The folder this process runs in (`cwd`), when it is a checkout of the project.
+async fn own_folder_of_project(
+    cwd: Option<std::path::PathBuf>,
+    target_project_id: Uuid,
+) -> Option<String> {
+    let cwd = cwd?;
     if !cwd.is_dir() {
         return None;
     }
@@ -9250,10 +9261,13 @@ impl ToolHandler for ContextTool {
 
         // Resolve folder path from request/session, and fall back to cwd when
         // scope is incomplete. This prevents follow-up turns from hard-failing
-        // with setup errors when clients omit folder_path.
+        // with setup errors when clients omit folder_path. The folder a hosted
+        // gateway runs in is nobody's project: there, no folder is known.
+        let own_folder_counts =
+            config_defaults.local_files_allowed() && !mcp_client::local_files_denied();
         let mut folder_path = input.folder_path.clone().or(state.folder_path.clone());
         if folder_path.is_none() && (workspace_id.is_none() || project_id.is_none()) {
-            if let Ok(cwd) = std::env::current_dir() {
+            if let Some(cwd) = mcp_client::own_folder(&config_defaults) {
                 if let Some(cwd_str) = cwd.to_str() {
                     if !cwd_str.is_empty() {
                         folder_path = Some(cwd_str.to_string());
@@ -9308,7 +9322,11 @@ impl ToolHandler for ContextTool {
                     folder_mapping_project_id,
                     local_index_project_id,
                 ) {
-                    folder_path = current_dir_for_project(explicit_project_id).await;
+                    folder_path = own_folder_of_project(
+                        mcp_client::own_folder(&config_defaults),
+                        explicit_project_id,
+                    )
+                    .await;
                     folder_path_replaced_exactly = true;
                 }
             }
@@ -9334,16 +9352,15 @@ impl ToolHandler for ContextTool {
         let needs_preflight = (workspace_id.is_none() || project_id.is_none())
             && !(state.initialized && workspace_id.is_some());
         if needs_preflight {
-            if let Some(ref fp) = folder_path {
+            // The API finds the account's workspace without a folder too.
+            if folder_path.is_some() || !own_folder_counts {
                 let quick_init = self
                     .client
                     .session_init_quick(SessionInitParams {
                         workspace_id: None,
                         project_id: None,
-                        folder_path: Some(fp.clone()),
-                        repository_url: mcp_session::current_repository_canonical_url(fp)
-                            .ok()
-                            .flatten(),
+                        folder_path: folder_path.clone(),
+                        repository_url: repository_url_of(folder_path.as_deref()),
                         session_id: context_session_id.clone(),
                         context_hint: quick_init_hint(
                             context_session_id.as_deref(),
@@ -9391,7 +9408,7 @@ impl ToolHandler for ContextTool {
                                 "timeout": false,
                                 "workspace_id": null,
                                 "project_id": null,
-                                "folder_path": fp,
+                                "folder_path": folder_path,
                                 "context": null,
                                 "summary": "Context setup required"
                             });
@@ -9428,7 +9445,7 @@ impl ToolHandler for ContextTool {
                                 "error": setup_error.to_string(),
                                 "workspace_id": null,
                                 "project_id": null,
-                                "folder_path": fp,
+                                "folder_path": folder_path,
                                 "context": null,
                                 "summary": "Context setup preflight failed"
                             });
@@ -10416,16 +10433,16 @@ impl ToolHandler for ContextTool {
                     let mut setup_error: Option<String> = None;
                     let mut setup_version_line: Option<String> = None;
 
-                    if let Some(ref fp) = folder_path_for_enrichment {
+                    if folder_path_for_enrichment.is_some() || !own_folder_counts {
                         match self
                             .client
                             .session_init_quick(SessionInitParams {
                                 workspace_id,
                                 project_id,
-                                folder_path: Some(fp.clone()),
-                                repository_url: mcp_session::current_repository_canonical_url(fp)
-                                    .ok()
-                                    .flatten(),
+                                folder_path: folder_path_for_enrichment.clone(),
+                                repository_url: repository_url_of(
+                                    folder_path_for_enrichment.as_deref(),
+                                ),
                                 session_id: context_session_id.clone(),
                                 context_hint: quick_init_hint(
                                     context_session_id.as_deref(),
@@ -10457,7 +10474,11 @@ impl ToolHandler for ContextTool {
                                     project_id = project_id.or(refreshed_project);
                                     self.client.set_defaults(workspace_id, project_id).await;
                                     self.session
-                                        .update_scope(workspace_id, project_id, Some(fp.clone()))
+                                        .update_scope(
+                                            workspace_id,
+                                            project_id,
+                                            folder_path_for_enrichment.clone(),
+                                        )
                                         .await;
                                     if refreshed_grounding_handle.is_some() {
                                         self.session

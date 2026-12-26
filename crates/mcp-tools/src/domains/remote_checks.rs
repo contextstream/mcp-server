@@ -178,7 +178,7 @@ pub(super) async fn session_action(
         let folder = session
             .folder_path
             .map(std::path::PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
+            .or_else(|| mcp_client::own_folder(&config));
         local_languages(folder.as_deref(), &state)
     };
     if let Some(notice) = state.policy_locked_off_notice(enabled) {
@@ -248,6 +248,7 @@ impl VerifyTool {
 
     async fn resolve_cwd(&self, raw_cwd: Option<&str>) -> std::result::Result<PathBuf, String> {
         let session_folder = self.session.state().await.folder_path.map(PathBuf::from);
+        let own_folder = mcp_client::own_folder(&self.client.config().await);
         let candidate = match raw_cwd.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let path = PathBuf::from(raw);
@@ -255,17 +256,15 @@ impl VerifyTool {
                     path
                 } else if let Some(base) = session_folder {
                     base.join(path)
-                } else if let Ok(curr) = std::env::current_dir() {
+                } else if let Some(curr) = own_folder {
                     curr.join(path)
                 } else {
                     path
                 }
             }
-            None => session_folder
-                .or_else(|| std::env::current_dir().ok())
-                .ok_or_else(|| {
-                    "verify requires a local checkout folder or explicit `cwd`.".to_string()
-                })?,
+            None => session_folder.or(own_folder).ok_or_else(|| {
+                "verify requires a local checkout folder or explicit `cwd`.".to_string()
+            })?,
         };
         if !candidate.is_dir() {
             return Err(format!(

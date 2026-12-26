@@ -6579,9 +6579,14 @@ fn find_local_twin(project: &Project, workspace_id: Option<Uuid>) -> Option<Loca
     (matches.len() == 1).then(|| matches.remove(0))
 }
 
-fn read_local_project_root_for_project(project_id: Option<Uuid>) -> Option<String> {
+/// `own_folder` is the folder this process runs in, here and in the two functions that look from
+/// there: `mcp_client::own_folder`, which knows none on a hosted gateway.
+fn read_local_project_root_for_project(
+    own_folder: Option<&Path>,
+    project_id: Option<Uuid>,
+) -> Option<String> {
     let project_id = project_id?;
-    if let Some(root) = read_current_config_root_for_project(Some(project_id)) {
+    if let Some(root) = read_current_config_root_for_project(own_folder, Some(project_id)) {
         return Some(root);
     }
     let index_file = dirs::home_dir()?
@@ -6624,9 +6629,12 @@ fn read_local_project_root_for_project(project_id: Option<Uuid>) -> Option<Strin
     (candidates.len() == 1).then(|| candidates.remove(0))
 }
 
-fn read_current_config_root_for_project(project_id: Option<Uuid>) -> Option<String> {
+fn read_current_config_root_for_project(
+    own_folder: Option<&Path>,
+    project_id: Option<Uuid>,
+) -> Option<String> {
     let project_id = project_id?;
-    let mut current = std::env::current_dir().ok()?;
+    let mut current = own_folder?.to_path_buf();
 
     loop {
         let config_path = current.join(".contextstream").join("config.json");
@@ -7656,8 +7664,8 @@ fn normalize_search_root(path: Option<&str>) -> Option<String> {
     Some(path.to_string())
 }
 
-fn current_dir_search_root() -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
+fn current_dir_search_root(own_folder: Option<&Path>) -> Option<String> {
+    let cwd = own_folder?;
     let mut best: Option<(usize, usize, String)> = None;
     let repo_markers = [".git", "crates", "web", "migrations"];
 
@@ -7753,7 +7761,7 @@ fn resolve_effective_folder_path(
     session_folder_path: Option<&str>,
     project_path: Option<&str>,
     local_index_root: Option<&str>,
-    allow_current_dir_fallback: bool,
+    fallback_folder: Option<&Path>,
 ) -> Option<String> {
     let local_index_root = normalize_search_root(local_index_root);
     if local_index_root.is_some() {
@@ -7769,8 +7777,7 @@ fn resolve_effective_folder_path(
         }
         (Some(session), _) => Some(session),
         (None, Some(project)) => Some(project),
-        (None, None) if allow_current_dir_fallback => current_dir_search_root(),
-        (None, None) => None,
+        (None, None) => current_dir_search_root(fallback_folder),
     }
 }
 
@@ -16642,6 +16649,7 @@ impl SearchTool {
         // reads/writes of the gateway's own disk. Local filesystem enrichment and
         // probing stay enabled for stdio/local and an opted-in local gateway.
         let local_files_allowed = search_config.local_files_allowed();
+        let own_folder = mcp_client::own_folder(&search_config);
         drop(search_config);
 
         // Auto-resolve workspace/project from session if not provided
@@ -17943,9 +17951,11 @@ impl SearchTool {
         }
 
         let target_project_id = resolved_project_id.or(project_id);
-        let local_project_root = read_local_project_root_for_project(target_project_id)
-            .or_else(|| read_current_config_root_for_project(target_project_id));
-        let allow_current_dir_fallback = target_project_id.is_none() && local_checkout_allowed;
+        let own_folder = own_folder.as_deref();
+        let local_project_root = read_local_project_root_for_project(own_folder, target_project_id)
+            .or_else(|| read_current_config_root_for_project(own_folder, target_project_id));
+        let fallback_folder =
+            own_folder.filter(|_| target_project_id.is_none() && local_checkout_allowed);
         let mut resolved_project_meta_path: Option<String> = None;
         let mut resolved_project_name: Option<String> = None;
         let scoped_session_folder_path = scoped_session_folder_path(
@@ -17969,7 +17979,7 @@ impl SearchTool {
                             project.path.as_deref(),
                         ),
                         local_project_root.as_deref(),
-                        allow_current_dir_fallback,
+                        fallback_folder,
                     )
                 }
                 Err(err) => {
@@ -17982,7 +17992,7 @@ impl SearchTool {
                         scoped_session_folder_path,
                         None,
                         local_project_root.as_deref(),
-                        allow_current_dir_fallback,
+                        fallback_folder,
                     )
                 }
             }
@@ -17991,15 +18001,14 @@ impl SearchTool {
                 scoped_session_folder_path,
                 None,
                 local_project_root.as_deref(),
-                allow_current_dir_fallback,
+                fallback_folder,
             )
         };
         let mut folder_path = resolved_project_root;
         if folder_path.is_none() {
-            folder_path = read_local_project_root_for_project(resolved_project_id.or(project_id));
-            if folder_path.is_none() && target_project_id.is_none() && local_checkout_allowed {
-                folder_path = current_dir_search_root();
-            }
+            folder_path =
+                read_local_project_root_for_project(own_folder, resolved_project_id.or(project_id))
+                    .or_else(|| current_dir_search_root(fallback_folder));
         }
 
         // Folder-pin reroute guard: when this checkout is pinned to a project

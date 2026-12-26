@@ -32,9 +32,11 @@ pub mod wire_tokens;
 #[cfg(test)]
 pub mod testing;
 
-/// No log line takes the text of a query.
 #[cfg(test)]
 mod no_query_text_in_logs_tests;
+/// No log line takes the text of a query.
+#[cfg(test)]
+mod own_folder_tests;
 
 /// A home of its own for the test binary, taken before any test runs.
 #[cfg(test)]

@@ -4903,7 +4903,7 @@ mod auto_mode_tests {
     #[test]
     fn test_resolve_effective_folder_path_prefers_project_root_over_invalid_session_root() {
         assert_eq!(
-            resolve_effective_folder_path(Some("/"), Some("/srv/example-repo"), None, true,),
+            resolve_effective_folder_path(Some("/"), Some("/srv/example-repo"), None, None,),
             Some("/srv/example-repo".to_string())
         );
     }
@@ -4915,7 +4915,7 @@ mod auto_mode_tests {
                 Some("/srv/example-repo/web"),
                 Some("/srv/example-repo"),
                 None,
-                true,
+                None,
             ),
             Some("/srv/example-repo".to_string())
         );
@@ -4924,7 +4924,7 @@ mod auto_mode_tests {
     #[test]
     fn test_resolve_effective_folder_path_uses_local_index_root_when_project_missing() {
         assert_eq!(
-            resolve_effective_folder_path(Some("/"), None, Some("/srv/example-repo"), true,),
+            resolve_effective_folder_path(Some("/"), None, Some("/srv/example-repo"), None,),
             Some("/srv/example-repo".to_string())
         );
     }
@@ -4936,7 +4936,7 @@ mod auto_mode_tests {
                 Some("/srv/example-repo"),
                 Some("C:\\\\Users\\\\alice\\\\projects\\\\example-repo"),
                 Some("/srv/example-repo"),
-                true,
+                None,
             ),
             Some("/srv/example-repo".to_string())
         );
@@ -4955,7 +4955,12 @@ mod auto_mode_tests {
         let original_cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(temp.path()).unwrap();
 
-        let resolved = resolve_effective_folder_path(None, None, None, true);
+        let resolved = resolve_effective_folder_path(
+            None,
+            None,
+            None,
+            std::env::current_dir().ok().as_deref(),
+        );
 
         std::env::set_current_dir(original_cwd).unwrap();
         // current_dir() returns the canonicalized cwd, which resolves symlinks
@@ -4978,7 +4983,7 @@ mod auto_mode_tests {
         let original_cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(temp.path()).unwrap();
 
-        let resolved = resolve_effective_folder_path(None, None, None, false);
+        let resolved = resolve_effective_folder_path(None, None, None, None);
 
         std::env::set_current_dir(original_cwd).unwrap();
         assert_eq!(resolved, None);
@@ -4996,7 +5001,7 @@ mod auto_mode_tests {
         let original_cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(temp.path().join("nested").join("deeper")).unwrap();
 
-        let resolved = current_dir_search_root();
+        let resolved = current_dir_search_root(std::env::current_dir().ok().as_deref());
 
         std::env::set_current_dir(original_cwd).unwrap();
         // Canonicalize the expected path: current_dir() resolves symlinks
@@ -5046,7 +5051,7 @@ mod auto_mode_tests {
                 session,
                 Some("/home/first-machine/src/acme-web"),
                 None,
-                false,
+                None,
             ),
             Some("/srv/checkouts/acme-web".to_string())
         );
@@ -25391,7 +25396,7 @@ mod cross_project_root_tests {
     fn another_projects_results_are_not_rooted_at_a_folder_this_process_cannot_read() {
         let gone = "/srv/retired-host/acme-app";
         assert_eq!(cross_project_root(None, None, Some(gone)), None);
-        assert_eq!(resolve_effective_folder_path(None, None, None, false), None);
+        assert_eq!(resolve_effective_folder_path(None, None, None, None), None);
     }
 
     #[test]

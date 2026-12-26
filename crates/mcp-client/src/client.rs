@@ -1104,6 +1104,16 @@ pub fn local_files_denied() -> bool {
     HTTP_LOCAL_FILES_DENIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The folder this process runs in, which stands for the caller's where a call names none.
+///
+/// There is none on a hosted gateway: the folder it runs in is nobody's project, and its name is
+/// not to reach a caller or the API. Every tool asks here, and none asks the system itself (a test
+/// in mcp-tools holds them to it).
+pub fn own_folder(config: &Config) -> Option<std::path::PathBuf> {
+    let ours = config.local_files_allowed() && !local_files_denied();
+    ours.then(|| std::env::current_dir().ok()).flatten()
+}
+
 /// Whether `folder` is a folder this process may look at and that is there. A hosted gateway
 /// says no without looking, so an answer never tells what is on the gateway's own disk.
 pub fn local_folder_exists(folder: &Path) -> bool {

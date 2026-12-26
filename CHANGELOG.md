@@ -3,6 +3,7 @@
 ## 1.0.222
 
 - **With conversation saving switched off, or for a conversation that you said not to save, hooks no longer store the text of an error.** The text of a failed tool call or turn can quote what a command printed or what a file holds. The event now says which tool failed and the kind of error, such as `permission`, `timeout` or `exit_1`.
+- **The hosted server no longer takes its own folder for yours.** A `context` call that named no project and no folder was answered with "No ContextStream project matches /app", and advice to create or link one. That is the folder the server itself runs in. The answer now says to pass a `project_id` or choose a project. That holds for every tool now. Local installs still go by the folder they run in.
 
 ## 1.0.221
 

@@ -304,11 +304,8 @@ impl ProgressTool {
                 session_folder_of_caller(folder).as_deref(),
             )
         } else {
-            let folder = folder.or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned())
-            });
+            let own = mcp_client::own_folder(&self.client.config().await);
+            let folder = folder.or_else(|| Some(own?.to_string_lossy().into_owned()));
             mcp_client::agent_handle::agent_handle(folder.as_deref())
         };
         agent_identity(
@@ -2119,11 +2116,8 @@ pub(crate) async fn session_identity(
             session_folder_of_caller(folder).as_deref(),
         )
     } else {
-        let folder = folder.or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned())
-        });
+        let own = mcp_client::own_folder(&client.config().await);
+        let folder = folder.or_else(|| Some(own?.to_string_lossy().into_owned()));
         mcp_client::agent_handle::agent_handle(folder.as_deref())
     };
     let agent = agent_identity(handle, crate::client_identity::current_client_name(), &part);

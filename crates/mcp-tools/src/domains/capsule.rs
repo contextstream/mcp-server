@@ -364,14 +364,14 @@ impl CapsuleTool {
                 return Ok(id);
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Some(cwd_str) = cwd.to_str() {
-                if let Some(id) = ContextStreamClient::tracked_project_id_for_folder(cwd_str) {
+        let cfg = self.client.config().await;
+        if let Some(own) = mcp_client::own_folder(&cfg) {
+            if let Some(own) = own.to_str() {
+                if let Some(id) = ContextStreamClient::tracked_project_id_for_folder(own) {
                     return Ok(id);
                 }
             }
         }
-        let cfg = self.client.config().await;
         if let Some(id) = cfg.default_project_id {
             return Ok(id);
         }
@@ -413,6 +413,7 @@ impl CapsuleTool {
 
         // Hosted fail-closed refusal BEFORE touching git or making any API calls.
         let cfg = self.client.config().await;
+        let own_folder = mcp_client::own_folder(&cfg);
         if !cfg.local_files_allowed() || mcp_client::local_files_denied() {
             return Err(Error::Validation(
                 "Creating a code review capsule from local commits (`review`) is unavailable on the hosted MCP gateway because local git repositories cannot be accessed here. Create a non-review capsule without `review`, or run `capsule(action=\"create\", review=...)` from a local stdio ContextStream MCP session."
@@ -436,7 +437,13 @@ impl CapsuleTool {
             project_id,
             workspace_id,
             input.name.clone(),
-            input.folder_path.as_deref(),
+            input
+                .folder_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|folder| !folder.is_empty())
+                .map(std::path::PathBuf::from)
+                .or(own_folder),
         )
         .await?;
 

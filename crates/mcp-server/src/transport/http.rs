@@ -1524,7 +1524,7 @@ async fn serve_mcp_streamable(
                                     // session's open runs, where the gateway
                                     // is told to keep them alive. Started,
                                     // never waited on.
-                                    if !review_cred_only {
+                                    if !review_cred_only && tool_name.as_deref().is_some_and(|name| state.registry.is_known_name(name)) {
                                         let _ = mcp_tools::domains::progress::sign_of_life(
                                             &state.client,
                                             &state.session,
@@ -1621,7 +1621,11 @@ async fn serve_mcp_streamable(
     // and prewarm hints only; no tool correctness depends on delivery.
     // Atlas stream remains a temporary compatibility fallback when no
     // acceleration signal provider is configured.
-    if let (Some(name), Some(ws)) = (tool_name.as_deref(), workspace_id_for_stream) {
+    // An unknown name only looked up a definition. No tool ran.
+    let called = tool_name
+        .as_deref()
+        .filter(|name| result.is_ok() || state.registry.is_known_name(name));
+    if let (Some(name), Some(ws)) = (called, workspace_id_for_stream) {
         let elapsed_ms = tool_call_started.elapsed().as_millis() as u64;
         let action = tool_action.as_deref().unwrap_or("other");
         let payload = tool_call_signal_payload(
@@ -2111,6 +2115,34 @@ fn observed_rest_tool_response(
     (status, Json(payload)).into_response()
 }
 
+/// A definition only selects the route. The API decides each call with
+/// this request's credential and the arguments exactly as sent.
+async fn call_api_tool(
+    state: &HttpState,
+    registry: &ToolRegistry,
+    name: &str,
+    arguments: &Value,
+) -> Option<Value> {
+    if registry.is_known_name(name) || !crate::server::lists_hosted_tools(registry) {
+        return None;
+    }
+    let tools = hosted_tools::http::tools(&state.client, &state.session).await;
+    let tool = tools.iter().find(|tool| tool.name == name)?;
+    let result = Box::pin(hosted_tools::run(
+        &state.client,
+        &state.session,
+        tool,
+        arguments.clone(),
+    ))
+    .await;
+    // Both routes carry the API's structuredContent and the definition's title.
+    Some(tool_result_response_with_title(
+        result,
+        tool.title.as_deref(),
+        Some(crate::server::contextstream_call_icon(name)),
+    ))
+}
+
 /// Execute a tool and return the response.
 async fn execute_tool(state: &HttpState, name: &str, input: Value) -> Response {
     if answered_as_off_folder("tools/call") {
@@ -2231,6 +2263,10 @@ async fn execute_tool(state: &HttpState, name: &str, input: Value) -> Response {
             )
                 .into_response();
         }
+    }
+
+    if let Some(payload) = call_api_tool(state, &registry, name, &input).await {
+        return observed_rest_tool_response(StatusCode::OK, payload, &wire_observation);
     }
 
     let call_title = registry.get(name).map(|tool| {
@@ -3675,7 +3711,8 @@ async fn in_its_scope<T>(
     names_workspace: bool,
     call: impl std::future::Future<Output = T>,
 ) -> T {
-    if tool == "help" {
+    // Looking up a name outside the registry neither restores nor saves scope.
+    if tool == "help" || !state.registry.is_known_name(tool) {
         return call.await;
     }
     if !names_workspace {
@@ -3858,6 +3895,9 @@ async fn call_tool_method(
     // MCP lists an unknown tool as a protocol error (-32602), on every
     // transport; it answered a failed tool result outside strict mode (#368).
     if registry.get(name).is_none() {
+        if let Some(payload) = call_api_tool(state, &registry, name, &arguments).await {
+            return Ok(payload);
+        }
         return Err(JsonRpcError {
             code: -32602,
             message: crate::server::unknown_tool_message(&registry, name),

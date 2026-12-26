@@ -765,6 +765,10 @@ impl ToolHandler for CoordinationTool {
                 let activity =
                     clean_nonempty(input.current_activity.as_deref()).or_else(|| summary.clone());
                 let summary = summary.filter(|summary| Some(summary) != activity.as_ref());
+                let conversation_saved = match self.session.as_deref() {
+                    Some(session) => session.save_choice(Some(&session_id)).await.save(),
+                    None => None,
+                };
                 let result = self
                     .client
                     .coordination_check_in_v3(mcp_client::CoordinationCheckInParams {
@@ -791,6 +795,7 @@ impl ToolHandler for CoordinationTool {
                         task_summary: summary,
                         team_visible: input.team_visible,
                         metadata: Some(metadata),
+                        conversation_saved,
                     })
                     .await?;
                 if let Some(session) = self.session.as_deref() {

@@ -8,7 +8,7 @@
 //! kind, so a new one is a decision and not an oversight:
 //!
 //! - does the API keep anything of the words (a title, a row)? Then the call
-//!   says when transcripts are off (`note_transcripts_off`) and joins `SAYS_SO`;
+//!   says when transcripts are off (`note_saving`) and joins `SAYS_SO`;
 //! - does it only search with them? Then it joins `SEARCHES`, and
 //!   `docs/data-handling.md` names it.
 #![cfg(unix)]

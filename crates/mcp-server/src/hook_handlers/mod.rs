@@ -53,6 +53,7 @@ pub(crate) mod prompt_state;
 mod resume_intent;
 pub(crate) mod run_progress;
 pub(crate) mod run_step_labels;
+pub(crate) mod save_choice;
 mod save_intent;
 pub mod session_end;
 mod session_file;

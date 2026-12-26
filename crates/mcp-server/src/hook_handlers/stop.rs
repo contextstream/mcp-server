@@ -115,8 +115,12 @@ pub async fn handle() -> Result<()> {
     super::run_progress::turn_ended(&input, &cwd);
     // Keep the reply for the coaching loop; the next prompt hook sends it
     // with the person's answer (see `coaching_turn`). Kept before anything
-    // goes over the network, so that a slow API does not cost it.
-    if super::coaching_turn::enabled() && config.is_configured() {
+    // goes over the network, so that a slow API does not cost it. Not of a
+    // conversation the person said not to save.
+    if super::coaching_turn::enabled()
+        && config.is_configured()
+        && !super::save_choice::is_not_saved(&input)
+    {
         let reply = input
             .get("last_assistant_message")
             .and_then(Value::as_str)
@@ -166,11 +170,8 @@ pub async fn handle() -> Result<()> {
             .or_else(|| input.get("stop_reason"))
             .and_then(|v| v.as_str())
             .unwrap_or("response_complete");
-        let save_transcript = input
-            .get("transcripts_enabled")
-            .and_then(Value::as_bool)
-            .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
-            .unwrap_or(transcript_config.save_transcript_default);
+        let save_transcript =
+            super::common::saves(&input, || transcript_config.save_transcript_default);
         // Like the transcript, the checkpoint holds no secrets of the reply,
         // and no reply at all where the conversation is not saved.
         let reply = input

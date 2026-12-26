@@ -18,7 +18,9 @@ use mcp_client::{
 };
 use mcp_session::auto_init::{persist_folder_mapping, resolve_workspace};
 use mcp_session::grounding_state;
+use mcp_session::save_choice::Known;
 use mcp_session::SessionManager;
+use mcp_types::api::Saving;
 use mcp_types::{
     api::{
         ContextItemKind, Project, ProjectAgentMapResponse, ProjectRoutingCandidate,
@@ -2424,6 +2426,80 @@ fn fast_answer_saved_exchange(data: &Value) -> bool {
         == Some(true)
 }
 
+/// What a context hook answer says about saving the conversation (`saving`, at
+/// the top or inside the API envelope's `data`).
+fn fast_answer_saving(data: &Value) -> Option<Saving> {
+    let saving = data
+        .get("saving")
+        .or_else(|| data.get("data").and_then(|inner| inner.get("saving")))?;
+    Saving::deserialize(saving).ok()
+}
+
+/// What the agent reads about saving: what became of `word`, said with this
+/// call, or that nothing is saved because of a word that may be another
+/// conversation's. `asked` was known before the call and `known` is now.
+/// `has_session`: the call went by a session id. Without one the API saves
+/// nothing and has no conversation to keep a choice for.
+fn saving_line(
+    word: Option<bool>,
+    asked: Known,
+    known: Known,
+    saving: Option<Saving>,
+    has_session: bool,
+) -> Option<&'static str> {
+    let Some(save) = word else {
+        const CAME_ALONG: Known = Known::Said {
+            save: false,
+            kept: false,
+        };
+        return match known {
+            Known::NotWithAnother => Some(
+                "[SAVING] Not saved: \"do not save\" was said of another conversation in this \
+                 editor. save_exchange=true saves this one.",
+            ),
+            // An `init` that names no session goes on with the word, and may
+            // have begun another conversation.
+            _ if asked == CAME_ALONG && !saving?.choice => Some(
+                "[SAVING] Not saved: \"do not save\" was said before in this editor. \
+                 save_exchange=true saves this conversation.",
+            ),
+            _ => None,
+        };
+    };
+    Some(match (save, saving?.kept) {
+        (true, true) => "[SAVING] This conversation is saved from now on.",
+        (false, true) => {
+            "[SAVING] This conversation is not saved from now on. What was saved before stays \
+             until it is deleted."
+        }
+        (true, false) if has_session => {
+            "[SAVING] The choice to save this conversation could not be stored yet. \
+             save_exchange=true with the next message stores it."
+        }
+        (false, false) if has_session => {
+            "[SAVING] This message is not saved. The choice could not be stored for the \
+             conversation yet; save_exchange=false with the next message stores it."
+        }
+        (true, false) => {
+            "[SAVING] Not saved: a conversation is saved under its session_id. With one, \
+             save_exchange=true holds for the whole conversation."
+        }
+        (false, false) => {
+            "[SAVING] This message is not saved. With a session_id, save_exchange=false holds \
+             for the whole conversation."
+        }
+    })
+}
+
+fn push_line(text: &mut String, line: Option<&str>) {
+    if let Some(line) = line {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+}
+
 fn attach_context_fast_route_metadata(data: &mut Value, route: ContextFastRoute) {
     if !data.is_object() {
         let original = data.take();
@@ -3350,6 +3426,11 @@ impl ToolHandler for InitTool {
             tool_surface_profile: None,
             auto_index: input.auto_index,
             scope_provenance: Some(scope_provenance.to_string()),
+            conversation_saved: self
+                .session
+                .save_choice_at_init(init_session_id.as_deref())
+                .await
+                .save(),
         };
 
         // Which account asks, and whether it keeps learning on: neither
@@ -4408,6 +4489,7 @@ impl ToolHandler for InitTool {
                         init_coord_state.coordination_agent_id.clone(),
                         init_coord_state.agent_title.clone(),
                         init_coord_state.agent_role.clone(),
+                        self.session.save_choice(Some(&session_id)).await.save(),
                     );
                 }
 
@@ -4716,7 +4798,7 @@ Parameters:
 - max_tokens: Useful-context token target (default: 2000, at most 4000). The answer is kept within it: the lowest-priority parts are left out first, long ones are shortened, and a [WIRE_BUDGET] line names them
 - session_tokens: Cumulative session token count for context pressure
 - context_threshold: Custom context window threshold (defaults to 70k)
-- save_exchange: Transcript toggle for this session: true saves exchanges, false disables saving
+- save_exchange: Whether the conversation with this session_id is saved, as the person said: true saves its exchanges, false keeps nothing of them. It holds from then on, also after a restart and in another client. Without it the settings decide (saved, unless they turn it off)
 - client_name: Client name for transcript metadata (e.g., 'claude', 'cursor')
 - assistant_message: Previous assistant response to save with user message
 - account_mode: Execution mode override: team, personal, or auto
@@ -8268,6 +8350,7 @@ fn spawn_coordination_check_in(
     agent_id: Option<String>,
     saved_title: Option<String>,
     saved_role: Option<String>,
+    conversation_saved: Option<bool>,
 ) {
     super::scope::checked_in_as(&session_id);
     let identity = mcp_client::agent_handle::resolve_caller_identity(
@@ -8328,6 +8411,7 @@ fn spawn_coordination_check_in(
                 // The person's message: never what the agent says it does.
                 task_summary,
                 metadata,
+                conversation_saved,
                 ..Default::default()
             })
             .await;
@@ -9095,13 +9179,12 @@ impl ToolHandler for ContextTool {
         let caller_cache_scope = super::atlas_warm_cache::current_caller_cache_scope();
         let context_cache_identity = caller_cache_scope.cache_identity().map(str::to_string);
         let config_defaults = self.client.config().await;
-        let context_session_id = input
-            .session_id
+        let named_session = input.session_id.clone().and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        let context_session_id = named_session
             .clone()
-            .and_then(|value| {
-                let trimmed = value.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            })
             .or(state.session_id.clone())
             .or_else(mcp_client::get_task_mcp_session_id);
         let mut workspace_id = explicit_workspace
@@ -9274,6 +9357,11 @@ impl ToolHandler for ContextTool {
                         tool_surface_profile: None,
                         auto_index: Some(false),
                         scope_provenance: None,
+                        conversation_saved: input.save_exchange.or(self
+                            .session
+                            .save_choice(named_session.as_deref())
+                            .await
+                            .save()),
                     })
                     .await;
 
@@ -9426,32 +9514,33 @@ impl ToolHandler for ContextTool {
             state = self.session.state().await;
         }
 
-        // Resolve session-level transcript preference.
-        // Priority:
-        // 1) Explicit `save_exchange` on this call
-        // 2) Prior explicit setting for this session
-        // 3) Process/header default, unless lifecycle hooks (`UserPromptSubmit`
-        //    + `Stop`) own verbatim transcript capture for this client. When
-        //    hooks own capture, `context()` uses `user_message` for retrieval
-        //    only so LLM-paraphrased queries (e.g. resolved referents like
-        //    `"What does it tell us? (the 504 screenshot)"`) never overwrite or
-        //    duplicate the user's verbatim transcript.
-        if input.save_exchange.is_some() {
+        // Whether this exchange is saved:
+        // 1) What was said about the conversation, with this call
+        //    (`save_exchange`) or an earlier one.
+        // 2) The process/header default, unless lifecycle hooks
+        //    (`UserPromptSubmit` + `Stop`) own verbatim transcript capture for
+        //    this client. When hooks own capture, `context()` uses
+        //    `user_message` for retrieval only so LLM-paraphrased queries (e.g.
+        //    resolved referents like `"What does it tell us? (the 504
+        //    screenshot)"`) never overwrite or duplicate the user's verbatim
+        //    transcript.
+        let save_word = input.save_exchange;
+        if let Some(save) = save_word {
             self.session
-                .set_transcript_capture_enabled(input.save_exchange)
+                .say_save_choice(named_session.as_deref(), save)
                 .await;
         }
-        let default_save_exchange = config_defaults.transcripts_enabled
-            && !hook_owns_transcript_capture(
+        let mut save_choice = self.session.save_choice(named_session.as_deref()).await;
+        let asked_choice = save_choice;
+        let hooks_save = config_defaults.transcripts_enabled
+            && hook_owns_transcript_capture(
                 config_defaults.hook_transcripts_enabled,
                 get_task_auth_override().and_then(|auth| auth.client),
                 input.client_name.as_deref(),
                 std::env::var("CONTEXTSTREAM_CLIENT").ok().as_deref(),
             );
-        let should_save = input
-            .save_exchange
-            .or(self.session.transcript_capture_enabled().await)
-            .unwrap_or(default_save_exchange);
+        let default_save_exchange = config_defaults.transcripts_enabled && !hooks_save;
+        let mut should_save = save_choice.save().unwrap_or(default_save_exchange);
 
         // Auto-calculate session tokens for pressure tracking
         let session_tokens = input.session_tokens.unwrap_or_else(|| state.total_tokens());
@@ -9515,17 +9604,6 @@ impl ToolHandler for ContextTool {
             cache_assistant_message.as_deref(),
             context_turn_number,
         );
-        // Saving an exchange is an API side effect; a cache hit would silently
-        // skip transcript capture, so this lane is deliberately uncached.
-        let context_cache_allowed = context_cache_identity.is_some()
-            && !crate::domains::grounding::rollout::configured()
-            && !checkout_scope_unroutable
-            && !should_save
-            && context_cache_messages_admissible(
-                &user_message_for_relevance,
-                cache_assistant_message.as_deref(),
-            );
-
         // Fast-path: use Redis-cached /context/hook endpoint (~20-50ms) instead of
         // full LLM-powered /context/smart (2-5s). Explicit fast mode retains its
         // prior behavior. Omitted mode auto-routes only tiny read-only inventory
@@ -9556,10 +9634,13 @@ impl ToolHandler for ContextTool {
             .increment(1);
             // Saving: the hook saves the exchange after its answer, in the
             // session's order, and says so (`exchange_saved`).
-            let fast_save = should_save.then(|| mcp_client::FastContextExchange {
-                assistant_message: input.assistant_message.clone(),
-                client_name: input.client_name.clone(),
-            });
+            let fast_saving = mcp_client::FastContextSaving {
+                choice: save_choice.for_request(),
+                exchange: should_save.then(|| mcp_client::FastContextExchange {
+                    assistant_message: input.assistant_message.clone(),
+                    client_name: input.client_name.clone(),
+                }),
+            };
             let fast_result = self
                 .client
                 .context_fast_saving_exchange(
@@ -9568,15 +9649,30 @@ impl ToolHandler for ContextTool {
                     context_session_id.as_deref(),
                     Some(&input.user_message),
                     cache_folder_path.as_deref(),
-                    fast_save.as_ref(),
+                    &fast_saving,
                 )
                 .await;
 
             self.session.increment_turn().await;
 
+            // The API answers with what it keeps: that the choice of this call
+            // is kept, or what was said in another process or client.
+            let saving = fast_result.as_ref().ok().and_then(fast_answer_saving);
+            save_choice = self
+                .session
+                .save_choice_answered(
+                    named_session.as_deref(),
+                    save_choice,
+                    saving,
+                    config_defaults.transcripts_enabled,
+                )
+                .await;
+            should_save = save_choice.save().unwrap_or(default_save_exchange);
+
             match fast_result {
                 // The hook did not take the exchange (it fell back to its
-                // default answer): the full path below saves it.
+                // default answer, or the conversation is to be saved after
+                // all): the full path below saves it.
                 Ok(data) if should_save && !fast_answer_saved_exchange(&data) => {
                     metrics::counter!(
                         "mcp_context_route_total",
@@ -9617,6 +9713,16 @@ impl ToolHandler for ContextTool {
                             "\n[CHECKOUT_SCOPE] Fast context did not confirm the active checkout overlay. Do not infer that uncommitted worktree changes were included. Before diagnosing current production from local source, fetch upstream and either prove every inspected path matches the deployed/upstream ref or use that exact ref in a clean checkout; never declare stale drift irrelevant without that proof.",
                         );
                     }
+                    push_line(
+                        &mut text,
+                        saving_line(
+                            save_word,
+                            asked_choice,
+                            save_choice,
+                            saving,
+                            context_session_id.is_some(),
+                        ),
+                    );
                     // Heartbeat presence on fast-mode turns too, and confirm
                     // delivery for any `[COORDINATION]` notices returned by `/context/hook`.
                     let fast_is_http = self.client.config().await.is_http_transport;
@@ -9635,6 +9741,7 @@ impl ToolHandler for ContextTool {
                             snap.coordination_agent_id,
                             snap.agent_title,
                             snap.agent_role,
+                            save_choice.save(),
                         );
                     }
                     let fast_notice_ids =
@@ -9682,6 +9789,19 @@ impl ToolHandler for ContextTool {
             }
         }
 
+        // Saving an exchange is an API side effect; a cache hit would silently
+        // skip transcript capture, so this lane is deliberately uncached. So is
+        // a call the API has to hear a choice from.
+        let context_cache_allowed = context_cache_identity.is_some()
+            && !crate::domains::grounding::rollout::configured()
+            && !checkout_scope_unroutable
+            && !should_save
+            && !save_choice.for_request().tell
+            && context_cache_messages_admissible(
+                &user_message_for_relevance,
+                cache_assistant_message.as_deref(),
+            );
+
         // Capture values before they're moved into ContextParams
         let is_windsurf = input.client_name.as_deref() == Some("windsurf");
         let is_codex_like = matches!(
@@ -9723,6 +9843,16 @@ impl ToolHandler for ContextTool {
                         context_session_id.as_deref(),
                         Some(&input.user_message),
                         cache_folder_path.as_deref(),
+                        save_choice.for_request(),
+                    )
+                    .await;
+                save_choice = self
+                    .session
+                    .save_choice_answered(
+                        named_session.as_deref(),
+                        save_choice,
+                        hook_overlay.as_ref().ok().and_then(fast_answer_saving),
+                        config_defaults.transcripts_enabled,
                     )
                     .await;
 
@@ -9785,6 +9915,7 @@ impl ToolHandler for ContextTool {
                             snap.coordination_agent_id,
                             snap.agent_title,
                             snap.agent_role,
+                            save_choice.save(),
                         );
                     }
                     warm_cache_note_delta_emit(
@@ -9814,6 +9945,10 @@ impl ToolHandler for ContextTool {
                             }
                         }
                     }
+                    push_line(
+                        &mut delta_text,
+                        saving_line(None, asked_choice, save_choice, None, true),
+                    );
                     tracing::debug!(
                         "context warm-cache delta emit (turn {}, delta #{}/{})",
                         state.conversation_turns + 1,
@@ -9846,6 +9981,7 @@ impl ToolHandler for ContextTool {
                         snap.coordination_agent_id,
                         snap.agent_title,
                         snap.agent_role,
+                        save_choice.save(),
                     );
                 }
                 let mut text = cached_text.clone();
@@ -9899,6 +10035,10 @@ impl ToolHandler for ContextTool {
                     &user_message_for_relevance,
                     &cached_response,
                     &text,
+                );
+                push_line(
+                    &mut text,
+                    saving_line(None, asked_choice, save_choice, None, true),
                 );
                 let joined = warm_coordination_lines.join("\n");
                 if !joined.is_empty() {
@@ -9956,6 +10096,13 @@ impl ToolHandler for ContextTool {
             // instead of 70k). Unknown models fall back to the legacy 70k.
             context_threshold: Some(effective_context_threshold),
             save_exchange: Some(should_save),
+            // Not saved, but not because its person said so: the API may know
+            // that they asked for it, here or in another client.
+            save_exchange_is_default: (!should_save
+                && !hooks_save
+                && !matches!(save_choice, Known::Said { .. }))
+            .then_some(true),
+            save_choice: save_choice.for_request(),
             client_name: input.client_name,
             tool_surface_profile: None,
             assistant_message: input.assistant_message,
@@ -10175,6 +10322,7 @@ impl ToolHandler for ContextTool {
                 coord_snap.coordination_agent_id.clone(),
                 coord_snap.agent_title.clone(),
                 coord_snap.agent_role.clone(),
+                save_choice.save(),
             );
         }
 
@@ -10291,6 +10439,7 @@ impl ToolHandler for ContextTool {
                                 tool_surface_profile: None,
                                 auto_index: Some(false),
                                 scope_provenance: None,
+                                conversation_saved: save_choice.save(),
                             })
                             .await
                         {
@@ -10372,6 +10521,17 @@ impl ToolHandler for ContextTool {
                 Err(error) => return Err(error),
             }
         };
+        // About this call alone: taken out before the response is kept.
+        let saving = result.saving.take();
+        save_choice = self
+            .session
+            .save_choice_answered(
+                named_session.as_deref(),
+                save_choice,
+                saving,
+                config_defaults.transcripts_enabled,
+            )
+            .await;
         let checkout_scope_confirmed = requested_checkout_scope_confirmed(
             checkout_scope_requested,
             checkout_routing_scope.as_ref(),
@@ -11379,6 +11539,17 @@ impl ToolHandler for ContextTool {
             }
         }
 
+        push_line(
+            &mut text,
+            saving_line(
+                save_word,
+                asked_choice,
+                save_choice,
+                saving,
+                context_session_id.is_some(),
+            ),
+        );
+
         // `[COORDINATION]` lines go after the warm-cache write so a later
         // warm emit never replays stale notices. Confirm `delivered` (never
         // `acked`) for those the response shows, below.
@@ -11444,6 +11615,9 @@ impl ToolHandler for ContextTool {
             }
             if let Some(restore) = post_compact_restore {
                 obj.insert("post_compact_restore".to_string(), restore);
+            }
+            if let Some(saving) = saving {
+                obj.insert("saving".to_string(), serde_json::json!(saving));
             }
         }
 

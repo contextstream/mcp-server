@@ -134,6 +134,7 @@ pub use client::{
     ExactFilePartition,
     ExportSkillParams,
     FastContextExchange,
+    FastContextSaving,
     // Context Feed params
     FeedCreateParams,
     FeedFollowParams,
@@ -207,6 +208,7 @@ pub use client::{
     RequestOptions,
     RoadmapMilestone,
     RunSkillParams,
+    SaveChoice,
     SearchParams,
     // Transcript params
     SearchTranscriptsParams,

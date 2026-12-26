@@ -6746,26 +6746,9 @@ pub async fn warmup_context(client: &ContextStreamClient, workspace_id: Option<&
     let ws_id = workspace_id.and_then(|s| uuid::Uuid::parse_str(s).ok());
     let params = ContextParams {
         user_message: "warmup".to_string(),
-        grounding_handle: None,
         workspace_id: ws_id,
-        project_id: None,
-        installation_id: None,
-        checkout_locator: None,
-        folder_path: None,
-        session_id: None,
-        format: None,
-        tokenizer: None,
-        mode: None,
-        distill: None,
-        max_tokens: None,
-        session_tokens: None,
-        context_threshold: None,
         save_exchange: Some(false),
-        client_name: None,
-        tool_surface_profile: None,
-        assistant_message: None,
-        delta_since: None,
-        turn_number: None,
+        ..Default::default()
     };
     match client.context_smart(params).await {
         Ok(_) => tracing::debug!("context warmup complete"),

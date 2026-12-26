@@ -7,6 +7,7 @@ use mcp_client::{
     get_task_mcp_session_id, get_task_session_key, ContextStreamClient, SessionInitParams,
     SessionRefreshHook,
 };
+use mcp_types::api::Saving;
 use mcp_types::{AccountContextSnapshot, AccountModePreference, ExecutionMode};
 use mcp_types::{Config, SessionKey};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::auto_init::WorkspaceMapping;
+use crate::save_choice::{Call, Known, SaveChoices};
 
 fn normalize_match_path(path: &std::path::Path) -> std::path::PathBuf {
     let mut current = if path.is_absolute() {
@@ -180,10 +182,12 @@ pub struct SessionState {
     /// Whether context was restored post-compaction
     pub context_restored: bool,
 
-    /// Optional per-session transcript capture preference.
-    /// - `Some(true)`: persist exchanges by default for this session
-    /// - `Some(false)`: do not persist exchanges for this session
-    /// - `None`: fall back to process/default policy
+    /// What people said about saving their conversations.
+    pub save_choices: SaveChoices,
+
+    /// Where releases before 1.0.220 kept one such word for the whole process.
+    /// [`SessionManager::resume`] takes it over from them.
+    #[serde(skip_serializing)]
     pub transcript_capture_enabled: Option<bool>,
 
     /// Default search mode setting from configuration
@@ -239,6 +243,7 @@ impl Default for SessionState {
             last_high_pressure_at: None,
             last_high_pressure_tokens: None,
             context_restored: false,
+            save_choices: SaveChoices::default(),
             transcript_capture_enabled: None,
             default_search_mode: None,
             project_relations: HashMap::new(),
@@ -253,6 +258,23 @@ impl Default for SessionState {
             agent_role: None,
         }
     }
+}
+
+/// Runs `work` on the conversation of a call that names the session `named`,
+/// or none: then it goes by the session's own id, or by the transport's.
+fn with_call<T>(state: &SessionState, named: Option<&str>, work: impl FnOnce(Call<'_>) -> T) -> T {
+    let transport = get_task_mcp_session_id();
+    let own: Vec<&str> = [&state.session_id, &transport, &state.api_session_id]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let named = named.map(str::trim).filter(|id| !id.is_empty());
+    work(Call {
+        id: named.or(own.first().copied()).unwrap_or_default(),
+        named: named.is_some(),
+        own: &own,
+    })
 }
 
 impl SessionState {
@@ -1143,9 +1165,9 @@ impl SessionManager {
     /// The choice whether to save a conversation holds until it ends, and an
     /// `init` need not begin a new one: agents call it again after a
     /// compaction. One that names the session it is in changes nothing about
-    /// the choice. One that names none may be either, so "do not save" stays
-    /// until somebody says otherwise. Only another session's id begins a new
-    /// one.
+    /// the choice. One that names none may be either, so "do not save" counts
+    /// for the new id too, until somebody says otherwise. Only another
+    /// session's id begins a new one.
     pub async fn initialize_named_or_given(
         &self,
         workspace_id: Option<Uuid>,
@@ -1164,13 +1186,21 @@ impl SessionManager {
             .or_else(get_task_mcp_session_id);
         let handle = self.state_for_current();
         let mut state = handle.write().await;
-        // `init` shows the API's id, so an agent may name the session by it.
-        let own_ids = [&state.session_id, &state.api_session_id];
-        let save_choice = match &named {
-            Some(_) if own_ids.contains(&&named) => state.transcript_capture_enabled,
-            Some(_) => None,
-            None => state.transcript_capture_enabled.filter(|save| !save),
-        };
+        if let Some(id) = &named {
+            // `init` shows the API's id, so an agent may name the session by it.
+            let own = [state.session_id.clone(), state.api_session_id.clone()];
+            let own: Vec<&str> = own.iter().flatten().map(String::as_str).collect();
+            if own.contains(&id.as_str()) {
+                let call = Call {
+                    id,
+                    named: true,
+                    own: &own,
+                };
+                state.save_choices.goes_on_as(call, id);
+            } else {
+                state.save_choices.another_begins();
+            }
+        }
         let session_id = named
             .or_else(|| given.and_then(not_blank))
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -1182,7 +1212,6 @@ impl SessionManager {
         state.started_at = Utc::now();
         state.session_id = Some(session_id);
         state.api_session_id = None;
-        state.transcript_capture_enabled = save_choice;
         state.default_search_mode = default_search_mode;
 
         // Update client defaults
@@ -1194,7 +1223,13 @@ impl SessionManager {
     /// the client noticed nothing and starts no new session. Everything stays
     /// as it was, unlike with [`Self::initialize_with_session_id`]: also a
     /// person's choice not to save the conversation.
-    pub async fn resume(&self, state: SessionState) {
+    pub async fn resume(&self, mut state: SessionState) {
+        if let Some(save) = state.transcript_capture_enabled.take() {
+            if state.save_choices.is_empty() {
+                let id = state.session_id.clone().unwrap_or_default();
+                state.save_choices.say(&id, save);
+            }
+        }
         let (workspace_id, project_id) = (state.workspace_id, state.project_id);
         *self.state_for_current().write().await = state;
         self.client.set_defaults(workspace_id, project_id).await;
@@ -1394,19 +1429,51 @@ impl SessionManager {
         *state = SessionState::default();
     }
 
-    /// Set per-session transcript capture preference.
-    pub async fn set_transcript_capture_enabled(&self, enabled: Option<bool>) {
-        let handle = self.state_for_current();
-        let mut state = handle.write().await;
-        state.transcript_capture_enabled = enabled;
+    /// What is known about saving the conversation of a call that names the
+    /// session `named`, or none.
+    pub async fn save_choice(&self, named: Option<&str>) -> Known {
+        let state = self.state_for_current();
+        let state = state.read().await;
+        with_call(&state, named, |call| state.save_choices.known(call))
     }
 
-    /// Get per-session transcript capture preference.
-    pub async fn transcript_capture_enabled(&self) -> Option<bool> {
-        self.state_for_current()
-            .read()
-            .await
-            .transcript_capture_enabled
+    /// [`Self::save_choice`] for an `init`. One that names another session
+    /// begins another conversation: what was said of the last is not about it.
+    pub async fn save_choice_at_init(&self, named: Option<&str>) -> Known {
+        match self.save_choice(named).await {
+            Known::NotWithAnother if named.is_some() => Known::Nothing,
+            known => known,
+        }
+    }
+
+    /// Whether the conversation of such a call is to be saved: said with it.
+    pub async fn say_save_choice(&self, named: Option<&str>, save: bool) {
+        let state = self.state_for_current();
+        let mut state = state.write().await;
+        let id = with_call(&state, named, |call| call.id.to_string());
+        state.save_choices.say(&id, save);
+    }
+
+    /// The API's answer to such a call, which went out knowing `asked`.
+    /// `by_settings` is what holds where nothing was said. Returns what is
+    /// known now.
+    pub async fn save_choice_answered(
+        &self,
+        named: Option<&str>,
+        asked: Known,
+        saving: Option<Saving>,
+        by_settings: bool,
+    ) -> Known {
+        if let Some(saving) = saving {
+            let state = self.state_for_current();
+            let mut state = state.write().await;
+            let mut choices = std::mem::take(&mut state.save_choices);
+            with_call(&state, named, |call| {
+                choices.answered(call, asked, saving, by_settings);
+            });
+            state.save_choices = choices;
+        }
+        self.save_choice(named).await
     }
 
     /// Get a cached workspace mapping for the given folder path.
@@ -1708,7 +1775,13 @@ mod tests {
             last_high_pressure_at: Some(Utc::now()),
             last_high_pressure_tokens: Some(90_000),
             context_restored: true,
-            transcript_capture_enabled: Some(false),
+            save_choices: {
+                let mut choices = SaveChoices::default();
+                choices.say("ours", false);
+                choices
+            },
+            // Read, and not handed on.
+            transcript_capture_enabled: None,
             default_search_mode: Some("keyword".to_string()),
             project_relations: HashMap::from([("shop".to_string(), related)]),
             atlas_remote_capabilities: Some(AtlasRemoteCapabilities {
@@ -1742,6 +1815,68 @@ mod tests {
         let config = session.client.config().await;
         assert_eq!(config.default_workspace_id, state.workspace_id);
         assert_eq!(config.default_project_id, state.project_id);
+    }
+
+    /// Releases before 1.0.220 kept one choice for the whole process.
+    #[tokio::test]
+    async fn the_choice_an_older_program_hands_on_is_its_sessions() {
+        for save in [true, false] {
+            let older = serde_json::json!({
+                "session_id": "ours",
+                "transcript_capture_enabled": save,
+            });
+            let session = test_session_manager();
+            session
+                .resume(serde_json::from_value(older).expect("a state"))
+                .await;
+
+            let known = Known::Said { save, kept: false };
+            assert_eq!(session.save_choice(Some("ours")).await, known);
+            assert_eq!(session.save_choice(None).await, known);
+            let state = serde_json::to_value(session.state().await).expect("state");
+            assert!(state.get("transcript_capture_enabled").is_none(), "{state}");
+        }
+    }
+
+    /// The ids of a session name one conversation; the API may answer for the
+    /// one a call goes by.
+    #[tokio::test]
+    async fn a_choice_is_known_by_every_id_of_its_session() {
+        let id = |id: &str| Some(id.to_string());
+        let session = test_session_manager();
+        session
+            .initialize_with_session_id(None, None, None, None, id("ours"))
+            .await;
+        session.set_api_session_id(id("theirs")).await;
+        assert_eq!(session.save_choice(None).await, Known::Nothing);
+
+        session.say_save_choice(Some(" theirs "), false).await;
+        let not_kept = Known::Said {
+            save: false,
+            kept: false,
+        };
+        for named in [None, Some("ours"), Some("theirs"), Some("  ")] {
+            assert_eq!(session.save_choice(named).await, not_kept, "{named:?}");
+        }
+
+        // The call without an id goes by the session's own.
+        let kept = Some(Saving {
+            choice: false,
+            kept: true,
+        });
+        let now = session
+            .save_choice_answered(None, not_kept, kept, true)
+            .await;
+        let is_kept = Known::Said {
+            save: false,
+            kept: true,
+        };
+        assert_eq!(now, is_kept);
+        assert_eq!(session.save_choice(Some("ours")).await, is_kept);
+        assert_eq!(session.save_choice(Some("theirs")).await, not_kept);
+        // An answer without a word about it changes nothing.
+        let now = session.save_choice_answered(None, now, None, true).await;
+        assert_eq!(now, is_kept);
     }
 
     #[tokio::test]
@@ -1794,6 +1929,7 @@ mod tests {
             (Some(false), named(" mine "), named("other"), Some(false)),
             (Some(true), named("mine"), None, Some(true)),
             (Some(false), named("the API's"), None, Some(false)),
+            (Some(true), named("the API's"), None, Some(true)),
             // No session is named: it may be the same conversation.
             (Some(false), None, None, Some(false)),
             (Some(false), named("  "), named("new"), Some(false)),
@@ -1810,12 +1946,19 @@ mod tests {
                 .initialize_with_session_id(None, None, None, None, named("mine"))
                 .await;
             session.set_api_session_id(named("the API's")).await;
-            assert_eq!(session.transcript_capture_enabled().await, None, "{case}");
-            session.set_transcript_capture_enabled(chosen).await;
+            let known = || async { session.save_choice(None).await.save() };
+            assert_eq!(known().await, None, "{case}");
+            if let Some(save) = chosen {
+                session.say_save_choice(None, save).await;
+            }
+            assert_eq!(known().await, chosen, "{case}");
             session
                 .initialize_named_or_given(None, None, None, None, init_names, api_gives)
                 .await;
-            assert_eq!(session.transcript_capture_enabled().await, kept, "{case}");
+            assert_eq!(known().await, kept, "{case}");
+            // A call of the conversation itself still knows it.
+            let its_own = session.save_choice(Some("mine")).await.save();
+            assert_eq!(its_own, chosen, "{case}");
         }
     }
 

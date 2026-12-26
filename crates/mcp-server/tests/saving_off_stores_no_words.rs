@@ -1,8 +1,8 @@
-//! Where the person has switched conversation saving off, no hook stores what
-//! they or an agent said: in no transcript, and in no event, plan or task
-//! made from it. An event still says which hook, tool and kind it was. Where
-//! saving is on, an event masks what a saved conversation masks, and no hook
-//! sends an access token.
+//! Where the person has switched conversation saving off, or has said "don't
+//! save" of a conversation, no hook stores what they or an agent said: in no
+//! transcript, and in no event, plan or task made from it. An event still says
+//! which hook, tool and kind it was. Where saving is on, an event masks what a
+//! saved conversation masks, and no hook sends an access token.
 //!
 //! The built binary, run as an editor runs it, with a stand-in API.
 #![cfg(unix)]
@@ -29,6 +29,7 @@ use std::{
 
 const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
 const SESSION: &str = "22222222-2222-4222-8222-222222222222";
+const ANOTHER_SESSION: &str = "44444444-4444-4444-8444-444444444444";
 const PROJECT: &str = "33333333-3333-4333-8333-333333333333";
 const RECORD: &str = "55555555-5555-4555-8555-555555555555";
 
@@ -84,6 +85,10 @@ struct Machine {
     repo: PathBuf,
     url: String,
     asked: Arc<Mutex<Vec<Asked>>>,
+    /// What the API answers a request for context about saving, if anything.
+    saving: Arc<Mutex<Option<Value>>>,
+    /// The hooks hand turns to the coaching loop, which they do on request.
+    coaches: bool,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -133,9 +138,10 @@ impl Machine {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let takes = asked.clone();
+        let saving = Arc::new(Mutex::new(None));
+        let (takes, answers) = (asked.clone(), saving.clone());
         let app = Router::new().fallback(any(move |method: Method, uri: Uri, body: Bytes| {
-            let takes = takes.clone();
+            let (takes, answers) = (takes.clone(), answers.clone());
             async move {
                 let call = format!("{method} {}", uri.path());
                 takes.lock().unwrap().push(Asked {
@@ -143,8 +149,11 @@ impl Machine {
                     body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                     text: format!("{uri} {}", String::from_utf8_lossy(&body)),
                 });
+                let saving: Option<Value> = answers.lock().unwrap().clone();
                 Json(if call == "GET /api/v1/transcripts" {
                     json!({"success": true, "data": {"items": [], "total": 0}})
+                } else if let Some(saving) = saving.filter(|_| call == CONTEXT) {
+                    json!({"success": true, "data": {"context": "[CONTEXTSTREAM]", "saving": saving}})
                 } else {
                     json!({"success": true, "data": {"id": RECORD, "items": [],
                             "workspace_id": WORKSPACE, "project_id": PROJECT}})
@@ -160,7 +169,38 @@ impl Machine {
             repo,
             url,
             asked,
+            saving,
+            coaches: false,
             server,
+        }
+    }
+
+    /// From now on the API answers this about saving the conversation.
+    fn api_says(&self, choice: bool, kept: bool) {
+        *self.saving.lock().unwrap() = Some(json!({"choice": choice, "kept": kept}));
+    }
+
+    /// What the last prompt hook told the API was said about saving.
+    fn told(&self) -> Option<bool> {
+        let asked = self.asked();
+        let last = asked
+            .iter()
+            .rfind(|asked| asked.body["hook_type"] == "user_prompt_submit")
+            .expect("a prompt hook asks for context");
+        assert_eq!(last.body["session_id"], SESSION);
+        last.body["save_choice"].as_bool()
+    }
+
+    /// Wait until something was sent that holds `word`.
+    async fn sent(&self, word: &str) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !self.asked().iter().any(|asked| asked.holds(word)) {
+            assert!(
+                Instant::now() < until,
+                "{word} is not in {:?}",
+                self.asked()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -208,6 +248,9 @@ impl Machine {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if self.coaches {
+            command.env("CONTEXTSTREAM_COACHING_TURNS", "1");
+        }
         match off {
             None => {}
             Some(Off::Environment(name)) => {
@@ -275,6 +318,24 @@ impl Machine {
             })
             .collect()
     }
+}
+
+/// The end of a `context` call with which the person says whether the
+/// conversation is to be saved.
+fn says(save: bool) -> Value {
+    json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__contextstream__context",
+        "tool_use_id": "t0",
+        "tool_input": {"user_message": "one more thing", "save_exchange": save},
+        "tool_response": [{"type": "text", "text": "[CONTEXTSTREAM]"}],
+    })
+}
+
+/// A turn that ends with `word` in the reply.
+fn turn_ends(word: &str) -> Value {
+    json!({"hook_event_name": "Stop", "stop_hook_active": false,
+        "last_assistant_message": format!("{word}: they are rounded to cents.")})
 }
 
 /// `hook` stores one event named `title`: with `word` in it where saving is
@@ -578,16 +639,20 @@ async fn no_hook_at_all_stores_words_where_saving_is_off() {
         .collect();
     assert!(hooks.len() >= 60);
 
-    let ran: Vec<(String, Machine, Machine)> = futures::stream::iter(hooks)
+    // Switched off in the settings, and said of this conversation alone. The
+    // hook that hears the latter asks the API nothing.
+    let ran: Vec<(String, Machine, [Machine; 2])> = futures::stream::iter(hooks)
         .map(|hook| async move {
-            let (on, off) = (Machine::new().await, Machine::new().await);
+            let on = Machine::new().await;
             on.run(&hook, &everything(&hook, &on), None).await;
-            off.run(
-                &hook,
-                &everything(&hook, &off),
-                Some(Off::Environment("CONTEXTSTREAM_HOOK_TRANSCRIPTS_ENABLED")),
-            )
-            .await;
+            let off = [Machine::new().await, Machine::new().await];
+            let setting = Off::Environment("CONTEXTSTREAM_HOOK_TRANSCRIPTS_ENABLED");
+            off[1].run("run-progress", &says(false), None).await;
+            for (machine, setting) in off.iter().zip([Some(setting), None]) {
+                machine
+                    .run(&hook, &everything(&hook, machine), setting)
+                    .await;
+            }
             (hook, on, off)
         })
         .buffer_unordered(4)
@@ -599,12 +664,14 @@ async fn no_hook_at_all_stores_words_where_saving_is_off() {
     let until = Instant::now() + Duration::from_secs(20);
     let asks = |machine: &Machine| machine.asked().iter().any(|asked| asked.call == CONTEXT);
     for (hook, on, off) in &ran {
-        while (stores_words(hook) && on.stored_words().is_empty()) || (asks(on) && !asks(off)) {
+        while (stores_words(hook) && on.stored_words().is_empty())
+            || (asks(on) && !off.iter().all(asks))
+        {
             assert!(
                 Instant::now() < until,
                 "{hook}: {:?} where saving is on, {:?} where it is off",
                 on.asked(),
-                off.asked()
+                off.each_ref().map(Machine::asked)
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -617,10 +684,218 @@ async fn no_hook_at_all_stores_words_where_saving_is_off() {
     assert!(unnamed.is_empty(), "not in `stores_words`: {unnamed:#?}");
     let stored: Vec<_> = ran
         .iter()
-        .filter(|(_, _, off)| !off.stored_words().is_empty())
-        .map(|(hook, _, off)| (hook, off.stored_words()))
+        .map(|(hook, _, off)| (hook, off.each_ref().map(Machine::stored_words)))
+        .filter(|(_, stored)| stored.iter().any(|stored| !stored.is_empty()))
         .collect();
-    assert!(stored.is_empty(), "stored where saving is off: {stored:#?}");
+    assert!(
+        stored.is_empty(),
+        "stored where saving is off in the settings, or for this conversation: {stored:#?}"
+    );
+}
+
+/// "Don't save this conversation" holds for every hook of that conversation,
+/// from the call that says it until one takes it back, and for no other one.
+/// A copy of the whole conversation would hold what was said in between, so
+/// none is made of it any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_said_of_a_conversation_holds_for_its_hooks() {
+    let machine = Machine::new().await;
+    let turn = async |session: &str, word: &str| {
+        let mut prompt = json!({"hook_event_name": "UserPromptSubmit",
+            "prompt": format!("{word}: how are they rounded?")});
+        let mut end = turn_ends(word);
+        for (hook, input) in [("user-prompt-submit", &mut prompt), ("stop", &mut end)] {
+            input["session_id"] = json!(session);
+            machine.run(hook, input, None).await;
+        }
+    };
+    machine.run("post-tool-use", &says(false), None).await;
+    turn(SESSION, REPLY).await;
+    machine
+        .run("pre-compact", &json!({"trigger": "auto"}), None)
+        .await;
+    turn(ANOTHER_SESSION, SUBAGENT).await;
+    let checkpoints: Vec<_> = machine
+        .events()
+        .into_iter()
+        .filter(|(title, _)| title == "Stop checkpoint")
+        .map(|(_, event)| event)
+        .collect();
+    assert_eq!(checkpoints[0]["session_id"], SESSION);
+    assert_eq!(checkpoints[0]["last_assistant_message"], Value::Null);
+    assert_eq!(checkpoints[1]["session_id"], ANOTHER_SESSION);
+    let elsewhere = checkpoints[1]["last_assistant_message"].as_str().unwrap();
+    assert!(elsewhere.contains(SUBAGENT), "{elsewhere}");
+
+    machine.run("post-tool-use", &says(true), None).await;
+    turn(SESSION, TOOL).await;
+    for whole in ["pre-compact", "session-end"] {
+        machine.run(whole, &json!({"trigger": "auto"}), None).await;
+    }
+    // The prompt begins the transcript, and the reply is added to it.
+    let saved = |word: &str| {
+        let asked = machine.asked();
+        let saved = |asked: &&Asked| {
+            asked.call.starts_with("POST /api/v1/transcripts") && asked.holds(word)
+        };
+        asked.iter().filter(saved).count()
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while saved(SUBAGENT) < 2 || saved(TOOL) < 2 {
+        assert!(Instant::now() < until, "{:?}", machine.asked());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The session's file says both: its copies would have held them.
+    let stored = machine.stored_words();
+    let of_the_time_between = |stored: &&String| stored.contains(REPLY) || stored.contains(PROMPT);
+    let held: Vec<_> = stored.iter().filter(of_the_time_between).collect();
+    assert!(held.is_empty(), "{held:?}");
+
+    // The record names nobody and says nothing.
+    let record = machine.home.join(".contextstream/save-choices.json");
+    let record = std::fs::read_to_string(record).unwrap();
+    assert!(!record.contains(SESSION), "{record}");
+}
+
+/// A coaching turn is no saved conversation, and has a switch of its own. But
+/// none is made of a conversation that its person does not want saved, nor of
+/// the reply that was waiting for their next message when they said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_that_is_not_saved_is_no_coaching_turn() {
+    let turns = |machine: &Machine| {
+        let asked = machine.asked();
+        let turns = asked
+            .iter()
+            .filter(|asked| asked.call == "POST /api/v1/context/coaching/turn");
+        turns.count()
+    };
+    let waits = |machine: &Machine, word: &str| {
+        let kept = machine.home.join(".contextstream/coaching-turns.json");
+        std::fs::read_to_string(kept).unwrap().contains(word)
+    };
+
+    let mut machine = Machine::new().await;
+    machine.coaches = true;
+    let prompt = async |word: &str| {
+        let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": word});
+        machine.run("user-prompt-submit", &prompt, None).await;
+    };
+    machine.run("stop", &turn_ends(REPLY), None).await;
+    prompt(PROMPT).await;
+    assert_eq!(turns(&machine), 1, "{:?}", machine.asked());
+    machine.run("stop", &turn_ends(TOOL), None).await;
+    assert!(waits(&machine, TOOL));
+    machine.run("post-tool-use", &says(false), None).await;
+    // The reply that waited goes with the next message, and no other one waits.
+    prompt(NOTICE).await;
+    assert!(!waits(&machine, TOOL));
+    machine.run("stop", &turn_ends(SUBAGENT), None).await;
+    assert!(!waits(&machine, SUBAGENT));
+    prompt(NOTICE).await;
+    assert_eq!(turns(&machine), 1, "{:?}", machine.asked());
+
+    // Codex hands over a whole turn at its end.
+    let machine = Machine::new().await;
+    let turn = async |session: &str, asked: &str, reply: &str| {
+        let turn = json!({"type": "agent-turn-complete", "thread-id": session,
+            "input-messages": [asked], "last-assistant-message": reply});
+        machine.run("codex-notify", &turn, None).await;
+    };
+    turn(ANOTHER_SESSION, PROMPT, SUBAGENT).await;
+    turn(ANOTHER_SESSION, NOTICE, SUBAGENT).await;
+    assert_eq!(turns(&machine), 1, "{:?}", machine.asked());
+    turn(SESSION, PROMPT, REPLY).await;
+    assert!(waits(&machine, REPLY));
+    machine.run("run-progress", &says(false), None).await;
+    turn(SESSION, NOTICE, TOOL).await;
+    turn(SESSION, NOTICE, TOOL).await;
+    assert_eq!(turns(&machine), 1, "{:?}", machine.asked());
+    assert!(!waits(&machine, REPLY) && !waits(&machine, TOOL));
+}
+
+/// The API knows the word by the id the call named, and hears it from the
+/// next prompt hook for the editor's: until it has kept it, and not again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_api_hears_the_word_until_it_has_kept_it() {
+    let machine = Machine::new().await;
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "and the tax?"});
+    let submit = || machine.run("user-prompt-submit", &prompt, None);
+    submit().await;
+    assert_eq!(machine.told(), None);
+
+    machine.run("post-tool-use", &says(false), None).await;
+    submit().await;
+    assert_eq!(machine.told(), Some(false));
+    machine.api_says(false, false);
+    submit().await;
+    assert_eq!(machine.told(), Some(false), "the API answered nothing yet");
+    machine.api_says(false, true);
+    submit().await;
+    assert_eq!(machine.told(), Some(false), "the API could not keep it");
+    submit().await;
+    assert_eq!(machine.told(), None);
+
+    // An agent may say it with every call.
+    machine.run("post-tool-use", &says(false), None).await;
+    submit().await;
+    assert_eq!(machine.told(), None);
+
+    machine.run("post-tool-use", &says(true), None).await;
+    machine.api_says(true, true);
+    submit().await;
+    assert_eq!(machine.told(), Some(true));
+    submit().await;
+    assert_eq!(machine.told(), None);
+}
+
+/// It may have been said in another client, or where no hook of ours hears a
+/// call end. The API's answer to a prompt says so, and is not told it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_api_knows_of_a_conversation_reaches_its_hooks() {
+    let machine = Machine::new().await;
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "and the tax?"});
+    machine.api_says(false, true);
+    machine.run("user-prompt-submit", &prompt, None).await;
+    machine.run("stop", &turn_ends(REPLY), None).await;
+    let events = machine.events();
+    assert_eq!(
+        events.last().unwrap().1["last_assistant_message"],
+        Value::Null
+    );
+
+    machine.api_says(true, true);
+    machine.run("user-prompt-submit", &prompt, None).await;
+    assert_eq!(machine.told(), None);
+    machine.run("stop", &turn_ends(SUBAGENT), None).await;
+    machine.run("session-end", &json!({}), None).await;
+    machine.sent(SUBAGENT).await;
+    for asked in machine.asked() {
+        assert!(!asked.holds(REPLY), "{}: {}", asked.call, asked.text);
+    }
+}
+
+/// The person said it, whatever became of the call. A failed "save" is
+/// nothing they could rely on: their agent tells them that it failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_call_can_only_say_not_to_save() {
+    let failed = |save: bool| {
+        let mut call = says(save);
+        call["hook_event_name"] = json!("PostToolUseFailure");
+        call["error"] = json!("Connection closed");
+        call.as_object_mut().unwrap().remove("tool_response");
+        call
+    };
+    let machine = Machine::new().await;
+    for save in [false, true] {
+        machine
+            .run("post-tool-use-failure", &failed(save), None)
+            .await;
+        machine.run("stop", &turn_ends(REPLY), None).await;
+        let events = machine.events();
+        let (title, event) = events.last().unwrap();
+        assert_eq!(title, "Stop checkpoint");
+        assert_eq!(event["last_assistant_message"], Value::Null, "{save}");
+    }
 }
 
 /// What every token below is made of, and how each begins: also a part that a

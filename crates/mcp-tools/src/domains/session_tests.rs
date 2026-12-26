@@ -7679,7 +7679,15 @@ async fn spawn_resume_mock(
                 let is_resume = head.starts_with("POST /api/v1/session/resume/");
                 let is_init = head.starts_with("POST /api/v1/session/init");
                 let (status, payload) = match (&init_response, is_init, is_resume) {
-                    (Some(response), true, _) => ("200 OK", response.to_string()),
+                    (Some(response), true, _) => {
+                        // The API goes on with the session an `init` names.
+                        let mut response = response.clone();
+                        let asked = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+                        if let Some(id) = asked["session_id"].as_str() {
+                            response["session_id"] = json!(id);
+                        }
+                        ("200 OK", response.to_string())
+                    }
                     (_, _, true) => ("200 OK", json!({"text": "ok"}).to_string()),
                     _ => ("404 Not Found", json!({"error": "not found"}).to_string()),
                 };
@@ -7914,7 +7922,7 @@ async fn a_second_init_keeps_the_choice_not_to_save_the_conversation() {
     let init = InitTool::new(client, session.clone());
     let first = json!({"auto_update": false});
     init.execute(first).await.expect("the first init");
-    session.set_transcript_capture_enabled(Some(false)).await;
+    session.say_save_choice(None, false).await;
     for (id, kept) in [
         (None, Some(false)),
         (Some("api-assigned-session"), Some(false)),
@@ -7925,7 +7933,7 @@ async fn a_second_init_keeps_the_choice_not_to_save_the_conversation() {
             again["session_id"] = json!(id);
         }
         init.execute(again).await.expect("a later init");
-        assert_eq!(session.transcript_capture_enabled().await, kept, "{id:?}");
+        assert_eq!(session.save_choice(None).await.save(), kept, "{id:?}");
     }
     server.abort();
 }

@@ -55,13 +55,15 @@ pub async fn handle() -> Result<()> {
 
     // Auto-save if enabled and we have an API key (enabled by default).
     // Priority:
-    // 1) Hook payload override (`transcripts_enabled` / `auto_save`)
-    // 2) Environment / remote HTTP headers / local stdio env policy
-    let auto_save = input
-        .get("transcripts_enabled")
-        .and_then(|v| v.as_bool())
-        .or_else(|| input.get("auto_save").and_then(|v| v.as_bool()))
-        .unwrap_or(config.auto_save_default);
+    // 1) What the person said of this conversation (`save_choice`)
+    // 2) Hook payload override (`transcripts_enabled` / `auto_save`)
+    // 3) Environment / remote HTTP headers / local stdio env policy
+    let auto_save = super::save_choice::may_be_copied_whole(&input)
+        && input
+            .get("transcripts_enabled")
+            .and_then(|v| v.as_bool())
+            .or_else(|| input.get("auto_save").and_then(|v| v.as_bool()))
+            .unwrap_or(config.auto_save_default);
 
     let mut save_status = String::new();
     if auto_save && !config.api_key.is_empty() {

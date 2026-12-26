@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.221
+
+- **What you say about saving a conversation holds for that conversation.** Tell your agent not to save it, or to save it, and it passes that on once, with `save_exchange` on a `context` call. That used to hold only as long as the server that heard it remembered it, and the hooks never heard of it: where they are installed, they went on saving what was said. ContextStream now keeps your word with the conversation. It holds after a restart, after a compaction and in your other clients, and the hooks go by it.
+  - "Do not save" means that nothing said from then on goes into a transcript, into notes or into a hook's event, and that no title is made from it. What was saved before stays until you delete it. What is said meanwhile stays out, also if you have the conversation saved again later.
+  - The answer says what became of it, in a line that begins with `[SAVING]`.
+  - Where one local server serves several chats of an editor, "save it" now counts for the conversation it was said of and no longer for all of them. "Do not save it" also counts for a call that names no conversation, and the answer says so.
+  - `docs/data-handling.md` has a section on it: what it covers, what it does not, and where it is kept.
+- **What agents are told about saving is what holds.** Three texts that they read said that saving conversations is off by default. It is on by default, as `docs/data-handling.md` has said, and they say so now.
+- **`docs/data-handling.md` names coaching turns.** They are off by default, and `CONTEXTSTREAM_COACHING_TURNS=1` turns them on. None is made any more of a conversation that you said not to save.
+
 ## 1.0.220
 
 - **Hooks replace access tokens in captured text before sending it.** Tokens with an issuer's own mark, JSON web tokens and private key blocks become `[redacted-credential]`.

@@ -192,6 +192,7 @@ fn tier_of(tag: &str, line: &str) -> u8 {
         | "SETUP_REQUIRED"
         | "CONTEXT_PRESSURE"
         | "CHECKOUT_SCOPE"
+        | "SAVING"
         | "GROUNDING"
         | "GROUNDING_UNAVAILABLE"
         // The rules the person taught: as binding as a lesson or a preference.

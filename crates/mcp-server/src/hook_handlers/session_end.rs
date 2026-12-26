@@ -78,15 +78,13 @@ pub async fn handle() -> Result<()> {
         }
     }
 
-    // Save transcript if enabled (disabled by default).
+    // Save the whole transcript if enabled.
     // Priority:
-    // 1) Hook payload override (`transcripts_enabled` / `save_transcript`)
-    // 2) Environment / .mcp.json policy
-    let save_transcript = input
-        .get("transcripts_enabled")
-        .and_then(|v| v.as_bool())
-        .or_else(|| input.get("save_transcript").and_then(|v| v.as_bool()))
-        .unwrap_or(config.save_transcript_default);
+    // 1) What the person said of this conversation (`save_choice`)
+    // 2) Hook payload override (`transcripts_enabled` / `save_transcript`)
+    // 3) Environment / .mcp.json policy
+    let save_transcript = super::common::saves(&input, || config.save_transcript_default)
+        && super::save_choice::may_be_copied_whole(&input);
 
     if save_transcript && !stats.messages.is_empty() {
         let _ = save_full_transcript(&config, session_id, &stats, reason).await;

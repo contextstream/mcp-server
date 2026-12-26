@@ -10,6 +10,7 @@ pub mod git_exclude;
 pub mod grounding_state;
 pub mod manager;
 pub mod project_link;
+pub mod save_choice;
 pub mod session_model_cache;
 
 pub use checkout_identity::{

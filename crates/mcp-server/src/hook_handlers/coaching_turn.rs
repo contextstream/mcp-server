@@ -557,6 +557,12 @@ pub async fn handle_codex_notify() -> Result<()> {
     ) {
         return Ok(());
     }
+    // Nothing of a conversation that its person does not want saved, the
+    // reply kept before they said so included.
+    if super::save_choice::is_not_saved(&serde_json::json!({ "session_id": turn.session })) {
+        take_reply(&turn.session);
+        return Ok(());
+    }
     let cwd = turn
         .cwd
         .clone()

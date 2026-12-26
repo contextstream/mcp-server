@@ -2627,7 +2627,7 @@ fn generate_full_rules(editor: &Editor, workspace_name: &str, workspace_id: &str
 
 - `context()` returns task-specific rules, lessons from past mistakes, and relevant decisions; when unavailable, `session(action="ground", user_message="...")` provides the supported grounding fallback
 - `search()` uses semantic understanding to find relevant code faster than file scanning
-- Transcript capture is optional and OFF by default. Enable per session with `save_exchange=true` (and `session_id`), disable with `save_exchange=false`.
+- Conversations are saved unless the person's settings turn that off. When the person says it of one conversation, pass `save_exchange=false` (or `true`) with its `session_id` once: it holds from then on.
 - Default context-first keeps state reliable; the narrow read-only bypass avoids unnecessary repeats
 
 {knowledge_first}
@@ -3087,21 +3087,23 @@ You MUST follow these rules manually - there is no automatic enforcement.
 
 ---
 
-## TRANSCRIPT SAVING (OPTIONAL)
+## TRANSCRIPT SAVING
 
-Transcripts are OFF by default.
+Conversations are saved unless the person's settings turn that off.
 
-### Enable for this chat:
-```
-context(user_message="<user's message>", save_exchange=true, session_id="<session-id>")
-```
-
-### Disable for this chat:
+### When the person does not want this conversation saved:
 ```
 context(user_message="<user's message>", save_exchange=false, session_id="<session-id>")
 ```
 
-### Default policy via MCP config env:
+### When the person wants it saved:
+```
+context(user_message="<user's message>", save_exchange=true, session_id="<session-id>")
+```
+
+Pass it once. It holds for the conversation with that session_id, also after a restart and in another client.
+
+### The settings, for every conversation (MCP config env, `true` when unset):
 - `CONTEXTSTREAM_TRANSCRIPTS_ENABLED="true|false"`
 - `CONTEXTSTREAM_HOOK_TRANSCRIPTS_ENABLED="true|false"`
 
@@ -3109,7 +3111,7 @@ context(user_message="<user's message>", save_exchange=false, session_id="<sessi
 - Generate ONCE at the start of the conversation
 - Use a unique identifier (UUID or timestamp-based)
 - Keep the SAME session_id for ALL context() calls
-- Different sessions = different transcript preference state
+- What the person says about saving is kept per session_id
 
 ---
 

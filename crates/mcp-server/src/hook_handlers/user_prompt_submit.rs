@@ -143,7 +143,7 @@ This editor has partial hook support (no SessionStart/PreCompact lifecycle hooks
 - If ContextStream surfaces `[COORDINATION]`, read it before continuing and ack after using it via `coordination(action="ack", notice_id="...")`. Do not treat it as a handoff.
 - Use a stable `session_id` and reuse it for all context calls in this conversation.
 - If instruct is enabled, call `mcp__contextstream__instruct(action="get", session_id="...", workspace_id="<current_workspace_id>", project_id="<current_project_id>")` before each context call and ack consumed IDs with the same session/workspace after use. Reuse ids returned by init/context; if no project is resolved, omit project_id intentionally for workspace-only instructions rather than inferring it.
-- Transcript capture is optional and OFF by default. Enable with `save_exchange=true` (with `session_id`) and disable with `save_exchange=false`.
+- Conversations are saved unless the person's settings turn that off. When the person says it of one conversation, pass `save_exchange=false` (or `true`) with its `session_id` once: it holds from then on.
 - Capture checkpoints after major work: `mcp__contextstream__session(action="capture", event_type="session_snapshot", title="Session checkpoint", content="...")`.
 - Auto-grounding: read `[GROUNDING]` from your last `context()` when present. If it is fresh, relevant, and sufficient, stop the continuation retrieval there; do not immediately duplicate it with `mcp__contextstream__session(action="recall")`. Use recall only when grounding is absent, thin, stale, off-topic, or the user explicitly requests broader or session-specific history. One-shot bundle: `mcp__contextstream__session(action="ground", user_message="...")`. If recall is thin, fall through to `mcp__contextstream__memory(action="search_transcripts", query="...")` or `mcp__contextstream__memory(action="list_events", event_type="session_snapshot")` for turning-point bookmarks.
 - Project routing: when `[PROJECT_ROUTING]` appears, resolve it before project-scoped work. For uncertain/ambiguous/needs_project_selection/needs_project_setup statuses, pass the selected `workspace_id`/`project_id`, rerun `init(folder_path="...")` or `context(folder_path="...")`, or ask the user to choose from the surfaced candidates before writing/searching/indexing under a project. `[SCOPE_MISMATCH]` means the scope is wrong right now: apply its fix before any project-scoped write. `[WORKING_SET]` lists related projects: keep the primary project_id and save notes about a related project's code under that project's id.
@@ -591,6 +591,9 @@ struct ApiConfig {
     agent_title: Option<String>,
     /// Transcripts are off here: the API makes no title of the prompt.
     transcripts_off: bool,
+    /// What the person said about saving this conversation, as the hooks know
+    /// it (`super::save_choice`).
+    said: Option<super::save_choice::Choice>,
 }
 
 /// The hook context as the prompt hook has it.
@@ -813,6 +816,7 @@ pub async fn handle() -> Result<()> {
     );
     let effective_folder = resolved_scope.effective_folder_path;
     config.session_id = extract_session_id(&input);
+    config.said = super::save_choice::said(&input);
     if coordination_checkin_enabled() {
         config.task_summary = prompt_task_summary(&input);
         config.coordination_session_id = config
@@ -891,13 +895,7 @@ pub async fn handle() -> Result<()> {
         } else {
             match until_answer(
                 deadline,
-                fetch_hook_context(
-                    &config,
-                    editor,
-                    super::client_name(&input),
-                    &effective_folder,
-                    &cwd,
-                ),
+                fetch_hook_context(&config, editor, &input, &effective_folder, &cwd),
             )
             .await?
             {
@@ -1008,6 +1006,12 @@ pub async fn handle() -> Result<()> {
         else {
             return;
         };
+        // Kept before the person said not to save the conversation.
+        if super::save_choice::is_not_saved(&input) {
+            let wait = wait_before_answer(deadline, RECORD_LOCK_WAIT);
+            super::coaching_turn::settle_reply(&session, &reply, wait);
+            return;
+        }
         let first_send = sent_with.is_none();
         let message = sent_with.unwrap_or_else(|| prompt.to_string());
         let unsettled = Arc::new(Mutex::new(first_send.then(|| message.clone())));
@@ -1332,11 +1336,7 @@ fn queue_the_prompt(
                 "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT",
                 true,
             );
-            let save_transcript = input
-                .get("transcripts_enabled")
-                .and_then(Value::as_bool)
-                .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
-                .unwrap_or(config.save_transcript_default);
+            let save_transcript = super::common::saves(&input, || config.save_transcript_default);
             let _ = kept.send(save_transcript);
             if !save_transcript || config.api_key.is_empty() {
                 return;
@@ -1412,6 +1412,11 @@ fn hook_context_body(
         if config.transcripts_off {
             body.insert("transcripts_off".to_string(), Value::Bool(true));
         }
+    }
+    // The API knows the word by the session id the agent's call named, and
+    // hears it here for the editor's.
+    if let Some(save) = config.said.as_ref().and_then(|said| said.to_tell()) {
+        body.insert("save_choice".to_string(), Value::Bool(save));
     }
     if let Some(ref session) = config.coordination_session_id {
         body.insert(
@@ -1492,11 +1497,12 @@ fn prompt_task_summary(input: &Value) -> Option<String> {
 async fn fetch_hook_context(
     config: &ApiConfig,
     editor: EditorFormat,
-    client: Option<&str>,
+    input: &Value,
     cwd: &str,
     working_dir: &str,
 ) -> Option<String> {
     let url = format!("{}/api/v1/context/hook", config.api_url);
+    let client = super::client_name(input);
     let body = hook_context_body(config, editor, client, cwd, working_dir);
 
     let response = super::api_http_client()
@@ -1515,6 +1521,12 @@ async fn fetch_hook_context(
 
     let data: Value = response.json().await.ok()?;
     let payload = data.get("data")?;
+    if let Some(saving) = payload.get("saving").cloned() {
+        let (input, said) = (input.clone(), config.said.clone());
+        answer::after_the_answer(Arc::new(move || {
+            super::save_choice::answered(&input, said.as_ref(), &saving);
+        }));
+    }
     let mut context = payload
         .get("context")
         .and_then(|c| c.as_str())
@@ -1550,6 +1562,7 @@ fn load_config(cwd: &str) -> ApiConfig {
         agent_name: None,
         agent_title: None,
         transcripts_off: false,
+        said: None,
     }
 }
 
@@ -1632,6 +1645,7 @@ mod tests {
             agent_name: None,
             agent_title: None,
             transcripts_off: false,
+            said: None,
         };
         let body = hook_context_body(&config, EditorFormat::Claude, None, "/repo", "/repo");
         assert!(!body.contains_key("task_summary"));
@@ -1678,6 +1692,7 @@ mod tests {
             agent_name: None,
             agent_title: None,
             transcripts_off: false,
+            said: None,
         };
         let repo = root.path().to_str().unwrap();
         let body = hook_context_body(&config, EditorFormat::Claude, None, repo, repo);

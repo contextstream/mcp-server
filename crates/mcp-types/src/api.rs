@@ -999,9 +999,22 @@ impl WorkingSetView {
     }
 }
 
+/// What the API says about saving the conversation of a `context` call. It is
+/// there where something was said about it, with this call or before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saving {
+    /// Whether the conversation is to be saved.
+    pub choice: bool,
+    /// Whether the API keeps that for the calls to come.
+    pub kept: bool,
+}
+
 /// Session context response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextResponse {
+    /// Taken out before the response is kept for a repeat: it is about one call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saving: Option<Saving>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -186,12 +186,17 @@ fn tool_call_succeeded(tool_response: &Value) -> bool {
         Value::String(value) => !value.trim().is_empty(),
         _ => false,
     };
+    has_response_evidence && !says_it_failed(tool_response)
+}
+
+/// Whether the answer says that the call failed. No answer says nothing.
+fn says_it_failed(tool_response: &Value) -> bool {
     let is_error = tool_response
         .get("isError")
         .or_else(|| tool_response.get("is_error"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    has_response_evidence && !is_error && tool_response.get("error").is_none()
+    is_error || tool_response.get("error").is_some()
 }
 
 /// The host editor's session id (top-level `session_id`/`sessionId`).
@@ -989,15 +994,18 @@ fn init_grounded_the_message(normalized_tool_name: &str, tool_input: &Value) -> 
             .is_some_and(|hint| !hint.trim().is_empty())
 }
 
-/// What a finished tool call means for this session's live runs (no
-/// network): who the server says the session is, a run the model reported, a
-/// ticket taken up, or only that the call is over. This is all the
-/// `run-progress` hook does after a tool call, for a host that runs none of
-/// ContextStream's other PostToolUse work (Codex).
+/// What a finished tool call means for this session (no network): what the
+/// person said with it about saving the conversation, and for its live runs
+/// who the server says the session is, a run the model reported, a ticket
+/// taken up, or only that the call is over. This is all the `run-progress`
+/// hook does after a tool call, for a host that runs none of ContextStream's
+/// other PostToolUse work (Codex).
 pub(crate) fn note_live_progress(input: &Value, cwd: &str) {
     let tool_name = extract_tool_name(input);
     let tool_input = extract_tool_input(input);
     let tool_response = extract_tool_response(input);
+    let failed = says_it_failed(&tool_response);
+    super::save_choice::note_call(input, &tool_name, &tool_input, failed);
     let normalized_tool_name = normalize_contextstream_tool_name(&tool_name);
     let answer_json = response_json(&tool_response);
     let answer_text = response_text(&tool_response);
@@ -1025,8 +1033,9 @@ pub async fn handle() -> Result<()> {
     let normalized_tool_name = normalize_contextstream_tool_name(&tool_name);
     let cwd = extract_cwd(&input);
 
-    // What the call means for this session's live runs (no network): who the
-    // server says the session is, a run the model reported, a ticket taken up.
+    // What the call means for this session (no network): what was said about
+    // saving it, who the server says it is, a run the model reported, a
+    // ticket taken up. First, as every later step may ask what was said.
     note_live_progress(&input, &cwd);
     let answer_json = response_json(&tool_response);
     let answer_text = response_text(&tool_response);

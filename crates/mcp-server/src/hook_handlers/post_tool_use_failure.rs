@@ -48,6 +48,11 @@ pub async fn handle() -> Result<()> {
         return Ok(());
     }
 
+    // The person said not to save the conversation: that holds though the
+    // call that was to pass it on failed, and for this event of it too.
+    let tool_input = input.get("tool_input").unwrap_or(&Value::Null);
+    super::save_choice::note_call(&input, tool_name, tool_input, true);
+
     // Masked before its first words become the failure's class, which is sent.
     let error_text = super::common::scrub_credential_tokens(&extract_error_text(&input));
     // A shell command that failed goes in the session's journal, which is

@@ -766,11 +766,23 @@ fn saves_transcripts(cwd: &str, hook_override_env: &str, default_enabled: bool) 
     }
 }
 
-/// Whether the prompts of the session `input` names are kept in a transcript:
-/// the hook's own word (`transcripts_enabled` / `save_transcript`), or else
-/// the settings the prompt hook goes by. What a person has turned off there,
-/// the API is asked not to keep in another way (`transcripts_off`): it makes
-/// the title of the session's card in the Agent Hub from its request.
+/// Whether a hook saves what is said in the conversation of `input`: never
+/// where the person said not to save it ([`super::save_choice`]), else as the
+/// hook's own word (`transcripts_enabled` / `save_transcript`) says, or else
+/// the settings (`by_settings`).
+pub(crate) fn saves(input: &Value, by_settings: impl FnOnce() -> bool) -> bool {
+    !super::save_choice::is_not_saved(input)
+        && input
+            .get("transcripts_enabled")
+            .and_then(Value::as_bool)
+            .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
+            .unwrap_or_else(by_settings)
+}
+
+/// Whether the prompts of the session `input` names are kept in a transcript,
+/// as the prompt hook goes by ([`saves`]). What a person has turned off, the
+/// API is asked not to keep in another way (`transcripts_off`): it makes the
+/// title of the session's card in the Agent Hub from its request.
 pub(crate) fn keeps_transcripts(input: &Value, cwd: &str) -> bool {
     keeps(input, cwd, "CONTEXTSTREAM_USER_PROMPT_SAVE_TRANSCRIPT")
 }
@@ -783,11 +795,7 @@ pub(crate) fn keeps_replies(input: &Value, cwd: &str) -> bool {
 }
 
 fn keeps(input: &Value, cwd: &str, hook_override_env: &str) -> bool {
-    input
-        .get("transcripts_enabled")
-        .and_then(Value::as_bool)
-        .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
-        .unwrap_or_else(|| saves_transcripts(cwd, hook_override_env, true))
+    saves(input, || saves_transcripts(cwd, hook_override_env, true))
 }
 
 /// Whether an event may hold what a tool was given or a notification says.

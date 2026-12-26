@@ -17431,10 +17431,11 @@ impl ContextStreamClient {
     /// The server has a 25s overall timeout; 15s on the client is enough to catch
     /// the vast majority of responses while enabling faster fallback on slow turns.
     pub async fn context_smart(&self, params: ContextParams) -> Result<ContextResponse> {
+        let choice = params.save_choice;
         let config = self.config.read().await;
         let mut body = params.with_defaults(&config);
         drop(config);
-        self.note_transcripts_off(&mut body).await;
+        self.note_saving(&mut body, choice).await;
         let timeout_secs = std::env::var("MCP_CONTEXT_SMART_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -17497,7 +17498,7 @@ impl ContextStreamClient {
             session_id,
             user_message,
             folder_path,
-            None,
+            &FastContextSaving::default(),
         )
         .await
     }
@@ -17512,6 +17513,7 @@ impl ContextStreamClient {
         session_id: Option<&str>,
         user_message: Option<&str>,
         folder_path: Option<&str>,
+        choice: SaveChoice,
     ) -> Result<serde_json::Value> {
         let mut body = self
             .fast_context_body(
@@ -17520,16 +17522,18 @@ impl ContextStreamClient {
                 session_id,
                 user_message,
                 folder_path,
+                choice,
             )
             .await;
         body["want_message_finds"] = serde_json::json!(false);
         self.post_fast_context(body).await
     }
 
-    /// [`Self::context_fast_for_checkout`], also asking the hook to save the
-    /// exchange (`user_message`, and `exchange.assistant_message`) to the
-    /// session's transcript after its answer. The answer's `exchange_saved`
-    /// says whether it took it.
+    /// [`Self::context_fast_for_checkout`] with what is known about saving the
+    /// conversation. A `saving.exchange` (`user_message`, and its
+    /// `assistant_message`) is one the hook is to save to the session's
+    /// transcript after its answer. The answer's `exchange_saved` says whether
+    /// it took it.
     pub async fn context_fast_saving_exchange(
         &self,
         workspace_id: Option<Uuid>,
@@ -17537,7 +17541,7 @@ impl ContextStreamClient {
         session_id: Option<&str>,
         user_message: Option<&str>,
         folder_path: Option<&str>,
-        exchange: Option<&FastContextExchange>,
+        saving: &FastContextSaving,
     ) -> Result<serde_json::Value> {
         let mut body = self
             .fast_context_body(
@@ -17546,9 +17550,10 @@ impl ContextStreamClient {
                 session_id,
                 user_message,
                 folder_path,
+                saving.choice,
             )
             .await;
-        if let Some(exchange) = exchange {
+        if let Some(exchange) = &saving.exchange {
             body["save_exchange"] = serde_json::json!(true);
             if let Some(message) = exchange.assistant_message.as_deref() {
                 body["assistant_message"] = serde_json::json!(message);
@@ -17568,6 +17573,7 @@ impl ContextStreamClient {
         session_id: Option<&str>,
         user_message: Option<&str>,
         folder_path: Option<&str>,
+        choice: SaveChoice,
     ) -> serde_json::Value {
         let config = self.config.read().await;
         let is_http = config.is_http_transport;
@@ -17620,7 +17626,7 @@ impl ContextStreamClient {
             body["installation_id"] = serde_json::json!(scope.installation_id);
             body["checkout_locator"] = serde_json::json!(scope.checkout_locator);
         }
-        self.note_transcripts_off(&mut body).await;
+        self.note_saving(&mut body, choice).await;
         body
     }
 
@@ -17710,23 +17716,35 @@ impl ContextStreamClient {
         self.post("/flash/verify", body).await
     }
 
-    /// Say in a request that carries the person's words that transcripts are
-    /// off, by the setting of this process or of a hosted connection: the API
-    /// then keeps nothing of them in another way either (the title of the
-    /// session's card in the Agent Hub is made from its request).
-    async fn note_transcripts_off(&self, body: &mut serde_json::Value) {
-        let config = self.config().await;
-        if !config.transcripts_enabled || !config.hook_transcripts_enabled {
+    /// Say in a request that carries the person's words that its conversation
+    /// is not saved: the API then keeps nothing of them in another way either
+    /// (the title of the session's card in the Agent Hub is made from its
+    /// request). What was said about the conversation decides, and otherwise
+    /// the setting of this process or of a hosted connection. The API also
+    /// hears what was said, where it does not have it yet.
+    async fn note_saving(&self, body: &mut serde_json::Value, choice: SaveChoice) {
+        let saved = match choice.save {
+            Some(save) => save,
+            None => {
+                let config = self.config().await;
+                config.transcripts_enabled && config.hook_transcripts_enabled
+            }
+        };
+        if !saved {
             body["transcripts_off"] = serde_json::Value::Bool(true);
+        }
+        if let (Some(save), true) = (choice.save, choice.tell) {
+            body["save_choice"] = serde_json::Value::Bool(save);
         }
     }
 
     /// Initialize session.
     pub async fn session_init(&self, params: SessionInitParams) -> Result<serde_json::Value> {
+        let known = SaveChoice::known(params.conversation_saved);
         let config = self.config.read().await;
         let mut body = params.with_defaults(&config);
         drop(config);
-        self.note_transcripts_off(&mut body).await;
+        self.note_saving(&mut body, known).await;
         let mut answer: serde_json::Value = self.post("/session/init", body).await?;
         self.withhold_gateway_version_notice(&mut answer).await;
         Ok(answer)
@@ -17840,10 +17858,11 @@ impl ContextStreamClient {
     /// Initialize session with a short timeout and no retries.
     /// Used by context self-healing to avoid long stalls when setup is missing/stale.
     pub async fn session_init_quick(&self, params: SessionInitParams) -> Result<serde_json::Value> {
+        let known = SaveChoice::known(params.conversation_saved);
         let config = self.config.read().await;
         let mut body = params.with_defaults(&config);
         drop(config);
-        self.note_transcripts_off(&mut body).await;
+        self.note_saving(&mut body, known).await;
         let mut answer: serde_json::Value = self
             .post_with_options(
                 "/session/init",
@@ -22013,6 +22032,7 @@ impl ContextStreamClient {
         &self,
         params: CoordinationCheckInParams,
     ) -> Result<serde_json::Value> {
+        let known = SaveChoice::known(params.conversation_saved);
         let config = self.config.read().await;
         let is_http = config.is_http_transport;
         let ws_id = params.workspace_id.or(config.default_workspace_id);
@@ -22117,7 +22137,7 @@ impl ContextStreamClient {
                 body["metadata"]["agent_name"] = serde_json::json!(handle);
             }
         }
-        self.note_transcripts_off(&mut body).await;
+        self.note_saving(&mut body, known).await;
         self.post("/coordination/check-in", &body).await
     }
 
@@ -25008,6 +25028,30 @@ impl SearchParams {
     }
 }
 
+/// What a person said about saving the conversation a request belongs to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaveChoice {
+    /// `None`: nothing was said, and the settings decide.
+    pub save: Option<bool>,
+    /// The API is told, to keep it for the conversation.
+    pub tell: bool,
+}
+
+impl SaveChoice {
+    /// For a request that says nothing new about it.
+    fn known(save: Option<bool>) -> Self {
+        Self { save, tell: false }
+    }
+}
+
+/// What a fast `context()` call asks of the context hook about saving.
+#[derive(Debug, Clone, Default)]
+pub struct FastContextSaving {
+    pub choice: SaveChoice,
+    /// The exchange, when it is to be saved.
+    pub exchange: Option<FastContextExchange>,
+}
+
 /// The exchange a fast `context()` call asks the context hook to save.
 #[derive(Debug, Clone, Default)]
 pub struct FastContextExchange {
@@ -25058,6 +25102,12 @@ pub struct ContextParams {
     pub context_threshold: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_exchange: Option<bool>,
+    /// The `false` in `save_exchange` is a setting and nothing that was said:
+    /// the API saves the exchange when it knows that the person asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_exchange_is_default: Option<bool>,
+    #[serde(skip)]
+    pub save_choice: SaveChoice,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25154,6 +25204,12 @@ impl ContextParams {
         }
         if let Some(v) = self.save_exchange {
             obj.insert("save_exchange".into(), serde_json::Value::Bool(v));
+        }
+        if let Some(v) = self.save_exchange_is_default {
+            obj.insert(
+                "save_exchange_is_default".into(),
+                serde_json::Value::Bool(v),
+            );
         }
         if let Some(v) = self.client_name {
             obj.insert("client_name".into(), serde_json::Value::String(v));
@@ -25405,6 +25461,9 @@ pub struct SessionInitParams {
     /// resolutions, so this must never overstate confidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_provenance: Option<String>,
+    /// What was said about saving the conversation. `None`: the settings decide.
+    #[serde(skip)]
+    pub conversation_saved: Option<bool>,
 }
 
 /// Whether this process can look inside `folder_path`: the path exists here
@@ -28246,6 +28305,8 @@ pub struct CoordinationCheckInParams {
     pub task_summary: Option<String>,
     pub team_visible: Option<bool>,
     pub metadata: Option<serde_json::Value>,
+    /// What was said about saving the conversation. `None`: the settings decide.
+    pub conversation_saved: Option<bool>,
 }
 
 /// Parameters for Coordination v3 `GET /coordination/messages`.
@@ -32487,9 +32548,12 @@ mod tests {
             .context_fast_for_checkout(None, None, Some("session-1"), Some("continue"), None)
             .await
             .expect("fast context");
-        let exchange = FastContextExchange {
-            assistant_message: Some("done".to_string()),
-            client_name: Some("claude-code".to_string()),
+        let saving = FastContextSaving {
+            choice: SaveChoice::default(),
+            exchange: Some(FastContextExchange {
+                assistant_message: Some("done".to_string()),
+                client_name: Some("claude-code".to_string()),
+            }),
         };
         client
             .context_fast_saving_exchange(
@@ -32498,7 +32562,7 @@ mod tests {
                 Some("session-1"),
                 Some("continue"),
                 None,
-                Some(&exchange),
+                &saving,
             )
             .await
             .expect("fast context saving");
@@ -32530,7 +32594,14 @@ mod tests {
             .await
             .expect("fast context");
         client
-            .context_fast_overlay(workspace_id, project_id, session_id, message, None)
+            .context_fast_overlay(
+                workspace_id,
+                project_id,
+                session_id,
+                message,
+                None,
+                SaveChoice::default(),
+            )
             .await
             .expect("overlay");
         let requests = server.await.expect("fast context server");
@@ -32555,70 +32626,91 @@ mod tests {
         }
     }
 
-    /// Every request that carries the person's words says when transcripts are
-    /// off, by the process's setting or a hosted connection's.
-    #[tokio::test]
-    async fn a_request_says_that_transcripts_are_off_where_it_carries_the_persons_words() {
-        let ok = || {
-            (
-                "200 OK",
-                serde_json::json!({"context": "ready"}).to_string(),
-            )
+    /// The six requests that carry the person's words, each knowing `choice`
+    /// about saving their conversation.
+    async fn ask_with_the_persons_words(client: &ContextStreamClient, choice: SaveChoice) {
+        let message = "Rename the cart";
+        let init = SessionInitParams {
+            context_hint: Some(message.to_string()),
+            conversation_saved: choice.save,
+            ..SessionInitParams::default()
         };
-        let (client, server) =
-            client_with_http_sequence((0..12).map(|_| ok()).collect::<Vec<_>>()).await;
+        let _ = client.session_init(init.clone()).await;
+        let _ = client.session_init_quick(init).await;
+        let _ = client
+            .coordination_check_in_v3(CoordinationCheckInParams {
+                session_id: "s".to_string(),
+                task_summary: Some(message.to_string()),
+                conversation_saved: choice.save,
+                ..CoordinationCheckInParams::default()
+            })
+            .await;
+        let _ = client
+            .context_smart(ContextParams {
+                user_message: message.to_string(),
+                save_choice: choice,
+                ..ContextParams::default()
+            })
+            .await;
+        let saving = FastContextSaving {
+            choice,
+            exchange: None,
+        };
+        let _ = client
+            .context_fast_saving_exchange(None, None, Some("s"), Some(message), None, &saving)
+            .await;
+        let _ = client
+            .context_fast_overlay(None, None, Some("s"), Some(message), None, choice)
+            .await;
+    }
+
+    /// Every request that carries the person's words says when their
+    /// conversation is not saved: because of what was said about it, or else by
+    /// the process's setting or a hosted connection's. Only a `context` tells
+    /// the API what was said.
+    #[tokio::test]
+    async fn a_request_with_the_persons_words_says_whether_their_conversation_is_saved() {
+        let choice = |save, tell| SaveChoice { save, tell };
+        let cases = [
+            (true, choice(None, false), None, None),
+            (true, choice(Some(false), true), Some(true), Some(false)),
+            (true, choice(Some(false), false), Some(true), None),
+            (false, choice(None, false), Some(true), None),
+            (false, choice(Some(true), true), None, Some(true)),
+            (false, choice(Some(true), false), None, None),
+        ];
+        let answers = (0..6 * cases.len()).map(|_| {
+            let answer = serde_json::json!({"context": "ready"}).to_string();
+            ("200 OK", answer)
+        });
+        let (client, server) = client_with_http_sequence(answers.collect()).await;
         {
             let mut config = client.config.write().await;
             config.transcripts_enabled = true;
             config.hook_transcripts_enabled = true;
         }
-        let ask = || async {
-            let _ = client
-                .session_init(SessionInitParams {
-                    context_hint: Some("Rename the cart".to_string()),
-                    ..SessionInitParams::default()
-                })
+        for (settings_save, choice, _, _) in cases {
+            let settings = ConfigOverride {
+                hook_transcripts_enabled: Some(settings_save),
+                ..ConfigOverride::default()
+            };
+            run_with_config_override(settings, || ask_with_the_persons_words(&client, choice))
                 .await;
-            let _ = client
-                .context_smart(ContextParams {
-                    user_message: "Rename the cart".to_string(),
-                    ..ContextParams::default()
-                })
-                .await;
-            let _ = client
-                .context_fast_for_checkout(None, None, Some("s"), Some("Rename the cart"), None)
-                .await;
-            let _ = client
-                .context_fast_overlay(None, None, Some("s"), Some("Rename the cart"), None)
-                .await;
-            let _ = client
-                .session_init_quick(SessionInitParams {
-                    context_hint: Some("Rename the cart".to_string()),
-                    ..SessionInitParams::default()
-                })
-                .await;
-            let _ = client
-                .coordination_check_in_v3(CoordinationCheckInParams {
-                    session_id: "s".to_string(),
-                    task_summary: Some("Rename the cart".to_string()),
-                    ..CoordinationCheckInParams::default()
-                })
-                .await;
-        };
-        ask().await;
-        let off = ConfigOverride {
-            hook_transcripts_enabled: Some(false),
-            ..ConfigOverride::default()
-        };
-        run_with_config_override(off, ask).await;
+        }
+
         let requests = server.await.expect("server");
+        assert_eq!(requests.len(), 6 * cases.len());
         for (at, raw) in requests.iter().enumerate() {
+            let (settings_save, choice, off, told) = cases[at / 6];
             let (head, body) = raw.split_once("\r\n\r\n").expect("a body");
+            let request = head.lines().next().expect("a request line");
+            let case = format!("saved by the settings: {settings_save}, {choice:?}: {request}");
             let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
-            let said = body.get("transcripts_off").cloned();
-            let expected = (at >= 6).then_some(serde_json::Value::Bool(true));
-            assert_eq!(said, expected, "{at}: {}", head.lines().next().unwrap());
-            assert!(raw.contains("Rename the cart"), "{raw}");
+            assert_eq!(body["context_hint"].is_null(), at % 6 > 1, "{case}");
+            assert!(raw.contains("Rename the cart"), "{case}");
+            assert_eq!(body["transcripts_off"].as_bool(), off, "{case}");
+            let told = told.filter(|_| at % 6 > 2);
+            assert_eq!(body["save_choice"].as_bool(), told, "{case}");
         }
     }
 
@@ -32637,7 +32729,7 @@ mod tests {
                 .context_fast_for_checkout(None, None, Some("s"), None, None)
                 .await;
             let _ = client
-                .context_fast_overlay(None, None, Some("s"), None, None)
+                .context_fast_overlay(None, None, Some("s"), None, None, SaveChoice::default())
                 .await;
         }
         let ok = || ("200 OK", serde_json::json!({"ok": true}).to_string());
@@ -38394,26 +38486,8 @@ mod tests {
     fn context_params_normalize_text_format_to_readable() {
         let body = ContextParams {
             user_message: "load context".to_string(),
-            grounding_handle: None,
-            workspace_id: None,
-            project_id: None,
-            installation_id: None,
-            checkout_locator: None,
-            folder_path: None,
-            session_id: None,
             format: Some("text".to_string()),
-            tokenizer: None,
-            mode: None,
-            distill: None,
-            max_tokens: None,
-            session_tokens: None,
-            context_threshold: None,
-            save_exchange: None,
-            client_name: None,
-            tool_surface_profile: None,
-            assistant_message: None,
-            delta_since: None,
-            turn_number: None,
+            ..ContextParams::default()
         }
         .with_defaults(&Config::default());
 
@@ -38424,26 +38498,8 @@ mod tests {
     fn context_params_preserve_unknown_format_values() {
         let body = ContextParams {
             user_message: "load context".to_string(),
-            grounding_handle: None,
-            workspace_id: None,
-            project_id: None,
-            installation_id: None,
-            checkout_locator: None,
-            folder_path: None,
-            session_id: None,
             format: Some("custom-format".to_string()),
-            tokenizer: None,
-            mode: None,
-            distill: None,
-            max_tokens: None,
-            session_tokens: None,
-            context_threshold: None,
-            save_exchange: None,
-            client_name: None,
-            tool_surface_profile: None,
-            assistant_message: None,
-            delta_since: None,
-            turn_number: None,
+            ..ContextParams::default()
         }
         .with_defaults(&Config::default());
 

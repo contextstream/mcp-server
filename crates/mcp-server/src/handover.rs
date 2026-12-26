@@ -363,7 +363,7 @@ mod tests {
         session
             .initialize(Some(workspace), Some(project), Some("/repo".into()), None)
             .await;
-        session.set_transcript_capture_enabled(Some(false)).await;
+        session.say_save_choice(None, false).await;
         (workspace, project)
     }
 
@@ -401,7 +401,7 @@ mod tests {
             serde_json::to_value(&after).expect("state")
         );
         assert!(after.initialized);
-        assert_eq!(after.transcript_capture_enabled, Some(false));
+        assert_eq!(new_session.save_choice(None).await.save(), Some(false));
         let config = new_client.config().await;
         assert_eq!(config.default_workspace_id, Some(workspace));
         assert_eq!(config.default_project_id, Some(project));

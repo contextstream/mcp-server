@@ -459,6 +459,9 @@ fn record_where(
                     .map(str::to_owned),
             )
         }
+        (Event::Edit { path, .. }, Some(rules)) => rules
+            .class_of_an_edit(path)
+            .map(|class| Some(class.to_owned())),
         _ => None,
     };
     let soon = rules

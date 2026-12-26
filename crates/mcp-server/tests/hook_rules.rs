@@ -688,6 +688,61 @@ async fn a_command_that_was_stopped_or_never_ran_is_sent_without_a_result() {
     }
 }
 
+/// A script that names its check, and an edit of documentation, are told of by
+/// a class alone, and only to a server that takes it.
+#[tokio::test]
+async fn what_a_script_printed_and_what_was_edited_are_told_by_a_class_alone() {
+    for (takes, script, edit) in [
+        (
+            json!(["parts", "docs"]),
+            json!("lint_masked"),
+            json!("docs"),
+        ),
+        (json!([]), Value::Null, Value::Null),
+    ] {
+        let home = Home::with_upload(true).await;
+        home.hook("hook-rules-fetch", "on", "example-key", json!({}))
+            .await;
+        let path = home.dir().join("rules.json");
+        let mut cache: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cache["rules"]["takes"] = takes;
+        cache["rules"]["classes"] = json!([{"id":"lint_masked","patterns":["^gofmt$"]}]);
+        std::fs::write(&path, cache.to_string()).unwrap();
+        home.hook(
+            "git-bash-observed",
+            "on",
+            "example-key",
+            json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+                "tool_input":{"command":"./quick.sh private"},
+                "tool_response":{"stdout":"rustfmt 0 on private","interrupted":false}}),
+        )
+        .await;
+        for file in ["/private/README.md", "/private/lib.rs"] {
+            home.hook(
+                "post-tool-use",
+                "on",
+                "example-key",
+                json!({"hook_event_name":"PostToolUse","tool_name":"Edit",
+                    "tool_input":{"file_path":file},"tool_response":{"filePath":file}}),
+            )
+            .await;
+        }
+        home.hook("journal-send", "on", "example-key", json!({}))
+            .await;
+        let bodies = home.bodies.lock().unwrap();
+        let sent = bodies[0]["entries"].as_array().unwrap();
+        let classes: Vec<_> = sent.iter().map(|entry| entry["class"].clone()).collect();
+        assert_eq!(classes, [script.clone(), edit, Value::Null]);
+        if !script.is_null() {
+            assert_eq!(sent[0]["parts"][0]["class"], script);
+            assert!(sent[0]["parts"][0]["ok"].is_null());
+        }
+        for word in ["private", "rustfmt", "README", "quick"] {
+            assert!(!json!(sent).to_string().contains(word), "{word}");
+        }
+    }
+}
+
 /// What a command that still runs is sent as: that it ran, of which class, and
 /// no result. A class that needs a quantity in the output waits for the end too.
 #[tokio::test]

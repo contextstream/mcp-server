@@ -297,6 +297,17 @@ impl HookRules {
             .then_some(&class.id)
     }
 
+    /// Whether an edit of `path` is told of as one of documentation, where the
+    /// server takes that: a check of the code from before it still holds.
+    pub fn class_of_an_edit(&self, path: &str) -> Option<&'static str> {
+        let name = path.rsplit(['/', '\\']).next()?;
+        let (_, ending) = name.rsplit_once('.')?;
+        let documentation = ["md", "markdown", "rst", "adoc"]
+            .iter()
+            .any(|known| ending.eq_ignore_ascii_case(known));
+        (documentation && self.takes("docs")).then_some("docs")
+    }
+
     /// A fixed local predicate checks a bounded prefix of standard output.
     /// Neither the text nor a number is copied into the returned class.
     /// In particular, workspace patterns never run on the output.
@@ -510,6 +521,27 @@ mod tests {
         let mut older = some;
         older["takes"] = json!([]);
         assert_eq!(rules(older).class_with_stdout("./quick.sh", said), None);
+    }
+
+    #[test]
+    fn an_edit_of_documentation_is_told_of_where_that_is_taken() {
+        let r = rules(json!({"takes":["parts","docs"]}));
+        for path in ["/w/README.md", "docs/a.RST", "C:\\w\\notes.adoc"] {
+            assert_eq!(r.class_of_an_edit(path), Some("docs"), "{path}");
+            assert_eq!(
+                rules(json!({"takes":["parts"]})).class_of_an_edit(path),
+                None
+            );
+        }
+        for path in [
+            "src/a.rs",
+            "requirements.txt",
+            "page.mdx",
+            "docs/build",
+            "a.md/b.rs",
+        ] {
+            assert_eq!(r.class_of_an_edit(path), None, "{path}");
+        }
     }
 
     #[test]

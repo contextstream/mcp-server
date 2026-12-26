@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.223
+
+- Tools the ContextStream API defines are also listed over HTTP. The hosted server can call those the API runs without a stream or an attachment.
+
 ## 1.0.222
 
 - **With conversation saving switched off, or for a conversation that you said not to save, hooks no longer store the text of an error.** The text of a failed tool call or turn can quote what a command printed or what a file holds. The event now says which tool failed and the kind of error, such as `permission`, `timeout` or `exit_1`.

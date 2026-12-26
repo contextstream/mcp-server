@@ -117,6 +117,11 @@ Gate lookups can still send the tree ID calculated locally.
 
 ### Tool calls and environment
 
+The hosted server lists and calls tools the ContextStream API defines
+when the API runs them without a stream or an attachment. It keeps the list
+per credential for up to five minutes. Each call sends the arguments unchanged
+with the request's credential. The API decides each call.
+
 The tool catalog request carries the workspace ID when known. The initial
 call sends the tool arguments, workspace scope when known, and the repository
 identity for a streamed check. The stream uses a token for that call. Your API

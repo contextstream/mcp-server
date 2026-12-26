@@ -311,6 +311,10 @@ install for VS Code. Use the [MCP documentation](https://contextstream.io/docs/m
 for other clients and stdio alternatives. A hosted connection alone does not
 sync your local checkout.
 
+Tools the ContextStream API defines are also listed over HTTP. The hosted
+server lists and calls those the API runs without a stream or an attachment.
+Use a local connection for `check`.
+
 ### Preview or diagnose setup
 
 ```bash

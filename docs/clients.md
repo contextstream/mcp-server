@@ -150,6 +150,10 @@ The shell expands the variable, so the key is stored in the client's config.
 A hosted connection does not write rules or hooks and does not sync your local
 checkout. Use `setup` when you want those.
 
+Tools the ContextStream API defines are also listed over HTTP. The hosted
+server lists and calls those the API runs without a stream or an attachment.
+Set `CONTEXTSTREAM_HOSTED_TOOLS=off` on the server to turn both off.
+
 | Client | Command |
 |---|---|
 | Claude Code | `claude mcp add --transport http --scope user contextstream https://mcp.contextstream.io/mcp --header "X-ContextStream-API-Key: $CONTEXTSTREAM_API_KEY"` |

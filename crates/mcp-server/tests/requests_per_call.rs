@@ -8,7 +8,9 @@
 //!   that sends its whole context with each request (2026-07-28).
 //! - `context` and `init` learn the account beside their other requests, not
 //!   after them.
-//! - A code search looks nothing up in the graph for the files it found.
+//! - A code search looks nothing up in the graph for the files it found, and
+//!   asks the linked repositories only for a question that names what they hold,
+//!   while it runs.
 //! - A recall's evidence is read while the recall still runs, as is all else
 //!   that `ground` reads.
 //! - A project the API refuses is kept no longer: the next call asks for it.
@@ -41,6 +43,9 @@ const FOLDER_PROJECT_ID: &str = "44444444-4444-4444-8444-444444444444";
 const RECORD_ID: &str = "55555555-5555-4555-8555-555555555555";
 /// The files a search finds.
 const FILES: [&str; 3] = ["src/Cart.tsx", "src/prices.rs", "src/checkout.rs"];
+/// What a search asks the linked repositories with.
+const VCS_SEARCH: &str =
+    "GET /integrations/workspaces/11111111-1111-4111-8111-111111111111/vcs/search";
 /// A word that only what is written holds.
 const MARK: &str = "plumtree";
 const KEY: &str = "cs_requests_test_not_a_real_key";
@@ -329,6 +334,10 @@ fn answer(log: &Log, asked: &Asked) -> (u16, Value) {
             });
             json!({"results": rows, "total": FILES.len()})
         }
+        VCS_SEARCH if log.found => json!({"items": [{
+            "result_type": "pull_request", "repo_full_name": "example/shop",
+            "title": "PR #12 Round the prices of the cart",
+        }]}),
         "POST /session/recall/evidence" => json!({
             "evidence_contract": "supplemental_primary_v1",
             "query": asked.body["query"],
@@ -709,8 +718,10 @@ fn the_project_that_calls_name_is_asked_for_once() {
 }
 
 /// Once its results were in, a search made up to four look-ups of its own in
-/// the graph for the files it had found, and each used credits. A session's
-/// later search sends the search and nothing else.
+/// the graph for the files it had found, and each used credits. It also asked
+/// the linked repositories when the question spelled a word such as "tag" or
+/// "repo", if only within "stage" or "reports", and the answer waited for that.
+/// A session's later search sends the search and nothing else.
 #[test]
 fn a_code_search_looks_nothing_up_for_the_files_it_found() {
     for protocol in [Protocol::Sessions, Protocol::Stateless] {
@@ -749,7 +760,7 @@ fn a_code_search_looks_nothing_up_for_the_files_it_found() {
                 !first.iter().any(|call| call.contains("/graph/")),
                 "{protocol:?} {mode}: {first:?}"
             );
-            let mut later = search("where are the prices of the cart rounded?");
+            let mut later = search("which stage of the checkout reports the prices of the cart?");
             // The answers here do not tell how fresh the index is, so that is
             // asked for.
             later.retain(|call| *call != format!("GET /projects/{PROJECT_ID}/index/status"));
@@ -759,6 +770,50 @@ fn a_code_search_looks_nothing_up_for_the_files_it_found() {
                 "{protocol:?} {mode}"
             );
         }
+    }
+}
+
+/// A question that names a pull request asks the linked repositories too. That
+/// began once the results were in. The API here holds the results until it was
+/// asked.
+#[test]
+fn a_question_about_a_pull_request_asks_the_repositories_beside_the_search() {
+    const SEARCH: &str = "POST /search/keyword";
+    for protocol in [Protocol::Sessions, Protocol::Stateless] {
+        let (machine, api) = (Machine::new(), Api::start());
+        {
+            let mut log = api.log();
+            log.found = true;
+            log.hold = Some((SEARCH, vec![VCS_SEARCH]));
+        }
+        let answer = Server::start(&machine, &api, protocol).call(
+            "search",
+            &in_the_project(json!({
+                "mode": "keyword", "query": "what did PR #12 change in the prices of the cart?",
+            })),
+        );
+        let row = "[pull_request] PR #12 Round the prices of the cart  · example/shop";
+        assert!(
+            !answer.error && answer.text.contains(row),
+            "{protocol:?}: {}",
+            answer.text
+        );
+        let order = api.log().order.clone();
+        let at = |event: String| order.iter().position(|seen| *seen == event);
+        let asked = at(format!("asked {VCS_SEARCH}"));
+        let answered = at(format!("answered {SEARCH}"));
+        assert!(
+            asked.is_some() && answered.is_some() && asked < answered,
+            "{protocol:?}: {order:#?}"
+        );
+        // Once, and with the project searched, whose repository comes first.
+        let looks = api.asked();
+        let looks = looks.iter().filter(|asked| asked.call == VCS_SEARCH);
+        assert_eq!(
+            looks.map(|look| look.names(PROJECT_ID)).collect::<Vec<_>>(),
+            [true],
+            "{protocol:?}: {order:#?}"
+        );
     }
 }
 

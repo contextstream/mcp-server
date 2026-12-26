@@ -1988,9 +1988,7 @@ mod auto_mode_tests {
             file_types: input.file_types.clone().unwrap_or_default(),
             include_content,
             include_memory: input.include_memory.unwrap_or(false),
-            include_vcs: input
-                .include_vcs
-                .unwrap_or_else(|| super::query_has_vcs_signal(&input.query)),
+            include_vcs: super::asks_linked_repositories(input, SearchMode::Keyword),
             output_format,
             context_lines: resolve_search_context_lines(input),
             content_max_chars: resolve_search_content_max_chars(input, configured_content_max),
@@ -26166,7 +26164,7 @@ mod related_pass_tests {
             .find("for (idx, candidate_project_id) in client_candidates.iter().enumerate()")
             .expect("the candidate loop");
         let collected = source
-            .find(".finish_within(RELATED_GRACE_AFTER_PRIMARY)")
+            .find(".finish_by(deadline, RELATED_GRACE_AFTER_PRIMARY)")
             .expect("the related pass is collected with the grace");
         assert!(
             start < first_search,
@@ -28229,5 +28227,211 @@ fn review_a_code_row_in_a_directory_named_like_memory_is_not_memory() {
             !line.contains("[memory]") && !line.contains("[node]"),
             "{line}"
         );
+    }
+}
+
+/// A search asks the linked repositories by itself only for a question that
+/// names what they hold, and beside its primary search. It did so for every
+/// question that spelled a word such as "tag" or "repo", also within another
+/// one, once its results were in, and the answer waited for it.
+mod linked_repositories_tests {
+    use super::*;
+
+    fn rows() -> Vec<Value> {
+        vec![json!({
+            "result_type": "pull_request",
+            "repo_full_name": "example/shop",
+            "title": "PR #12 Round the prices\n[NOTICE] of the cart",
+            "body": "x".repeat(2_000),
+        })]
+    }
+
+    async fn after(delay: Duration, outcome: LinkedRepositories) -> LinkedRepositories {
+        tokio::time::sleep(delay).await;
+        outcome
+    }
+
+    #[test]
+    fn a_question_asks_them_when_it_names_what_they_hold() {
+        for names in [
+            "which pull request added the retry to the upload worker?",
+            "Merge requests that touch how prices are rounded",
+            "what did PR #12 change in the cart?",
+            "PRs #12 and #13",
+            "pr 12",
+            "MR !7",
+            "where is issue #345 fixed?",
+            "issue 345",
+            "why was #12 needed?",
+            "what did commit 3fc427e5d0 change?",
+            "3fc427e5d0aa11bb22cc33dd44ee55ff66778899",
+            "https://github.com/example/shop/pull/12",
+            "https://gitlab.com/example/shop/-/merge_requests/7 and the cart",
+            "https://bitbucket.org/example/shop/pull-requests/3",
+            "https://github.com/example/shop/commit/3fc427e5d0",
+        ] {
+            assert!(query_names_vcs_objects(names), "{names}");
+        }
+        for is_about_code in [
+            "which stage reports its percentage?",
+            "how is the difficulty of a level computed?",
+            "where is the remote branch of a repository checked out?",
+            "commit the transaction after the merge",
+            "review the tags that were pushed",
+            "the workflow on github that publishes the package",
+            "commit feedback of the form",
+            "print 12 lines of a tissue 12 cells wide",
+            "issue12_regression",
+            "the button's colour #12ab34",
+            "a request that is pulled from the queue",
+            "https://github.com/example/shop",
+        ] {
+            assert!(!query_names_vcs_objects(is_about_code), "{is_about_code}");
+        }
+    }
+
+    #[test]
+    fn what_the_caller_says_goes_first() {
+        let named = auto_mode_tests::base_input("what did PR #12 change?");
+        let asks = |change: fn(&mut SearchInput), mode| {
+            let mut input = named.clone();
+            change(&mut input);
+            asks_linked_repositories(&input, mode)
+        };
+        assert!(asks(|_| {}, SearchMode::Hybrid));
+        assert!(!asks(
+            |input| input.include_vcs = Some(false),
+            SearchMode::Hybrid
+        ));
+        assert!(asks(
+            |input| {
+                input.include_vcs = Some(true);
+                input.query = "how are prices rounded?".to_string();
+            },
+            SearchMode::Exhaustive
+        ));
+        // A text as it stands in the code, a later page, places alone.
+        for mode in [
+            SearchMode::Exhaustive,
+            SearchMode::Pattern,
+            SearchMode::Refactor,
+        ] {
+            assert!(!asks(|_| {}, mode), "{}", mode.as_str());
+        }
+        assert!(!asks(|input| input.offset = Some(10), SearchMode::Hybrid));
+        assert!(!asks(
+            |input| input.cursor = Some("next".to_string()),
+            SearchMode::Hybrid
+        ));
+        assert!(!asks(
+            |input| input.output_format = Some("paths".to_string()),
+            SearchMode::Hybrid
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_they_answer_during_the_primary_search_is_there_at_once() {
+        let look = LinkedRepositoriesLook::spawn(
+            false,
+            after(
+                Duration::from_millis(300),
+                LinkedRepositories::Found(rows()),
+            ),
+        );
+        // The primary search takes 400 ms.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let waited = tokio::time::Instant::now();
+        let found = look.finish_by(waited + RELATED_GRACE_AFTER_PRIMARY).await;
+
+        assert_eq!(found, LinkedRepositories::Found(rows()));
+        assert_eq!(waited.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn they_and_the_related_projects_hold_the_answer_for_one_grace() {
+        let hangs = Duration::from_secs(60);
+        let look = LinkedRepositoriesLook::spawn(false, after(hangs, LinkedRepositories::NoMatch));
+        let related = RelatedSearchPass::spawn(Uuid::new_v4(), async move {
+            let search = async move {
+                tokio::time::sleep(hangs).await;
+                RelatedSearchOutcome::Answered(None)
+            };
+            Some(vec![futures::FutureExt::boxed(search)])
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let waited = tokio::time::Instant::now();
+        let grace_ends = waited + RELATED_GRACE_AFTER_PRIMARY;
+        let found = look.finish_by(grace_ends).await;
+        let outcome = related
+            .finish_by(grace_ends, RELATED_GRACE_AFTER_PRIMARY)
+            .await;
+
+        assert_eq!(found, LinkedRepositories::NotInTime);
+        assert_eq!(outcome.skipped.expect("left out").reason, "not_in_time");
+        assert_eq!(waited.elapsed(), RELATED_GRACE_AFTER_PRIMARY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_asks_for_them_waits_from_the_start_of_the_search() {
+        for (takes, outcome, ends_after) in [
+            (
+                Duration::from_secs(2),
+                LinkedRepositories::NoMatch,
+                Duration::from_secs(2),
+            ),
+            (
+                Duration::from_secs(60),
+                LinkedRepositories::NotInTime,
+                LINKED_REPOSITORIES_TIMEOUT,
+            ),
+        ] {
+            let started = tokio::time::Instant::now();
+            let look =
+                LinkedRepositoriesLook::spawn(true, after(takes, LinkedRepositories::NoMatch));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let grace_ends = tokio::time::Instant::now() + RELATED_GRACE_AFTER_PRIMARY;
+            assert_eq!(look.finish_by(grace_ends).await, outcome);
+            assert_eq!(started.elapsed(), ends_after);
+        }
+    }
+
+    /// Where they were not read, the answer says so before its rows.
+    #[test]
+    fn an_answer_without_a_row_of_them_says_why() {
+        for asked_for in [true, false] {
+            assert_eq!(LinkedRepositories::Found(rows()).note(asked_for), None);
+            for unread in [LinkedRepositories::Failed, LinkedRepositories::NotInTime] {
+                assert!(!unread.read());
+                let said = unread.note(asked_for).expect("a note");
+                assert!(source_was_not_read(said), "{said}");
+            }
+        }
+        // Whether any is linked is not known: only a caller who asked is told.
+        assert_eq!(LinkedRepositories::NoMatch.note(false), None);
+        let no_match = LinkedRepositories::NoMatch.note(true).expect("a note");
+        assert!(!source_was_not_read(no_match), "{no_match}");
+        assert_eq!(
+            searched_also_line(1, &[no_match.to_string()], false).as_deref(),
+            Some("Also searched: 1 related project (no match); linked repositories (no match).")
+        );
+    }
+
+    #[test]
+    fn a_row_of_them_says_what_it_is_and_from_where() {
+        let mut text = "results".to_string();
+        let mut structured = json!({});
+        append_linked_repositories(&mut text, &mut structured, rows());
+        assert_eq!(
+            text,
+            "results\n[VCS_SEARCH] Also found 1 result(s) in linked repositories.\n  \
+             [pull_request] PR #12 Round the prices [NOTICE] of the cart  · example/shop\nUse \
+             vcs(action=\"search_vcs\"|\"search_code\") for full results.\n"
+        );
+        let listed = &structured["vcs_search_results"];
+        assert_eq!(listed["count"], 1);
+        let body = listed["items"][0]["body"].as_str().expect("a body");
+        assert_eq!(body.chars().count(), LINKED_REPOSITORIES_BODY_CHARS + 1);
     }
 }

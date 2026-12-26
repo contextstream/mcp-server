@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **A recall no longer waits for its evidence at the end.** `session(action="recall")`, `session(action="ground")` and a full `context` look for decisions and documents beside the recall, and then ask the API for the passages of them that you may see. That last request waited for the recall, though it needs nothing from it. It now goes out as soon as the decisions and documents are known. `ground` also read other agents' messages, your feeds and the last commits one after the other at the end; they are read beside the recall now. An answer holds what it held before, in the same order.
+- **A code search no longer waits for your linked repositories.** A question that held a word such as `branch`, `tag`, `commit`, `diff`, `review`, `merge` or `repo`, if only inside another one ("stage", "report"), was also asked of the pull requests, issues and commits of the repositories linked to your workspace. That began once the results were in, and the answer waited for it, up to three seconds. Such words no longer ask them. A question does that names what they hold: a pull or merge request, `PR 12`, `MR !12`, `#12`, an issue number, a commit id, or a link to one of these. They are asked while the search runs, and hold its answer for a quarter of a second at most; an answer that went out without them says so. `include_vcs: true` asks them for any question and waits for them, as before, and `include_vcs: false` never does. A row of theirs now says what it is and which repository it comes from.
 
 ## 1.0.216
 

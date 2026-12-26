@@ -914,38 +914,46 @@ const HOT_PATH_HINT_LIMIT: usize = 8;
 // v2 intentionally stops treating unvalidated search results as activity.
 // Only live editor/dirty-file evidence may shape this advisory hint.
 const HOT_PATH_PROFILE_VERSION: u32 = 2;
-const VCS_QUERY_SIGNALS: &[&str] = &[
-    "pull request",
-    "merge request",
-    "pr #",
-    "mr #",
-    "issue #",
-    "commit",
-    "branch",
-    "tag",
-    "diff",
-    "review",
-    "merge",
-    "rebase",
-    "checkout",
-    "push",
-    "remote",
-    "upstream",
-    "downstream",
-    "fork",
-    "clone",
-    "github",
-    "gitlab",
-    "bitbucket",
-    "repo",
-    "repository",
-];
 
-fn query_has_vcs_signal(query: &str) -> bool {
-    let lower = query.to_ascii_lowercase();
-    VCS_QUERY_SIGNALS
-        .iter()
-        .any(|signal| lower.contains(signal))
+/// Whether a question names what the linked repositories hold beside their
+/// code: a pull or merge request, an issue or a commit, by its number, its id
+/// or a pasted link. Such a search asks them by itself. The words of everyday
+/// code searches (branch, tag, commit, review, repository) do not: a search
+/// that only spells one of them, as "stage" spells "tag", is about code.
+fn query_names_vcs_objects(query: &str) -> bool {
+    static NAMED: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    NAMED
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?ix)
+                \b (?: pull | merge ) [\ -] requests? \b
+                | \b (?: pr | mr | issue ) s? \ ? [\#!]? \d+ \b
+                | (?: ^ | [\s(\[,] ) \# \d{1,6} \b
+                | / (?: pulls? | pull-requests | merge_requests | issues | commits? ) / [0-9a-f]+ \b
+                | \b commits? \ [0-9a-f]{7,40} \b
+                | \b [0-9a-f]{40} \b",
+            )
+            .ok()
+        })
+        .as_ref()
+        .is_some_and(|named| named.is_match(query))
+}
+
+/// Whether a search also asks the linked repositories: what the caller said,
+/// else on the first page of a question that names what they hold. A search
+/// for a text as it stands in the code, and an answer of places or counts
+/// alone, ask nothing by themselves.
+fn asks_linked_repositories(input: &SearchInput, mode: SearchMode) -> bool {
+    input.include_vcs.unwrap_or_else(|| {
+        input.cursor.is_none()
+            && input.offset.unwrap_or(0) == 0
+            && !format_lists_no_text(input.output_format.as_deref().map(str::trim))
+            && !matches!(
+                mode,
+                SearchMode::Exhaustive | SearchMode::Pattern | SearchMode::Refactor
+            )
+            && query_names_vcs_objects(&input.query)
+    })
 }
 
 fn extract_vcs_search_items(value: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -10809,8 +10817,8 @@ impl Drop for AbortOnDrop {
 }
 
 /// The related-project searches of one search call, running in the
-/// background beside the primary search. `finish_within` takes what has
-/// finished by a deadline; whatever is still running then is cancelled.
+/// background beside the primary search. `finish_by` takes what has finished
+/// by a deadline; whatever is still running then is cancelled.
 struct RelatedSearchPass {
     primary: Uuid,
     started: tokio::time::Instant,
@@ -10862,8 +10870,7 @@ impl RelatedSearchPass {
     /// live in task locals, which a bare `tokio::spawn` drops. The API
     /// requests the task makes are recorded in the call's stages under
     /// `related_` (`mcp_client::stage_timings::carry_stages`), for as long
-    /// as the call runs; `finish_within` records how each related search
-    /// ended.
+    /// as the call runs; `finish_by` records how each related search ended.
     fn spawn<S>(primary: Uuid, searches: S) -> Self
     where
         S: std::future::Future<
@@ -10907,15 +10914,24 @@ impl RelatedSearchPass {
         }
     }
 
-    /// The related projects with hits that finished by now plus `grace`, in
-    /// working-set order, and what was left out. The rest are cancelled. How
-    /// every search ended is recorded as stages of the call:
-    /// `related_started`, and for `related_finished` (answered),
-    /// `related_failed` and `related_cut_off` (still running at the deadline,
-    /// or past RELATED_SEARCH_TIMEOUT) a count and the longest any of them
-    /// ran (`<kind>_ms_max`).
-    async fn finish_within(mut self, grace: Duration) -> RelatedPassOutcome {
-        let deadline = tokio::time::Instant::now() + grace;
+    #[cfg(test)]
+    async fn finish_within(self, grace: Duration) -> RelatedPassOutcome {
+        self.finish_by(tokio::time::Instant::now() + grace, grace)
+            .await
+    }
+
+    /// The related projects with hits that finished by `deadline`, which ends
+    /// the `grace` after the primary result, in working-set order, and what
+    /// was left out. The rest are cancelled. How every search ended is
+    /// recorded as stages of the call: `related_started`, and for
+    /// `related_finished` (answered), `related_failed` and `related_cut_off`
+    /// (still running at the deadline, or past RELATED_SEARCH_TIMEOUT) a
+    /// count and the longest any of them ran (`<kind>_ms_max`).
+    async fn finish_by(
+        mut self,
+        deadline: tokio::time::Instant,
+        grace: Duration,
+    ) -> RelatedPassOutcome {
         let mut tally = RelatedTally::default();
         let mut found = Vec::new();
         // The task closes the channel once every search has reported, or at
@@ -10981,6 +10997,159 @@ impl RelatedSearchPass {
             skipped,
             searched: tally.finished.count,
         }
+    }
+}
+
+/// The bound on a look into the linked repositories that the caller asked for.
+const LINKED_REPOSITORIES_TIMEOUT: Duration = Duration::from_secs(3);
+/// Rows of them that an answer lists, and how much of a row's title it shows
+/// and of its text the structured part carries.
+const LINKED_REPOSITORIES_ROWS: usize = 5;
+const LINKED_REPOSITORIES_TITLE_CHARS: usize = 160;
+const LINKED_REPOSITORIES_BODY_CHARS: usize = 300;
+
+/// The look of one search call into the workspace's linked repositories (their
+/// pull requests, issues and commits), running beside the primary search as a
+/// [`RelatedSearchPass`] does. It started once the results were in, and every
+/// search that made one waited for it.
+struct LinkedRepositoriesLook {
+    /// `include_vcs: true`: the caller waits for the answer.
+    asked_for: bool,
+    started: tokio::time::Instant,
+    answer: tokio::sync::oneshot::Receiver<LinkedRepositories>,
+    _task: AbortOnDrop,
+}
+
+/// How a look into the linked repositories ended.
+#[derive(Debug, PartialEq)]
+enum LinkedRepositories {
+    Found(Vec<Value>),
+    NoMatch,
+    /// The API refused it or failed.
+    Failed,
+    NotInTime,
+}
+
+impl LinkedRepositoriesLook {
+    /// `project` is the one searched: many repositories of a workspace have a
+    /// pull request 12, and its own comes first.
+    fn start(
+        client: &ContextStreamClient,
+        workspace: Uuid,
+        project: Option<Uuid>,
+        query: &str,
+        asked_for: bool,
+    ) -> Self {
+        let client = client.clone();
+        let mut path = format!(
+            "/integrations/workspaces/{workspace}/vcs/search?q={}&per_page=10",
+            urlencoding::encode(query)
+        );
+        if let Some(project) = project {
+            path.push_str(&format!("&project_id={project}"));
+        }
+        Self::spawn(asked_for, async move {
+            match client.get::<Value>(&path).await {
+                Ok(found) => match extract_vcs_search_items(&found) {
+                    rows if rows.is_empty() => LinkedRepositories::NoMatch,
+                    rows => LinkedRepositories::Found(rows),
+                },
+                Err(_) => LinkedRepositories::Failed,
+            }
+        })
+    }
+
+    /// Run `look` as the caller, in a task that ends with the call.
+    fn spawn<F>(asked_for: bool, look: F) -> Self
+    where
+        F: std::future::Future<Output = LinkedRepositories> + Send + 'static,
+    {
+        let (sender, answer) = tokio::sync::oneshot::channel();
+        let work = mcp_client::stage_timings::carry_stages("vcs", async move {
+            let _ = sender.send(look.await);
+        });
+        Self {
+            asked_for,
+            started: tokio::time::Instant::now(),
+            answer,
+            _task: AbortOnDrop(mcp_client::spawn_with_task_context(work)),
+        }
+    }
+
+    /// What it found by `grace_ends`. One that the caller asked for may take
+    /// LINKED_REPOSITORIES_TIMEOUT, counted from the start of the search.
+    async fn finish_by(self, grace_ends: tokio::time::Instant) -> LinkedRepositories {
+        let deadline = if self.asked_for {
+            grace_ends.max(self.started + LINKED_REPOSITORIES_TIMEOUT)
+        } else {
+            grace_ends
+        };
+        match tokio::time::timeout_at(deadline, self.answer).await {
+            Ok(answer) => answer.unwrap_or(LinkedRepositories::Failed),
+            Err(_) => LinkedRepositories::NotInTime,
+        }
+    }
+}
+
+impl LinkedRepositories {
+    /// Whether they were searched.
+    fn read(&self) -> bool {
+        matches!(self, Self::Found(_) | Self::NoMatch)
+    }
+
+    /// What an answer that shows no row of them says of them, in the words of
+    /// the other sources it searched ([`source_was_not_read`]). The API does
+    /// not say whether any repository is linked, so "no match" is said only to
+    /// a caller who asked for them.
+    fn note(&self, asked_for: bool) -> Option<&'static str> {
+        match self {
+            Self::Found(_) => None,
+            Self::NoMatch => asked_for.then_some("linked repositories (no match)"),
+            Self::Failed => Some("linked repositories (not read)"),
+            Self::NotInTime => {
+                Some("linked repositories (not read in time; vcs(action=\"search_vcs\") asks them)")
+            }
+        }
+    }
+}
+
+/// List the rows the linked repositories gave, in the text and in the
+/// structured answer. Anybody may have written a title: it stays on its line.
+fn append_linked_repositories(text: &mut String, structured: &mut Value, mut rows: Vec<Value>) {
+    let field = |row: &Value, names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| row.get(*name).and_then(Value::as_str))
+            .map(crate::domains::display_title::one_line)
+            .map(|line| truncate_json_string(&line, LINKED_REPOSITORIES_TITLE_CHARS))
+    };
+    text.push_str(&format!(
+        "\n[VCS_SEARCH] Also found {} result(s) in linked repositories.\n",
+        rows.len()
+    ));
+    for row in rows.iter().take(LINKED_REPOSITORIES_ROWS) {
+        let kind =
+            field(row, &["result_type", "type", "object_type"]).unwrap_or_else(|| "result".into());
+        let title = field(row, &["title", "path", "name"]).unwrap_or_else(|| "match".into());
+        let repository = field(row, &["repo_full_name"])
+            .filter(|name| *name != title)
+            .map(|name| format!("  · {name}"))
+            .unwrap_or_default();
+        text.push_str(&format!("  [{kind}] {title}{repository}\n"));
+    }
+    text.push_str("Use vcs(action=\"search_vcs\"|\"search_code\") for full results.\n");
+    for row in &mut rows {
+        if let Some(body) = row.get_mut("body") {
+            if let Some(whole) = body.as_str() {
+                *body = truncate_json_string(whole, LINKED_REPOSITORIES_BODY_CHARS).into();
+            }
+        }
+    }
+    if let Some(object) = structured.as_object_mut() {
+        object.insert(
+            "vcs_search_results".to_string(),
+            serde_json::json!({ "count": rows.len(), "items": rows }),
+        );
     }
 }
 
@@ -16881,9 +17050,7 @@ impl SearchTool {
         let resolved_context_lines = resolve_search_context_lines(&input);
         let resolved_exact_match_boost = resolve_exact_match_boost(&input);
         let resolved_offset = resolve_search_offset(&input);
-        let resolved_include_vcs = input
-            .include_vcs
-            .unwrap_or_else(|| query_has_vcs_signal(&input.query));
+        let resolved_include_vcs = asks_linked_repositories(&input, requested_mode);
         let hot_paths_hint = build_hot_paths_hint(&input.query, &activity_paths);
         let cache_shapers = ResolvedSearchCacheShapers {
             limit: resolved_limit,
@@ -17464,6 +17631,17 @@ impl SearchTool {
         );
         record_stage_ms("pre_search_ms", handler_started.elapsed());
         let primary_started = Instant::now();
+        let linked_repositories = workspace_id
+            .filter(|_| resolved_include_vcs)
+            .map(|workspace| {
+                LinkedRepositoriesLook::start(
+                    &self.client,
+                    workspace,
+                    searched_first,
+                    &input.query,
+                    input.include_vcs == Some(true),
+                )
+            });
         let mut selected: Option<SelectedSearchAttempt> = None;
         // Try the primary project once, before any legacy candidate or
         // related-project fan-out. A successful page, even empty, is final.
@@ -20360,58 +20538,25 @@ impl SearchTool {
             }
         }
 
-        // Cross-search VCS when query has repo/PR/issue signals and workspace is known
-        if resolved_include_vcs {
-            if let Some(ws_id) = workspace_id {
-                let _vcs_stage = StageTimer::new("vcs_ms");
-                let vcs_base = format!("/integrations/workspaces/{}/vcs", ws_id);
-                let vcs_search_url = format!(
-                    "{}/search?q={}&per_page=10",
-                    vcs_base,
-                    urlencoding::encode(&input.query)
-                );
-                if let Ok(Ok(vcs_data)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    self.client.get::<serde_json::Value>(&vcs_search_url),
-                )
-                .await
-                {
-                    {
-                        let vcs_items = extract_vcs_search_items(&vcs_data);
-                        if !vcs_items.is_empty() {
-                            text.push_str(&format!(
-                                "\n[VCS_SEARCH] Also found {} result(s) in linked repositories.\n",
-                                vcs_items.len()
-                            ));
-                            for item in vcs_items.iter().take(5) {
-                                let title = item
-                                    .get("title")
-                                    .or_else(|| item.get("path"))
-                                    .or_else(|| item.get("name"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("match");
-                                let item_type = item
-                                    .get("type")
-                                    .or_else(|| item.get("object_type"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("result");
-                                text.push_str(&format!("  [{}] {}\n", item_type, title));
-                            }
-                            text.push_str(
-                                "Use vcs(action=\"search_vcs\"|\"search_code\") for full results.\n",
-                            );
-                            if let Some(obj) = structured.as_object_mut() {
-                                obj.insert(
-                                    "vcs_search_results".to_string(),
-                                    serde_json::json!({
-                                        "count": vcs_items.len(),
-                                        "items": vcs_items,
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                }
+        // What else was searched, for the line that says so, and the other
+        // sources that returned rows, with how many each.
+        let mut searched_notes: Vec<String> = Vec::new();
+        let mut other_sources: Vec<(String, String)> = Vec::new();
+        // All that runs beside the primary search has one and the same grace.
+        let grace_ends = tokio::time::Instant::now() + RELATED_GRACE_AFTER_PRIMARY;
+        let mut repositories_read = true;
+        if let Some(look) = linked_repositories {
+            let _vcs_stage = StageTimer::new("vcs_ms");
+            let found = look.finish_by(grace_ends).await;
+            repositories_read = found.read();
+            match found.note(input.include_vcs == Some(true)) {
+                Some(note) if strict_answer => searched_notes.push(note.to_string()),
+                Some(note) => text.push_str(&format!("\n[VCS_SEARCH] Also searched: {note}.\n")),
+                None => {}
+            }
+            if let LinkedRepositories::Found(rows) = found {
+                other_sources.push(("linked repositories".to_string(), rows.len().to_string()));
+                append_linked_repositories(&mut text, &mut structured, rows);
             }
         }
 
@@ -20434,23 +20579,23 @@ impl SearchTool {
         }
         let row_verifier = strict_answer.then(|| RowVerifier::new(&input.query, executed_mode));
         let mut related_without_match = 0usize;
-        let mut searched_notes: Vec<String> = Vec::new();
-        // The other sources that returned rows, and how many each.
-        let mut other_sources: Vec<(String, String)> = Vec::new();
         if let Some(primary_id) = resolved_project_id.filter(|_| related_pass_allowed) {
             let _related_stage = StageTimer::new("related_wait_ms");
-            let pass = match related_pass.take() {
-                Some(pass) if pass.primary == primary_id => pass,
-                _ => RelatedSearchPass::start(
-                    &self.client,
-                    requested_mode,
-                    &base_params,
-                    &input.query,
-                    callers_keyword_name.as_deref(),
-                    primary_id,
+            let (pass, deadline) = match related_pass.take() {
+                Some(pass) if pass.primary == primary_id => (pass, grace_ends),
+                _ => (
+                    RelatedSearchPass::start(
+                        &self.client,
+                        requested_mode,
+                        &base_params,
+                        &input.query,
+                        callers_keyword_name.as_deref(),
+                        primary_id,
+                    ),
+                    tokio::time::Instant::now() + RELATED_GRACE_AFTER_PRIMARY,
                 ),
             };
-            let outcome = pass.finish_within(RELATED_GRACE_AFTER_PRIMARY).await;
+            let outcome = pass.finish_by(deadline, RELATED_GRACE_AFTER_PRIMARY).await;
             record_stage(
                 "related_with_hits",
                 Value::from(outcome.sections.len() as u64),
@@ -20724,6 +20869,7 @@ impl SearchTool {
             && checkout_scope_confirmed
             && graph_note.is_none()
             && !explore_fell_back
+            && repositories_read
             && search_answer_is_cacheable(&result)
         {
             let mut cached = structured.clone();
@@ -20878,7 +21024,7 @@ pub(crate) const SEARCH_TOOL_REFERENCE: &str = concat!(
     "Confidence: a row that contains the query says so in `metadata.literal_match` ('exact'); a row the server did not check against the query carries `unverified: true`; a row the server checked and found without the text carries `metadata.literal_match: 'none'` (marked in the text when another row holds the text); `confidence: 'low'` on an exact-text answer says the server found its top row does not hold the text, or did not check it; a low score alone does not set it. A score is shown only when it tells rows apart. The complete answer (`explain: true`) gives every score and a confidence band, 'high' only for a row that contains the query.\n\n",
     "Callers from the code graph: in auto mode, the questions \"who calls X\", \"what calls X\", \"callers of X\", \"find callers of X\", \"where is X called (from)\" and \"where do we call X\", with X written as code (`parse()`, `handle_request`, `CheckPullMergeable`, or a graph id such as `store/repo.go::Repo.Save`), are answered from the code graph of the session's own project (the one init bound, else the one the connection's headers name) when it can say for sure: each caller with its file and the line where the caller is defined (`source: 'code_graph'`), and the `offset` to ask for more. When the graph cannot answer a callers question, it is searched in keyword mode for the name it asks about (the function's own name, also out of a graph id or a member such as `Repo.Save`), and the answer says so above its rows; when no line holds the name, the question is searched by meaning. The questions \"what breaks if I change X\", \"what would break if I change X\", \"what depends on X\", \"impact of changing X\" and close phrasings are answered the same way from the graph's usages: X's direct callers (functions, and files that call it from their top level), each with its file and line, the matched definition, and one line on what the walk did (one level; callers of callers are not checked); when the graph cannot answer, one line says why before the ordinary search. On a local checkout the graph is asked only when the checkout's own config binds its root to that project (linking the folder or indexing it writes that; a git worktree or a submodule inside another checkout is a checkout of its own), and the answer's paths are relative to that root. Everything else is the ordinary search, as is a request that names another project, a format other than 'minimal', `explain: true` or content.\n\n",
     "The answer is compact: results first, then how many there are and where the next page starts, the literal account, and a diagnostic only when something is abnormal (the index is being repaired, the scope was corrected, another mode answered). What changes how far the rows can be trusted (an incomplete scan, a fallback that is not the ordinary way of an answer, local edits the index may not hold) is said before them. Rows of linked workspaces and related projects are shown only when their own text holds the query. 'minimal' and 'paths' are places only: no graph alerts, no query in the header, and a miss in one line. A 'minimal', 'paths' or 'count' answer, and an exhaustive or refactor answer of lines, is its text alone (no structuredContent): the text holds every row (a page cut for size says where the next one starts), the paging, the literal account and every caveat. Rows with their code keep a structured part without the query, the time taken or other routine keys. `explain: true` or `output_format: 'full'` returns the complete answer with every diagnostic and the full structured part.",
-    "\n\nArguments the tool definition names without a description: `tokenizer` (the encoding the wire budget is counted in, e.g. o200k_base; alias `encoding`), `explain` (true: the complete answer with every diagnostic), `content_max_chars` (the most characters of content per row), `exact_match_boost` (how much an exact match lifts a row, default 2.0) and `include_vcs` (also search the linked repositories' pull requests, issues and code; automatic when the query names them).",
+    "\n\nArguments the tool definition names without a description: `tokenizer` (the encoding the wire budget is counted in, e.g. o200k_base; alias `encoding`), `explain` (true: the complete answer with every diagnostic), `content_max_chars` (the most characters of content per row), `exact_match_boost` (how much an exact match lifts a row, default 2.0) and `include_vcs` (also search the pull requests, issues and commits of the linked repositories; automatic when a question names a pull or merge request, an issue number, a commit id or a link to one).",
 );
 
 #[async_trait]

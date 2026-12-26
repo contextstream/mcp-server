@@ -34,9 +34,9 @@ wizard summarizes its data controls before writing configuration.
 | Local Git capture | on | Event type; commit SHA/time; branch/ref names; aggregate additions, deletions and files changed; first-line commit subject bounded to 256 characters and redacted; opaque `checkout-v1:<uuid>`; canonical credential-free repository remote; optional session/agent label | `CONTEXTSTREAM_GIT_CAPTURE=off`, or set `.contextstream/config.json` `git_capture.enabled=false`; restrict `git_capture.events`. Either also keeps the branch name out of the prompt hook's and the mid-run poll's requests |
 | On or off by folder | `everywhere` on a machine set up before (unless the account chose); the first setup on a machine asks, offering the account's choice, else `projects` | In a folder where ContextStream is off, nothing from the hooks, the sync bridge, Git capture, the local server or the relay. Claude Code's connect command and the relay send `x-contextstream-active` (`on` or `off`, never a path). The account's choice (`GET /api/v1/users/me/active`) and, under `projects`, the project listing are read with no folder. See [Folders where ContextStream is off](#folders-where-contextstream-is-off) | `contextstream-mcp configure --active everywhere` or `projects`; `contextstream-mcp off` and `on`; `CONTEXTSTREAM_ACTIVE`; `"active": false` in a checkout's `.contextstream/config.json`; `contextstream-mcp configure --offers off`. `CONTEXTSTREAM_ACTIVE_ACCOUNT_REFRESH=off` stops the two reads |
 | Session journal | Off | The journal stays local. The optional upload below sends only selected fields | `CONTEXTSTREAM_SESSION_JOURNAL=on` turns it on. What a session's folder holds is removed once nothing was written to it for 7 days, and the session's counts 180 days later ([Local state](#local-state) says when). Delete `~/.contextstream/journal` to clear it at once |
-| Journal upload | Off | The session ID, the repository key, and the workspace and project IDs when known. For each tool call: its time, turn and place in the session, an ID made from that place and time, how many edits and compactions came before it, its kind, command class, success, exit status, duration and a hash of the command. Only where the hook rules take it, also what a line of several commands ran: for each command that has a class (at most eight), its class, its success where the line's exit status says so, and a hash of the command with the folder it was run in. The line is read on this machine. A command that the editor keeps running in the background, or that ends in `&`, is sent without the success, the status and the duration, unless the editor says that it failed: its call returned before it ended. So is one that was interrupted, or that a failed `cd` kept from running. Where the hook rules take what a line ran, a script of your own that prints the name of a check beside a good end (`rustfmt 0`, `12 passed`) is sent with the class of that check and without its success; where they take it, an edit of a Markdown, reStructuredText or AsciiDoc file is sent with the class `docs`. The output and the path are looked at on this machine. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)). Sent at a turn's end or once 20 entries wait; where the hook rules say how many seconds an entry may wait (at least 5), at that pace while the session makes tool calls, and then an upload that the server did not take is tried up to six times in a row. Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
+| Journal upload | Off | The session ID, the repository key, and the workspace and project IDs when known. For each tool call: its time, turn and place in the session, an ID made from that place and time, how many edits and compactions came before it, its kind, command class, success, exit status, duration and a hash of the command. Only where the hook rules take it, also what a line of several commands ran: for each command that has a class (at most eight), its class, its success where the line's exit status says so, and a hash of the command with the folder it was run in. The line is read on this machine. A command that the editor keeps running in the background, or that ends in `&`, is sent without the success, the status and the duration, unless the editor says that it failed: its call returned before it ended. So is one that was interrupted, or that a failed `cd` kept from running. Where the hook rules take what a line ran, a script of your own that prints the name of a check beside a good end (`rustfmt 0`, `12 passed`) is sent with the class of that check and without its success; where they take it, an edit of a Markdown, reStructuredText or AsciiDoc file is sent with the class `docs`. The output and the path are looked at on this machine. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)). Only where the hook rules take it, also which conversation it is from and whether that is not saved; an upload of one that is not saved then holds no tool call (see [The conversation of the journal's calls](#the-conversation-of-the-journals-calls)). Sent at a turn's end or once 20 entries wait; where the hook rules say how many seconds an entry may wait (at least 5), at that pace while the session makes tool calls, and then an upload that the server did not take is tried up to six times in a row. Never a path, a command or output | Only when workspace hook rules are on and name an upload endpoint |
 | Workspace hook rules | Off | The session ID, the repository key, and the workspace and project IDs when known, to fetch the rules for this session | `CONTEXTSTREAM_HOOK_RULES=on`. The rules are kept in the session's journal folder and are removed once nothing was written to it for 7 days |
-| Hosted hook call at stop | Off | The session ID, the repository key, the workspace and project IDs when known, the turn number, whether an earlier answer kept the turn going, the agent's final reply for the turn, the turn's journal entries without paths or commands, and the checkout's tree ID. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)) | Only when workspace hook rules are on and name a stop endpoint |
+| Hosted hook call at stop | Off | The session ID, the repository key, the workspace and project IDs when known, the turn number, whether an earlier answer kept the turn going, the agent's final reply for the turn, the turn's journal entries without paths or commands, and the checkout's tree ID. Only where the hook rules ask for them, also the IDs of the runs the session reported (see [Runs beside the session](#runs-beside-the-session)). Only where the hook rules take it, also which conversation it is from and whether that is not saved (see [The conversation of the journal's calls](#the-conversation-of-the-journals-calls)) | Only when workspace hook rules are on and name a stop endpoint |
 
 ## Saving one conversation or not
 
@@ -52,7 +52,9 @@ with `[SAVING]`.
   When a tool call or a turn fails, the event says the kind of error, not its text, which can quote what a command
   printed. The API writes no notes of the conversation, keeps no title made from it, and takes your words off the
   session's live entry. Your sessions hear by that entry when two of them work on the same thing, so they do not hear
-  it of this one. Messages that agents send each other arrive as before.
+  it of this one. Messages that agents send each other arrive as before. The journal upload, which is off as shipped,
+  holds no tool call of the conversation from then on where the hook rules take that word
+  ([The conversation of the journal's calls](#the-conversation-of-the-journals-calls)).
 - **What it does not cover:** what was saved before stays until you delete it. Where hooks save your messages, that
   includes the one you say it with, because they run before your agent reads it. Your messages are still sent to find
   what fits them, as described above. Tasks, plans you approved and documents are records of their own and are kept as
@@ -553,6 +555,28 @@ most eight, the ones it reported last, a finished one included.
   nothing was written to that folder for 7 days ([Local state](#local-state) says when).
 - **Controls:** `CONTEXTSTREAM_HOOK_RULES` unset or `off`, which is the default, sends neither request and keeps no id.
 
+## The conversation of the journal's calls
+
+The journal upload and the hosted hook call at stop go by the editor's session id. Where the hook rules answer lists
+`saving` under `takes`, both also say which conversation they are from, and that it is not saved when that is so.
+
+- **Which conversation:** ContextStream's id for it (`session_id`), once a hook saw your agent's `init` or `context`
+  call, and the session that started this one (`parent_session_id`), where the editor's hook names it. An id that the
+  hooks do not know is left out. What a subagent does inside a session is the session's own.
+- **That it is not saved:** `transcripts_off`, where you said not to save the conversation, and where transcripts are
+  off for your messages or for the replies. The requests of a conversation that is saved do not have the field.
+- **The upload** of a conversation that is not saved holds no tool call. It goes out once while that lasts, not with
+  every step. What waited at that time is not uploaded later either; what is done once the conversation is saved again
+  is.
+- **The call at stop** holds the entries of its turn also then, because its answer goes by them. It says that the
+  conversation is not saved, also when that was so for a part of the turn only.
+- **To whom and when:** the ContextStream API that gave the rules, under your own key, with each of the two requests
+  while the rules hold. A server that does not list `saving` is told none of this and gets both requests as before,
+  whether or not the conversation is saved.
+- **Local state:** the journal on this machine is kept as before, whether or not the conversation is saved. Its
+  `state.json` also holds the number of the last entry that was left out.
+- **Controls:** `CONTEXTSTREAM_HOOK_RULES` unset or `off`, which is the default, sends neither request.
+
 ## What a person sends a run
 
 When your assistant asks a person something through ContextStream (a `progress` report that waits on a person, an
@@ -811,7 +835,8 @@ kept for on or off by folder are listed under
   compactions and edits), for each file read or edited when it was last read and the SHA-256 of its last edit, and for
   each failing command, by a digest, how many times it failed since it last succeeded. With workspace hook rules on it
   also holds the ids of the last eight runs the session reported, with a digest of the account and workspace they were
-  reported under. `entries.jsonl` holds one line,
+  reported under, and, once an upload left entries out because the conversation is not saved, the number of the last of
+  them. `entries.jsonl` holds one line,
   with its time and the tool's name, for each file read (the file's path), edit (its path and SHA-256), shell command
   (the command, whether it succeeded, its exit status and how long the editor says it took; none of the three for a
   command that the editor keeps running in the background, that ends in `&`, that was interrupted, or that a failed

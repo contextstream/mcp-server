@@ -766,16 +766,18 @@ fn saves_transcripts(cwd: &str, hook_override_env: &str, default_enabled: bool) 
     }
 }
 
+/// The fields of a hook's own word on saving; the first one given counts.
+pub(super) const SAVES_FIELDS: [&str; 2] = ["transcripts_enabled", "save_transcript"];
+
 /// Whether a hook saves what is said in the conversation of `input`: never
 /// where the person said not to save it ([`super::save_choice`]), else as the
-/// hook's own word (`transcripts_enabled` / `save_transcript`) says, or else
-/// the settings (`by_settings`).
+/// hook's own word ([`SAVES_FIELDS`]) says, or else the settings
+/// (`by_settings`).
 pub(crate) fn saves(input: &Value, by_settings: impl FnOnce() -> bool) -> bool {
     !super::save_choice::is_not_saved(input)
-        && input
-            .get("transcripts_enabled")
-            .and_then(Value::as_bool)
-            .or_else(|| input.get("save_transcript").and_then(Value::as_bool))
+        && SAVES_FIELDS
+            .iter()
+            .find_map(|field| input.get(*field)?.as_bool())
             .unwrap_or_else(by_settings)
 }
 
@@ -897,6 +899,25 @@ pub fn host_session_key(input: &Value) -> Option<String> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
+    })
+}
+
+/// The fields in which the input of a client's hook can name the session that
+/// started its own, spelled as [`host_session_key`] reads them.
+pub(super) const PARENT_SESSION_FIELDS: [&str; 4] = [
+    "parent_session_id",
+    "parentSessionId",
+    "parent_conversation_id",
+    "parentConversationId",
+];
+
+/// The session that started the one of `input`, where the client's hook names
+/// it. A subagent of Claude Code or Codex is no session of its own there: its
+/// hooks give the id of the session it works in.
+pub(super) fn parent_session(input: &Value) -> Option<String> {
+    PARENT_SESSION_FIELDS.iter().find_map(|field| {
+        let id = input.get(*field)?.as_str()?;
+        super::durable_capture::plain_session_id(id)
     })
 }
 

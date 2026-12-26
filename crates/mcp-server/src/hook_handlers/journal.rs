@@ -106,8 +106,14 @@ pub(crate) struct JournalState {
     /// How many times each command failed since it last succeeded, by the
     /// SHA-256 of the command.
     pub failures: BTreeMap<String, u32>,
-    /// The last entry accepted by the upload endpoint, initially zero.
+    /// The last entry the upload endpoint has, or knows to be left out
+    /// ([`Self::unsaved_seq`]), initially zero.
     pub sent_seq: u64,
+    /// The last entry there was when an upload was due and the conversation
+    /// was not saved. What waited then is never sent, also once it is saved
+    /// again.
+    #[serde(skip_serializing_if = "none_unsaved")]
+    pub unsaved_seq: u64,
     /// Stop responses printed as blocks during the current turn.
     #[serde(skip_serializing_if = "no_blocks")]
     pub stop_blocks: u32,
@@ -151,6 +157,10 @@ impl JournalState {
 
 fn no_blocks(n: &u32) -> bool {
     *n == 0
+}
+
+fn none_unsaved(seq: &u64) -> bool {
+    *seq == 0
 }
 
 /// Put `run` on the session's list of the runs it reported under `account`

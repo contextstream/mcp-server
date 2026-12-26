@@ -1,6 +1,7 @@
 //! Workspace hook rules fetched after a prompt. Tool hooks only read the local copy.
 use super::{
-    common, durable_capture::sha256_hex, folder, journal, verification_gate::GATE_CHECK_TIMEOUT,
+    common, durable_capture::sha256_hex, folder, journal,
+    transcript_capture::candidate_session_ids, verification_gate::GATE_CHECK_TIMEOUT,
 };
 use mcp_client::hook_rules::{self, Client, HookRules};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,21 @@ pub(super) struct Cache {
     pub(super) after_seq: u64,
     written: u64,
     pub(super) rules: HookRules,
+}
+
+/// What a request says of the conversation it is from, in the fields the other
+/// hooks say it in. An id that is not known is left out.
+#[derive(Serialize)]
+pub(super) struct Saving {
+    /// ContextStream's id of it, beside the editor's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    /// The session that started this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
+    /// The conversation is not saved. Said only where that is so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) transcripts_off: bool,
 }
 
 impl Cache {
@@ -70,6 +86,19 @@ impl Cache {
         } else {
             Vec::new()
         }
+    }
+
+    /// What to say of the conversation of `input`, the session `key`. `None`
+    /// unless the server said that it takes it.
+    pub(super) fn saving(&self, key: &str, input: &Value) -> Option<Saving> {
+        self.rules.takes_saving().then(|| Saving {
+            // As its transcript goes by it.
+            session_id: candidate_session_ids(input)
+                .into_iter()
+                .find(|id| id != key),
+            parent_session_id: common::parent_session(input),
+            transcripts_off: !common::keeps_words(input, &common::extract_cwd(input)),
+        })
     }
 
     fn covers_prompt(&self, now: u64) -> bool {
@@ -176,9 +205,28 @@ pub(super) fn load_checked(session_key: &str) -> Result<(Cache, common::ApiConfi
 pub(super) fn send_journal(key: &str) {
     if let Some((cache, _)) = load(key) {
         if cache.rules.calls.upload.is_some() && !journal::upload::sending(key) {
-            spawn(journal::upload::SEND_HOOK, key, &cache.cwd);
+            let input = folder::stdin_json_or(Value::Null);
+            spawn(
+                journal::upload::SEND_HOOK,
+                &sender_job(key, &cache.cwd, &input),
+            );
         }
     }
+}
+
+/// The input of the session's sender. What this hook's own `input` says of the
+/// conversation, beside its settings, holds there too ([`Cache::saving`]).
+fn sender_job(key: &str, cwd: &str, input: &Value) -> Value {
+    let mut job = json!({"session_id":key,"cwd":cwd});
+    for field in common::SAVES_FIELDS
+        .iter()
+        .chain(&common::PARENT_SESSION_FIELDS)
+    {
+        if let Some(said) = input.get(*field) {
+            job[*field] = said.clone();
+        }
+    }
+    job
 }
 
 fn ready_for_prompt(key: &str) -> bool {
@@ -191,12 +239,12 @@ pub(super) fn on_prompt(input: &Value, cwd: &str) {
     }
     if let Some(key) = common::host_session_key(input) {
         if !ready_for_prompt(&key) {
-            spawn(FETCH_HOOK, &key, cwd);
+            spawn(FETCH_HOOK, &json!({"session_id":key,"cwd":cwd}));
         }
     }
 }
 
-fn spawn(name: &str, key: &str, cwd: &str) {
+fn spawn(name: &str, job: &Value) {
     if cfg!(test) {
         return;
     }
@@ -221,7 +269,7 @@ fn spawn(name: &str, key: &str, cwd: &str) {
     }
     if let Ok(mut child) = command.spawn() {
         if let Some(stdin) = child.stdin.take() {
-            let _ = serde_json::to_writer(stdin, &json!({"session_id":key,"cwd":cwd}));
+            let _ = serde_json::to_writer(stdin, job);
         }
     }
 }

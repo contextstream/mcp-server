@@ -4,10 +4,14 @@ use super::{
     OLDER_ENTRIES_FILE, STATE_FILE,
 };
 use crate::hook_handlers::{
-    common, durable_capture::with_locked_json_within, hook_rules, read_stdin_json,
+    common,
+    durable_capture::with_locked_json_within,
+    hook_rules::{self, Saving},
+    read_stdin_json,
 };
 use mcp_client::hook_rules::{Client, HookRules, Lines, Part};
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -74,6 +78,23 @@ impl UploadEntry {
             at: chrono::DateTime::from_timestamp_millis(e.at_ms.try_into().ok()?)?.to_rfc3339(),
         })
     }
+
+    /// Whether this was done while the conversation was not saved. The end of
+    /// the turn before has this turn's number, and is nothing that was done.
+    pub(crate) fn was_unsaved(&self, state: &JournalState) -> bool {
+        self.kind != "tool" && self.seq <= state.unsaved_seq
+    }
+}
+
+/// What an upload says beside its entries.
+#[derive(Serialize)]
+struct About<'a> {
+    session_key: &'a str,
+    repo_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<uuid::Uuid>,
+    #[serde(flatten)]
+    saving: Option<Saving>,
 }
 
 pub(crate) fn state(dir: &Path) -> Option<JournalState> {
@@ -167,11 +188,9 @@ pub(crate) fn turn_entries(
 
 pub(crate) async fn run() -> anyhow::Result<()> {
     if super::enabled() {
-        if let Some(key) = read_stdin_json()
-            .ok()
-            .and_then(|input| common::host_session_key(&input))
-        {
-            let _ = send(&key).await;
+        let input = read_stdin_json().unwrap_or_default();
+        if let Some(key) = common::host_session_key(&input) {
+            let _ = send(&key, &input).await;
         }
     }
     Ok(())
@@ -196,11 +215,11 @@ pub(crate) fn sending(key: &str) -> bool {
     super::session_dir(key).is_some_and(|dir| dir.is_dir() && send_lock(&dir).is_none())
 }
 
-async fn send(key: &str) -> Option<()> {
+async fn send(key: &str, input: &Value) -> Option<()> {
     let dir = super::session_dir(key)?;
     loop {
         let lock = send_lock(&dir)?;
-        let seen = send_all(key, &dir).await?;
+        let seen = send_all(key, &dir, input).await?;
         drop(lock);
         if state(&dir)?.seq <= seen {
             return Some(());
@@ -213,30 +232,59 @@ async fn send(key: &str) -> Option<()> {
 /// again, so that one process sends for a session at work, and no more often.
 /// It then also tries again what the server did not take. The last entry there
 /// was when nothing more waited.
-async fn send_all(key: &str, dir: &Path) -> Option<u64> {
+///
+/// A server that takes the word (`saving`) gets no entry that waits while the
+/// conversation is not saved, then or later. One upload without entries says
+/// that it is not.
+async fn send_all(key: &str, dir: &Path, input: &Value) -> Option<u64> {
     let mut tries = 0;
     loop {
         let (cache, cfg) = hook_rules::load(key)?;
         let call = cache.rules.calls.upload.as_ref()?;
-        let current = state(dir)?;
+        let mut current = state(dir)?;
         let after = current.sent_seq.max(cache.after_seq);
         if after >= current.seq {
             return Some(current.seq);
         }
-        let pending = entries(dir, key, after, current.seq, &cache.rules)?;
-        if pending.is_empty() {
-            return None;
+        // Asked once the entries are counted: what comes later is not sent
+        // on the answer they get.
+        let mut saving = cache.saving(key, input);
+        let mut said = false;
+        if let Some(saving) = &mut saving {
+            if saving.transcripts_off {
+                // No entry was sent since an upload said so: that holds on.
+                said = current.unsaved_seq == after && after > cache.after_seq;
+                current = leave_out(dir)?;
+            }
+            saving.transcripts_off = current.unsaved_seq > after;
         }
-        let runs = cache.runs(key, &cfg, &current);
-        let mut about = serde_json::json!({"session_key":key,"repo_key":cache.repo_key});
-        if !runs.is_empty() {
-            about["runs"] = serde_json::json!(runs);
-        }
+        let left_out = saving.as_ref().is_some_and(|saving| saving.transcripts_off);
+        let about = About {
+            session_key: key,
+            repo_key: cache.repo_key.as_deref(),
+            runs: cache.runs(key, &cfg, &current),
+            saving,
+        };
+        let mut body = serde_json::to_value(about).ok()?;
         let client = Client {
             timeout: SEND_TIMEOUT,
             ..hook_rules::client(&cfg)
         };
-        let sent = send_batches(&client, &call.url, about, &pending, dir).await;
+        let sent = if left_out {
+            body["entries"] = serde_json::json!([]);
+            if said || client.post(&call.url, &body).await.is_some() {
+                taken(dir, current.unsaved_seq)
+            } else {
+                None
+            }
+        } else {
+            let after = after.max(current.unsaved_seq);
+            let pending = entries(dir, key, after, current.seq, &cache.rules)?;
+            if pending.is_empty() {
+                return None;
+            }
+            send_batches(&client, &call.url, body, &pending, dir).await
+        };
         tries = if sent.is_some() { 0 } else { tries + 1 };
         match call.every() {
             Some(time) if tries < TRIES => tokio::time::sleep(time).await,
@@ -245,20 +293,32 @@ async fn send_all(key: &str, dir: &Path) -> Option<u64> {
     }
 }
 
+/// The conversation is not saved: no upload holds what was recorded up to now.
+fn leave_out(dir: &Path) -> Option<JournalState> {
+    with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {
+        s.unsaved_seq = s.seq;
+        s.clone()
+    })
+}
+
+/// The entries up to `seq` wait no longer.
+fn taken(dir: &Path, seq: u64) -> Option<()> {
+    with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {
+        s.sent_seq = s.sent_seq.max(seq);
+    })
+}
+
 async fn send_batches(
     client: &Client<'_>,
     url: &str,
-    mut body: serde_json::Value,
+    mut body: Value,
     pending: &[UploadEntry],
     dir: &Path,
 ) -> Option<()> {
     for batch in pending.chunks(BATCH) {
         body["entries"] = serde_json::json!(batch);
         client.post(url, &body).await?;
-        let seq = batch.last()?.seq;
-        with_locked_json_within(&dir.join(STATE_FILE), LOCK_WAIT, |s: &mut JournalState| {
-            s.sent_seq = s.sent_seq.max(seq);
-        })?;
+        taken(dir, batch.last()?.seq)?;
     }
     Some(())
 }

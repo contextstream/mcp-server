@@ -299,6 +299,12 @@ async fn hosted_answer(
         Vec::new()
     };
     let runs = cache.runs(key, &cfg, &current);
+    // The answer goes by what the turn did, so its entries go out all the same.
+    // A turn that was not saved in part is called unsaved.
+    let mut saving = cache.saving(key, input);
+    if let Some(saving) = &mut saving {
+        saving.transcripts_off |= entries.iter().any(|entry| entry.was_unsaved(&current));
+    }
     let message = super::common::scrub_credential_tokens(
         input
             .get("last_assistant_message")
@@ -332,6 +338,7 @@ async fn hosted_answer(
             repo_key: cache.repo_key,
             entries,
             runs,
+            saving,
         };
         let left = until.saturating_duration_since(Instant::now());
         stop_call(rules, body, left, &mut request_id).await

@@ -262,6 +262,12 @@ impl HookRules {
         self.takes("runs")
     }
 
+    /// Whether a request may say which conversation it is from, and that the
+    /// conversation is not saved.
+    pub fn takes_saving(&self) -> bool {
+        self.takes("saving")
+    }
+
     /// What reads the lines of a request, or `None` where the server takes
     /// no more than one class for each.
     pub fn lines(&self) -> Option<Lines<'_>> {
@@ -733,18 +739,23 @@ mod tests {
     }
 
     #[test]
-    fn runs_are_taken_only_by_a_server_that_says_so() {
+    fn runs_and_saving_are_taken_only_by_a_server_that_says_so() {
+        let taken = |rules: &HookRules| (rules.takes_runs(), rules.takes_saving());
         for (answer, takes) in [
-            (json!({}), false),
-            (json!({"takes":[]}), false),
-            (json!({"takes":["run","RUNS","entries"]}), false),
-            (json!({"takes":["entries","runs"]}), true),
+            (json!({}), (false, false)),
+            (json!({"takes":[]}), (false, false)),
+            (
+                json!({"takes":["run","RUNS","entries","save","Saving"]}),
+                (false, false),
+            ),
+            (json!({"takes":["entries","runs"]}), (true, false)),
+            (json!({"takes":["saving"]}), (false, true)),
         ] {
             let read = rules(answer.clone());
-            assert_eq!(read.takes_runs(), takes, "{answer}");
+            assert_eq!(taken(&read), takes, "{answer}");
             // The copy kept on this machine says the same.
             let kept = serde_json::to_vec(&read).unwrap();
-            assert_eq!(HookRules::read(&kept, API).unwrap().takes_runs(), takes);
+            assert_eq!(taken(&HookRules::read(&kept, API).unwrap()), takes);
         }
         let kept = serde_json::to_value(rules(json!({}))).unwrap();
         assert!(kept.get("takes").is_none());

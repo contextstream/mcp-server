@@ -3,6 +3,7 @@
 ## 1.0.223
 
 - **Tools the ContextStream API defines are also listed over HTTP.** You can call them from a hosted connection when the API runs them without a stream or an attachment. Tools such as `check` still need a local connection.
+- **The journal's calls say which conversation they belong to and whether it is saved.** This concerns the session journal, which is off as shipped. Where the workspace's hook rules take it, the journal upload and the hosted hook call at stop name ContextStream's id of the conversation and the session that started it, as far as the hooks know them. They also say when you asked not to save the conversation or have transcripts off. An upload of such a conversation holds no tool call, and what waited meanwhile is not uploaded later. With other servers both requests are what they were. `docs/data-handling.md` has a section on it.
 
 ## 1.0.222
 

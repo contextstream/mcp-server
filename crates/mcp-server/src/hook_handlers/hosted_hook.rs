@@ -1,5 +1,5 @@
 //! Optional calls to the endpoint named in a session's workspace hook rules.
-use super::journal::upload::UploadEntry;
+use super::{hook_rules::Saving, journal::upload::UploadEntry};
 use mcp_client::hook_rules::{self, Client, HookRules, MAX_BYTES};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -20,6 +20,9 @@ pub(crate) struct StopBody<'a> {
     /// Left out when there is none to name ([`super::hook_rules::Cache::runs`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) runs: Vec<uuid::Uuid>,
+    /// Left out where the server does not take it.
+    #[serde(flatten)]
+    pub(super) saving: Option<Saving>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +106,7 @@ mod tests {
             repo_key: None,
             entries: Vec::new(),
             runs: Vec::new(),
+            saving: None,
         };
         let mut id = None;
         let answer = stop_call(&rules, body, Duration::from_secs(1), &mut id).await;

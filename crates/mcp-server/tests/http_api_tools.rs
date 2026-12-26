@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 const LIST: &str = "/api/v1/mcp/hosted-tools";
 const CALL: &str = "/api/v1/mcp/hosted-tools/echo/call";
+const SCOPE: &str = "/api/v1/session/scope";
 const CLIENT: &str = "codex";
 const UNKNOWN: &str = "Unknown tool: echo. tools/list shows the tools this session has.";
 
@@ -39,6 +40,7 @@ fn catalog() -> Value {
 struct Seen {
     method: Method,
     path: String,
+    query: Option<String>,
     key: String,
     body: Value,
     at: Instant,
@@ -47,6 +49,9 @@ struct Seen {
 struct Api {
     requests: Vec<Seen>,
     list: Value,
+    scope: Option<Uuid>,
+    empty_workspace: Option<Uuid>,
+    hang_list: bool,
     list_status: StatusCode,
     call_status: StatusCode,
     delay: Duration,
@@ -73,12 +78,25 @@ async fn answer(
         api.requests.push(Seen {
             method,
             path: uri.path().into(),
+            query: uri.query().map(str::to_owned),
             key,
             body,
             at: Instant::now(),
         });
         match uri.path() {
+            LIST if api.hang_list => (StatusCode::OK, Value::Null, Duration::MAX),
+            LIST if api
+                .empty_workspace
+                .is_some_and(|id| uri.query() == Some(&format!("workspace_id={id}"))) =>
+            {
+                (StatusCode::OK, json!({"tools":[]}), api.delay)
+            }
             LIST => (api.list_status, api.list.clone(), api.delay),
+            SCOPE if api.scope.is_some() => (
+                StatusCode::OK,
+                json!({"workspace_id":api.scope, "current":true}),
+                Duration::ZERO,
+            ),
             CALL => (
                 api.call_status,
                 json!({
@@ -90,6 +108,9 @@ async fn answer(
             _ => (StatusCode::NOT_FOUND, Value::Null, api.delay),
         }
     };
+    if delay == Duration::MAX {
+        return std::future::pending().await;
+    }
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
@@ -122,6 +143,9 @@ impl Server {
         let api = Arc::new(Mutex::new(Api {
             requests: vec![],
             list: catalog(),
+            scope: None,
+            empty_workspace: None,
+            hang_list: false,
             list_status: StatusCode::OK,
             call_status: StatusCode::OK,
             delay: Duration::ZERO,
@@ -133,6 +157,7 @@ impl Server {
             api_url: url,
             api_key: Some("unused".into()),
             is_http_transport: true,
+            allow_header_auth: true,
             toolset: Toolset::Complete,
             consolidated_mode: true,
             ..Config::default()
@@ -772,4 +797,85 @@ async fn two_keys_and_parallel_requests_do_not_share_definitions() {
         assert!(two == anon);
         s.counts(2, 0, 2);
     }
+}
+
+#[tokio::test]
+async fn a_credential_has_one_list_across_workspaces() {
+    let s = Server::new().await;
+    let workspace = Uuid::new_v4();
+    s.api.lock().unwrap().empty_workspace = Some(workspace);
+    let scoped = |method, params| {
+        let mut req = rpc_request(method, params, false, Some("first"));
+        req.headers_mut()
+            .insert("x-workspace-id", workspace.to_string().parse().unwrap());
+        req
+    };
+    let first = s.send(scoped("tools/list", json!({})), &s.key).await.2;
+    let second = s
+        .send(
+            rpc_request("tools/list", json!({}), false, Some("second")),
+            &s.key,
+        )
+        .await
+        .2;
+    let seen = s.take();
+    let lists: Vec<_> = seen.iter().filter(|r| r.path == LIST).collect();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].query, None);
+    assert!(lists_echo(&first) && lists_echo(&second));
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert!(seen.iter().all(|r| r.method == Method::GET));
+    let (_, _, bytes) = s.send(scoped("tools/call", call()), &s.key).await;
+    check_result(&serde_json::from_slice::<Value>(&bytes).unwrap()["result"]);
+    let seen = s.take();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].path, SCOPE);
+    assert_eq!(seen[1].path, CALL);
+    assert_eq!(seen[1].body["workspace_id"], json!(workspace));
+}
+
+#[tokio::test]
+async fn a_hung_read_is_remembered_until_the_retry() {
+    let s = Server::new().await;
+    let original = s.list("").await;
+    s.api.lock().unwrap().hang_list = true;
+    let start = Instant::now();
+    let first = s.list(&s.key).await;
+    let elapsed = start.elapsed();
+    let second = tokio::time::timeout(Duration::from_millis(500), s.list(&s.key)).await;
+    s.counts(1, 0, 1);
+    assert!(elapsed <= LISTING_BUDGET, "{elapsed:?}");
+    assert!(first == original && second.unwrap() == original);
+    s.api.lock().unwrap().hang_list = false;
+    tokio::time::pause();
+    tokio::time::advance(mcp_client::hosted_tools::UNREACHABLE_RETRY).await;
+    tokio::time::resume();
+    assert!(lists_echo(&s.list(&s.key).await));
+    s.counts(1, 0, 0);
+}
+
+#[tokio::test]
+async fn only_a_resolved_call_reads_the_kept_scope() {
+    let s = Server::new().await;
+    let workspace = Uuid::new_v4();
+    s.api.lock().unwrap().scope = Some(workspace);
+    let request = |params| rpc_request("tools/call", params, false, Some("kept"));
+    let (_, _, bytes) = s
+        .send(request(json!({"name":"check","arguments":{}})), &s.key)
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+        -32602
+    );
+    s.counts(1, 0, 0);
+    let (_, _, bytes) = s.send(request(call()), &s.key).await;
+    check_result(&serde_json::from_slice::<Value>(&bytes).unwrap()["result"]);
+    let seen = s.take();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].method, Method::GET);
+    assert_eq!(seen[0].path, SCOPE);
+    assert_eq!(seen[0].query.as_deref(), Some("session_id=kept"));
+    assert_eq!(seen[1].path, CALL);
+    assert_eq!(seen[1].body["workspace_id"], json!(workspace));
+    assert!(seen.iter().all(|r| r.key == s.key));
 }

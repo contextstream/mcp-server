@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.218
 
 - **An update in the middle of a session loses no call.** A local install fetches a new version in the background and goes on as that version without a restart. What your client had sent at that moment could be lost: the call got no answer and no error, and the client waited. The new version now takes over once everything that was asked is answered, and it answers what comes in meanwhile. It waits for an upload to your index and for a sign-in in the browser that is under way, ten minutes at most.
   - The session goes on as it was. After such an update the server began a new one by itself, and a choice not to save the conversation (`save_exchange: false`) was gone, so later exchanges could be saved again. The new version now knows that choice, the session's workspace, project and folder, the run that `progress` reports, and whether ContextStream is off in that folder.

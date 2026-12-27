@@ -116,6 +116,7 @@ const TEXT_SAYS_EVERYTHING: &[(&str, &[&str])] = &[
         "coordination",
         &[
             "agents",
+            "queue",
             "inbox",
             "list",
             "get",

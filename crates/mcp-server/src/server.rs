@@ -4237,8 +4237,9 @@ mod tests {
             // Coordination v3: additive actions (agents, set_title, register,
             // messages, send, route_preview, read) and cross-device / role /
             // smart-routing / team-policy / member-preference fields.
+            // Then action=queue: the cards people gave the agent.
             "coordination",
-            "deb89240753668ea36b1b0d5fa90f20d47a5169f76cf6fa2396e1870885e642e",
+            "5ee7529d0256137194aaa42917bbe3bf3af91507ed5c4fa82a2a0ea5d39ae4b2",
         ),
         (
             // The delete surface includes contact, audience, segment and template erasure.

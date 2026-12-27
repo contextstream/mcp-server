@@ -22389,6 +22389,23 @@ impl ContextStreamClient {
         self.post("/coordination/route-preview", &body).await
     }
 
+    /// The cards that people gave one of the caller's agents on the Agent Hub.
+    /// The agent is named by its id, or by an id of a session it calls from.
+    pub async fn coordination_queue(
+        &self,
+        workspace_id: Uuid,
+        agent_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut path = format!("/tracking/queue?workspace_id={workspace_id}");
+        for (name, id) in [("agent_id", agent_id), ("session_id", session_id)] {
+            if let Some(id) = id {
+                path.push_str(&format!("&{name}={}", Self::url_encode(id)));
+            }
+        }
+        self.get(&path).await
+    }
+
     pub async fn coordination_messages(
         &self,
         params: CoordinationMessagesParams,
@@ -23525,7 +23542,7 @@ impl ContextStreamClient {
             serde_json::json!({"name":"project","category":"project","description":"List, inspect, create, index, and manage projects.","key_parameters":["action","project_id","folder_path"],"example":"project(action=\"index_status\")"}),
             serde_json::json!({"name":"workspace","category":"workspace","description":"List, inspect, create, and associate workspaces.","key_parameters":["action","workspace_id","folder_path"],"example":"workspace(action=\"list\")"}),
             serde_json::json!({"name":"reminder","category":"reminders","description":"List, create, snooze, complete, dismiss, and delete reminders.","key_parameters":["action","reminder_id","due_at"],"example":"reminder(action=\"active\")"}),
-            serde_json::json!({"name":"coordination","category":"memory","description":"Coordinate live agents across devices, workspaces, projects, and opted-in teams (titles/roles, untitled fallbacks, Bison smart routing, reliable delivery). Distinct from handoffs and capsules.","actions":["check_in","agents","set_title","register","inbox","messages","list","get","share","send","route_preview","read","ack","reply","dismiss","settings"],"key_parameters":["action","workspace_id","project_id","session_id","agent_id","notice_id","title","role","mode","to","target_roles","include_team"],"example":"coordination(action=\"agents\")"}),
+            serde_json::json!({"name":"coordination","category":"memory","description":"Coordinate live agents across devices, workspaces, projects, and opted-in teams (titles/roles, untitled fallbacks, Bison smart routing, reliable delivery). Distinct from handoffs and capsules.","actions":["check_in","agents","set_title","register","queue","inbox","messages","list","get","share","send","route_preview","read","ack","reply","dismiss","settings"],"key_parameters":["action","workspace_id","project_id","session_id","agent_id","notice_id","title","role","mode","to","target_roles","include_team"],"example":"coordination(action=\"agents\")"}),
             serde_json::json!({"name":"progress","category":"session","description":"Report what you are doing now so people can watch your work live: the current step, your checklist, links you open, when you are blocked, and how it ended. Also reads runs.","actions":["report","get","list"],"key_parameters":["action","step","plan","ticket_id","links","waiting","status","summary"],"example":"progress(step=\"Running the tests\", plan=[{\"title\":\"Fix the parser\",\"state\":\"done\"},{\"title\":\"Run the tests\",\"state\":\"in_progress\"}])"}),
             serde_json::json!({"name":"feed","category":"memory","description":"Read, follow, post to, share, and curate Context Feeds: curated workspace, project, and topic activity streams.","actions":["list","ensure","get","update","archive","items","post","follow","unfollow","read","share","unshare","feedback","curate","runs","sources","ground"],"key_parameters":["action","feed_id","workspace_id","project_id","view","item_id","title","content"],"example":"feed(action=\"items\", feed_id=\"<uuid>\", view=\"unread\")"}),
             serde_json::json!({"name":"integration","category":"integrations","description":"Query and manage connected GitHub, Slack, Notion, Jira, and Linear data.","key_parameters":["action","workspace_id","project_id"],"example":"integration(action=\"status\", workspace_id=\"<uuid>\")"}),

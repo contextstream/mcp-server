@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::domains::coordination_queue::format_queue;
 use crate::domains::display_title;
 use crate::domains::lookup::{self, Lookup, LookupAction, LookupCandidate, LookupContext};
 use crate::domains::row_text::{cut_line, day, Shares};
@@ -28,6 +29,7 @@ const VALID_ACTIONS: &[&str] = &[
     "agents",
     "set_title",
     "register",
+    "queue",
     "inbox",
     "messages",
     "list",
@@ -171,6 +173,7 @@ const SCOPE_DEFAULTED_ACTIONS: &[&str] = &[
     "agents",
     "set_title",
     "register",
+    "queue",
     "inbox",
     "messages",
     "list",
@@ -864,6 +867,26 @@ impl ToolHandler for CoordinationTool {
                     result,
                 ))
             }
+            "queue" => {
+                let workspace_id = workspace_id.ok_or_else(|| {
+                    Error::Validation(
+                        "workspace_id is required for action=\"queue\" (pass workspace_id or call init first)"
+                            .into(),
+                    )
+                })?;
+                // Without another agent's id it asks for its own cards, by the
+                // session it calls from: ContextStream knows the agent by that.
+                let agent_id = clean_nonempty(input.agent_id.as_deref());
+                let session_id = match agent_id {
+                    Some(_) => None,
+                    None => self.resolve_session_id(input.session_id.as_deref()).await,
+                };
+                let result = self
+                    .client
+                    .coordination_queue(workspace_id, agent_id.as_deref(), session_id.as_deref())
+                    .await?;
+                Ok(ToolResult::with_structured(format_queue(&result), result))
+            }
             "inbox" | "list" => {
                 let session_id = self.resolve_session_id(input.session_id.as_deref()).await;
                 let (identity, saved_agent_id, _, _) =
@@ -1467,7 +1490,7 @@ impl ToolHandler for CoordinationTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "coordination".to_string(),
             title: "Cross-Device & Team Agent Coordination".to_string(),
-            description: "Talk to other live agents, across devices, projects and opted-in teammates: agents (who is there), set_title, send (direct, role, smart or broadcast), share (a durable item such as a changed API contract or a constraint), inbox, messages, get, reply, ack, dismiss, settings. When [COORDINATION] appears, read it before you go on, then ack or reply. Not a handoff of work (entity kind=handoff) and not a bundle (capsule). Transcripts stay with their owner."
+            description: "Talk to other live agents, across devices, projects and opted-in teammates: agents (who is there), set_title, send (direct, role, smart or broadcast), share (a durable item such as a changed API contract or a constraint), queue (the cards people gave you on the Agent Hub, in order), inbox, messages, get, reply, ack, dismiss, settings. When [COORDINATION] appears, read it before you go on, then ack or reply. Not a handoff of work (entity kind=handoff) and not a bundle (capsule). Transcripts stay with their owner."
                 .to_string(),
             category: ToolCategory::Memory,
             annotations: ToolAnnotations::destructive(),
@@ -4455,6 +4478,50 @@ mod coordination_v3_tests {
 
         let reqs = seen.await.unwrap();
         assert_eq!(reqs.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_agent_asks_for_its_own_cards_by_its_session_and_for_anothers_by_its_id() {
+        let ws = TestFixtures::workspace_id();
+        let other = "44444444-4444-4444-8444-444444444444";
+        let (tool, _session, listener) = tool_with_session(&ws, None).await;
+        let seen = serve_v3(listener, |_, _| {
+            (
+                200,
+                serde_json::json!({"data": {"agent_id": "a", "now": [], "next": [{
+                    "ticket_id": "55555555-5555-4555-8555-555555555555",
+                    "title": "Fix the login", "priority": "urgent", "handed_over_by": "Kaan"
+                }]}}),
+            )
+        });
+        let own = tool
+            .execute(serde_json::json!({
+                "action": "queue", "workspace_id": ws, "session_id": "session one"
+            }))
+            .await
+            .expect("its own cards");
+        assert!(own.text().contains("\n1. Fix the login (ticket 55555555-"));
+        assert!(own.text().contains("Handed over by Kaan."));
+        tool.execute(serde_json::json!({
+            "action": "queue", "workspace_id": ws, "session_id": "session one", "agent_id": other
+        }))
+        .await
+        .expect("another agent's cards");
+
+        let asked: Vec<String> = seen
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|request| request.request_line)
+            .collect();
+        let path = format!("GET /api/v1/tracking/queue?workspace_id={ws}");
+        assert_eq!(
+            asked,
+            [
+                format!("{path}&session_id=session%20one HTTP/1.1"),
+                format!("{path}&agent_id={other} HTTP/1.1"),
+            ]
+        );
     }
 
     #[tokio::test]

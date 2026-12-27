@@ -343,6 +343,7 @@ fn acceleration_observation_action(name: &str, input: &Value) -> Option<&'static
         },
         "coordination" => match input_action(input) {
             Some("inbox")
+            | Some("queue")
             | Some("list")
             | Some("messages")
             | Some("agents")

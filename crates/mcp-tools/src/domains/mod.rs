@@ -10,6 +10,7 @@ pub mod charts;
 pub mod coach;
 mod context_answer;
 pub mod coordination;
+mod coordination_queue;
 pub mod destructive;
 pub mod display_title;
 pub mod doc_ops;

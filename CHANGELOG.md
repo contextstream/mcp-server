@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.227
 
 - **`init` answers sooner, most of all after a compaction.** Once the session was set up, `init` asked for the state of your index (on a hosted connection), for the session to restore and for the messages that wait, one after another. It now asks for them while the session is being set up. An answer that can be out of date by then is asked for again: an index that was not ready yet, a checkout that was not confirmed yet, or a session that was not found.
 - **In Codex, messages are found by the id Codex gives a session.** The request for waiting messages named only the connection's session. A message sent to the session under the name its hooks use could stay unseen until ContextStream had linked the two.

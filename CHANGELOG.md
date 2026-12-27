@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **On Linux, the watcher leaves the system's file watches to your other programs.** Linux allows each user a limited number of watched folders. The watcher that sends your edits took one for every folder of every linked project, also in `node_modules`, `target` and `.git`. With a few large projects, or with a home folder linked by accident, none were left, and editors and dev servers no longer noticed changed files. The watcher now takes only the folders that your index reads: what your ignore files leave out and separate checkouts inside a project get none.
+  - It takes at most a quarter of what the system allows one user, and never more than 65,536. When your projects have more folders than that, the log says so once, and the rest is covered by a full scan of those projects about every ten minutes. Such a scan sends only files that changed.
+  - When a folder with files in it is moved into a project or unpacked there, those files are sent right away. Before, some waited for the next full scan.
+- **A home folder, a temporary folder or the root of the disk is no longer watched as a whole,** also when it was linked as a project. The projects in it are. This holds on every system.
+
 ## 1.0.227
 
 - **`init` answers sooner, most of all after a compaction.** Once the session was set up, `init` asked for the state of your index (on a hosted connection), for the session to restore and for the messages that wait, one after another. It now asks for them while the session is being set up. An answer that can be out of date by then is asked for again: an index that was not ready yet, a checkout that was not confirmed yet, or a session that was not found.

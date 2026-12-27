@@ -24,6 +24,10 @@
 //!   additionally honors `.gitignore` / `.p4ignore` / `.contextignore`, a
 //!   Plastic workspace's `ignore.conf`, git excludes and the file-size cap
 //!   (via `read_local_files`).
+//! - **Few system watches.** Linux watches single folders, and only so many
+//!   for one user. There the watcher registers only the folders the index
+//!   reads, up to a limit (see [`folders`]). macOS and Windows watch a whole
+//!   tree with one handle.
 //! - **Background ingest.** Watch, keep-warm and the dirty drain share committed
 //!   checkout hashes, in-flight receipts and a per-project upload rate on this
 //!   machine.
@@ -48,6 +52,10 @@ use uuid::Uuid;
 use crate::hook_handlers::dirty_drain::{
     self, PendingSubmissionMode, PendingSubmissionReservation, WatchSubmissionRetry, WATCH_ORIGIN,
 };
+
+mod folders;
+
+use folders::{FolderNews, FolderReport, FolderThread, Order};
 
 /// Quiet window after the last change before a project is re-ingested.
 const DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -2276,6 +2284,42 @@ fn watch_roots(targets: &[WatchTarget]) -> Vec<String> {
         .collect()
 }
 
+/// The targets whose folders are watched: all but the filesystem root, a home
+/// folder, a folder that holds one, and a temporary folder itself. These hold
+/// everything a person or the system writes. A project inside one is a target of
+/// its own.
+fn watchable_targets(
+    targets: &[WatchTarget],
+    places: &crate::project_folder::Places,
+) -> Vec<WatchTarget> {
+    use crate::project_folder::{broad_folder, canonical, Broad};
+    targets
+        .iter()
+        .filter(|target| {
+            let root = canonical(Path::new(&target.folder_path));
+            !matches!(
+                broad_folder(&root, places),
+                Some(Broad::HomeFolder | Broad::HoldsHomeFolder | Broad::Temporary)
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// [`watchable_targets`] on this machine.
+fn watchable_here(targets: &[WatchTarget]) -> Vec<WatchTarget> {
+    let places = crate::project_folder::Places::of(&bridge_active_context());
+    let watchable = watchable_targets(targets, &places);
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if watchable.len() < targets.len() && !TOLD.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            folders = targets.len() - watchable.len(),
+            "watch: a home folder, a temporary folder or the filesystem root is linked as a project; it is not watched, the projects in it are"
+        );
+    }
+    watchable
+}
+
 fn mark_full_rescan_obligations(roots: &[String], reason: &str) {
     let marked = dirty_drain::mark_watch_roots_force_full(roots);
     tracing::warn!(
@@ -2669,11 +2713,17 @@ pub async fn run_watch() -> Result<()> {
     // persist a repository-wide repair obligation even when no path fits in
     // the lossy in-memory channel.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PathBuf>(EVENT_CHANNEL_CAP);
-    let notify_roots = Arc::new(Mutex::new(watch_roots(&targets)));
+    let watchable = watchable_here(&targets);
+    let notify_roots = Arc::new(Mutex::new(watch_roots(&watchable)));
     let callback_roots = notify_roots.clone();
     let lost_events = Arc::new(Mutex::new(LostEvents::default()));
     let callback_lost = lost_events.clone();
-    let watcher_result = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let files_found = tx.clone();
+    let folder_news = Arc::new(Mutex::new(FolderNews::default()));
+    let (folder_orders, folder_inbox) = std::sync::mpsc::channel();
+    let callback_folders =
+        WATCH_SINGLE_FOLDERS.then(|| (folder_news.clone(), folder_orders.clone()));
+    let on_event = move |res: notify::Result<notify::Event>| {
         let roots = callback_roots
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -2692,6 +2742,15 @@ pub async fn run_watch() -> Result<()> {
             .and_then(|event| roots_to_rescan(event, &roots))
         {
             lose(lost, "the system lost file events");
+        }
+        if let (Some((news, orders)), Ok(event)) = (&callback_folders, &res) {
+            let first = news
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .note(event);
+            if first {
+                let _ = orders.send(Order::News);
+            }
         }
         match res {
             Ok(event) if !event_may_change_content(&event.kind) => {}
@@ -2716,9 +2775,27 @@ pub async fn run_watch() -> Result<()> {
                 lose(missing, &error.to_string());
             }
         }
+    };
+    let watcher_result =
+        <notify::RecommendedWatcher as notify::Watcher>::new(on_event, notify_config());
+    let watches = watcher_result.and_then(|watcher| {
+        Ok(if WATCH_SINGLE_FOLDERS {
+            let orders = (folder_orders, folder_inbox);
+            Watches::Folders(FolderThread::start(
+                watcher,
+                orders,
+                folder_news,
+                files_found,
+            )?)
+        } else {
+            Watches::Trees {
+                watcher,
+                watched: HashSet::new(),
+            }
+        })
     });
-    let mut watcher = match watcher_result {
-        Ok(watcher) => watcher,
+    let mut watches = match watches {
+        Ok(watches) => watches,
         Err(error) => {
             let roots = notify_roots
                 .lock()
@@ -2729,8 +2806,7 @@ pub async fn run_watch() -> Result<()> {
         }
     };
 
-    let mut watched: HashSet<String> = HashSet::new();
-    apply_watches(&mut watcher, &mut watched, &targets);
+    watches.apply(&watchable);
 
     let pending: Arc<Mutex<HashMap<WatchTargetKey, PendingProject>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -2779,6 +2855,9 @@ pub async fn run_watch() -> Result<()> {
     let coordination_catchup_running = Arc::new(AtomicBool::new(false));
     let bridge_instance_id = lock.owner_id;
     let mut gathered = GatheredChanges::default();
+    // Checkouts with folders that are not watched, or with many new files at
+    // once: to be marked for a full scan.
+    let mut unread = std::collections::BTreeSet::new();
 
     loop {
         tokio::select! {
@@ -2805,10 +2884,11 @@ pub async fn run_watch() -> Result<()> {
                     if consume_sync_bridge_reload_request_at(&dir) {
                         targets = enumerate_targets();
                         refresh_ingest_holds(&holds, &targets, true);
+                        let watchable = watchable_here(&targets);
                         *notify_roots
                             .lock()
-                            .unwrap_or_else(|error| error.into_inner()) = watch_roots(&targets);
-                        let started = apply_watches(&mut watcher, &mut watched, &targets);
+                            .unwrap_or_else(|error| error.into_inner()) = watch_roots(&watchable);
+                        let started = watches.apply(&watchable);
                         catch_up.add(&started, Instant::now());
                         run_catch_up(&mut catch_up, &targets);
                         lock.write_heartbeat(targets.len());
@@ -2836,6 +2916,16 @@ pub async fn run_watch() -> Result<()> {
                         record_changes(gathered.take(), &targets, &pending);
                     }
                     settle_lost_events(&lost_events);
+                    let FolderReport { started, scan, .. } = watches.take_report();
+                    if !started.is_empty() {
+                        catch_up.add(&started, Instant::now());
+                        run_catch_up(&mut catch_up, &targets);
+                    }
+                    unread.extend(scan);
+                    let scans: Vec<String> = unread.iter().cloned().collect();
+                    if dirty_drain::mark_watch_roots_force_full(&scans) == scans.len() {
+                        unread.clear();
+                    }
                 }
                 let now = Instant::now();
                 let due = take_due_watch_projects(&pending, &inflight, &holds, &rests, now);
@@ -2885,10 +2975,11 @@ pub async fn run_watch() -> Result<()> {
                 }
                 targets = enumerate_targets();
                 refresh_ingest_holds(&holds, &targets, false);
+                let watchable = watchable_here(&targets);
                 *notify_roots
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = watch_roots(&targets);
-                let started = apply_watches(&mut watcher, &mut watched, &targets);
+                    .unwrap_or_else(|error| error.into_inner()) = watch_roots(&watchable);
+                let started = watches.apply(&watchable);
                 catch_up.add(&started, Instant::now());
                 run_catch_up(&mut catch_up, &targets);
                 lock.write_heartbeat(targets.len());
@@ -2977,6 +3068,60 @@ pub async fn run_watch() -> Result<()> {
     }
     drop(lock);
     Ok(())
+}
+
+/// Whether the system watches single folders, so that a tree costs one of the
+/// user's watches for each folder in it (see [`folders`]).
+const WATCH_SINGLE_FOLDERS: bool = cfg!(target_os = "linux");
+
+fn notify_config() -> notify::Config {
+    let config = notify::Config::default();
+    if !WATCH_SINGLE_FOLDERS {
+        return config;
+    }
+    // The kinds `event_may_change_content` keeps. inotify then leaves out the
+    // others, such as every opening of a file, before they take a place in its
+    // queue.
+    use notify::EventKindMask;
+    config.with_event_kinds(
+        EventKindMask::CREATE
+            | EventKindMask::REMOVE
+            | EventKindMask::MODIFY_DATA
+            | EventKindMask::MODIFY_NAME
+            | EventKindMask::ACCESS_CLOSE,
+    )
+}
+
+/// What the watcher has registered with the system.
+enum Watches {
+    /// Each checkout with everything below it.
+    Trees {
+        watcher: notify::RecommendedWatcher,
+        watched: HashSet<String>,
+    },
+    /// Single folders.
+    Folders(FolderThread),
+}
+
+impl Watches {
+    /// Watch exactly these targets. Returns the folders it started watching;
+    /// a [`FolderThread`] names them in a later report.
+    fn apply(&mut self, targets: &[WatchTarget]) -> Vec<String> {
+        match self {
+            Self::Trees { watcher, watched } => apply_watches(watcher, watched, targets),
+            Self::Folders(thread) => {
+                thread.watch(watch_roots(targets));
+                Vec::new()
+            }
+        }
+    }
+
+    fn take_report(&self) -> FolderReport {
+        match self {
+            Self::Trees { .. } => FolderReport::default(),
+            Self::Folders(thread) => thread.take_report(),
+        }
+    }
 }
 
 /// Reconcile the set of actively-watched folders with the current targets.
@@ -3220,6 +3365,47 @@ mod tests {
             &[target_for(&first), target_for(&second)],
         );
         assert_eq!(started, [second]);
+    }
+
+    #[test]
+    fn a_folder_that_holds_everything_is_not_watched_but_a_project_in_it_is() {
+        let temp = tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let temporary = base.join("temporary");
+        let home = base.join("homes/person");
+        let other_home = base.join("homes/other");
+        let projects = [
+            home.join("project"),
+            home.join("Documents"),
+            temporary.join("project"),
+        ];
+        for folder in projects.iter().chain([&other_home]) {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::create_dir_all(other_home.join(".contextstream")).unwrap();
+        std::fs::write(other_home.join(".contextstream/credentials.json"), "{}").unwrap();
+        let places = crate::project_folder::Places {
+            home: Some(home.clone()),
+            temporary: vec![temporary.clone()],
+            personal: vec![home.join("Documents")],
+        };
+        let targets: Vec<WatchTarget> = [
+            Path::new("/"),
+            &base.join("homes"),
+            &home,
+            &other_home,
+            &temporary,
+        ]
+        .into_iter()
+        .chain(projects.iter().map(PathBuf::as_path))
+        .map(|folder| target_for(&folder.to_string_lossy()))
+        .collect();
+
+        let watched: Vec<PathBuf> = watchable_targets(&targets, &places)
+            .into_iter()
+            .map(|target| PathBuf::from(target.folder_path))
+            .collect();
+        assert_eq!(watched, projects);
     }
 
     #[test]

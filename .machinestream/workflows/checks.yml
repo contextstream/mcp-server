@@ -13,6 +13,8 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: never
+      # Keeps the workspace's own crates between runs.
+      MACHINESTREAM_KEEP_CRATES: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

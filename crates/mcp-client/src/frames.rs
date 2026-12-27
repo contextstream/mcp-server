@@ -323,6 +323,11 @@ pub fn env_name_forwardable(name: &str) -> bool {
     if !plain {
         return false;
     }
+    !tells_of_a_secret(name)
+}
+
+/// Whether a variable's or an option's name holds a word that secrets go by.
+pub(crate) fn tells_of_a_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     const SECRET_WORDS: [&str; 12] = [
         "KEY",
@@ -338,7 +343,7 @@ pub fn env_name_forwardable(name: &str) -> bool {
         "SIGNATURE",
         "CONTEXTSTREAM",
     ];
-    !SECRET_WORDS.iter().any(|word| upper.contains(word))
+    SECRET_WORDS.iter().any(|word| upper.contains(word))
 }
 
 /// The values of the variables a call names, for those that may be forwarded
@@ -395,7 +400,7 @@ pub fn set_here(request: &Value, is_set: impl Fn(&str) -> bool) -> Option<String
 }
 
 /// Whether `value` holds `scheme://user:password@host`.
-fn has_login_in_url(value: &str) -> bool {
+pub(crate) fn has_login_in_url(value: &str) -> bool {
     value.split("://").skip(1).any(|rest| {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         authority

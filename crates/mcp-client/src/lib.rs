@@ -55,6 +55,7 @@ pub mod stage_timings;
 pub mod studio;
 pub mod ticket;
 pub mod type_check_inputs;
+pub mod typed_builds;
 pub mod verification_gates;
 mod version_files;
 pub mod wait_deadline;

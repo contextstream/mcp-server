@@ -217,7 +217,7 @@ pub fn check_of(line: &str) -> (Option<&str>, &str) {
 }
 
 /// Whether a word is a `NAME=value` assignment.
-fn is_assignment(word: &str) -> bool {
+pub(crate) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
             && name
@@ -677,7 +677,7 @@ pub struct Store {
     checkouts: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Timing>>,
 }
 
-fn unix_secs(now: SystemTime) -> u64 {
+pub(crate) fn unix_secs(now: SystemTime) -> u64 {
     now.duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
@@ -708,7 +708,7 @@ pub fn checkout_key(cwd: &Path) -> String {
 
 /// The folder git keeps the repository of a checkout in: one for all its worktrees. `None` for a
 /// folder that is no checkout (any more).
-fn repository_of(checkout: &Path) -> Option<PathBuf> {
+pub(crate) fn repository_of(checkout: &Path) -> Option<PathBuf> {
     // A small text file of git's.
     let pointer = |path: &Path| {
         use std::io::Read;

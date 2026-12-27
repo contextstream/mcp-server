@@ -1033,11 +1033,21 @@ impl CheckoutSnapshot {
     }
 
     async fn listing(&self) -> Result<Vec<u8>, SnapshotError> {
+        self.listing_of(&self.base_tree).await
+    }
+
+    /// The listing of the checkout's own tree ([`CheckoutSnapshot::target_tree`]): a record
+    /// `<mode> <type> <id>\t<path>` for each file, each ended by a zero byte, in git's order.
+    pub(crate) async fn target_listing(&self) -> Result<Vec<u8>, SnapshotError> {
+        self.listing_of(&self.target_tree).await
+    }
+
+    async fn listing_of(&self, tree: &str) -> Result<Vec<u8>, SnapshotError> {
         git(
             &self.git.repo,
             &self.git.objects,
             None,
-            &["ls-tree", "-r", "-z", "--full-tree", &self.base_tree],
+            &["ls-tree", "-r", "-z", "--full-tree", tree],
         )
         .await
     }

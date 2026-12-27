@@ -1951,6 +1951,91 @@ fn diagnostic_header_orders_new_failures_first_cites_context_and_cuts_bytes_by_a
 }
 
 #[test]
+fn a_build_that_ran_there_says_that_its_files_are_there() {
+    let made = || {
+        result_from(
+            "check",
+            &json!({"content": [{"type": "text", "text": "its output"}],
+                "structuredContent": {"ran": true}}),
+            String::new(),
+        )
+    };
+    let folder = Path::new("/no/such/folder");
+    let files = "the files it built are there, not in this checkout";
+    let report = "the files of its report are there, not in this checkout";
+    for (command, passed, said) in [
+        ("npm run build", true, Some(files)),
+        ("npm run build", false, None),
+        ("npx playwright test", true, Some(report)),
+        ("npx playwright test", false, Some(report)),
+        ("npm test", true, None),
+    ] {
+        let result = with_what_stays_there(made(), command, folder, passed);
+        let text = text_of(&result);
+        let fields = result.structured_content.unwrap();
+        assert_eq!(
+            (text[0].as_str(), &fields["ran"]),
+            ("its output", &json!(true))
+        );
+        match said {
+            Some(said) => {
+                assert!(text[1].contains(said), "{command}: {text:?}");
+                assert_eq!(fields["note"], text[1], "{command}");
+            }
+            None => {
+                assert_eq!(text.len(), 1, "{command}: {text:?}");
+                assert_eq!(fields.get("note"), None, "{command}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_whole_call_says_what_its_command_left_there() {
+    // The suite is told by what the script runs in the call's own folder of the checkout, which is
+    // not the folder this process runs in.
+    for (command, exit, left) in [
+        ("npm run e2e", 1, Some("the files of its report")),
+        ("npm run build", 0, Some("the files it built")),
+        ("npm run build", 1, None),
+    ] {
+        let mut frame = made_result();
+        frame["exit"] = json!(exit);
+        frame["tool_result"]["isError"] = json!(exit != 0);
+        let (ws_url, _) = frames_service(vec![Step::Json(frame)]).await;
+        let mut answer = stream_answer(&ws_url, "frames/1");
+        answer["stream"]["request"]["command"] = json!(command);
+        let (url, _) = stream_api(answer).await;
+        let client = client_in_workspace(&url);
+        let (repo, session) = changed_checkout(&client).await;
+        std::fs::create_dir(repo.path().join("pkg")).unwrap();
+        std::fs::write(
+            repo.path().join("pkg/package.json"),
+            r#"{"scripts": {"e2e": "playwright test", "build": "vite build"}}"#,
+        )
+        .unwrap();
+        let tool = check_tool(&client, &session).await;
+        let arguments = json!({"command": command, "cwd": "pkg"});
+        let result = run(&client, &session, &tool, arguments).await;
+        let text = text_of(&result);
+        assert_eq!(
+            (text[0].as_str(), result.is_error),
+            ("1 test failed", exit != 0)
+        );
+        let note = result.structured_content.unwrap().get("note").cloned();
+        assert_eq!(
+            note,
+            text.get(1).map(|said| json!(said)),
+            "{command}: {text:?}"
+        );
+        match left {
+            Some(left) => assert!(text[1].contains(left), "{command}: {text:?}"),
+            None => assert_eq!(text.len(), 1, "{command}: {text:?}"),
+        }
+    }
+}
+
+#[test]
 fn interpret_preserves_exit_75_cause_metadata_on_declined_frame() {
     let frame = json!({
         "type": "result",

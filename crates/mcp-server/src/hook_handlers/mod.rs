@@ -72,6 +72,7 @@ pub(crate) mod transcript_capture;
 pub(crate) mod transcript_scan;
 pub mod user_prompt_submit;
 pub(crate) mod verification_gate;
+mod wanted_files;
 pub(crate) mod working_set;
 
 use anyhow::Result;

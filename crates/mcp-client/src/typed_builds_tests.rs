@@ -192,7 +192,7 @@ fn what_checks_serves_or_only_looks_is_no_build() {
         "rm -rf build",
         "mkdir build",
         "cat build",
-        "aws s3 sync build s3://bucket",
+        "rclone sync build box:site",
         "uv sync",
         "terraform export",
     ] {
@@ -486,8 +486,7 @@ async fn no_state_is_told_where_there_is_no_checkout_or_no_time() {
 
 #[test]
 fn a_listing_is_read_record_by_record() {
-    let record =
-        |mode: &str, id: char, path: &str| format!("{mode} blob {}\t{path}\0", id.to_string());
+    let record = |mode: &str, id: char, path: &str| format!("{mode} blob {id}\t{path}\0");
     let digest = |records: &[String]| {
         let mut asked = Vec::new();
         let told = code_digest(records.concat().as_bytes(), |path| {
@@ -1003,5 +1002,416 @@ fn the_switch_is_read_as_the_others_are() {
     }
     for value in [None, Some(""), Some("on"), Some("1"), Some("always")] {
         assert!(!off(value), "{value:?}");
+    }
+}
+
+/// A package with these scripts in a folder of its own.
+fn package(scripts: &[(&str, &str)]) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let scripts: BTreeMap<_, _> = scripts.iter().copied().collect();
+    let manifest = serde_json::json!({ "name": "app", "scripts": scripts });
+    write(temp.path(), "package.json", &manifest.to_string());
+    temp
+}
+
+#[test]
+fn a_build_is_seen_beside_whatever_else_a_line_runs() {
+    for line in [
+        "npm run build",
+        "cd web && npm run build 2>&1 | tail -5",
+        "npm run build && npm test",
+        "npm run lint; pnpm build:e2e > /dev/null 2>&1; echo $?",
+        "for app in a b; do npm run build -w $app; done",
+        "VITE_TOKEN=x npm run build",
+    ] {
+        assert!(builds(line), "{line}");
+    }
+    for line in [
+        "npm test",
+        "npx tsc --noEmit && npm run lint",
+        "echo npm run build",
+        "grep -rn 'npm run build' docs",
+        "cat build.log",
+        "echo 'npm run build",
+        "",
+    ] {
+        assert!(!builds(line), "{line}");
+    }
+}
+
+#[test]
+fn other_languages_tools_leave_files_too() {
+    let nowhere = Path::new("/nowhere/at/all");
+    for line in [
+        "npm run build",
+        "cargo build --release",
+        "cargo install --path .",
+        "go build -o app ./internal/x",
+        "go build -o=app ./...",
+        "go build ./cmd/app",
+        "make",
+        "make build",
+        "make -j8 web-build",
+        "make -j8",
+        "make -C web",
+        "make CC=clang",
+        "make clean build",
+        "just build",
+        "task generate",
+        "ninja",
+        "cmake --build out",
+        "gradle assembleDebug",
+        "./gradlew :app:bundleRelease",
+        "mvn -q package",
+        "dotnet publish -c Release",
+        "swift build",
+        "zig build",
+        "flutter build web",
+        "uv build",
+        "python -m build",
+        "wasm-pack build --target web",
+        "deno compile main.ts",
+        "deno task build",
+        "node build.mjs",
+        "node scripts/build.js --minify",
+        "bash scripts/build.sh",
+        "./scripts/build-web.sh",
+        "python3 tools/generate.py",
+        "bash -c 'npm run build'",
+        "ls && node build.mjs",
+    ] {
+        assert!(may_leave_files(line, nowhere), "{line}");
+    }
+    for line in [
+        "npm test",
+        "cargo test",
+        "cargo check --workspace",
+        "cargo clippy",
+        "go vet ./...",
+        "go test ./cmd/app",
+        "go build ./...",
+        "go build ./internal/x",
+        "go build ./cmd/a ./cmd/b",
+        "make test",
+        "make lint",
+        "make --version",
+        "make -n",
+        "just",
+        "just test",
+        "ninja -t clean",
+        "gradle test",
+        "mvn test",
+        "dotnet test",
+        "deno task test",
+        "node server.js",
+        "node test/build.test.js",
+        "node scripts/check.mjs build",
+        "python -m pytest",
+        "python3 manage.py migrate",
+        "npm ci",
+        "ls build",
+        "echo build $?",
+        "tail -5 build.log",
+        "",
+    ] {
+        assert!(!may_leave_files(line, nowhere), "{line}");
+    }
+}
+
+#[test]
+fn go_leaves_a_file_only_of_one_package_that_is_a_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(
+        dir,
+        "main.go",
+        "// Command app.\npackage main // import \"x\"\n",
+    );
+    write(dir, "tools/gen/gen.go", "package main\n");
+    write(dir, "internal/x/x.go", "package x\n\nvar main = 1\n");
+    write(dir, "internal/x/a_test.go", "package main\n");
+    write(dir, "cmd/shared/shared.go", "package shared\n");
+    for line in [
+        "go build",
+        "go build .",
+        "go build -v ./tools/gen",
+        "cd tools && go build ./gen",
+    ] {
+        assert!(may_leave_files(line, dir), "{line}");
+    }
+    // Its files say it, and not the folder's name.
+    for line in [
+        "go build ./internal/x",
+        "go build ./cmd/shared",
+        "go build ./...",
+        "go build . ./tools/gen",
+        "cd internal/x && go build",
+    ] {
+        assert!(!may_leave_files(line, dir), "{line}");
+    }
+}
+
+#[test]
+fn a_script_is_what_it_runs() {
+    let temp = package(&[
+        ("test", "node --test"),
+        ("pretest", "npm run compile"),
+        ("compile", "tsc -p ."),
+        ("lint", "eslint ."),
+        ("types", "tsc --noEmit"),
+        ("all", "npm run lint && npm run types"),
+        ("ci", "run-s lint build:*"),
+        ("quick", "npm-run-all --parallel lint types"),
+        ("build:web", "vite build"),
+        ("postdeploy", "npm run build:web"),
+        ("deploy", "echo done"),
+        ("loop", "npm run loop"),
+        ("there", "cd web && npm test"),
+        ("unit", "vitest run"),
+    ]);
+    let dir = temp.path();
+    write(
+        dir,
+        "web/package.json",
+        r#"{"scripts": {"test": "npm run unit", "unit": "vite build && vitest run", "lint": 7}}"#,
+    );
+    write(dir, "src/deep/index.ts", "");
+    let runs = |line: &str, folder: &str| may_leave_files(line, &dir.join(folder));
+    for line in [
+        "npm test",
+        "npm t",
+        "pnpm test -- --watch=false",
+        "npm run ci",
+        "npm run deploy",
+        "npm run there",
+        "npx run-s types compile",
+        "npm --prefix web run unit",
+        "pnpm -C web unit",
+        "cd web && npm test",
+        "timeout 60 npm test 2>&1 | tail -3",
+    ] {
+        assert!(runs(line, ""), "{line}");
+    }
+    for line in [
+        "npm run lint",
+        "npm run types",
+        "npm run all",
+        "npm run quick",
+        "npm run unit",
+        "npm run loop",
+        "npm run unknown",
+        "npm --prefix web run lint",
+        // A package that only the manager finds.
+        "npm test -w web",
+    ] {
+        assert!(!runs(line, ""), "{line}");
+    }
+    // The nearest package above is the one that is asked.
+    assert!(runs("npm test", "src/deep"));
+    assert!(runs("npm test", "web"));
+    assert!(!runs("npm run lint", "web"));
+
+    // A manifest that can't be read tells nothing.
+    write(
+        dir,
+        "broken/package.json",
+        r#"{"scripts": {"test": "vite build""#,
+    );
+    let long = "x".repeat(MANIFEST_MOST_BYTES as usize);
+    let big = format!(r#"{{"scripts": {{"test": "vite build"}}, "x": "{long}"}}"#);
+    write(dir, "big/package.json", &big);
+    assert!(!runs("npm test", "broken"));
+    assert!(!runs("npm test", "big"));
+
+    // One that runs itself takes nothing from the others.
+    let around = package(&[
+        ("all", "npm run step && npm run round"),
+        ("round", "npm run round"),
+        ("step", "npm run deep"),
+        ("deep", "vite build"),
+    ]);
+    assert!(may_leave_files("npm run all", around.path()));
+
+    // Nor is a chain of scripts followed for ever.
+    let mut chain: Vec<(String, String)> = (0..2 * MOST_SCRIPTS)
+        .map(|at| (format!("s{at}"), format!("npm run s{}", at + 1)))
+        .collect();
+    chain[MOST_SCRIPTS / 2].1 = "vite build".to_owned();
+    let as_text = |chain: &[(String, String)]| -> tempfile::TempDir {
+        let scripts: Vec<_> = chain
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        package(&scripts)
+    };
+    assert!(may_leave_files("npm run s0", as_text(&chain).path()));
+    chain[MOST_SCRIPTS / 2].1 = format!("npm run s{}", MOST_SCRIPTS / 2 + 1);
+    chain.last_mut().unwrap().1 = "vite build".to_owned();
+    assert!(!may_leave_files("npm run s0", as_text(&chain).path()));
+}
+
+#[test]
+fn a_linter_and_the_compiler_itself_have_no_use_for_a_build() {
+    for (build, line) in [
+        ("npm run build", "npx eslint ."),
+        ("npm run build", "npm run lint"),
+        ("npm run build", "pnpm lint:css"),
+        ("npm run build", "npm run lint 2>&1 | tail -5"),
+        ("npm run build", "npx prettier --check src"),
+        ("npm run build", "npx next lint"),
+        ("npm run build", "uv run ruff check ."),
+        ("npm run build", "python -m mypy src"),
+        ("npm run build", "bundle exec rubocop"),
+        ("npm run build", "cargo fmt --check"),
+        ("npm run build", "npm run lint && npx eslint docs"),
+        ("cargo build", "cargo test"),
+        ("cargo build --release 2>&1 | tail -3", "cargo clippy"),
+        ("cd api && go build ./cmd/app", "go vet ./..."),
+    ] {
+        assert!(has_no_use_for(build, line), "{build} | {line}");
+    }
+    for (build, line) in [
+        ("npm run build", "npm test"),
+        ("npm run build", "npx tsc --noEmit"),
+        ("npm run build", "npm run build:worker"),
+        ("npm run build", "npm run lint && npm test"),
+        ("npm run build", "cargo test"),
+        ("npm run build", "go vet ./..."),
+        ("npm run build", "uv run pytest"),
+        ("npm run build", "node dist/main.js"),
+        ("npm run build", "cat dist/index.html"),
+        ("npm run build", "nice -n 5 cat dist/index.html"),
+        ("npm run build", "bash -c 'cat dist/index.html'"),
+        ("cargo build", "npm test"),
+        ("npm run build && cargo build", "cargo test"),
+        ("npm run build", ""),
+    ] {
+        assert!(!has_no_use_for(build, line), "{build} | {line}");
+    }
+}
+
+#[test]
+fn an_install_from_what_was_built_is_no_plain_install() {
+    for line in [
+        "npm ci",
+        "npm install",
+        "npm i --no-audit",
+        "npm add left-pad",
+        "pnpm i --frozen-lockfile",
+        "yarn",
+        "yarn install --immutable",
+        "bun install",
+        "pip install -r requirements.txt",
+        "uv sync --all-extras",
+        "bundle install",
+        "cargo fetch",
+        "go mod download",
+        "cd web && npm ci",
+        "npm ci && pnpm install",
+    ] {
+        assert!(installs(line), "{line}");
+    }
+    for line in [
+        "npm install -g .",
+        "npm i ../shared",
+        "npm i ./app-1.0.0.tgz",
+        "npm i app-1.0.0.tgz",
+        "npm i file:lib",
+        "pip install .",
+        "pip install -e .",
+        "pip install dist/app-1.0-py3-none-any.whl",
+        "npm run install",
+        "npm ci && npm test",
+        "npm publish",
+        "yarn build",
+        "",
+    ] {
+        assert!(!installs(line), "{line}");
+    }
+}
+
+#[test]
+fn a_script_or_target_that_clears_away_is_known_by_its_name() {
+    for line in [
+        "npm run clean",
+        "pnpm clean:dist",
+        "yarn build:clean",
+        "make clean",
+        "make -C web clean all",
+        "just clean",
+        "./gradlew clean assemble",
+        "mvn -q clean package",
+        "npx turbo run clean",
+        "cd web && npm run clean",
+    ] {
+        assert!(cleans(line), "{line}");
+    }
+    for line in [
+        "npm run build",
+        "npm test -- clean",
+        "make build",
+        "echo clean",
+        "npx eslint clean",
+        "cleancss -o x.css y.css",
+        "",
+    ] {
+        assert!(!cleans(line), "{line}");
+    }
+}
+
+#[test]
+fn what_stays_on_another_machine_is_told_of_a_build_that_passed_and_of_a_report() {
+    let nowhere = Path::new("/nowhere/at/all");
+    let there = |line: &str, passed: bool| stays_there(line, nowhere, passed);
+    assert_eq!(there("npm run build", true), Some("the files it built"));
+    assert_eq!(there("npm run build", false), None);
+    let report = Some("the files of its report");
+    assert_eq!(there("npx playwright test", true), report);
+    assert_eq!(there("npx playwright test", false), report);
+    let both = "npm run build && npx playwright test";
+    assert_eq!(there(both, true), Some("the files it built"));
+    assert_eq!(there(both, false), report);
+    for line in [
+        "npm test",
+        "cargo test",
+        "go build ./...",
+        "echo npm run build",
+    ] {
+        assert_eq!(there(line, true), None, "{line}");
+    }
+}
+
+#[test]
+fn a_suite_and_a_coverage_run_leave_a_report() {
+    let temp = package(&[
+        ("e2e", "playwright test"),
+        ("test", "vitest run"),
+        ("coverage", "vitest run --coverage"),
+        ("ci", "npm run e2e"),
+    ]);
+    let leaves = |line: &str| leaves_a_report(line, temp.path());
+    for line in [
+        "npx playwright test",
+        "pnpm exec playwright test a.spec.ts --project=smoke",
+        "PWDEBUG=0 timeout 60 npx playwright test 2>&1 | tail -5",
+        "npm run e2e",
+        "npm run ci",
+        "npm run coverage",
+        "npm test -- --coverage",
+        "uv run pytest --cov=app",
+        "npm run lint && npx playwright test",
+    ] {
+        assert!(leaves(line), "{line}");
+    }
+    for line in [
+        "npx playwright test --list",
+        "npx playwright install",
+        "npx playwright show-report",
+        "npm test",
+        "npm test -- --no-coverage",
+        "echo playwright test",
+        "",
+    ] {
+        assert!(!leaves(line), "{line}");
     }
 }

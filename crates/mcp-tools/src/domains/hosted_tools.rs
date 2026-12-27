@@ -37,12 +37,14 @@ use mcp_client::grant_session::{self, CallEnd, Ending, Grant, NoGrant, Unmade};
 use mcp_client::grant_store;
 use mcp_client::hosted_tools::{HostedToolsAnswer, KNOWN_TTL, UNREACHABLE_RETRY};
 use mcp_client::type_check_inputs;
+use mcp_client::typed_builds;
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_types::tool::{ContentItem, ToolResult};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2500,7 +2502,15 @@ where
                 )
                 .await;
             }
-            interpret(name, call.command, call.cwd, &frame)
+            match interpret(name, call.command, call.cwd, &frame) {
+                Streamed::Ran(result) => Streamed::Ran(with_what_stays_there(
+                    result,
+                    call.command,
+                    &snapshot.root.join(call.cwd),
+                    exit_of(&frame) == Some(0),
+                )),
+                not_run => not_run,
+            }
         }
         Err(failure) => Streamed::NotRun(not_run(name, call.command, call.cwd, &failure.words())),
     };
@@ -2593,6 +2603,29 @@ fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
         is_error: exit != 0,
         meta: None,
     })
+}
+
+/// The result of a command that ran in the remote copy of `folder`, which also
+/// says what it made that is not in this checkout: a build's files, or the
+/// report of its tests. Both in its text and in its fields, since some clients
+/// show the model only one of the two.
+fn with_what_stays_there(
+    mut result: ToolResult,
+    command: &str,
+    folder: &Path,
+    passed: bool,
+) -> ToolResult {
+    let Some(what) = typed_builds::stays_there(command, folder, passed) else {
+        return result;
+    };
+    let note = format!(
+        "It ran on another machine: {what} are there, not in this checkout. If you need them here, run the command yourself."
+    );
+    if let Some(Value::Object(fields)) = &mut result.structured_content {
+        fields.insert("note".into(), Value::String(note.clone()));
+    }
+    result.content.push(ContentItem::text(note));
+    result
 }
 
 /// The command's own exit status in the service's `result` frame, or in the

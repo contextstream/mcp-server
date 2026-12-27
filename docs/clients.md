@@ -202,6 +202,26 @@ within 20 seconds with 75, 78, 126 or 127 leaves no time: a wrapper turned the
 command away or its program wasn't found, so how long that took says nothing
 about the check.
 
+A build that runs remotely leaves its files there. Its output and exit status
+come back, `dist/` doesn't, and the last line says so:
+`[ran remotely: 5.0 s; the files it built are there, not here: to have them
+here, put CONTEXTSTREAM_HOSTED_TOOLS=off in front of the command]`. A
+Playwright suite and a run with `--coverage` say the same of their report.
+
+Claude Code's hook reads the whole line before it hands a build over. When
+something on the line may use the build's files, or clears the way for them,
+the build stays on your machine, and so do the checks after it that may read
+them. That is the case for `npm run build && npm run deploy`,
+`npm run build; ls dist` and `rm -rf dist && npm run build`. In doubt the line
+runs as you typed it. When nothing on the line needs the files here, the build
+and those checks run remotely together, also a test that is quick on your
+machine: on `npm run build; npm test` the tests find what the build made. A
+suite whose pictures or report the line looks at, such as
+`npx playwright test; ls test-results`, stays on your machine as well. Builds
+and tests that you type as separate commands are judged one by one, and a test
+that the runner sends back runs here without the files of a build that ran
+there.
+
 Use `contextstream-mcp run --remote-only -- <command>` on a machine that must
 not do the work, such as a small or a shared one. The command never runs
 there. Your account's hosted tool is asked whatever times are kept, and how the

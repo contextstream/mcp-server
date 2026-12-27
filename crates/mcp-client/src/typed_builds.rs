@@ -575,6 +575,405 @@ fn first_word(plain: &str) -> &str {
     plain.split(' ').next().unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// What a command has to do with a build's files
+// ---------------------------------------------------------------------------
+
+/// The words with which other languages' tools make something.
+const COMPILES: &[(&[&str], &[&str])] = &[
+    (&["cargo"], &["build", "install"]),
+    (&["cmake"], &["--build"]),
+    (&["dotnet"], &["build", "publish", "pack"]),
+    (
+        &["flutter", "hatch", "maturin", "poetry", "uv", "wasm-pack"],
+        &["build"],
+    ),
+    (&["mvn", "mvnw"], &["compile", "package", "install"]),
+    (&["swift"], &["build"]),
+    (&["zig"], &["build", "build-exe", "build-lib"]),
+];
+/// Programs that make what they are told by the name of a target.
+const BY_TARGET: &[&str] = &["make", "just", "task", "rake", "ninja"];
+/// Programs that read sources and say what is wrong with them.
+const LINTERS: &[&str] = &[
+    "actionlint",
+    "biome",
+    "black",
+    "cspell",
+    "eslint",
+    "flake8",
+    "gofmt",
+    "goimports",
+    "golangci-lint",
+    "hadolint",
+    "isort",
+    "ktlint",
+    "markdownlint",
+    "markdownlint-cli2",
+    "mypy",
+    "oxfmt",
+    "oxlint",
+    "phpstan",
+    "prettier",
+    "pylint",
+    "rubocop",
+    "ruff",
+    "rustfmt",
+    "shellcheck",
+    "staticcheck",
+    "stylelint",
+    "swiftlint",
+    "yamllint",
+];
+/// How the scripts are named that run them, by their first part (`lint:css`).
+const LINT_SCRIPTS: &[&str] = &["lint", "format", "fmt", "spell", "spellcheck"];
+/// Programs that start a tool of another language's package.
+const STARTERS: &[(&[&str], &str)] = &[
+    (
+        &["uv", "poetry", "pdm", "pipenv", "hatch", "rye", "pipx"],
+        "run",
+    ),
+    (&["python", "python3"], "-m"),
+    (&["bundle"], "exec"),
+];
+/// Tools that run several of a package's scripts, which they are given by name.
+const SCRIPT_RUNNERS: &[&str] = &["npm-run-all", "npm-run-all2", "run-s", "run-p"];
+/// How many scripts are read to see what one of them runs.
+const MOST_SCRIPTS: usize = 32;
+const MANIFEST_MOST_BYTES: u64 = 1 << 20;
+
+/// Whether a line runs a build that leaves files, as its own words tell: what
+/// [`builds_in`] finds, whatever else the line holds.
+pub fn builds(line: &str) -> bool {
+    let commands = shell_line::commands(line, None).unwrap_or_default();
+    commands.iter().any(|command| {
+        let words: Vec<&str> = command.plain.split(' ').collect();
+        Runs::of(&words).is_some_and(|runs| runs.makes())
+    })
+}
+
+/// Whether a line typed in `folder` may leave files that a later command looks
+/// for: a build as [`builds`] knows them, one of another language's tools, or
+/// a script of the package there that runs one (`npm test` with a `pretest`).
+pub fn may_leave_files(line: &str, folder: &Path) -> bool {
+    runs_one(line, folder, &|words, runs, folder| {
+        runs.is_some_and(Runs::makes) || compiles(words, folder)
+    })
+}
+
+/// Whether a line typed in `folder` leaves pictures, traces or a report of
+/// its tests: a Playwright suite, or tests that are asked for their coverage.
+pub fn leaves_a_report(line: &str, folder: &Path) -> bool {
+    runs_one(line, folder, &|words, runs, _| {
+        let a_suite = |runs: &Runs| {
+            runs.name == "playwright" && runs.verb() == Some("test") && !runs.told("--list")
+        };
+        let coverage =
+            |word: &&str| ["--coverage", "--cov"].contains(word) || word.starts_with("--cov=");
+        runs.is_some_and(a_suite) || words.iter().any(coverage)
+    })
+}
+
+/// What a line typed in `folder` left on the machine it ran on, when that was
+/// another one: only its output comes back. A build that failed left nothing
+/// anybody looks for.
+pub fn stays_there(line: &str, folder: &Path, passed: bool) -> Option<&'static str> {
+    if passed && builds(line) {
+        Some("the files it built")
+    } else if leaves_a_report(line, folder) {
+        Some("the files of its report")
+    } else {
+        None
+    }
+}
+
+/// What is asked of a command: its words, what they run, and its folder.
+type Asked<'q> = dyn Fn(&[&str], Option<&Runs>, Option<&Path>) -> bool + 'q;
+
+/// Whether `is_so` holds for a command of a line typed in `folder`, or for one
+/// that a script of the package there runs in turn.
+fn runs_one(line: &str, folder: &Path, is_so: &Asked<'_>) -> bool {
+    let mut open = vec![(line.to_owned(), Some(folder.to_path_buf()))];
+    let mut read: Vec<(PathBuf, String)> = Vec::new();
+    while let Some((line, folder)) = open.pop() {
+        for command in shell_line::commands(&line, None).unwrap_or_default() {
+            let words: Vec<&str> = command.plain.split(' ').collect();
+            let runs = Runs::of(&words);
+            let folder = folder.as_deref();
+            let folder = folder.and_then(|folder| folder_after(folder, &command.folder));
+            if is_so(&words, runs.as_ref(), folder.as_deref()) {
+                return true;
+            }
+            let (Some(runs), Some(folder)) = (runs, folder) else {
+                continue;
+            };
+            let Some(package) = Package::of(&runs, &folder) else {
+                continue;
+            };
+            for name in package.scripts_run_by(&runs) {
+                let this = (package.folder.clone(), name);
+                if read.len() < MOST_SCRIPTS && !read.contains(&this) {
+                    let text = package.scripts[&this.1].clone();
+                    open.push((text, Some(package.folder.clone())));
+                    read.push(this);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a check has no use for the files that `build` left on its line: a
+/// linter or a formatter reads sources, and the compiler that made them goes
+/// by its own folder wherever it runs.
+pub fn has_no_use_for(build: &str, line: &str) -> bool {
+    let commands = |line| shell_line::commands(line, None).unwrap_or_default();
+    let made_by: Vec<String> = commands(build)
+        .iter()
+        .map(|command| first_word(&command.plain).to_owned())
+        .filter(|name| !READERS.contains(&name.as_str()))
+        .collect();
+    // What reads a check's output is none itself: `cat dist/index.html` reads a file.
+    let checks = commands(line);
+    let mut own = checks
+        .iter()
+        .filter(|command| !READERS.contains(&first_word(&command.plain)))
+        .peekable();
+    own.peek().is_some()
+        && own.all(|command| {
+            let words: Vec<&str> = command.plain.split(' ').collect();
+            let again = |name: &&str| *name == words[0] && made_by.iter().all(|one| one == name);
+            reads_sources(&words) || ["cargo", "go"].iter().any(again)
+        })
+}
+
+/// Whether a line puts a project's packages in place and does nothing else.
+/// `npm install -g .` is not one of them: it wants what was built.
+pub fn installs(line: &str) -> bool {
+    let commands = shell_line::commands(line, None).unwrap_or_default();
+    !commands.is_empty()
+        && commands.iter().all(|command| {
+            let words: Vec<&str> = command.plain.split(' ').collect();
+            let own = matches!(
+                words[..],
+                ["yarn"]
+                    | ["npm", "ci" | "i" | "install" | "add", ..]
+                    | ["pnpm" | "yarn" | "bun", "i" | "install" | "add", ..]
+                    | [
+                        "pip" | "pip3" | "poetry" | "bundle" | "composer",
+                        "install",
+                        ..
+                    ]
+                    | ["uv", "sync", ..]
+                    | ["cargo", "fetch", ..]
+                    | ["go", "mod", ..]
+            );
+            let a_file = |word: &&str| {
+                [".tgz", ".whl", ".tar.gz"]
+                    .iter()
+                    .any(|end| word.ends_with(end))
+                    || word.starts_with('.')
+                    || word.starts_with("file:")
+            };
+            own && !words.iter().skip(1).any(a_file)
+        })
+}
+
+/// Whether a line clears away what was built, by the name of its script or
+/// target (`npm run clean`, `make clean`), or by a tool that does nothing else.
+pub fn cleans(line: &str) -> bool {
+    let commands = shell_line::commands(line, None).unwrap_or_default();
+    let named = |name: &str| {
+        name.split([':', '/', '_', '.', '-'])
+            .any(|part| part == "clean")
+    };
+    commands.iter().any(|command| {
+        let words: Vec<&str> = command.plain.split(' ').collect();
+        let Some(runs) = Runs::of(&words) else {
+            return false;
+        };
+        let by_target = BY_TARGET.contains(&runs.name)
+            || RUNNERS.contains(&runs.name)
+            || ["gradle", "gradlew", "mvn", "mvnw"].contains(&runs.name);
+        match runs.kind {
+            Kind::Script => named(runs.name),
+            _ if by_target => runs.words.iter().any(|word| named(word)),
+            _ => false,
+        }
+    })
+}
+
+/// Whether a command of another language's tools makes something, or a file it
+/// runs is named after what it does (`node build.mjs`, `./scripts/build.sh`).
+fn compiles(words: &[&str], folder: Option<&Path>) -> bool {
+    let (name, rest) = (words[0], &words[1..]);
+    let mut plain = rest.iter().filter(|word| !word.starts_with('-'));
+    let file_makes = |file: &str| {
+        let file = file.rsplit('/').next().unwrap_or(file);
+        let (stem, ending) = file.rsplit_once('.').unwrap_or((file, ""));
+        let runs = matches!(
+            ending,
+            "sh" | "bash" | "js" | "mjs" | "cjs" | "ts" | "mts" | "py"
+        );
+        let a_test = stem
+            .split(['.', '_', '-'])
+            .any(|part| matches!(part, "test" | "spec"));
+        runs && !a_test && names_a_maker(stem)
+    };
+    match name {
+        "go" => {
+            let to_a_file = rest.iter().any(|word| word.starts_with("-o"));
+            let packages: Vec<_> = plain.skip(1).collect();
+            // Of several packages, and of one that is no program, it only says
+            // whether they compile.
+            let a_program = match packages[..] {
+                [] => is_a_go_program(".", folder),
+                [one] => is_a_go_program(one, folder),
+                _ => false,
+            };
+            rest.first() == Some(&"build") && (to_a_file || a_program)
+        }
+        name if BY_TARGET.contains(&name) => {
+            let mut targets = Vec::new();
+            let mut words = rest.iter();
+            while let Some(word) = words.next() {
+                match *word {
+                    "-C" | "-f" | "-I" => drop(words.next()),
+                    "-h" | "-n" | "-t" | "-v" | "--dry-run" | "--help" | "--version" => {
+                        return false
+                    }
+                    word if word.starts_with('-') || word.contains('=') => {}
+                    word => targets.push(word),
+                }
+            }
+            // Told nothing they make the first target; of the others only the project knows.
+            targets.is_empty() && matches!(name, "make" | "ninja")
+                || targets.iter().any(|target| names_a_maker(target))
+        }
+        // `assembleDebug`, `:app:bundleRelease`
+        "gradle" | "gradlew" => plain.any(|task| {
+            let task = task.rsplit(':').next().unwrap_or(task);
+            ["build", "assemble", "compile", "bundle", "install", "jar"]
+                .iter()
+                .any(|made| task.starts_with(made))
+        }),
+        "deno" if matches!(rest.first(), Some(&("compile" | "bundle"))) => true,
+        "deno" if rest.first() == Some(&"task") => {
+            rest.get(1).is_some_and(|task| names_a_maker(task))
+        }
+        "python" | "python3" if rest.first() == Some(&"-m") => rest.get(1) == Some(&"build"),
+        name if INTERPRETERS.contains(&name) => plain.next().is_some_and(|file| file_makes(file)),
+        name if file_makes(name) => true,
+        name => COMPILES.iter().any(|(names, told)| {
+            names.contains(&name) && plain.next().is_some_and(|word| told.contains(word))
+                || names.contains(&name) && rest.contains(&"--build")
+        }),
+    }
+}
+
+/// Whether a Go package is a program: its files say so. Where they can't be
+/// read, one in a `cmd` folder is.
+fn is_a_go_program(package: &str, folder: Option<&Path>) -> bool {
+    let files = folder.and_then(|folder| std::fs::read_dir(folder.join(package)).ok());
+    let mut sources = files.into_iter().flatten().flatten().filter(|file| {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        name.ends_with(".go") && !name.ends_with("_test.go")
+    });
+    match sources.next() {
+        Some(source) => std::fs::read_to_string(source.path()).is_ok_and(|text| {
+            let named = text.lines().find_map(|line| line.strip_prefix("package "));
+            named.is_some_and(|name| name.split_whitespace().next() == Some("main"))
+        }),
+        None => package.split('/').any(|part| part == "cmd"),
+    }
+}
+
+/// Whether a command reads sources and nothing that was made of them.
+fn reads_sources(words: &[&str]) -> bool {
+    if let [starter, rest @ ..] = words {
+        let starts =
+            |(names, told): &(&[&str], &str)| names.contains(starter) && rest.first() == Some(told);
+        if STARTERS.iter().any(starts) {
+            let tool = rest[1..].iter().position(|word| !word.starts_with('-'));
+            return tool.is_some_and(|at| reads_sources(&rest[1 + at..]));
+        }
+    }
+    let Some(runs) = Runs::of(words) else {
+        return false;
+    };
+    let told = |verbs: &[&str]| runs.verb().is_some_and(|verb| verbs.contains(&verb));
+    match runs.name {
+        name if runs.kind == Kind::Script => {
+            let first = name.split([':', '/', '_', '.', '-']).next();
+            first.is_some_and(|first| LINT_SCRIPTS.contains(&first) || LINTERS.contains(&first))
+        }
+        "cargo" | "dart" => told(&["fmt", "format"]),
+        "deno" => told(&["fmt", "lint"]),
+        "next" => told(&["lint"]),
+        name => LINTERS.contains(&name),
+    }
+}
+
+/// The scripts of the package that a command works in.
+struct Package {
+    folder: PathBuf,
+    scripts: BTreeMap<String, String>,
+}
+
+impl Package {
+    /// The package whose script `runs`, typed in `folder`, runs. `None` for any
+    /// other command, and where the words name a package that only the
+    /// manager finds.
+    fn of(runs: &Runs, folder: &Path) -> Option<Self> {
+        let runs_scripts = runs.kind == Kind::Script || SCRIPT_RUNNERS.contains(&runs.name);
+        if !runs_scripts || runs.package.is_some() {
+            return None;
+        }
+        let from = folder.join(runs.folder.unwrap_or_default());
+        let folder = from
+            .ancestors()
+            .find(|folder| folder.join("package.json").is_file())?;
+        let manifest = folder.join("package.json");
+        if manifest.metadata().ok()?.len() > MANIFEST_MOST_BYTES {
+            return None;
+        }
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+        let scripts = manifest.get("scripts")?.as_object()?;
+        let text = |(name, script): (&String, &serde_json::Value)| {
+            Some((name.clone(), script.as_str()?.to_owned()))
+        };
+        Some(Self {
+            folder: folder.to_path_buf(),
+            scripts: scripts.iter().filter_map(text).collect(),
+        })
+    }
+
+    /// Its scripts that a command runs, those before and after them too.
+    fn scripts_run_by(&self, runs: &Runs) -> Vec<String> {
+        let asked: Vec<&str> = match runs.kind {
+            Kind::Script => vec![runs.name],
+            _ => runs
+                .words
+                .iter()
+                .copied()
+                .filter(|word| !word.starts_with('-'))
+                .collect(),
+        };
+        let meant = |name: &str| {
+            asked.iter().any(|asked| match asked.split_once('*') {
+                Some((start, _)) => name.starts_with(start),
+                None => ["", "pre", "post"]
+                    .iter()
+                    .any(|when| name.strip_prefix(when) == Some(asked)),
+            })
+        };
+        let names = self.scripts.keys().filter(|name| meant(name));
+        names.cloned().collect()
+    }
+}
+
 /// A check that may need a build, by the names its notes go under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Case {

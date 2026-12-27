@@ -181,7 +181,9 @@ If the worker declines the check, `run` runs the command on your machine for fre
   for Java.
 - **Only when it helps.** A check goes to the hosted runner only when your
   machine cannot run it, has shown it is slow there, or has no warm build
-  cache for it; everything else runs locally as typed. Set
+  cache for it; everything else runs locally as typed. So does a build whose
+  files the rest of its line uses, as in `npm run build && npm run deploy`: a
+  remote build leaves its files on the runner. Set
   `CONTEXTSTREAM_HOSTED_TOOLS=always` to send every supported check, or
   `CONTEXTSTREAM_HOSTED_TOOLS=off` to send none.
   `contextstream-mcp run --remote-only -- <command>` never runs the command

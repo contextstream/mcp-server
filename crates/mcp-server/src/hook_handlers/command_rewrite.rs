@@ -21,16 +21,21 @@
 //! A check is judged by the folder it runs in, not by the session's: a line
 //! that changes folder before its check (`cd ../other && npx tsc`) is followed
 //! there (`line_folders`), as `run` itself goes by the folder it is started in.
+//! What a build leaves stays where it ran, so a build whose files the rest of
+//! its line may use here is left as typed, with the checks after it that may
+//! read them (`wanted_files`).
 //! The hook makes no network call and gives no permission decision, so what
 //! the editor would have asked about the original command it asks about the
 //! changed one, which it shows.
 
-use mcp_client::check_routing;
+use mcp_client::check_routing::{self, Route};
 use mcp_client::command_hints::{self, shell_quote};
 use serde_json::{json, Value};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use super::line_folders::LineFolders;
+use super::wanted_files::{self, Check, Part};
 
 /// What the hook says to the editor about the model of the change.
 const NOTE: &str = "This command was handed to `contextstream-mcp run`, which sends it to a tool your ContextStream account has for it when that tool takes it, and otherwise runs it here. Its output and exit status are the command's own; the last line says if it ran remotely.";
@@ -105,7 +110,7 @@ pub fn routed_bash_noting(tool_input: &Value, cwd: &str, taken: &dyn Fn()) -> Re
             } else {
                 &wrappers
             };
-            check_routing::route(check, wrappers, folder).is_hosted()
+            check_routing::route(check, wrappers, folder)
         },
         &|line, folder| {
             check_routing::without_queue_wrapper_in(line, &wrappers, folder, path_var.as_deref())
@@ -127,26 +132,27 @@ fn rewrite_with_cache(
         binary,
         &cache.matcher(),
         LineFolders::from(Path::new("/work/app"), None),
-        &|_, _| true,
+        &|_, _| Route::Hosted(check_routing::Why::NothingKnown),
         &|line, _| line.to_string(),
     )
     .output
 }
 
-/// Hand the checks of the line to `run` that a tool takes and `hosted` says
-/// belong on the hosted runner; the others stay as typed and are named in
-/// [`Rewrite::kept_here`]. `matched` gives the line a tool's hints are
-/// matched against: without a named local queue wrapper the shell finds here
-/// in front of its check (`check_routing::without_queue_wrapper_in`), else as
-/// typed. A line a tool takes as typed is that tool's, and `matched` is not
-/// asked about it. Both are asked with the folder the check runs in, which
-/// `folders` follows from the session's through the line.
-fn rewrite_routed(
+/// Hand the checks of the line to `run` that a tool takes and that `route` and
+/// the rest of the line (`wanted_files`) leave to the hosted runner; the
+/// others stay as typed and are named in [`Rewrite::kept_here`]. `matched`
+/// gives the line a tool's hints are matched against: without a named local
+/// queue wrapper the shell finds here in front of its check
+/// (`check_routing::without_queue_wrapper_in`), else as typed. A line a tool
+/// takes as typed is that tool's, and `matched` is not asked about it. Both
+/// are asked with the folder the check runs in, which `folders` follows from
+/// the session's through the line.
+pub(super) fn rewrite_routed(
     tool_input: &Value,
     binary: &str,
     cache: &command_hints::Matcher<'_>,
     folders: LineFolders<'_>,
-    hosted: &dyn Fn(&str, &Path) -> bool,
+    route: &dyn Fn(&str, &Path) -> Route,
     matched: &dyn Fn(&str, &Path) -> String,
 ) -> Rewrite {
     let mut rewrite = Rewrite::default();
@@ -168,7 +174,7 @@ fn rewrite_routed(
         .tool_for(command)
         .or_else(|| cache.tool_for(&matched(command, folders.here())))
     {
-        if hosted(command, folders.here()) {
+        if route(command, folders.here()).is_hosted() {
             rewrite.output = wrap(tool_input, binary, &tool.name, command);
         } else {
             rewrite.kept_here.push(KeptHere {
@@ -183,7 +189,7 @@ fn rewrite_routed(
         &prefix,
         cache,
         folders,
-        hosted,
+        route,
         matched,
         &mut rewrite.kept_here,
     ) {
@@ -246,19 +252,19 @@ fn build_rewrite_output(tool_input: &Value, rewritten_command: String) -> Value 
 
 /// Words before a command that leave it a command: the shell runs what follows `if`, `then`, `do`, `!` or `time` as it
 /// would alone, so the check after one is still the check.
-const LEADING_KEYWORDS: &[&str] = &[
+pub(super) const LEADING_KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "do", "while", "until", "!", "time",
 ];
 /// Words with no command behind them that this reader follows (a loop's variable and words, a function's name, the end of
 /// an `if` or a loop): the item is left as it is, and the items around it are read as usual.
-const OPAQUE_KEYWORDS: &[&str] = &["for", "select", "function", "coproc", "fi", "done"];
+pub(super) const OPAQUE_KEYWORDS: &[&str] = &["for", "select", "function", "coproc", "fi", "done"];
 /// A `case` ends its patterns with `)`, which this reader takes for the end of a group: the whole line is left alone.
 const REFUSED_KEYWORDS: &[&str] = &["case", "esac"];
 /// The longest line read. A line that edits a file from a here-document and then runs the check is long.
 const MAX_LINE_LEN: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenKind {
+pub(super) enum TokenKind {
     Word,
     ListSep,     // ; && || newline, and the ( ) { } of a group or subshell
     Background,  // & : what stands before it runs on its own and is left as typed
@@ -269,10 +275,10 @@ enum TokenKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Token {
-    start: usize,
-    end: usize,
-    kind: TokenKind,
+pub(super) struct Token {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) kind: TokenKind,
     needs_target: bool,
 }
 
@@ -291,7 +297,7 @@ fn token(start: usize, end: usize, kind: TokenKind) -> Token {
 /// parameter expansion is part of its word, a here-document's body is skipped, a comment ends at its line, and the
 /// parentheses and braces of a group or subshell separate the commands inside as `;` does. `None` for a line it cannot
 /// read to the end (an unclosed quote or substitution, a here-document with no end, a `case`).
-fn tokenize_shell(input: &str) -> Option<Vec<Token>> {
+pub(super) fn tokenize_shell(input: &str) -> Option<Vec<Token>> {
     if input.is_empty() || input.len() > MAX_LINE_LEN {
         return None;
     }
@@ -612,7 +618,7 @@ fn scan_double_quoted(bytes: &[u8], mut i: usize) -> Option<usize> {
 }
 
 /// After the backticks that open at `i`.
-fn scan_backticks(bytes: &[u8], mut i: usize) -> Option<usize> {
+pub(super) fn scan_backticks(bytes: &[u8], mut i: usize) -> Option<usize> {
     let len = bytes.len();
     i += 1;
     while i < len && bytes[i] != b'`' {
@@ -623,7 +629,7 @@ fn scan_backticks(bytes: &[u8], mut i: usize) -> Option<usize> {
 
 /// After the parenthesis that closes the one at `i` (a `$(…)` or `$((…))`). `None` for what cannot be paired by
 /// counting: a `case` inside (`;;`), a here-document inside.
-fn scan_parens(bytes: &[u8], mut i: usize) -> Option<usize> {
+pub(super) fn scan_parens(bytes: &[u8], mut i: usize) -> Option<usize> {
     let len = bytes.len();
     let mut depth = 0usize;
     while i < len {
@@ -690,6 +696,9 @@ fn scan_braces(bytes: &[u8], mut i: usize) -> Option<usize> {
 /// check sent. Left as typed: a command put in the background (`&`), one that reads its input from a redirection, what
 /// is inside a substitution, and a line that names the switch that turns remote checks off.
 ///
+/// A build and the checks after it that may read its files run on one side: here, where the rest of the line may use them
+/// (`wanted_files`).
+///
 /// `folders` is told of every command, pipe and separator in their order, so a check is asked about with the folder it
 /// runs in.
 fn rewrite_wrapped_command(
@@ -697,7 +706,7 @@ fn rewrite_wrapped_command(
     prefix: &str,
     cache: &command_hints::Matcher<'_>,
     mut folders: LineFolders<'_>,
-    hosted: &dyn Fn(&str, &Path) -> bool,
+    route: &dyn Fn(&str, &Path) -> Route,
     matched: &dyn Fn(&str, &Path) -> String,
     kept_here: &mut Vec<KeptHere>,
 ) -> Option<String> {
@@ -707,7 +716,11 @@ fn rewrite_wrapped_command(
     }
 
     let as_typed = |token: &Token| &command[token.start..token.end];
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    // The line's pipelines, and those of them whose first command is a check: where that one stands, the tool that
+    // takes it, and its folder.
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    let mut found: Vec<(Range<usize>, &str, PathBuf)> = Vec::new();
+    let mut checks: Vec<Check> = Vec::new();
     let mut separator: Option<&Token> = None;
     let mut idx = 0;
 
@@ -731,6 +744,7 @@ fn rewrite_wrapped_command(
         }
         // The item's first command may be a check; the others are only followed.
         let mut leading = None;
+        parts.push(Part::read(command, item, separator, folders.here()));
         for (at, mut piped) in item
             .split(|token| token.kind == TokenKind::Pipe)
             .enumerate()
@@ -812,39 +826,43 @@ fn rewrite_wrapped_command(
             continue;
         }
         // As typed first, as for the whole line.
-        if let Some(tool) = cache
-            .tool_for(candidate)
-            .or_else(|| cache.tool_for(&matched(candidate, &folder)))
-        {
-            if !hosted(candidate, &folder) {
-                kept_here.push(KeptHere {
-                    check: candidate.to_string(),
-                    folder,
-                });
-                continue;
-            }
-            replacements.push((
-                cmd_start,
-                cmd_end,
-                format!(
-                    "{prefix}--tool {} -- {}",
-                    shell_quote(&tool.name),
-                    shell_quote(candidate)
-                ),
-            ));
+        let mut line = candidate.to_string();
+        let tool = cache.tool_for(candidate).or_else(|| {
+            line = matched(candidate, &folder);
+            cache.tool_for(&line)
+        });
+        if let Some(tool) = tool {
+            checks.push(Check {
+                part: parts.len() - 1,
+                line,
+                route: route(candidate, &folder),
+            });
+            found.push((cmd_start..cmd_end, &tool.name, folder));
         }
     }
 
-    if replacements.is_empty() {
-        return None;
-    }
-
-    let mut out = String::with_capacity(command.len() + replacements.len() * 64);
+    let sent = wanted_files::sent(&parts, &checks);
+    let mut out = String::with_capacity(command.len() + found.len() * 64);
     let mut cursor = 0;
-    for (start, end, replacement) in replacements {
-        out.push_str(&command[cursor..start]);
-        out.push_str(&replacement);
-        cursor = end;
+    for ((span, tool, folder), sent) in found.into_iter().zip(sent) {
+        let typed = command[span.clone()].trim();
+        if !sent {
+            kept_here.push(KeptHere {
+                check: typed.to_string(),
+                folder,
+            });
+            continue;
+        }
+        out.push_str(&command[cursor..span.start]);
+        out.push_str(&format!(
+            "{prefix}--tool {} -- {}",
+            shell_quote(tool),
+            shell_quote(typed)
+        ));
+        cursor = span.end;
+    }
+    if cursor == 0 {
+        return None;
     }
     out.push_str(&command[cursor..]);
     Some(out)
@@ -856,6 +874,14 @@ mod tests {
 
     /// The folder the session of these tests is in.
     const SESSION: &str = "/work/app";
+
+    /// A check that is better run on the hosted runner, or one that is quick here.
+    fn better(hosted: bool) -> Route {
+        match hosted {
+            true => Route::Hosted(check_routing::Why::SlowHere),
+            false => Route::Here(check_routing::Why::FastHere),
+        }
+    }
 
     /// [`super::rewrite_routed`] in [`SESSION`], with answers that do not depend on the folder.
     fn rewrite_routed(
@@ -870,7 +896,7 @@ mod tests {
             binary,
             cache,
             LineFolders::from(Path::new(SESSION), None),
-            &|check, _| hosted(check),
+            &|check, _| better(hosted(check)),
             &|line, _| matched(line),
         )
     }
@@ -1076,7 +1102,7 @@ mod tests {
                     check: check.to_string(),
                     folder: folder.to_path_buf(),
                 });
-                false
+                better(false)
             },
             &|line, _| line.to_string(),
         );
@@ -1161,7 +1187,7 @@ mod tests {
             "/bin/b",
             &cache.matcher(),
             LineFolders::from(Path::new(SESSION), None),
-            &|_, _| true,
+            &|_, _| better(true),
             &|line, folder| {
                 looked
                     .borrow_mut()
@@ -1465,7 +1491,7 @@ mod tests {
                 &|check, folder| {
                     let name = check.rsplit(' ').next().unwrap_or_default().to_string();
                     asked.borrow_mut().insert(name, folder.to_path_buf());
-                    false
+                    better(false)
                 },
                 &|line, _| line.to_string(),
             );

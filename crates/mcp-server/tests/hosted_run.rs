@@ -979,6 +979,66 @@ async fn a_queued_check_is_sent_without_its_wrapper_and_takes_no_slot_here_when_
 }
 
 #[tokio::test]
+async fn a_run_that_made_something_there_says_that_it_is_not_here() {
+    let plain = "[ran remotely: 1.5 s]";
+    let there = |what: &str| {
+        format!("[ran remotely: 1.5 s; {what} are there, not here: to have them here, put CONTEXTSTREAM_HOSTED_TOOLS=off in front of the command]")
+    };
+    let (files, report) = ("the files it built", "the files of its report");
+    for (typed, exit, last) in [
+        ("npm run build", 0, there(files)),
+        ("queue-slot npm run build", 0, there(files)),
+        ("npm run build", 1, plain.to_string()),
+        ("npm test", 0, plain.to_string()),
+        ("npm run e2e", 1, there(report)),
+        ("npx playwright test", 0, there(report)),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![vec![
+            output("remote-output"),
+            json_frame(json!({"type": "result", "ran": true, "exit": exit, "seconds": 1.5})),
+        ]])
+        .await;
+        let (api, _) = queue_api_taking(worker_url, "np[mx] .*").await;
+        let cli = Cli::new(api);
+        std::fs::write(
+            cli.repo.path().join("package.json"),
+            r#"{"scripts": {"build": "vite build", "test": "vitest run", "e2e": "playwright test"}}"#,
+        )
+        .unwrap();
+        let (path, _) = queue_wrapper(&cli);
+        let ran = cli
+            .run_command(&["--tool", "check"], typed)
+            .env("PATH", &path)
+            .env(check_routing::QUEUE_WRAPPERS_ENV, "queue-slot")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(ran.status.code(), Some(exit), "{typed}: {ran:?}");
+        assert_eq!(ran.stdout, b"remote-output", "{typed}");
+        assert_eq!(stderr_lines(&ran).last(), Some(&last), "{typed}");
+        // What the hook after the command reads.
+        let receipt = std::fs::read(cli.cache_file("remote-run-receipt-")).unwrap();
+        let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["line"], last, "{typed}");
+        assert_eq!(receipt["stays_there"].is_string(), last != plain, "{typed}");
+    }
+
+    // Where nothing is to run here, there is no advice to run it here.
+    let (worker_url, _) = scripted_worker(vec![vec![json_frame(
+        json!({"type": "result", "ran": true, "exit": 0, "seconds": 1.5}),
+    )]])
+    .await;
+    let (api, _) = queue_api_taking(worker_url, "npm .*").await;
+    let ran = Cli::new(api)
+        .run_command(&["--remote-only"], "npm run build")
+        .output()
+        .await
+        .unwrap();
+    let last = "[ran remotely: 1.5 s; the files it built are there, not here]";
+    assert_eq!(stderr_lines(&ran).last().map(String::as_str), Some(last));
+}
+
+#[tokio::test]
 async fn a_queued_check_that_runs_here_runs_as_typed_and_waits_for_its_slot() {
     let declined = json_frame(json!({"type": "result", "ran": false, "exit": 75,
         "refused": "every slot is taken, so it runs in the session"}));

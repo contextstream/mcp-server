@@ -600,6 +600,12 @@ impl Route {
     pub fn is_hosted(self) -> bool {
         matches!(self, Route::Hosted(_))
     }
+
+    /// Whether the command may run on the hosted runner beside another one
+    /// that goes there: if it is better run here, only the time says so.
+    pub fn may_go_along(self) -> bool {
+        !matches!(self, Route::Here(Why::Formatter | Why::HostRefusedIt))
+    }
 }
 
 /// Where a command runs, given what is known about it (the module's rule).
@@ -1049,6 +1055,23 @@ mod tests {
         Evidence {
             installed: true,
             ..Evidence::default()
+        }
+    }
+
+    #[test]
+    fn only_a_reason_that_is_no_time_keeps_a_check_from_going_along() {
+        for route in [
+            Route::Hosted(Why::NothingKnown),
+            Route::Here(Why::FastHere),
+            Route::Here(Why::FasterHere),
+            Route::Here(Why::SmallThereAndCacheWarm),
+            Route::Here(Why::FamilyFastHere),
+            Route::Here(Why::CacheWarm),
+        ] {
+            assert!(route.may_go_along(), "{route:?}");
+        }
+        for why in [Why::HostRefusedIt, Why::Formatter] {
+            assert!(!Route::Here(why).may_go_along(), "{why:?}");
         }
     }
 

@@ -243,6 +243,7 @@ fn run_taken(
         hosted_output_shown: false,
         kept_here: false,
         not_run_because: None,
+        stays_there: None,
     };
     ended(command, cwd, Some(receipt), &said, exit, options)
 }

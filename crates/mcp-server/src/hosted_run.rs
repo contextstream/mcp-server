@@ -42,6 +42,7 @@ use mcp_client::command_hints::{self, CachedTool};
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::grant_session;
 use mcp_client::type_check_inputs;
+use mcp_client::typed_builds;
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
 use mcp_tools::domains::hosted_tools::{
@@ -95,6 +96,10 @@ pub struct RemoteRunReceipt {
     /// program it needs is not installed here. Its exit is [`NOT_RUN_EXIT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_run_because: Option<String>,
+    /// What a remote run made that is there and not here
+    /// ([`typed_builds::stays_there`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stays_there: Option<String>,
 }
 
 /// The exit status of a command that ran nowhere (EX_TEMPFAIL): no result of the command's own.
@@ -326,6 +331,8 @@ fn conclude(
     }
     match remote {
         Remote::Ran(status, said, receipt) => {
+            let sent = check_routing::without_queue_wrapper(&command, wrappers);
+            let there = typed_builds::stays_there(&sent, &cwd, status == 0);
             if let Some(mut receipt) = receipt {
                 // An answer from the host's cache says nothing of how long the check takes.
                 if !receipt.cached {
@@ -334,10 +341,12 @@ fn conclude(
                 if !options.remote_only {
                     receipt.cwd = cwd.to_string_lossy().to_string();
                     receipt.command = command.clone();
+                    receipt.line = with_what_stays_there(receipt.line, there, options);
+                    receipt.stays_there = there.map(str::to_owned);
                     write_remote_receipt(&receipt);
                 }
             }
-            write_stderr_line(&said);
+            write_stderr_line(&with_what_stays_there(said, there, options));
             status
         }
         Remote::OutOfCredits => {
@@ -472,6 +481,7 @@ fn not_run_receipt(
         hosted_output_shown,
         kept_here: false,
         not_run_because: Some(why),
+        stays_there: None,
     }
 }
 
@@ -513,6 +523,7 @@ fn ran_here_receipt(
         hosted_output_shown,
         kept_here,
         not_run_because: None,
+        stays_there: None,
     }
 }
 
@@ -1314,6 +1325,7 @@ fn ran(exit: i32, frame: &Value) -> Remote {
         hosted_output_shown: false,
         kept_here: false,
         not_run_because: None,
+        stays_there: None,
     };
     Remote::Ran(exit, with_diagnostics(exit, frame, line), Some(receipt))
 }
@@ -1388,6 +1400,19 @@ fn doubted_line(exit: i32, frame: &Value, cause: &Value) -> String {
     };
     let why = cause_in_words(cause).map_or_else(String::new, |why| format!(": {why}"));
     format!("{}; {doubt}{why}]", ran.trim_end_matches(']'))
+}
+
+/// The last line of a run that ends in `]`, with what the run made that is not on this machine, and how to have it here
+/// (not to one who said that nothing is to run here). It stands inside the brackets, so that a `| tail -1` keeps it.
+fn with_what_stays_there(said: String, what: Option<&str>, options: RunOptions) -> String {
+    let (Some(ran), Some(what)) = (said.strip_suffix(']'), what) else {
+        return said;
+    };
+    let how = match options.remote_only {
+        true => "",
+        false => ": to have them here, put CONTEXTSTREAM_HOSTED_TOOLS=off in front of the command",
+    };
+    format!("{ran}; {what} are there, not here{how}]")
 }
 
 fn now_unix_ms() -> u64 {
@@ -1596,11 +1621,13 @@ pub(crate) fn format_user_notice(receipt: &RemoteRunReceipt) -> String {
         (None, true, _) => "ran remotely (verified exact-tree cache hit)".to_string(),
         (None, false, _) => "ran remotely".to_string(),
     };
-    if receipt.exit == 0 {
-        format!("MachineStream: {timing}")
-    } else {
-        format!("MachineStream: {timing} (exit {})", receipt.exit)
-    }
+    let exit = match receipt.exit {
+        0 => String::new(),
+        exit => format!(" (exit {exit})"),
+    };
+    let there = receipt.stays_there.as_deref();
+    let there = there.map_or_else(String::new, |what| format!("; {what} are there, not here"));
+    format!("MachineStream: {timing}{exit}{there}")
 }
 
 /// Extract a `[ran remotely...]` line directly from tool output when no local
@@ -1730,8 +1757,12 @@ pub(crate) fn remote_run_hook_feedback_in(
                 .map(|r| r.line.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let files = match receipts.iter().any(|receipt| receipt.stays_there.is_some()) {
+                true => " or need those files here",
+                false => "",
+            };
             Some(format!(
-                "MachineStream ran this check remotely ({lines}). Do not rerun locally unless you changed code."
+                "MachineStream ran this check remotely ({lines}). Do not rerun locally unless you changed code{files}."
             ))
         };
         return Some((user_msg, agent_ctx));
@@ -3306,6 +3337,68 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_ran_there_is_not_said_to_need_no_run_here() {
+        let files = Some("the files it built");
+        let with = |said: &str, what, remote_only| {
+            let options = RunOptions {
+                remote_only,
+                ..RunOptions::default()
+            };
+            with_what_stays_there(said.to_string(), what, options)
+        };
+        let ran = "2 warnings\n[ran remotely: 4.3 s]";
+        let said = with(ran, files, false);
+        let line = "[ran remotely: 4.3 s; the files it built are there, not here: to have them here, put CONTEXTSTREAM_HOSTED_TOOLS=off in front of the command]";
+        assert_eq!(said, format!("2 warnings\n{line}"));
+        assert_eq!(extract_ran_remotely_line(&said).as_deref(), Some(line));
+        for (said, what) in [(ran, None), ("no such line", files)] {
+            assert_eq!(with(said, what, false), said);
+        }
+        // Where nothing is to run here, there is no advice to run it here.
+        assert_eq!(
+            with(ran, files, true),
+            "2 warnings\n[ran remotely: 4.3 s; the files it built are there, not here]"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut receipt = ran_here_receipt(
+            "npm run build",
+            Path::new("/work/app"),
+            0,
+            Duration::ZERO,
+            "",
+            false,
+            false,
+        );
+        receipt.ran_here_because = None;
+        receipt.seconds = Some(4.3);
+        receipt.line = line.to_string();
+        receipt.stays_there = files.map(str::to_owned);
+        assert_eq!(
+            format_user_notice(&receipt),
+            "MachineStream: ran remotely in 4.3 s; the files it built are there, not here"
+        );
+        let feedback = |receipt: &RemoteRunReceipt| {
+            write_remote_receipt_in(tmp.path(), receipt);
+            let wrapped =
+                "'/bin/contextstream-mcp' run --tool 'check' -- 'npm run build' > b.log 2>&1";
+            let now = receipt.written_at_ms + 1;
+            let dir = Some(tmp.path());
+            remote_run_hook_feedback_in(&json!({}), wrapped, "/work/app", dir, now)
+                .and_then(|(_, agent)| agent)
+                .unwrap()
+        };
+        let told = feedback(&receipt);
+        assert!(told.contains(line), "{told}");
+        assert!(
+            told.ends_with("unless you changed code or need those files here."),
+            "{told}"
+        );
+        receipt.stays_there = None;
+        assert!(feedback(&receipt).ends_with("unless you changed code."));
+    }
+
+    #[test]
     fn remote_run_receipt_round_trips_extracts_wrapped_commands_and_formats_notice() {
         let tmp = tempfile::tempdir().unwrap();
         let cmd = "CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets";
@@ -3322,6 +3415,7 @@ mod tests {
             hosted_output_shown: false,
             kept_here: false,
             not_run_because: None,
+            stays_there: None,
         };
         write_remote_receipt_in(tmp.path(), &receipt);
 

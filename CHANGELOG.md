@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.226
 
 - **Messages wait when something else answers for ContextStream.** A parked domain, the sign-in page of a hotel network or a proxy can answer every request with a web page and "200 OK". Hooks took that for a saved message and sent it to nobody. A web page now counts as "not reached": the messages of a conversation wait on your machine and are sent in order once ContextStream answers.
 - **An outage no longer uses up a message's tries.** A message that was refused 12 times is given up. Tries without a connection, or with a gateway's "no server" answer, counted too, so a long outage could lose the first messages. They no longer count. A message that a firewall's web page refuses is tried again too, up to 12 times, instead of being given up at once.

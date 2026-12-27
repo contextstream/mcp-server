@@ -709,6 +709,16 @@ impl IngestRootLayout {
     }
 }
 
+/// What [`ContextStreamClient::ingest_folders`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestFolders {
+    pub folders: std::collections::BTreeSet<std::path::PathBuf>,
+    /// The files in them, only when a part of the checkout was asked for.
+    pub files: std::collections::BTreeSet<std::path::PathBuf>,
+    /// False when there are more folders than the caller had room for.
+    pub complete: bool,
+}
+
 /// Whether `error` is the refusal an ingest gets while another ingest of the
 /// same project is running (a person's `index` while setup's background index or
 /// the sync bridge is sending): not a failure, and it need not be retried.
@@ -4669,7 +4679,25 @@ impl ContextStreamClient {
     /// produces. Returns an empty list for non-Git folders, fake/unreadable
     /// `.git` directories, or when `git` is unavailable.
     fn git_tracked_relative_paths(root: &Path) -> Vec<String> {
+        Self::git_tracked_relative_paths_within(root, None)
+    }
+
+    /// [`Self::git_tracked_relative_paths`], where Git need only list those at
+    /// or below the paths in `within`. It may list others too.
+    fn git_tracked_relative_paths_within(
+        root: &Path,
+        within: Option<&std::collections::BTreeSet<std::path::PathBuf>>,
+    ) -> Vec<String> {
         use std::process::Stdio;
+
+        // A long list is not worth a long command line: the caller sorts out.
+        let within: Vec<&Path> = within
+            .filter(|within| within.len() <= 64)
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.strip_prefix(root).ok())
+            .collect();
+        let limited = !within.is_empty() && within.iter().all(|path| *path != Path::new(""));
 
         if !root
             .ancestors()
@@ -4680,7 +4708,8 @@ impl ContextStreamClient {
         let Ok(output) = mcp_types::git::command()
             // Reading a checkout never takes its index lock (ticket 1c22b5c1).
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .args(["ls-files", "-z"])
+            .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+            .args(limited.then_some(within).into_iter().flatten())
             .current_dir(root)
             // A caller running inside a Git hook may have these set for
             // another repository.
@@ -15732,68 +15761,13 @@ impl ContextStreamClient {
             )));
         }
         let layout = IngestRootLayout::detect(root);
-        let root_filters = Arc::new(
-            layout
-                .root_filter_ignore_files(root)
-                .into_iter()
-                .filter_map(|path| {
-                    let mut filter_builder = ignore::gitignore::GitignoreBuilder::new(root);
-                    if let Some(error) = filter_builder.add(&path) {
-                        debug!(
-                            "Applying the readable rules of {} while indexing {}: {}",
-                            path.display(),
-                            root_path,
-                            error
-                        );
-                    }
-                    filter_builder.build().ok()
-                })
-                .collect::<Vec<_>>(),
-        );
+        let root_filters = Arc::new(Self::ingest_root_filters(root, &layout));
         let root_filters_for_walk = Arc::clone(&root_filters);
-        let mut builder = ignore::WalkBuilder::new(root);
+        let mut builder = Self::ingest_walk_builder(root);
+        builder.sort_by_file_path(|left, right| left.cmp(right));
         let root_for_filter = root.to_path_buf();
-        builder
-            .hidden(false)
-            .require_git(false)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .parents(true)
-            .sort_by_file_path(|left, right| left.cmp(right));
-        for filename in INGEST_CUSTOM_IGNORE_FILENAMES {
-            builder.add_custom_ignore_filename(filename);
-        }
         builder.filter_entry(move |entry| {
-            if entry.path() == root_for_filter {
-                return true;
-            }
-            let name = entry.path().file_name().and_then(|name| name.to_str());
-            if name.is_some_and(Self::should_skip_ingest_directory) {
-                return false;
-            }
-            let is_dir = entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_dir());
-            // A subdirectory carrying its own `.git` entry is the root of a
-            // separate repository, and Git never descends into one. Neither
-            // may ingest: two untracked full clones inside a project folder
-            // uploaded 24,909 extra rows (2026-10-27). The project root is
-            // exempt above, so its own `.git` never stops the walk.
-            if is_dir && Self::is_nested_repository_root(entry.path()) {
-                debug!(
-                    "Skipping nested Git repository {} while indexing {}",
-                    entry.path().display(),
-                    root_for_filter.display()
-                );
-                return false;
-            }
-            if entry.depth() == 1 && name.is_some_and(|name| layout.skips_root_entry(name)) {
-                return false;
-            }
-            !root_filters_for_walk
-                .iter()
-                .any(|matcher| matcher.matched(entry.path(), is_dir).is_ignore())
+            Self::ingest_walk_enters(entry, &root_for_filter, &layout, &root_filters_for_walk)
         });
 
         let mut candidate_paths = Vec::new();
@@ -16265,6 +16239,197 @@ impl ContextStreamClient {
             observed_paths,
             cursor_update,
         })
+    }
+
+    /// The rules of the root-level ignore files that apply on top of the
+    /// per-directory ones ([`IngestRootLayout::root_filter_ignore_files`]).
+    fn ingest_root_filters(
+        root: &Path,
+        layout: &IngestRootLayout,
+    ) -> Vec<ignore::gitignore::Gitignore> {
+        layout
+            .root_filter_ignore_files(root)
+            .into_iter()
+            .filter_map(|path| {
+                let mut filter_builder = ignore::gitignore::GitignoreBuilder::new(root);
+                if let Some(error) = filter_builder.add(&path) {
+                    debug!(
+                        "Applying the readable rules of {} while indexing {}: {}",
+                        path.display(),
+                        root.display(),
+                        error
+                    );
+                }
+                filter_builder.build().ok()
+            })
+            .collect()
+    }
+
+    /// The walk of a checkout with every per-directory ignore rule. What it
+    /// enters besides is for [`Self::ingest_walk_enters`].
+    fn ingest_walk_builder(root: &Path) -> ignore::WalkBuilder {
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(false)
+            .require_git(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .parents(true);
+        for filename in INGEST_CUSTOM_IGNORE_FILENAMES {
+            builder.add_custom_ignore_filename(filename);
+        }
+        builder
+    }
+
+    /// Whether the walk of `root` takes this entry, and enters it when it is a
+    /// directory, as far as the ignore files the walk reads do not decide.
+    fn ingest_walk_enters(
+        entry: &ignore::DirEntry,
+        root: &Path,
+        layout: &IngestRootLayout,
+        root_filters: &[ignore::gitignore::Gitignore],
+    ) -> bool {
+        if entry.path() == root {
+            return true;
+        }
+        let name = entry.path().file_name().and_then(|name| name.to_str());
+        if name.is_some_and(Self::should_skip_ingest_directory) {
+            return false;
+        }
+        let is_dir = entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_dir());
+        // A subdirectory carrying its own `.git` entry is the root of a
+        // separate repository, and Git never descends into one. Neither
+        // may ingest: two untracked full clones inside a project folder
+        // uploaded 24,909 extra rows (2026-10-27). The project root is
+        // exempt above, so its own `.git` never stops the walk.
+        if is_dir && Self::is_nested_repository_root(entry.path()) {
+            debug!(
+                "Skipping nested Git repository {} while indexing {}",
+                entry.path().display(),
+                root.display()
+            );
+            return false;
+        }
+        if entry.depth() == 1 && name.is_some_and(|name| layout.skips_root_entry(name)) {
+            return false;
+        }
+        !root_filters
+            .iter()
+            .any(|matcher| matcher.matched(entry.path(), is_dir).is_ignore())
+    }
+
+    /// Whether a file of this name can change which folders ingest reads.
+    pub fn is_ingest_ignore_file_name(name: &str) -> bool {
+        name == ".gitignore"
+            || name == "ignore.conf"
+            || INGEST_NON_GIT_IGNORE_FILENAMES.contains(&name)
+    }
+
+    /// The folders of the checkout `root` that the full scan can take files
+    /// from: those its walk enters, and those of Git-tracked files it reads
+    /// although Git ignores their folder. For a file watcher, which needs to
+    /// watch no other folder.
+    ///
+    /// `within` limits the answer to these paths and what is below them, and
+    /// then also names the files there. `apart` holds checkouts of their own
+    /// inside `root`, which are left out. At most `most` folders are given;
+    /// [`IngestFolders::complete`] says whether these are all.
+    pub fn ingest_folders(
+        root: &Path,
+        within: Option<&std::collections::BTreeSet<std::path::PathBuf>>,
+        apart: &std::collections::BTreeSet<std::path::PathBuf>,
+        most: usize,
+    ) -> IngestFolders {
+        let layout = IngestRootLayout::detect(root);
+        let root_filters = Arc::new(Self::ingest_root_filters(root, &layout));
+        let mut found = IngestFolders {
+            complete: true,
+            ..IngestFolders::default()
+        };
+        // Whether a path is asked for, or only on the way to one that is.
+        let asked = |path: &Path| {
+            within.is_none_or(|within| path.ancestors().any(|above| within.contains(above)))
+        };
+
+        let mut builder = Self::ingest_walk_builder(root);
+        let walk_root = root.to_path_buf();
+        let walk_filters = Arc::clone(&root_filters);
+        let walk_apart = apart.clone();
+        let walk_within = within.map(|within| {
+            let on_the_way: std::collections::HashSet<std::path::PathBuf> = within
+                .iter()
+                .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+                .collect();
+            (within.clone(), on_the_way)
+        });
+        builder.filter_entry(move |entry| {
+            let path = entry.path();
+            walk_within.as_ref().is_none_or(|(within, on_the_way)| {
+                on_the_way.contains(path) || path.ancestors().any(|above| within.contains(above))
+            }) && !(path != walk_root && walk_apart.contains(path))
+                && Self::ingest_walk_enters(entry, &walk_root, &layout, &walk_filters)
+        });
+        for entry in builder.build().flatten() {
+            let Some(file_type) = entry.file_type() else {
+                continue;
+            };
+            // The root may itself be a link to the checkout.
+            let is_folder = file_type.is_dir() || entry.depth() == 0;
+            if !asked(entry.path()) {
+                continue;
+            }
+            if is_folder {
+                if found.folders.len() >= most {
+                    found.complete = false;
+                    return found;
+                }
+                found.folders.insert(entry.into_path());
+            } else if within.is_some() && file_type.is_file() {
+                found.files.insert(entry.into_path());
+            }
+        }
+
+        let mut non_git_cache = NonGitIgnoreScanCache::default();
+        for relative in Self::git_tracked_relative_paths_within(root, within) {
+            let candidate = root.join(&relative);
+            let Some(folder) = candidate.parent() else {
+                continue;
+            };
+            if (within.is_none() && found.folders.contains(folder))
+                || !asked(&candidate)
+                || candidate
+                    .ancestors()
+                    .any(|above| apart.contains(above) && above != root)
+                || Self::tracked_file_for_scan(
+                    root,
+                    &candidate,
+                    &relative,
+                    &layout,
+                    &root_filters,
+                    &mut non_git_cache,
+                    &mut true,
+                ) != TrackedFileForScan::Eligible
+            {
+                continue;
+            }
+            for above in folder.ancestors() {
+                if !above.starts_with(root) || !asked(above) || found.folders.contains(above) {
+                    break;
+                }
+                if found.folders.len() >= most {
+                    found.complete = false;
+                    return found;
+                }
+                found.folders.insert(above.to_path_buf());
+            }
+            if within.is_some() {
+                found.files.insert(candidate);
+            }
+        }
+        found
     }
 
     /// Return whether `path` is the root of a separate repository nested in

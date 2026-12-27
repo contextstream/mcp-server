@@ -671,3 +671,96 @@ fn full_scan_and_targeted_ingest_agree_on_unlisted_extensions_and_rejections(
 
     Ok(())
 }
+
+/// A watcher watches the folders `ingest_folders` names and no other, so each
+/// file the full scan reads must be in one, and no folder it never enters may
+/// be named.
+#[test]
+fn ingest_folders_are_those_the_full_scan_reads_files_from(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    init_git_repo(root);
+    write_file(root, ".gitignore", "/custom/*\n/cache/\n");
+    write_file(root, ".contextstream/ignore", "/private/\n");
+    write_file(root, "docs/.contextignore", "drafts/\n");
+    for file in [
+        "top.txt",
+        "src/deep/er/a.rs",
+        "docs/a.md",
+        "docs/drafts/b.md",
+        "custom/conf/app/tracked.ini",
+        "custom/other/untracked.ini",
+        "cache/x/y.txt",
+        "private/tracked.md",
+        "target/debug/a.rs",
+        "web/node_modules/p/a.js",
+        "web/a.ts",
+        "clone/src/a.rs",
+        "packages/own/src/a.rs",
+    ] {
+        write_file(root, file, "text\n");
+    }
+    git_in(
+        root,
+        &["add", "-f", "custom/conf/app/tracked.ini", "private/tracked.md"],
+    );
+    init_git_repo(&root.join("clone"));
+
+    let none = std::collections::BTreeSet::new();
+    let names = |paths: &std::collections::BTreeSet<std::path::PathBuf>| -> Vec<String> {
+        let mut names: Vec<String> = paths
+            .iter()
+            .map(|path| path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        names.sort();
+        names
+    };
+
+    let whole = ContextStreamClient::ingest_folders(root, None, &none, 100);
+    assert!(whole.complete);
+    assert_eq!(
+        names(&whole.folders),
+        [
+            "", "custom", "custom/conf", "custom/conf/app", "docs", "packages", "packages/own",
+            "packages/own/src", "src", "src/deep", "src/deep/er", "web",
+        ]
+    );
+    let scanned = full_scan_paths(root)?;
+    assert!(scanned.iter().any(|path| path == "custom/conf/app/tracked.ini"));
+    for path in &scanned {
+        let folder = root.join(path).parent().unwrap().to_path_buf();
+        assert!(whole.folders.contains(&folder), "{path} is in no named folder");
+    }
+
+    // A checkout of its own is left out.
+    let own = std::collections::BTreeSet::from([root.join("packages/own")]);
+    let outer = ContextStreamClient::ingest_folders(root, None, &own, 100);
+    assert!(names(&outer.folders).contains(&"packages".to_string()));
+    assert!(!names(&outer.folders).iter().any(|name| name.starts_with("packages/")));
+
+    // Only a part, with its files, under the same rules.
+    let part = ["custom", "docs", "src/deep", "cache", "clone/src", "target"]
+        .iter()
+        .map(|name| root.join(name))
+        .collect();
+    let part = ContextStreamClient::ingest_folders(root, Some(&part), &none, 100);
+    assert_eq!(
+        names(&part.folders),
+        ["custom", "custom/conf", "custom/conf/app", "docs", "src/deep", "src/deep/er"]
+    );
+    assert_eq!(
+        names(&part.files),
+        [
+            "custom/conf/app/tracked.ini",
+            "docs/.contextignore",
+            "docs/a.md",
+            "src/deep/er/a.rs",
+        ]
+    );
+
+    // No more than asked for, and it says so.
+    let few = ContextStreamClient::ingest_folders(root, None, &none, 4);
+    assert_eq!((few.folders.len(), few.complete), (4, false));
+    Ok(())
+}

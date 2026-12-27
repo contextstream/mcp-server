@@ -165,6 +165,7 @@ pub use client::{
     ImportMemoryEventsParams,
     ImportSkillParams,
     IndexSettingsParams,
+    IngestFolders,
     IngestLocalParams,
     IngestProgressEvent,
     IngestRootLayout,

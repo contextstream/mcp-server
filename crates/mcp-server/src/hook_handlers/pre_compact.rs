@@ -260,7 +260,7 @@ async fn save_full_transcript(
         .await;
 
     match result {
-        Ok(r) if r.status().is_success() => SaveResult {
+        Ok(r) if mcp_client::http::taken(&r) => SaveResult {
             success: true,
             message: format!("Transcript saved ({} messages)", data.messages.len()),
         },
@@ -362,7 +362,7 @@ async fn save_snapshot(
         .await;
 
     match result {
-        Ok(r) if r.status().is_success() => SaveResult {
+        Ok(r) if mcp_client::http::taken(&r) => SaveResult {
             success: true,
             message: format!(
                 "Snapshot saved ({} files modified, {} recent requests)",

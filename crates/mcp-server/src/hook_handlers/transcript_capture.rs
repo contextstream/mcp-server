@@ -137,6 +137,10 @@ struct RecordedFailure {
 enum ApiAttemptError {
     NotFound,
     Retryable(String),
+    /// The API was not reached: no connection, a gateway without a server
+    /// behind it, or a web page in the API's place. It says nothing about the
+    /// message, which waits for as long as that lasts.
+    Unreached(String),
     /// The API's own answer that this account may not save here: it is not in
     /// the workspace, may only read it, or the workspace or project is gone.
     /// Every message of the session would be answered the same.
@@ -149,13 +153,17 @@ impl ApiAttemptError {
         match self {
             ApiAttemptError::NotFound => "HTTP 404 Not Found",
             ApiAttemptError::Retryable(msg)
+            | ApiAttemptError::Unreached(msg)
             | ApiAttemptError::Refused(msg)
             | ApiAttemptError::Permanent(msg) => msg.as_str(),
         }
     }
 
     fn is_retryable(&self) -> bool {
-        matches!(self, ApiAttemptError::Retryable(_))
+        matches!(
+            self,
+            ApiAttemptError::Retryable(_) | ApiAttemptError::Unreached(_)
+        )
     }
 }
 
@@ -1040,6 +1048,20 @@ fn record_delivery_failure(state_path: &Path, idempotency_key: &str, error: &str
     });
 }
 
+/// Note why a message still waits. The try is not counted against it.
+fn record_unreached(state_path: &Path, idempotency_key: &str, error: &str) {
+    eprintln!("contextstream transcript hook: messages wait to be saved: {error}");
+    let _ = with_locked_json(state_path, |state: &mut SessionTranscriptState| {
+        if let Some(item) = state
+            .pending
+            .iter_mut()
+            .find(|item| item.idempotency_key == idempotency_key)
+        {
+            item.last_error = Some(error.to_string());
+        }
+    });
+}
+
 /// Keep word of a refusal for the session's next prompt. The message stays in
 /// the queue and the try is not counted against it.
 fn record_refusal(state_path: &Path, destination: &str, error: &str) {
@@ -1075,6 +1097,10 @@ async fn drain_pending_messages(
         if let ApiAttemptError::Refused(msg) = err {
             refused = true;
             record_refusal(state_path, &destination, msg);
+            return;
+        }
+        if let ApiAttemptError::Unreached(msg) = err {
+            record_unreached(state_path, idempotency_key, msg);
             return;
         }
         if deadline_is_the_hooks && Instant::now() + HOOK_CUT_SLACK >= deadline {
@@ -1223,11 +1249,19 @@ fn is_retryable_status(status: StatusCode) -> bool {
 
 /// The error for an answer that is not a success. Only the API's own
 /// `FORBIDDEN` refuses the account: a firewall on the way answers 403 to one
-/// message for its text, and that message alone is given up.
+/// message for its text, and that message alone is given up after its tries.
 async fn failed_answer(what: &str, response: reqwest::Response) -> ApiAttemptError {
     let status = response.status();
     let msg = format!("{what} returned HTTP {}", status.as_u16());
-    if is_retryable_status(status) {
+    // A firewall's page about one message is a 403, but a moment of trouble on
+    // the way can answer the same for all: such a page counts as a try.
+    let page = mcp_client::http::is_web_page(&response);
+    if matches!(status.as_u16(), 502..=504 | 521..=523 | 530)
+        || page && (status.is_success() || status == StatusCode::NOT_FOUND)
+    {
+        return ApiAttemptError::Unreached(msg);
+    }
+    if is_retryable_status(status) || page && status == StatusCode::FORBIDDEN {
         return ApiAttemptError::Retryable(msg);
     }
     if status == StatusCode::FORBIDDEN {
@@ -1237,6 +1271,16 @@ async fn failed_answer(what: &str, response: reqwest::Response) -> ApiAttemptErr
         }
     }
     ApiAttemptError::Permanent(msg)
+}
+
+/// The error for a request that got no answer.
+fn failed_request(what: &str, err: &reqwest::Error) -> ApiAttemptError {
+    let msg = format!("{what} failed: {err}");
+    if err.is_connect() {
+        ApiAttemptError::Unreached(msg)
+    } else {
+        ApiAttemptError::Retryable(msg)
+    }
 }
 
 async fn run_with_retries<T, F, Fut>(deadline: Instant, mut op: F) -> Result<T, ApiAttemptError>
@@ -1308,9 +1352,9 @@ async fn find_session_transcript_id(
             .timeout(timeout)
             .send()
             .await
-            .map_err(|err| ApiAttemptError::Retryable(format!("GET /transcripts failed: {err}")))?;
+            .map_err(|err| failed_request("GET /transcripts", &err))?;
 
-        if !response.status().is_success() {
+        if !mcp_client::http::taken(&response) {
             return Err(failed_answer("GET /transcripts", response).await);
         }
 
@@ -1366,11 +1410,9 @@ async fn create_transcript_with_retries(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|err| {
-                    ApiAttemptError::Retryable(format!("POST /transcripts failed: {err}"))
-                })?;
+                .map_err(|err| failed_request("POST /transcripts", &err))?;
 
-            if !response.status().is_success() {
+            if !mcp_client::http::taken(&response) {
                 return Err(failed_answer("POST /transcripts", response).await);
             }
 
@@ -1413,6 +1455,7 @@ async fn append_message_with_retries(
         let payload = payload.clone();
         let idempotency_key = message.idempotency_key.clone();
         async move {
+            let what = format!("POST /transcripts/{transcript_id}/messages");
             let response = super::api_http_client()
                 .post(format!(
                     "{}/api/v1/transcripts/{}/messages",
@@ -1426,20 +1469,16 @@ async fn append_message_with_retries(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|err| {
-                    ApiAttemptError::Retryable(format!(
-                        "POST /transcripts/{transcript_id}/messages failed: {err}"
-                    ))
-                })?;
+                .map_err(|err| failed_request(&what, &err))?;
 
-            let status = response.status();
-            if status.is_success() {
+            if mcp_client::http::taken(&response) {
                 return Ok(());
             }
-            if status == StatusCode::NOT_FOUND {
+            if response.status() == StatusCode::NOT_FOUND
+                && !mcp_client::http::is_web_page(&response)
+            {
                 return Err(ApiAttemptError::NotFound);
             }
-            let what = format!("POST /transcripts/{transcript_id}/messages");
             Err(failed_answer(&what, response).await)
         }
     })
@@ -1546,7 +1585,8 @@ mod tests {
         send_user_prompt(&config, recorded, PROMPT_CAPTURE_BUDGET, false).await;
         let state = read_state_snapshot(&path);
         assert_eq!(state.pending.len(), 1);
-        assert_eq!(state.pending[0].attempts, 1);
+        assert!(state.pending[0].last_error.is_some(), "it was tried");
+        assert_eq!(state.pending[0].attempts, 0, "no server was reached");
         assert_eq!(state.pending[0].idempotency_key, "first");
         assert!(state.delivered_keys.is_empty());
     }

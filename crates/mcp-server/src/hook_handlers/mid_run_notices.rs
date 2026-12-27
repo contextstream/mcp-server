@@ -3490,7 +3490,7 @@ async fn mark_notices_delivered(
         .send()
         .await;
     match resp {
-        Ok(r) if r.status().is_success() => true,
+        Ok(r) if mcp_client::http::taken(&r) => true,
         Ok(r) if r.status().as_u16() == 404 => {
             // Older backend without batch mark: try per-notice /delivered with workspace_id.
             let ws_query = config

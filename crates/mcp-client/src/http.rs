@@ -40,6 +40,26 @@ pub fn client() -> reqwest::Client {
         .expect("an HTTP client with default settings")
 }
 
+/// Whether the answer is a web page. The API answers in JSON or with no body,
+/// so something else stands in its place: a parked domain, a captive portal, a
+/// proxy. Its status says nothing about the request.
+pub fn is_web_page(answer: &reqwest::Response) -> bool {
+    answer
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|kind| {
+            kind.trim_start()
+                .get(..9)
+                .is_some_and(|start| start.eq_ignore_ascii_case("text/html"))
+        })
+}
+
+/// Whether the API took the request.
+pub fn taken(answer: &reqwest::Response) -> bool {
+    answer.status().is_success() && !is_web_page(answer)
+}
+
 #[derive(Debug)]
 enum Source {
     File(PathBuf),

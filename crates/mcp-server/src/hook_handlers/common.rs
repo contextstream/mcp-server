@@ -1267,7 +1267,7 @@ pub async fn update_task_status(
         .await;
 
     match response {
-        Ok(resp) => resp.status().is_success(),
+        Ok(resp) => mcp_client::http::taken(&resp),
         Err(_) => false,
     }
 }

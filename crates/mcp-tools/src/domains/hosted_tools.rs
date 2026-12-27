@@ -272,6 +272,8 @@ impl Read {
 
     fn from_answer(answer: &HostedToolsAnswer) -> Self {
         match answer.status {
+            // A web page in the API's place is no catalog without tools.
+            200..=299 if answer.data.is_string() => Self::Unreachable,
             200..=299 => Self::Known {
                 tools: Arc::new(parse_catalog(&answer.data)),
                 speculative_checks: parse_speculative_checks(&answer.data),

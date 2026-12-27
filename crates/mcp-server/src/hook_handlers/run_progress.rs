@@ -2312,6 +2312,7 @@ async fn send(config: &ApiConfig, body: &Value) -> Sent {
         .send()
         .await;
     match response {
+        Ok(response) if mcp_client::http::is_web_page(&response) => Sent::Retry,
         Ok(response) if response.status().is_success() => {
             // The API wraps its answer: `{success, data}`.
             let answer: Value = response.json().await.unwrap_or(Value::Null);

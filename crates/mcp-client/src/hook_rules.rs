@@ -365,9 +365,7 @@ pub fn request_id(answer: &reqwest::Response) -> Option<String> {
 impl Client<'_> {
     /// The answer to a request the server took.
     pub async fn post(&self, url: &str, body: &impl Serialize) -> Option<reqwest::Response> {
-        self.answer(url, body)
-            .await
-            .filter(|answer| answer.status().is_success())
+        self.answer(url, body).await.filter(crate::http::taken)
     }
 
     /// The server's answer, whatever its status.

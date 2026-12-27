@@ -241,6 +241,10 @@ fn a_catalog_answer_is_read_as_it_means() {
         data: data.clone(),
         body: data,
     };
+    assert!(matches!(
+        Read::from_answer(&answer(200, json!("<!doctype html><title>Parked</title>"))),
+        Read::Unreachable
+    ));
     match Read::from_answer(&answer(200, json!({"tools": [echo_definition("api")]}))) {
         Read::Known { tools, .. } => assert_eq!(tools.len(), 1),
         other => panic!("{other:?}"),

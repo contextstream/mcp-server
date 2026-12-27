@@ -5,7 +5,8 @@
 //! under its home (the installation state the first request writes, a
 //! mapping, a cache) stays out of the home the run was started with. The
 //! unit tests include this module under `cfg(test)`; an integration test
-//! binary includes it by its path.
+//! binary includes it by its path. The folder is removed when the process ends,
+//! after failed tests as well.
 
 use std::io::Write;
 
@@ -21,6 +22,16 @@ pub const TEST_HOME_MARK: &str = "CONTEXTSTREAM_TEST_HOME";
 extern "C" fn take_a_test_home() {
     if std::env::var_os(TEST_HOME_MARK).is_some() {
         return;
+    }
+    // A cargo that a test starts finds the toolchain that is there, instead of
+    // downloading one into the new home.
+    if let Some(real) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        for (name, folder) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+            let folder = std::path::Path::new(&real).join(folder);
+            if std::env::var_os(name).is_none() && folder.is_dir() {
+                std::env::set_var(name, folder);
+            }
+        }
     }
     let home = match tempfile::Builder::new()
         .prefix("contextstream-test-home-")
@@ -38,6 +49,26 @@ extern "C" fn take_a_test_home() {
     std::env::set_var("HOME", &home);
     std::env::set_var("USERPROFILE", &home);
     std::env::set_var(TEST_HOME_MARK, &home);
+    let _ = TAKEN.set((std::process::id(), home));
+    // SAFETY: `atexit` is the C library's own, which std links on each of
+    // these platforms, and the function it gets lives as long as the process.
+    unsafe { atexit(remove_the_test_home) };
+}
+
+/// The process that took a home, and the home.
+static TAKEN: std::sync::OnceLock<(u32, std::path::PathBuf)> = std::sync::OnceLock::new();
+
+extern "C" {
+    fn atexit(at_exit: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// Removes the home this very process took; a fork of it leaves it alone.
+extern "C" fn remove_the_test_home() {
+    if let Some((process, home)) = TAKEN.get() {
+        if *process == std::process::id() {
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
 }
 
 /// [`take_a_test_home`], run by the loader before `main`.

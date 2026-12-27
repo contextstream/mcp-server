@@ -994,6 +994,7 @@ mod tests {
                 hints: command_hints::Hints {
                     argument: "command".to_string(),
                     cwd_argument: Some("cwd".to_string()),
+                    never: Vec::new(),
                     patterns: vec![
                         r#"^(cd (?:[A-Za-z0-9_-]|\.[A-Za-z0-9_/-])(?:[A-Za-z0-9_/-]|\.[A-Za-z0-9_/-])*\.? && )?([A-Z][A-Z0-9_]*=(?:[A-Za-z0-9._:@+,=/-]+|"[A-Za-z0-9._:@+,=/ -]+") )*(timeout [0-9]{1,5}[smh]? )?(cargo (check|clippy|test)( [A-Za-z0-9=:,._/+-]+)*)( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"#.to_string(),
                     ],

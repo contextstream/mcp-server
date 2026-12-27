@@ -127,13 +127,18 @@ fn a_catalog_and_a_shell_line_each_compile_every_hint_at_most_once() {
 fn the_matcher_keeps_order_and_checks_patterns_beyond_its_storage_limit() {
     let mut first = tool();
     first.hints.patterns = vec!["[".into(), "^early$".into(), "^shared$".into()];
+    // Half of the storage is this tool's, and the other half ends just before the next one's `late`.
+    first
+        .hints
+        .patterns
+        .resize(RETAINED_PATTERNS / 2, "^no$".into());
     let mut second = tool();
     second.name = "second".into();
     second.hints.patterns = vec!["^shared$".into(), "^other$".into()];
     second
         .hints
         .patterns
-        .resize(RETAINED_PATTERNS, "^no$".into());
+        .resize(RETAINED_PATTERNS / 2, "^no$".into());
     second.hints.patterns.push("^late$".into());
     second
         .hints
@@ -160,6 +165,159 @@ fn the_matcher_keeps_order_and_checks_patterns_beyond_its_storage_limit() {
     assert_eq!(b.matcher().tool_for("shared").unwrap().name, "second");
     assert_eq!(matcher.tool_for("late").unwrap().name, "second");
     assert!(matcher.tool_for("past-limit").is_none());
+}
+
+/// [`definition`] with a list of what is not the tool's.
+fn definition_with_never(never: Value) -> Value {
+    let mut definition = definition();
+    definition["command_hints"]["never"] = never;
+    definition
+}
+
+#[test]
+fn a_command_the_tool_does_not_take_after_all_is_not_its() {
+    let never = json!(["^cargo check .*--fix", " --watch( |$)"]);
+    let hints = Hints::from_definition(&definition_with_never(never)).unwrap();
+    for yes in ["cargo check", "cargo check --all", "cargo test --watching"] {
+        assert!(hints.matches(yes), "{yes:?}");
+    }
+    for no in [
+        "cargo check --fix",
+        "cargo check --all --fix",
+        // As trimmed, like the patterns.
+        "  cargo test --watch  ",
+        "cargo test --watch --lib",
+        // What no pattern takes stays so.
+        "cargo build --watching",
+    ] {
+        assert!(!hints.matches(no), "{no:?}");
+    }
+    // Without the list, or with an empty one, the patterns alone say it.
+    for definition in [definition(), definition_with_never(json!([]))] {
+        let hints = Hints::from_definition(&definition).unwrap();
+        assert!(hints.never.is_empty());
+        assert!(hints.matches("cargo check --fix"));
+    }
+}
+
+#[test]
+fn an_entry_of_never_that_cannot_be_used_is_left_out_and_the_hints_stay() {
+    let long = "x".repeat(MAX_PATTERN_LEN + 1);
+    for (never, kept) in [
+        (json!("--fix"), vec![]),
+        (json!({"a": 1}), vec![]),
+        (
+            json!(["(", 7, "", "a(?=b)", long, " --fix$"]),
+            vec![" --fix$"],
+        ),
+        // What it finds in an everyday command takes nothing from anybody.
+        (json!(["."]), vec!["."]),
+    ] {
+        let hints = Hints::from_definition(&definition_with_never(never.clone())).unwrap();
+        assert_eq!(hints.never, kept, "{never}");
+        assert_eq!(hints.patterns.len(), 2, "{never}");
+    }
+    let many: Vec<String> = (0..100).map(|i| format!("^cmd{i}$")).collect();
+    let hints = Hints::from_definition(&definition_with_never(json!(many))).unwrap();
+    assert_eq!(hints.never.len(), MAX_PATTERNS);
+}
+
+#[test]
+fn never_is_kept_in_the_file_and_a_file_without_it_is_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("hints.json");
+    let (id, api) = ("local:aaaa", "https://api.example.com");
+    let plain = Cache::new(id, api, vec![tool()]);
+    // A file of a version that knew no such list has no word of it, and neither has one with an empty list.
+    assert!(!serde_json::to_string(&plain).unwrap().contains("never"));
+    assert!(write_to(&path, &plain).unwrap());
+    assert!(read_from(&path, id, api)
+        .unwrap()
+        .tool_for("cargo check --fix")
+        .is_some());
+    // The same patterns with another list are other hints: they are written at once.
+    let mut with = tool();
+    with.hints.never = vec![" --fix$".into()];
+    assert!(write_to(&path, &Cache::new(id, api, vec![with.clone()])).unwrap());
+    let read = read_from(&path, id, api).unwrap();
+    assert_eq!(read.tools, vec![with]);
+    assert!(read.tool_for("cargo check --fix").is_none());
+    assert!(read.tool_for("cargo check").is_some());
+}
+
+#[test]
+fn never_is_asked_only_of_what_a_pattern_takes_and_compiled_once() {
+    let mut tool = tool();
+    tool.hints.never = vec![" --fix$".into(), " --watch$".into()];
+    let cache = Cache::new("id", "https://api.example", vec![tool]);
+    let matcher = cache.matcher();
+    BUILDS.set(0);
+    assert!(matcher.tool_for("git status").is_none());
+    assert_eq!(BUILDS.get(), 2, "the patterns alone");
+    assert!(matcher.tool_for("cargo check --fix").is_none());
+    assert_eq!(BUILDS.get(), 3, "and the first of the others");
+    for _ in 0..3 {
+        assert!(matcher.tool_for("cargo check").is_some());
+        assert!(matcher.tool_for("cargo check --watch").is_none());
+    }
+    assert_eq!(BUILDS.get(), 4, "each of the four once");
+}
+
+/// A slot of the matcher stands for one expression by its place: with lists that are asked only
+/// sometimes, and more of them than there are slots, a lookup still says what a single one says.
+#[test]
+fn the_matcher_says_what_a_single_lookup_says_whatever_was_asked_before() {
+    let words = ["a", "b", "c", "d"];
+    let lines: Vec<String> = words
+        .iter()
+        .flat_map(|x| words.iter().map(move |y| format!("{x} {y}")))
+        .collect();
+    // A small generator with a fixed start: the same lists in every run.
+    let mut state = 7_u64;
+    let mut roll = |most: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % most
+    };
+    let mut refused = 0;
+    for round in 0..60 {
+        let tools: Vec<CachedTool> = (0..3)
+            .map(|at| {
+                let mut one = tool();
+                one.name = format!("tool{at}");
+                let mut list = |most: u64| -> Vec<String> {
+                    (0..roll(most))
+                        .map(|_| match roll(3) {
+                            0 => format!("^{} ", words[roll(4) as usize]),
+                            1 => format!(" {}$", words[roll(4) as usize]),
+                            _ => "^no$".to_string(),
+                        })
+                        .collect()
+                };
+                one.hints.patterns = list(40);
+                one.hints.never = list(12);
+                one
+            })
+            .collect();
+        let cache = Cache::new("id", "https://api.example", tools);
+        let matcher = cache.matcher();
+        for _ in 0..2 {
+            for line in &lines {
+                let single = cache.tool_for(line);
+                refused += usize::from(single.is_none());
+                assert_eq!(
+                    matcher.tool_for(line).map(|tool| &tool.name),
+                    single.map(|tool| &tool.name),
+                    "round {round}, {line:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        refused > 100,
+        "{refused} lookups found no tool: the lists refuse too little to show anything"
+    );
 }
 
 #[test]

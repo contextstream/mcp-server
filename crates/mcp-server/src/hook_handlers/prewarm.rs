@@ -602,6 +602,7 @@ mod tests {
             hints: command_hints::Hints {
                 argument: "command".into(),
                 cwd_argument: Some("cwd".into()),
+                never: Vec::new(),
                 patterns: vec!["^cargo check$".into()],
             },
         }

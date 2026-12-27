@@ -130,6 +130,7 @@ fn a_tool_takes_slowcheck(home: &Path, api_url: &str) {
             hints: Hints {
                 argument: "command".to_string(),
                 cwd_argument: None,
+                never: Vec::new(),
                 patterns: vec!["^slowcheck( |$)".to_string()],
             },
         }],

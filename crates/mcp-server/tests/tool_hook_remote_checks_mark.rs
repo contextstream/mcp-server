@@ -36,6 +36,7 @@ fn hints(home: &Path, tools: usize) {
                 hints: Hints {
                     argument: "command".to_string(),
                     cwd_argument: None,
+                    never: Vec::new(),
                     patterns: vec![format!("^check{index}( |$)")],
                 },
             })

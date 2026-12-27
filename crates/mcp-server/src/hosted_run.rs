@@ -3446,6 +3446,7 @@ mod tests {
         let hints = command_hints::Hints {
             argument: "command".to_string(),
             cwd_argument: None,
+            never: Vec::new(),
             patterns: vec!["^x$".to_string()],
         };
         let mut cached = CachedTool {

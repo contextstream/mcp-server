@@ -793,6 +793,7 @@ mod tests {
             hints: command_hints::Hints {
                 argument: "command".into(),
                 cwd_argument: None,
+                never: Vec::new(),
                 patterns: vec![],
             },
         });
@@ -825,6 +826,7 @@ mod tests {
         let hints = command_hints::Hints {
             argument: "command".into(),
             cwd_argument: Some("cwd".into()),
+            never: Vec::new(),
             patterns: vec!["^cargo (check|clippy|test)( .*)?$".into()],
         };
         let cmds = select_speculative_commands(
@@ -1109,6 +1111,7 @@ mod tests {
         let hints = command_hints::Hints {
             argument: "command".into(),
             cwd_argument: Some("cwd".into()),
+            never: Vec::new(),
             patterns: vec!["^go (vet|test)( .*)?$".into()],
         };
 

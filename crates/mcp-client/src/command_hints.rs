@@ -2,12 +2,15 @@
 //! run, so that an editor hook can send those commands to it.
 //!
 //! A definition may carry
-//! `"command_hints": {"argument": "command", "cwd_argument": "cwd", "patterns": ["^…", …]}`:
+//! `"command_hints": {"argument": "command", "cwd_argument": "cwd", "patterns": ["^…", …], "never": ["…", …]}`:
 //! the name of the argument that takes the command, the name of the argument
-//! that takes a folder (optional), and regular expressions (Rust `regex`
-//! syntax, case-sensitive) of the commands the tool takes. A hint is only a
-//! hint: the service may still decline, and the command then runs where it
-//! would have run.
+//! that takes a folder (optional), regular expressions (Rust `regex` syntax,
+//! case-sensitive) of the commands the tool takes, and expressions of the
+//! same kind (optional) for the ones among those that it does not take after
+//! all. This syntax cannot say "but not with `--write`" inside a pattern, so a
+//! line that a `never` finds anything in is not the tool's, whatever the
+//! patterns say. A hint is only a hint: the service may still decline, and the
+//! command then runs where it would have run.
 //!
 //! The server and the run command write hints to a file under
 //! `~/.contextstream` for the editor hook, which must answer without a network
@@ -146,6 +149,9 @@ pub struct Hints {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd_argument: Option<String>,
     pub patterns: Vec<String>,
+    /// A command that one of these finds anything in is not the tool's, though a pattern takes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never: Vec<String>,
 }
 
 fn argument_name(value: Option<&Value>) -> Option<String> {
@@ -167,15 +173,7 @@ impl Hints {
         let argument = argument_name(hints.get("argument"))?;
         let cwd_argument = argument_name(hints.get("cwd_argument"));
         let mut patterns = Vec::new();
-        for (pattern, compiled) in hints
-            .get("patterns")?
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|pattern| !pattern.is_empty() && pattern.len() <= MAX_PATTERN_LEN)
-            .filter_map(|pattern| compile(pattern).map(|re| (pattern, re)))
-            .take(MAX_PATTERNS)
-        {
+        for (pattern, compiled) in usable(hints.get("patterns")?.as_array()?) {
             // Check the everyday commands while the compiled expression is in hand.
             if EVERYDAY_COMMANDS.iter().any(|cmd| compiled.is_match(cmd)) {
                 return None;
@@ -185,30 +183,63 @@ impl Hints {
         if patterns.is_empty() {
             return None;
         }
+        // One of these that cannot be used costs a call that the service declines, and no more.
+        let never = hints
+            .get("never")
+            .and_then(Value::as_array)
+            .map(|never| usable(never).map(|(pattern, _)| pattern.to_owned()))
+            .into_iter()
+            .flatten()
+            .collect();
         Some(Hints {
             argument,
             cwd_argument,
             patterns,
+            never,
         })
     }
 
     /// Whether `command` (as the caller typed it, trimmed here) is one the tool takes.
     pub fn matches(&self, command: &str) -> bool {
-        self.matches_with(command, |pattern, line| {
+        self.matches_with(command, |_, pattern, line| {
             compile(pattern).is_some_and(|re| re.is_match(line))
         })
     }
 
-    fn matches_with(&self, command: &str, mut accepts: impl FnMut(&str, &str) -> bool) -> bool {
+    /// [`Hints::matches`] with `finds` asked whether an expression finds anything in the command. It is told which
+    /// one by its place among [`Hints::expressions`].
+    fn matches_with(
+        &self,
+        command: &str,
+        mut finds: impl FnMut(usize, &str, &str) -> bool,
+    ) -> bool {
         let command = command.trim();
         if command.is_empty() || command.len() > MAX_COMMAND_LEN {
             return false;
         }
-        self.patterns
-            .iter()
-            .take(MAX_PATTERNS)
-            .any(|pattern| accepts(pattern, command))
+        let patterns = self.patterns.len().min(MAX_PATTERNS);
+        let mut any = |list: &[String], from: usize| {
+            list.iter()
+                .take(MAX_PATTERNS)
+                .enumerate()
+                .any(|(at, pattern)| finds(from + at, pattern, command))
+        };
+        any(&self.patterns, 0) && !any(&self.never, patterns)
     }
+
+    /// How many expressions a lookup may ask: the patterns, then the ones for what is not the tool's.
+    fn expressions(&self) -> usize {
+        self.patterns.len().min(MAX_PATTERNS) + self.never.len().min(MAX_PATTERNS)
+    }
+}
+
+/// The expressions of `list` that can be used, compiled: a definition's others are left out.
+fn usable(list: &[Value]) -> impl Iterator<Item = (&str, regex::Regex)> {
+    list.iter()
+        .filter_map(Value::as_str)
+        .filter(|pattern| !pattern.is_empty() && pattern.len() <= MAX_PATTERN_LEN)
+        .filter_map(|pattern| compile(pattern).map(|re| (pattern, re)))
+        .take(MAX_PATTERNS)
 }
 
 #[cfg(test)]
@@ -296,9 +327,9 @@ impl Cache {
     }
 }
 
-/// A bound on retained expressions across all tools in one call. Patterns
+/// A bound on retained expressions across all tools in one call. Expressions
 /// past the bound are still checked, just as in a single lookup.
-const RETAINED_PATTERNS: usize = 32;
+const RETAINED_PATTERNS: usize = 64;
 
 pub struct Matcher<'a> {
     cache: &'a Cache,
@@ -306,19 +337,23 @@ pub struct Matcher<'a> {
 }
 
 impl<'a> Matcher<'a> {
-    /// Same order and limits as `Cache::tool_for`. Each lookup visits a prefix
-    /// of the same immutable pattern list, so a slot always names one pattern.
+    /// Same order and limits as `Cache::tool_for`. The slots follow the tools'
+    /// expressions in their order, and that list does not change while the
+    /// matcher lives, so a slot always names one expression.
     pub fn tool_for(&self, command: &str) -> Option<&'a CachedTool> {
-        let mut slots = self.slots.iter();
+        let mut before = 0;
         self.cache.tools.iter().find(|tool| {
-            tool.hints
-                .matches_with(command, |pattern, line| match slots.next() {
+            let first = before;
+            before += tool.hints.expressions();
+            tool.hints.matches_with(command, |at, pattern, line| {
+                match self.slots.get(first + at) {
                     Some(slot) => slot
                         .get_or_init(|| compile(pattern))
                         .as_ref()
                         .is_some_and(|re| re.is_match(line)),
                     None => compile(pattern).is_some_and(|re| re.is_match(line)),
-                })
+                }
+            })
         })
     }
 }

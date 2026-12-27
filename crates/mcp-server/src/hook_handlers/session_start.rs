@@ -1953,6 +1953,7 @@ mod tests {
                 hints: mcp_client::command_hints::Hints {
                     argument: "command".to_string(),
                     cwd_argument: None,
+                    never: Vec::new(),
                     patterns: vec!["^npm test$".to_string()],
                 },
             }],

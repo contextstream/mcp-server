@@ -3758,10 +3758,11 @@ pub fn hooks_deliver_notices_in(cwd: &Path, within: Duration) -> bool {
     hooks_deliver_notices_for_session(cwd, None, within)
 }
 
-/// True when hooks running in `cwd` for `session_id` (or any session in `cwd`
-/// when `session_id` is `None`) handled mid-run notices within `within`.
-/// Checking `session_id` prevents Session A's hooks in `/repo` from silencing
-/// Session B's stdio MCP fallback in the same `/repo`.
+/// True when hooks running for `session_id` (or for any session in `cwd` when
+/// `session_id` is `None`) handled mid-run notices within `within`. A session's
+/// own hooks count wherever it works now; the folder decides only where they
+/// named no session. Checking `session_id` prevents Session A's hooks in
+/// `/repo` from silencing Session B's stdio MCP fallback in the same `/repo`.
 pub fn hooks_deliver_notices_for_session(
     cwd: &Path,
     session_id: Option<&str>,
@@ -3791,28 +3792,19 @@ pub fn hooks_deliver_notices_for_session(
         let Some(state) = read_session_entry(&path) else {
             return false;
         };
-        let cwd_matches = state
-            .cwd
-            .as_deref()
-            .is_some_and(|hook_cwd| hook_cwd.trim_end_matches(['/', '\\']) == wanted);
-        if !cwd_matches {
-            return false;
-        }
-        match wanted_sid {
-            None => true,
-            Some(sid) => {
-                // Match if the hook state belongs to this session (either host
-                // or linked api session id). A state file explicitly tagged for
-                // a *different* session must NOT silence this session.
-                let has_any_id = state.host_session_id.is_some() || state.api_session_id.is_some();
-                if !has_any_id {
-                    true
-                } else {
-                    state.host_session_id.as_deref() == Some(sid)
-                        || state.api_session_id.as_deref() == Some(sid)
-                }
+        // The hook state belongs to a session by its host or its linked api
+        // session id. A state file explicitly tagged for a *different* session
+        // must NOT silence this session.
+        let ids = [&state.host_session_id, &state.api_session_id];
+        if let Some(sid) = wanted_sid {
+            if ids.iter().any(|id| id.is_some()) {
+                return ids.iter().any(|id| id.as_deref() == Some(sid));
             }
         }
+        state
+            .cwd
+            .as_deref()
+            .is_some_and(|hook_cwd| hook_cwd.trim_end_matches(['/', '\\']) == wanted)
     })
 }
 
@@ -6531,6 +6523,19 @@ mod tests {
                 "Session A hooks in /repo must not silence Session B in /repo"
             );
             assert!(hooks_deliver_notices_for_session(cwd_path, None, window));
+
+            // The session went on in another folder than its server's.
+            let elsewhere = Path::new("/repo/another-dir");
+            for own in ["session-alpha", "api-alpha"] {
+                assert!(hooks_deliver_notices_for_session(
+                    elsewhere,
+                    Some(own),
+                    window
+                ));
+            }
+            for other in [Some("session-beta"), None] {
+                assert!(!hooks_deliver_notices_for_session(elsewhere, other, window));
+            }
         });
     }
 }

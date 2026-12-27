@@ -21,5 +21,6 @@ pub use checkout_identity::{
     ValidatedCheckoutBinding,
 };
 pub use manager::{
-    ChildProjectInfo, ProjectRelationKind, RelatedProjectInfo, SessionManager, SessionState,
+    ChildProjectInfo, Conversation, ProjectRelationKind, RelatedProjectInfo, SessionManager,
+    SessionState,
 };

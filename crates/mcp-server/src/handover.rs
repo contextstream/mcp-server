@@ -20,7 +20,7 @@
 
 use crate::transport::stdio_peer::ClientLine;
 use mcp_client::ContextStreamClient;
-use mcp_session::{SessionManager, SessionState};
+use mcp_session::{Conversation, SessionManager, SessionState};
 use mcp_tools::domains::progress::KeptRuns;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -106,6 +106,10 @@ pub(crate) struct Note {
     /// The session, and a digest of the credential it belongs to.
     #[serde(deserialize_with = "or_nothing")]
     session: Option<SessionState>,
+    /// The session that the calls of a client belong to which keeps no state
+    /// between them.
+    #[serde(deserialize_with = "or_nothing")]
+    conversation: Option<Conversation>,
     #[serde(deserialize_with = "or_nothing")]
     credential: Option<String>,
     /// The session is in a folder where ContextStream is off.
@@ -145,6 +149,7 @@ impl Note {
             process: std::process::id(),
             written_at: now(),
             session: state.initialized.then_some(state),
+            conversation: session.kept_conversation(),
             credential: credential_digest(client).await,
             refused: crate::active_gate::current().is_some_and(|gate| gate.session_was_refused()),
             runs: mcp_tools::domains::progress::kept_runs(),
@@ -201,6 +206,9 @@ impl Note {
             return;
         }
         mcp_tools::domains::progress::resume_runs(self.runs);
+        if let Some(conversation) = self.conversation {
+            session.resume_conversation(conversation);
+        }
         if let Some(state) = self.session {
             session.resume(state).await;
         }
@@ -385,6 +393,9 @@ mod tests {
         let mut note = Note::of_session(&client, &session).await;
         note.handshake = handshake();
         note.next_request = 7;
+        assert_eq!(note.conversation, None);
+        session.note_conversation(Some("cs-1")).await;
+        note.conversation = session.kept_conversation();
         let text = serde_json::to_string(&note).expect("text");
         assert!(!text.contains("not-a-real-key"), "{text}");
 
@@ -401,6 +412,7 @@ mod tests {
             serde_json::to_value(&after).expect("state")
         );
         assert!(after.initialized);
+        assert_eq!(new_session.conversation().as_deref(), Some("cs-1"));
         assert_eq!(new_session.save_choice(None).await.save(), Some(false));
         let config = new_client.config().await;
         assert_eq!(config.default_workspace_id, Some(workspace));
@@ -411,6 +423,7 @@ mod tests {
     async fn a_session_is_not_gone_on_with_under_another_login() {
         let (client, session) = signed_in_with("not-a-real-key");
         begin(&session).await;
+        session.note_conversation(Some("cs-1")).await;
         let note = passed_on(Note::of_session(&client, &session).await);
 
         let (new_client, new_session) = signed_in_with("not-a-real-key-either");
@@ -418,6 +431,7 @@ mod tests {
         let after = new_session.state().await;
         assert!(!after.initialized);
         assert_eq!((after.workspace_id, after.project_id), (None, None));
+        assert_eq!(new_session.conversation(), None);
     }
 
     /// What its refused `init` showed, the new program cannot know.

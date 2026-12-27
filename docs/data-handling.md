@@ -745,6 +745,10 @@ headers say:
   spaces allowed, such as "Lead Architect"; else the name) and the role the title says, such as `architect`.
 - **From the hooks also:** the client (`claude`, `codex`), its own session id, and the last name of the working folder,
   whose path these requests already carried.
+- **From the local server also:** the client's own session id, as the hooks send it, where the client says it. Codex
+  says it in each call. Claude Code gives it to the server in `CLAUDE_CODE_SESSION_ID`; which session it is in after a
+  `/clear` or a `/resume` the server reads in `~/.contextstream/process-sessions/`, where the hooks write it. So the
+  hooks and the server are one agent on the Agent Hub.
 
 You see your own agents and machines. A teammate sees them only where the workspace has turned team coordination on and
 you take part in it; your coordination preferences there also keep the machine's name to yourself.
@@ -842,6 +846,7 @@ key or a token. Only `active.json` and `active-account.json` are part of the con
 | `quiet-sessions/` | One empty file for each session of another client than Claude Code whose folder was linked at its start, named by the first 32 hex characters of the SHA-256 of the client's session id; removed after seven days | Session start |
 | `linking/` | A marker named like the digests above while a session start links a folder, kept up to 5 s | Session start |
 | `session-folders/` | For each Claude Code process, the folder of its first session start (a startup or a resume), as a full path (`{"folder": …}`), for the connect command. Named by the first 32 hex characters of the SHA-256 of the process anchor (the messaging socket's path and file identity); one untouched for a week is removed when another is made. Not written on Windows, where Claude Code names no process | Session start, in on and off folders |
+| `process-sessions/` | For each Claude Code process, the id of the session it is in (`{"session": …}`), so that its local server names the same session as its hooks. Named by the same digest; one untouched for a week is removed when another is made. Not written on Windows | Session start and prompts, in on folders |
 | `connection-answers/` | For each Claude Code process that connected while its folder was off: the header's word (`off`, `on` or `default`), when, and the folder decided for, as a full path. Named by the same digest; removed when the process ends, and one untouched for a week is removed when another is made | `hook mcp-headers` |
 | `connected-off/` | For each Claude Code session that started or resumed in an off folder: that folder as a full path, the name of its process's answer, Claude Code's process id, the advice told, and the answers it was given the start text for or called a tool under. Named by the first 32 hex characters of the SHA-256 of the session id; removed when the process ends, and one untouched for a week is removed when another is made | Session start, the hooks of an on folder, session end |
 | `rules-turned-off.json` | Each rules file `off` changed in a folder: its path, and its text before and after (`null` when `off` removed it), by folder, so that `on` puts it back byte for byte; at most 200 folders, and files up to 1 MiB. A folder's entry is removed by `on`, and the file when it is empty | `off`, `on` |

@@ -352,7 +352,7 @@ pub(super) fn prune(dir: &Path) {
 
 /// Touch a file of a session that is still without its tools, at most once
 /// a day, so that pruning leaves it while the session lives.
-fn freshen(path: &Path) {
+pub(super) fn freshen(path: &Path) {
     if age_of(path).is_some_and(|age| age > FRESHEN_AFTER) {
         let _ = std::fs::File::options()
             .write(true)

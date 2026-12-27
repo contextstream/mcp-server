@@ -52,6 +52,7 @@ pub mod post_tool_use_failure;
 pub mod pre_compact;
 pub mod pre_tool_use;
 pub(crate) mod prewarm;
+pub(crate) mod process_session;
 pub(crate) mod prompt_state;
 mod resume_intent;
 pub(crate) mod run_progress;
@@ -951,7 +952,17 @@ pub async fn dispatch_hook(name: &str) -> Result<()> {
             }
         }
     }
-    // On in this folder. A session whose connection lists no ContextStream
+    // On in this folder. The local server of this session, where it has one,
+    // reads here which session it works for (`process_session`).
+    if matches!(
+        name,
+        "session-start" | "session-init" | "user-prompt-submit"
+    ) {
+        if let Some(input) = &hook_folder.input {
+            process_session::heard(input);
+        }
+    }
+    // A session whose connection lists no ContextStream
     // tool (it connected while it was off) is denied and advised nothing; one
     // whose connection lists them again is given the start text it missed.
     if let (Some(OffAnswer::EmptyJson), Some(input)) = (off_answer(name), &hook_folder.input) {

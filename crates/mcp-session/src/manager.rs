@@ -482,6 +482,9 @@ const START_UNREACHABLE_BACKOFF: Duration = Duration::from_secs(30);
 /// new one would find the same.
 #[derive(PartialEq)]
 struct StartBasis {
+    /// The client's own id of the session the call came from
+    /// ([`host_session_id`]).
+    host: Option<String>,
     folder_path: Option<String>,
     /// The workspace and project the folder's files link it to.
     linked: Option<(Uuid, Option<Uuid>)>,
@@ -498,6 +501,21 @@ struct KeptStart {
     state: SessionState,
     cached_workspace: Option<CachedMapping>,
     at: Instant,
+}
+
+/// The session that the calls of a client belong to
+/// ([`SessionManager::note_conversation`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    /// The client's own id of the session, where it is known
+    /// ([`host_session_id`]).
+    host: Option<String>,
+    session_id: String,
+}
+
+/// The session the call in hand comes from, as its client names it.
+fn host_session_id() -> Option<String> {
+    mcp_client::host_session::current().map(|host| host.id)
 }
 
 /// Session manager for tracking session state.
@@ -530,6 +548,8 @@ pub struct SessionManager {
     /// See [`Self::keep_start`]. Only the stdio transport uses it: one
     /// process, one person.
     start: Arc<std::sync::Mutex<Option<KeptStart>>>,
+    /// See [`Self::note_conversation`]. Only the stdio transport uses it.
+    conversation: Arc<std::sync::Mutex<Option<Conversation>>>,
     /// When an automatic session start last could not reach the API.
     start_unreachable_at: Arc<std::sync::Mutex<Option<Instant>>>,
     client: ContextStreamClient,
@@ -547,6 +567,7 @@ impl SessionManager {
             opened: Arc::default(),
             restores: Arc::default(),
             start: Arc::default(),
+            conversation: Arc::default(),
             start_unreachable_at: Arc::default(),
             client,
             config: Arc::new(RwLock::new(config)),
@@ -572,6 +593,7 @@ impl SessionManager {
         };
         let config = self.client.config().await;
         StartBasis {
+            host: host_session_id(),
             folder_path: folder_path.map(str::to_string),
             linked,
             default_workspace_id: config.default_workspace_id,
@@ -622,6 +644,59 @@ impl SessionManager {
         *self.state_for_current().write().await = state;
         *self.cached_workspace_for_current().write().await = cached_workspace;
         true
+    }
+
+    /// The call in hand belongs to the session `named`, else to the one the
+    /// API gave its state: what `init` opened, or an automatic start. Later
+    /// automatic starts go on with it ([`Self::conversation`]). An id that
+    /// this process made up itself is no session of the API's.
+    ///
+    /// Over MCP 2026-07-28 no state lasts from one call to the next, and each
+    /// automatic start opened a session of its own. The API heard of one
+    /// agent under more and more ids, and each that nothing tied to the
+    /// others stood on the Agent Hub as another agent.
+    ///
+    /// Only for a transport that serves one person per process (stdio).
+    pub async fn note_conversation(&self, named: Option<&str>) {
+        let session_id = match named.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(named) => Some(named.to_string()),
+            None => self.state().await.api_session_id,
+        };
+        let Some(session_id) = session_id.filter(|id| id.len() <= 255) else {
+            return;
+        };
+        let host = host_session_id();
+        // What the last automatic start found is given on under this id.
+        if let Some(kept) = unpoisoned(&self.start)
+            .as_mut()
+            .filter(|kept| kept.basis.host == host)
+        {
+            kept.state.session_id = Some(session_id.clone());
+            kept.state.api_session_id = Some(session_id.clone());
+        }
+        *unpoisoned(&self.conversation) = Some(Conversation { host, session_id });
+    }
+
+    /// The session an automatic start goes on with: the one the last call
+    /// belonged to. `None` before any, and when the client is in another
+    /// session of its own since, as Claude Code is after `/clear`.
+    pub fn conversation(&self) -> Option<String> {
+        let host = host_session_id();
+        unpoisoned(&self.conversation)
+            .as_ref()
+            .filter(|known| known.host == host)
+            .map(|known| known.session_id.clone())
+    }
+
+    /// What [`Self::conversation`] rests on, for the program that takes over
+    /// from this one.
+    pub fn kept_conversation(&self) -> Option<Conversation> {
+        unpoisoned(&self.conversation).clone()
+    }
+
+    /// Go on with the conversation of the program this one took over from.
+    pub fn resume_conversation(&self, conversation: Conversation) {
+        *unpoisoned(&self.conversation) = Some(conversation);
     }
 
     /// Whether an automatic session start reached the API.
@@ -1747,6 +1822,114 @@ mod tests {
             unpoisoned(&session.start).as_mut().unwrap().at = long_ago;
             assert!(!taken("too-old", Some("/repo")).await);
         }
+    }
+
+    /// Runs one call of a client that names its own session `host`, or none.
+    async fn a_call<F: std::future::Future>(
+        host: Option<&str>,
+        request: &str,
+        call: impl FnOnce() -> F,
+    ) -> F::Output {
+        let host = host.and_then(mcp_client::host_session::HostSession::named);
+        let key = SessionKey::for_anonymous_http(request);
+        mcp_client::host_session::run_with(host, run_with_session_key(key, call)).await
+    }
+
+    #[tokio::test]
+    async fn an_automatic_start_goes_on_with_the_session_of_the_last_call() {
+        let session = test_session_manager();
+        let opened = |id: &'static str| {
+            let session = session.clone();
+            move || async move {
+                session
+                    .initialize_named_or_given(None, None, None, None, None, Some(id.into()))
+                    .await;
+                session.set_api_session_id(Some(id.into())).await;
+                session.note_conversation(None).await;
+            }
+        };
+        for host in [None, Some("window-1")] {
+            let goes_on_with = |host: Option<&'static str>| {
+                let session = session.clone();
+                a_call(host, "asks", move || async move { session.conversation() })
+            };
+            assert_eq!(goes_on_with(host).await, None, "{host:?}: before any");
+            a_call(host, "init", opened("cs-1")).await;
+            assert_eq!(goes_on_with(host).await.as_deref(), Some("cs-1"));
+
+            // A call that started nothing says nothing, one that names its
+            // session is believed.
+            a_call(host, "nothing", || session.note_conversation(None)).await;
+            a_call(host, "on-its-own", || async {
+                session.initialize(None, None, None, None).await;
+                assert!(session.state().await.session_id.is_some());
+                session.note_conversation(None).await;
+            })
+            .await;
+            a_call(host, "blank", || session.note_conversation(Some("  "))).await;
+            let long = "x".repeat(256);
+            a_call(host, "too-long", || session.note_conversation(Some(&long))).await;
+            assert_eq!(goes_on_with(host).await.as_deref(), Some("cs-1"));
+            a_call(host, "context", || {
+                session.note_conversation(Some(" cs-2 "))
+            })
+            .await;
+            assert_eq!(goes_on_with(host).await.as_deref(), Some("cs-2"));
+
+            // The client is in another session of its own.
+            assert_eq!(goes_on_with(Some("window-2")).await, None);
+
+            // The program that takes over goes on with it.
+            let next = test_session_manager();
+            next.resume_conversation(session.kept_conversation().expect("kept"));
+            assert_eq!(
+                a_call(host, "after", || async { next.conversation() })
+                    .await
+                    .as_deref(),
+                Some("cs-2")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_start_is_given_on_as_the_session_the_agent_named_and_to_no_other() {
+        let session = test_session_manager();
+        let ids = |host: Option<&'static str>, request: &'static str| {
+            let session = session.clone();
+            a_call(host, request, move || async move {
+                let taken = session.take_up_start(Some("/repo")).await;
+                let state = session.state().await;
+                assert_eq!(state.session_id, state.api_session_id);
+                assert_eq!(state.initialized, taken);
+                state.api_session_id
+            })
+        };
+        let window = Some("window-1");
+        a_call(window, "first", || async {
+            session
+                .initialize_named_or_given(
+                    Some(Uuid::new_v4()),
+                    None,
+                    Some("/repo".into()),
+                    None,
+                    None,
+                    Some("by-itself".into()),
+                )
+                .await;
+            session.set_api_session_id(Some("by-itself".into())).await;
+            session.keep_start(Some("/repo")).await;
+            session.note_conversation(None).await;
+        })
+        .await;
+        assert_eq!(ids(window, "second").await.as_deref(), Some("by-itself"));
+        a_call(window, "context", || {
+            session.note_conversation(Some("cs-1"))
+        })
+        .await;
+        assert_eq!(ids(window, "third").await.as_deref(), Some("cs-1"));
+        // Another session of the client starts anew.
+        assert_eq!(ids(Some("window-2"), "cleared").await, None);
+        assert_eq!(ids(None, "unnamed").await, None);
     }
 
     /// Every field is named here, so that a new one is thought of too: what a

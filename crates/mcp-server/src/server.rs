@@ -1831,8 +1831,10 @@ async fn run_stdio_tool_calls(
         // initialize-era session named it at initialize.
         let client_name =
             mcp_tools::client_identity::client_name_from_params(&params).or(client_name);
+        let host_session = mcp_client::host_session::HostSession::of_call(&params)
+            .or_else(|| claude_codes_session(client_name.as_deref()));
         let response = mcp_client::host_session::run_with(
-            mcp_client::host_session::HostSession::of_call(&params),
+            host_session,
             mcp_client::host_session::run_from(
                 mcp_client::host_session::folder_of_call(&params),
                 mcp_tools::client_identity::run_with_client_name(
@@ -2634,7 +2636,7 @@ async fn handle_request_message(
         ));
         let unsuccessful = client.unsuccessful_requests();
         let response = run_with_session_key(transient_key.clone(), || async {
-            handle_request_dispatch(
+            let response = handle_request_dispatch(
                 registry,
                 client,
                 session,
@@ -2642,7 +2644,13 @@ async fn handle_request_message(
                 request,
                 wire_observation,
             )
-            .await
+            .await;
+            if method == "tools/call" {
+                session
+                    .note_conversation(session_of_a_context_call(&params, &response))
+                    .await;
+            }
+            response
         })
         .await;
         session.discard_transient_state(&transient_key);
@@ -2992,10 +3000,14 @@ async fn handle_request_dispatch(
                     let started = if taken_up {
                         Ok(())
                     } else {
-                        let init_args = serde_json::json!({
+                        let mut init_args = serde_json::json!({
                             "folder_path": folder_path,
                             "auto_index": auto_index
                         });
+                        // It goes on with the session that the agent has.
+                        if let Some(id) = own_state.then(|| session.conversation()).flatten() {
+                            init_args["session_id"] = serde_json::Value::String(id);
+                        }
                         // Nobody reads this answer: only the scope is wanted.
                         domains::session::run_unseen_start(init_tool.handler.execute(init_args))
                             .await
@@ -3434,6 +3446,25 @@ fn may_change_a_session_start(params: &serde_json::Value) -> bool {
             | "execute_operation"
             | "batch_operations"
     )
+}
+
+/// The session a `context` call named as the agent's own, once it was
+/// answered. What `init` opens is in the state of its call.
+fn session_of_a_context_call<'a>(params: &'a serde_json::Value, response: &str) -> Option<&'a str> {
+    let is_context = params.get("name").and_then(serde_json::Value::as_str) == Some("context");
+    let named = params.pointer("/arguments/session_id")?.as_str()?;
+    (is_context && !call_failed(response)).then_some(named)
+}
+
+/// The session of the Claude Code that this server was started by, which its
+/// calls do not name. `None` for another client.
+fn claude_codes_session(
+    client_name: Option<&str>,
+) -> Option<mcp_client::host_session::HostSession> {
+    let client = client_name.and_then(HarnessId::from_client_hint);
+    (client == Some(HarnessId::ClaudeCode))
+        .then(crate::hook_handlers::process_session::of_this_process)
+        .flatten()
 }
 
 /// Whether a tools/call was answered with an error, of the protocol or of the
@@ -8614,6 +8645,8 @@ mod off_folder_tests {
             let first = runtime.value(call(1, "help", manual())).await;
             assert_ne!(first["result"]["isError"], true, "{first}");
             assert_eq!(init_bodies(&requests).len(), 1, "the first call starts it");
+            let goes_on_with = || init_bodies(&requests).pop().unwrap()["session_id"].clone();
+            assert_eq!(goes_on_with(), Value::Null, "a session of its own");
             let sessions = runtime.session.session_count();
             let second = runtime.value(call(2, "help", manual())).await;
             runtime.value(call(3, "help", manual())).await;
@@ -8630,12 +8663,15 @@ mod off_folder_tests {
             elsewhere["folder_path"] = json!(text(&machine.folder("other")));
             runtime.value(call(4, "help", elsewhere)).await;
             assert_eq!(init_bodies(&requests).len(), 2, "another folder");
+            assert_eq!(goes_on_with(), "api-session", "and the same session");
 
             // `init` may have chosen another scope.
             runtime.value(call(5, "init", init_arguments(&on))).await;
+            assert_eq!(goes_on_with(), Value::Null, "the agent's init names none");
             let after_init = init_bodies(&requests).len();
             runtime.value(call(6, "help", manual())).await;
             assert_eq!(init_bodies(&requests).len(), after_init + 1, "after init");
+            assert_eq!(goes_on_with(), "api-session", "what the agent has");
             runtime.value(call(7, "help", manual())).await;
             assert_eq!(init_bodies(&requests).len(), after_init + 1);
 
@@ -8663,6 +8699,13 @@ mod off_folder_tests {
                 after_init + 3,
                 "another scope"
             );
+
+            // The session that a failed `context` call names is nobody's.
+            let turn = json!({"user_message": "Rename the cart", "session_id": "made-up"});
+            let refused = runtime.value(call(13, "context", turn)).await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            runtime.value(call(14, "help", manual())).await;
+            assert_eq!(goes_on_with(), "api-session");
 
             // A revoked key is refused by the very next call: what was kept
             // answers nothing itself.

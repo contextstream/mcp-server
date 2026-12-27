@@ -1,5 +1,5 @@
-//! A session of Codex is one agent for the API, and each of its subagents is
-//! one of its own that works for it.
+//! A session of Codex or Claude Code is one agent for the API, and each of
+//! Codex's subagents is one of its own that works for it.
 //!
 //! Codex's hooks name the session they run in. Its tool calls come over MCP,
 //! where every thread, a subagent's too, has a connection of its own, and what
@@ -8,6 +8,11 @@
 //! `_meta` of a call says whose it is: these tests run the built binary, over
 //! stdio and as the gateway, and call it the way Codex 0.180.0 does. A local
 //! API keeps every request.
+//!
+//! Claude Code names its session to its hooks and, in the environment, to the
+//! local server it starts, never in a call. Over MCP 2026-07-28 that server
+//! keeps no state between two calls, and began a session by itself wherever it
+//! needed one. Each of them was one more agent.
 #![cfg(unix)]
 
 use serde_json::{json, Value};
@@ -15,6 +20,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +31,9 @@ const SESSION: &str = "01900000-0000-7000-8000-000000000001";
 const SUBAGENT: &str = "01900000-0000-7000-8000-000000000002";
 /// Where a call looks for the messages that wait for its agent.
 const THE_INBOX: &str = "GET /coordination/inbox";
+/// Two sessions of one Claude Code: the second begins with `/clear`.
+const FIRST: &str = "44444444-4444-4444-8444-444444444444";
+const NEXT: &str = "55555555-5555-4555-8555-555555555555";
 
 /// A request the API got: `POST /session/init`, and its body, or what its
 /// address asks for when it has none.
@@ -35,6 +44,8 @@ type Asked = (String, Value);
 struct Api {
     port: u16,
     asked: Arc<Mutex<Vec<Asked>>>,
+    /// How many sessions it gave an id.
+    named: Arc<AtomicUsize>,
 }
 
 impl Api {
@@ -64,7 +75,13 @@ impl Api {
         let body: Value = serde_json::from_slice(&body)
             .unwrap_or_else(|_| query.map(|(name, value)| (name, json!(value))).collect());
         // A session keeps the id it comes with, or gets one.
-        let session = body["session_id"].as_str().unwrap_or("cs-1");
+        let session = match body["session_id"].as_str() {
+            Some(id) => id.to_string(),
+            None if call == "POST /session/init" => {
+                format!("cs-{}", self.named.fetch_add(1, Ordering::SeqCst) + 1)
+            }
+            None => "cs-1".to_string(),
+        };
         let day = "2026-01-01T00:00:00Z";
         let data = match call.as_str() {
             "GET /docs" | "GET /memory/decisions" | "GET /lessons" => json!([]),
@@ -193,17 +210,42 @@ impl Machine {
 
     /// What Codex's hook before a tool call leaves on the machine.
     fn hook_runs(&self, api: &Api, session: &str) {
-        let mut hook = self
-            .command(api)
-            .args(["hook", "mid-run-notices"])
-            .env("CONTEXTSTREAM_API_KEY", "a-key")
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("run the hook");
         let input = json!({
             "session_id": session, "cwd": self.folder, "hook_event_name": "PreToolUse",
             "tool_name": "shell", "tool_input": {"command": "ls"}, "turn_id": "turn-1",
         });
+        self.runs(self.command(api), "mid-run-notices", &input);
+    }
+
+    /// The client in the environment that one Claude Code gives its hooks and its servers.
+    /// It names its process by its messaging socket.
+    fn as_claude_codes(&self, api: &Api, session: &str) -> Command {
+        let socket = self.home.join("claude-code.sock");
+        if !socket.exists() {
+            std::fs::write(&socket, "").expect("a socket's file");
+        }
+        let mut command = self.command(api);
+        command
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .env("CLAUDE_CODE_MESSAGING_SOCKET", socket);
+        command
+    }
+
+    /// Claude Code's hook `name` runs in `session`.
+    fn claude_codes_hook_runs(&self, api: &Api, name: &str, session: &str, said: Value) {
+        let mut input = said;
+        input["session_id"] = json!(session);
+        input["cwd"] = json!(self.folder);
+        self.runs(self.as_claude_codes(api, session), name, &input);
+    }
+
+    fn runs(&self, mut command: Command, hook: &str, input: &Value) {
+        let mut hook = command
+            .args(["hook", hook])
+            .env("CONTEXTSTREAM_API_KEY", "a-key")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("run the hook");
         let mut stdin = hook.stdin.take().expect("stdin");
         stdin
             .write_all(input.to_string().as_bytes())
@@ -280,21 +322,24 @@ struct Local {
 
 impl Local {
     fn start(machine: &Machine, api: &Api) -> Self {
-        let mut child = machine
-            .command(api)
+        let mut server = Self::run(machine.command(api));
+        server.initialize();
+        server
+    }
+
+    fn run(mut command: Command) -> Self {
+        let mut child = command
             .env("CONTEXTSTREAM_API_KEY", "a-key")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .expect("run the server");
-        let mut server = Self {
+        Self {
             stdin: child.stdin.take().expect("stdin"),
             answers: BufReader::new(child.stdout.take().expect("stdout")),
             child,
             id: 0,
-        };
-        server.initialize();
-        server
+        }
     }
 }
 
@@ -321,6 +366,57 @@ impl Drop for Local {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// How a client over MCP says who it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Contract {
+    /// Once, with `initialize`.
+    Initialize,
+    /// With every request, which has nothing to do with the one before
+    /// (MCP 2026-07-28).
+    Stateless,
+}
+
+/// A client in the environment that Claude Code gives its servers, and its
+/// local server.
+struct InClaudeCode {
+    server: Local,
+    contract: Contract,
+    client: Value,
+}
+
+impl InClaudeCode {
+    /// The server starts in the session [`FIRST`].
+    fn start(machine: &Machine, api: &Api, contract: Contract, client: &str) -> Self {
+        let client = json!({"name": client, "version": "2.1.358"});
+        let mut server = Local::run(machine.as_claude_codes(api, FIRST));
+        if contract == Contract::Initialize {
+            server.send(
+                "initialize",
+                json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}),
+            );
+        }
+        Self {
+            server,
+            contract,
+            client,
+        }
+    }
+}
+
+impl Connection for InClaudeCode {
+    fn send(&mut self, method: &str, mut params: Value) -> Value {
+        if self.contract == Contract::Stateless {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": self.client,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "claudecode/toolUseId": "toolu_1", "progressToken": 1,
+            });
+        }
+        self.server.send(method, params)
     }
 }
 
@@ -580,4 +676,143 @@ fn a_local_server_leaves_messages_to_the_hooks_of_the_same_session() {
         .collect();
     assert_eq!(of_servers.len(), 1, "{of_servers:#?}");
     assert_eq!(ids(&of_servers[0]), (Some(SUBAGENT), Some(SESSION)));
+}
+
+/// The work of an agent that knows its session: it names it to `context`.
+fn work_in(connection: &mut dyn Connection, session: &str) {
+    connection.call(None, "init", in_the_project(json!({})));
+    let turn = json!({"user_message": "Rename the cart", "session_id": session});
+    connection.call(None, "context", in_the_project(turn.clone()));
+    let mut quick = turn;
+    quick["mode"] = json!("fast");
+    connection.call(None, "context", in_the_project(quick));
+    look(connection, None);
+}
+
+fn said<'a>(body: &'a Value, field: &str) -> Option<&'a str> {
+    body.get(field).and_then(Value::as_str)
+}
+
+#[test]
+fn a_local_server_names_the_session_its_claude_code_is_in() {
+    for contract in [Contract::Initialize, Contract::Stateless] {
+        let (machine, api) = (Machine::new(), Api::start());
+        let mut agent = InClaudeCode::start(&machine, &api, contract, "claude-code");
+        work_in(&mut agent, "cs-1");
+        for (call, body) in all_told(&api) {
+            assert_eq!(
+                ids(&body),
+                (Some(FIRST), None),
+                "{contract:?} {call} {body}"
+            );
+            // One conversation: what the server starts by itself goes on with it.
+            let session = said(&body, "session_id");
+            assert!(
+                session == Some("cs-1") || (call == "POST /session/init" && session.is_none()),
+                "{contract:?} {call} {body}"
+            );
+        }
+
+        // `/clear`: the server lives on, in the environment it was started in.
+        let clears = json!({"hook_event_name": "SessionStart", "source": "clear"});
+        machine.claude_codes_hook_runs(&api, "session-start", NEXT, clears);
+        api.asked.lock().expect("log").clear();
+        let turn = json!({"user_message": "Now the till", "session_id": "cs-of-the-next"});
+        agent.call(None, "context", in_the_project(turn));
+        look(&mut agent, None);
+        let told = api.told(|told| {
+            let of = |kind: &str| told.iter().any(|asked| asked.0 == kind);
+            of("POST /context/smart") && of("POST /coordination/check-in")
+        });
+        for (call, body) in &told {
+            assert_eq!(ids(body), (Some(NEXT), None), "{contract:?} {call} {body}");
+        }
+        // The server starts a session where no state lasts between two calls,
+        // and goes on with the one that the agent named.
+        let begun: Vec<Option<&str>> = told
+            .iter()
+            .filter(|asked| asked.0 == "POST /session/init")
+            .map(|asked| said(&asked.1, "session_id"))
+            .collect();
+        match contract {
+            Contract::Initialize => assert!(begun.is_empty(), "{told:#?}"),
+            Contract::Stateless => assert_eq!(begun, [Some("cs-of-the-next")], "{told:#?}"),
+        }
+    }
+}
+
+/// An agent that never calls `init` is one agent too, before and after a
+/// failure that makes the server look again.
+#[test]
+fn what_a_local_server_starts_by_itself_is_one_session_until_the_next_clear() {
+    let (machine, api) = (Machine::new(), Api::start());
+    let mut agent = InClaudeCode::start(&machine, &api, Contract::Stateless, "claude-code");
+    let starts = |api: &Api| -> Vec<Value> {
+        let told = api.told(|_| true);
+        told.into_iter()
+            .filter(|asked| asked.0 == "POST /session/init")
+            .map(|asked| asked.1)
+            .collect()
+    };
+    let folder = |name: &str| {
+        let folder = machine.home.join(name);
+        std::fs::create_dir_all(&folder).expect("folder");
+        json!({"action": "get_lessons", "query": "the cart", "folder_path": folder})
+    };
+    look(&mut agent, None);
+    look(&mut agent, None);
+    // A call about another folder starts anew.
+    agent.call(None, "session", in_the_project(folder("one")));
+    agent.call(None, "session", in_the_project(folder("two")));
+    let begun = starts(&api);
+    let ids_of = |starts: &[Value]| -> Vec<Option<String>> {
+        let id = |start: &Value| said(start, "session_id").map(str::to_string);
+        starts.iter().map(id).collect()
+    };
+    let same = Some("cs-1".to_string());
+    assert_eq!(ids_of(&begun), [None, same.clone(), same], "{begun:#?}");
+
+    let clears = json!({"hook_event_name": "SessionStart", "source": "clear"});
+    machine.claude_codes_hook_runs(&api, "session-start", NEXT, clears);
+    api.asked.lock().expect("log").clear();
+    look(&mut agent, None);
+    agent.call(None, "session", in_the_project(folder("one")));
+    let begun = starts(&api);
+    assert_eq!(ids_of(&begun), [None, Some("cs-2".into())], "{begun:#?}");
+}
+
+/// Another client that was started from Claude Code's shell finds the same
+/// names in its environment. It is not in that session.
+#[test]
+fn another_client_in_claude_codes_environment_is_not_named_after_it() {
+    for contract in [Contract::Initialize, Contract::Stateless] {
+        let (machine, api) = (Machine::new(), Api::start());
+        let mut other = InClaudeCode::start(&machine, &api, contract, "another-client");
+        work_in(&mut other, "cs-1");
+        for (call, body) in all_told(&api) {
+            assert_eq!(ids(&body), (None, None), "{contract:?} {call} {body}");
+        }
+    }
+}
+
+/// The hooks ask for messages; the local server of the same Claude Code
+/// leaves them to it, also after `/clear`.
+#[test]
+fn a_local_server_leaves_messages_to_its_claude_codes_hooks() {
+    let (machine, api) = (Machine::new(), Api::start());
+    let mut agent = InClaudeCode::start(&machine, &api, Contract::Stateless, "claude-code");
+    for session in [FIRST, NEXT] {
+        let prompt = json!({"hook_event_name": "UserPromptSubmit", "prompt": "Rename the cart"});
+        machine.claude_codes_hook_runs(&api, "user-prompt-submit", session, prompt);
+        agent.call(None, "init", in_the_project(json!({})));
+        look(&mut agent, None);
+        look(&mut agent, None);
+        std::thread::sleep(Duration::from_millis(300));
+        let told = api.told(|told| !told.is_empty());
+        let of_the_server: Vec<&Asked> = told
+            .iter()
+            .filter(|asked| is_a_poll(asked) && asked.1["transport"] == "stdio")
+            .collect();
+        assert!(of_the_server.is_empty(), "{session}: {of_the_server:#?}");
+    }
 }

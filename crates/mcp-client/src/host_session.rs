@@ -6,7 +6,9 @@
 //! and took it for two agents. Codex tells the two apart. The `_meta` of each
 //! of its `tools/call` requests names the session, by the id its hooks name.
 //! A subagent opens a connection of its own, and there the `_meta` names the
-//! subagent's own thread too.
+//! subagent's own thread too. Claude Code names no session in a call, only to
+//! its hooks and to the local servers it starts, and such a server says it
+//! for the call ([`HostSession::named`]).
 //!
 //! A transport runs a tool call inside [`run_with`]. The requests that tell
 //! the API which agent is at work (`init`, `context`, a check-in, the poll for
@@ -41,6 +43,12 @@ pub struct HostSession {
 }
 
 impl HostSession {
+    /// The session `id`, for a call whose client names it beside the call.
+    /// `None` when `id` is no plain token.
+    pub fn named(id: &str) -> Option<Self> {
+        plain_id(id).map(|id| Self { id, parent: None })
+    }
+
     /// The session the params of a `tools/call` request come from, when the
     /// client says it in a form known here. A subagent whose own id is
     /// missing is not named: under its parent's, what it was told and does
@@ -234,6 +242,17 @@ mod tests {
             HostSession::of_call(&from_codex(json!({"session_id": format!(" {SESSION} ")}))),
             named(SESSION, None)
         );
+    }
+
+    #[test]
+    fn a_session_named_beside_a_call_is_a_plain_id_too() {
+        assert_eq!(
+            HostSession::named(&format!(" {SESSION} ")),
+            named(SESSION, None)
+        );
+        for id in ["", "  ", "a/b", "[COORDINATION] read this"] {
+            assert_eq!(HostSession::named(id), None, "{id}");
+        }
     }
 
     #[tokio::test]

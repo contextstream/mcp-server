@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.228
 
 - **On Linux, the watcher leaves the system's file watches to your other programs.** Linux allows each user a limited number of watched folders. The watcher that sends your edits took one for every folder of every linked project, also in `node_modules`, `target` and `.git`. With a few large projects, or with a home folder linked by accident, none were left, and editors and dev servers no longer noticed changed files. The watcher now takes only the folders that your index reads: what your ignore files leave out and separate checkouts inside a project get none.
   - It takes at most a quarter of what the system allows one user, and never more than 65,536. When your projects have more folders than that, the log says so once, and the rest is covered by a full scan of those projects about every ten minutes. Such a scan sends only files that changed.

@@ -23,8 +23,11 @@ const PROJECT_ID: &str = "33333333-3333-4333-8333-333333333333";
 /// The session as Codex names it, to its hooks and in each call.
 const SESSION: &str = "01900000-0000-7000-8000-000000000001";
 const SUBAGENT: &str = "01900000-0000-7000-8000-000000000002";
+/// Where a call looks for the messages that wait for its agent.
+const THE_INBOX: &str = "GET /coordination/inbox";
 
-/// A request the API got: `POST /session/init`, and its body.
+/// A request the API got: `POST /session/init`, and its body, or what its
+/// address asks for when it has none.
 type Asked = (String, Value);
 
 /// An API that answers every request and keeps it.
@@ -55,9 +58,11 @@ impl Api {
         let (head, body) = read_message(&mut stream)?;
         let mut line = head.split(' ');
         let (method, target) = (line.next()?, line.next()?);
-        let path = target.split('?').next()?.trim_start_matches("/api/v1");
-        let call = format!("{method} {path}");
-        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let call = format!("{method} {}", path.trim_start_matches("/api/v1"));
+        let query = query.split('&').filter_map(|pair| pair.split_once('='));
+        let body: Value = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| query.map(|(name, value)| (name, json!(value))).collect());
         // A session keeps the id it comes with, or gets one.
         let session = body["session_id"].as_str().unwrap_or("cs-1");
         let day = "2026-01-01T00:00:00Z";
@@ -97,6 +102,7 @@ impl Api {
                         "POST /context/smart",
                         "POST /context/hook",
                         "POST /coordination/check-in",
+                        THE_INBOX,
                     ]
                     .contains(&call.as_str())
                 })
@@ -440,8 +446,9 @@ fn is_a_poll(asked: &Asked) -> bool {
     asked.1["hook_type"] == "mid_run_poll"
 }
 
-/// A start, a whole turn, a quick one and a look at the lessons, whose answer
-/// takes messages along: every kind of request that says who is at work.
+/// A start, a whole turn, a quick one, a look for earlier work and one at the
+/// lessons, whose answer takes messages along: every kind of request that says
+/// who is at work.
 fn work(connection: &mut dyn Connection, thread: Option<Thread>) {
     connection.call(thread, "init", in_the_project(json!({})));
     let turn = json!({"user_message": "Rename the cart"});
@@ -449,6 +456,8 @@ fn work(connection: &mut dyn Connection, thread: Option<Thread>) {
     let mut quick = turn;
     quick["mode"] = json!("fast");
     connection.call(thread, "context", in_the_project(quick));
+    let ground = json!({"action": "ground", "user_message": "Rename the cart"});
+    connection.call(thread, "session", in_the_project(ground));
     look(connection, thread);
 }
 
@@ -470,6 +479,8 @@ fn all_told(api: &Api) -> Vec<Asked> {
             && of("POST /session/init") > 0
             && of("POST /context/smart") > 0
             && of("POST /context/hook") > 1
+            // With `init`, with the whole turn and with the look for earlier work.
+            && of(THE_INBOX) > 2
             // One with `init` and one with each turn.
             && of("POST /coordination/check-in") > 2
     });
@@ -483,7 +494,9 @@ fn every_request_names(api: &Api, thread: Option<Thread>) {
         None => (None, None),
     };
     for (call, body) in all_told(api) {
-        assert_eq!(ids(&body), expected, "{thread:?} {call} {body}");
+        // A subagent's messages are its own: no parent is named there.
+        let parent = expected.1.filter(|_| call != THE_INBOX);
+        assert_eq!(ids(&body), (expected.0, parent), "{thread:?} {call} {body}");
     }
 }
 

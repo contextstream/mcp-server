@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`init` answers sooner, most of all after a compaction.** Once the session was set up, `init` asked for the state of your index (on a hosted connection), for the session to restore and for the messages that wait, one after another. It now asks for them while the session is being set up. An answer that can be out of date by then is asked for again: an index that was not ready yet, a checkout that was not confirmed yet, or a session that was not found.
+- **In Codex, messages are found by the id Codex gives a session.** The request for waiting messages named only the connection's session. A message sent to the session under the name its hooks use could stay unseen until ContextStream had linked the two.
+
 ## 1.0.226
 
 - **Messages wait when something else answers for ContextStream.** A parked domain, the sign-in page of a hotel network or a proxy can answer every request with a web page and "200 OK". Hooks took that for a saved message and sent it to nobody. A web page now counts as "not reached": the messages of a conversation wait on your machine and are sent in order once ContextStream answers.

@@ -2023,7 +2023,8 @@ async fn init_index_status_preserves_checkout_scope_across_spawn() {
         std::time::Duration::from_secs(60),
         "the index status read",
         mcp_client::run_with_installation_id(installation_id, || async {
-            project_index_status_for_init(client, project_id, Some(folder_path.to_string())).await
+            project_index_status_for_init(client, project_id, Some(folder_path.to_string()), None)
+                .await
         }),
     )
     .await;
@@ -2087,7 +2088,8 @@ async fn init_index_status_keeps_canonical_ready_when_checkout_echo_is_missing()
         std::time::Duration::from_secs(60),
         "the index status read",
         mcp_client::run_with_installation_id(installation_id, || async {
-            project_index_status_for_init(client, project_id, Some(folder_path.to_string())).await
+            project_index_status_for_init(client, project_id, Some(folder_path.to_string()), None)
+                .await
         }),
     )
     .await;
@@ -2109,6 +2111,39 @@ async fn init_index_status_keeps_canonical_ready_when_checkout_echo_is_missing()
         "GET /api/v1/projects/{project_id}/index/status?installation_id={installation_id}&checkout_locator=checkout-locator-v1%3A"
     )));
     assert!(!request.contains(folder_path));
+}
+
+#[test]
+fn a_state_of_the_index_from_before_the_start_holds_when_nothing_can_be_added_to_it() {
+    let of_a_checkout = |indexed: bool, checkout: Value| {
+        let files = if indexed { 886 } else { 0 };
+        let mut status = json!({"indexed": indexed, "indexed_file_count": files});
+        status["mcp_checkout_scope"] = checkout;
+        status
+    };
+    let confirmed = json!({"requested": true, "recognized": true, "matched": true});
+    let unconfirmed = json!({"requested": true, "recognized": true, "matched": false});
+    let not_nameable = json!({
+        "requested": true, "recognized": false, "matched": false,
+        "reason": "checkout_routing_scope_unavailable",
+    });
+    for (state, holds) in [
+        (of_a_checkout(true, confirmed.clone()), true),
+        // The sync bridge can confirm it at any moment.
+        (of_a_checkout(true, unconfirmed.clone()), false),
+        // Nobody can.
+        (of_a_checkout(true, not_nameable.clone()), true),
+        (json!({"indexed": true, "indexed_file_count": 886}), true),
+        // Files can come in at any moment.
+        (of_a_checkout(false, confirmed), false),
+        (of_a_checkout(false, unconfirmed), false),
+        (of_a_checkout(false, not_nameable), false),
+        (json!({"indexed": false, "indexed_file_count": 0}), false),
+    ] {
+        assert_eq!(index_status_holds(&Ok(state.clone())), holds, "{state}");
+    }
+    let error = || Err(Error::Tool("the API could not say".to_string()));
+    assert!(!index_status_holds(&error()));
 }
 
 mod project_routing_tests {

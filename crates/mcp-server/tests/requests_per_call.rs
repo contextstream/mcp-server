@@ -8,6 +8,9 @@
 //!   that sends its whole context with each request (2026-07-28).
 //! - `context` and `init` learn the account beside their other requests, not
 //!   after them.
+//! - `init` asks for the state of the index, the session before a compaction and
+//!   the messages that wait beside its session, and uses only what it asked for
+//!   the scope that the session gets.
 //! - A code search looks nothing up in the graph for the files it found, and
 //!   asks the linked repositories only for a question that names what they hold,
 //!   while it runs.
@@ -66,6 +69,8 @@ struct Asked {
     call: String,
     query: String,
     credential: String,
+    /// Its `X-Workspace-Id`.
+    workspace: Option<String>,
     body: Value,
     status: u16,
 }
@@ -96,7 +101,21 @@ struct Log {
     /// [`FILES`].
     found: bool,
     /// The answer to the first call waits until the others were asked.
-    hold: Option<(&'static str, Vec<&'static str>)>,
+    hold: Vec<(&'static str, Vec<&'static str>)>,
+    /// Whether there is a session from before a compaction, a message that
+    /// waits and an index: each names the project it was asked for.
+    waiting: bool,
+    /// Whether that session is found only once a start has been answered.
+    linked_by_the_start: bool,
+    /// The state of that index, by whether a start has been answered and by the
+    /// query of the question. Without it: ready, as is the checkout it names.
+    index: Option<fn(bool, &str) -> Value>,
+    /// The project that `POST /session/init` answers for, whatever it is sent.
+    starts_in: Option<&'static str>,
+    /// Whether `POST /session/init` is refused.
+    refuses_to_start: bool,
+    /// Whether [`ASKED_BESIDE_INIT`] is refused until a start has been answered.
+    refuses_beside_a_start: bool,
 }
 
 /// A stand-in for the API that keeps every request. A credential is
@@ -165,6 +184,15 @@ impl Api {
         }
     }
 
+    /// Begin anew, with a session, a message and an index that wait.
+    fn forget(&self) {
+        self.settle();
+        let mut log = self.log();
+        log.asked.clear();
+        log.order.clear();
+        log.waiting = true;
+    }
+
     fn serve(&self, mut stream: TcpStream) {
         let Some((method, target, head, body)) = read_request(&mut stream) else {
             return;
@@ -184,6 +212,7 @@ impl Api {
                 call: call.clone(),
                 query: query.to_string(),
                 credential,
+                workspace: header(&head, "x-workspace-id").map(str::to_string),
                 body,
                 status: 200,
             };
@@ -206,10 +235,10 @@ impl Api {
 
     fn wait_while_held(&self, call: &str) {
         let log = self.log();
-        let Some((held, until)) = log.hold.clone().filter(|(held, _)| *held == call) else {
+        let held = log.hold.iter().find(|(held, _)| *held == call);
+        let Some((_, until)) = held.cloned() else {
             return;
         };
-        let _ = held;
         let _ = self
             .log
             .1
@@ -273,6 +302,27 @@ fn refusal(status: u16, code: &str, message: &str) -> (u16, Value) {
     )
 }
 
+/// A ready index of so many files, and whether the checkout that the question
+/// names is confirmed.
+fn an_index(files: usize, query: &str, confirmed: bool) -> Value {
+    let said = |name: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+    };
+    let mut index = json!({"indexed": true, "indexed_file_count": files});
+    if let (Some(installation), Some(checkout)) =
+        (said("installation_id"), said("checkout_locator"))
+    {
+        index["checkout_scope"] = json!({
+            "installation_id": installation,
+            "checkout_locator": checkout.replace("%3A", ":"),
+            "matched": confirmed,
+        });
+    }
+    index
+}
+
 /// What the API answers: a named project it does not find for the caller, or
 /// finds in another workspace, is refused in every request that names it.
 fn answer(log: &Log, asked: &Asked) -> (u16, Value) {
@@ -311,7 +361,37 @@ fn answer(log: &Log, asked: &Asked) -> (u16, Value) {
             }
         }
     }
+    let started = || {
+        log.order
+            .iter()
+            .any(|event| event == "answered POST /session/init")
+    };
+    if log.refuses_beside_a_start && ASKED_BESIDE_INIT.contains(&asked.call.as_str()) && !started()
+    {
+        return refusal(403, "FORBIDDEN", "This session may not ask for that");
+    }
     let data = match asked.call.as_str() {
+        "POST /session/init" if log.refuses_to_start => {
+            return refusal(400, "VALIDATION_ERROR", "This session cannot start")
+        }
+        "POST /session/restore" if log.linked_by_the_start && !started() => {
+            json!({"restored": false, "source": "none"})
+        }
+        "POST /session/restore" if log.waiting => json!({
+            "restored": true, "source": "snapshot",
+            "summary": format!("Restored in {}", asked.body["project_id"]),
+        }),
+        "GET /coordination/inbox" if log.waiting => json!({"notices": [{
+            "id": RECORD_ID, "status": "pending", "urgency": "important",
+            "reason": format!("A message for {}", asked.query),
+        }]}),
+        call if log.waiting && call.ends_with("/index/status") => match log.index {
+            Some(index) => index(started(), &asked.query),
+            None => {
+                let files = if asked.names(PROJECT_ID) { 7 } else { 9 };
+                an_index(files, &asked.query, true)
+            }
+        },
         "GET /auth/me" => json!({
             "id": RECORD_ID,
             "account_context": {
@@ -371,7 +451,8 @@ fn answer(log: &Log, asked: &Asked) -> (u16, Value) {
                 "items": [],
                 "results": [],
             });
-            if let Some(project) = asked.body["project_id"].as_str() {
+            let starts_in = log.starts_in.filter(|_| asked.call == "POST /session/init");
+            if let Some(project) = starts_in.or(asked.body["project_id"].as_str()) {
                 data["project_id"] = json!(project);
             }
             data
@@ -418,6 +499,7 @@ impl Machine {
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("CLAUDE_CONFIG_DIR", self.home.join(".claude"))
             .env("CONTEXTSTREAM_API_URL", api.url())
+            .env("CONTEXTSTREAM_INSTALLATION_ID", RECORD_ID)
             .env("CONTEXTSTREAM_WATCH", "0")
             .env("CONTEXTSTREAM_DISABLE_SELF_UPDATE", "1")
             .env("CONTEXTSTREAM_NO_BROWSER", "1")
@@ -449,6 +531,27 @@ fn meta() -> Value {
 struct Answer {
     error: bool,
     text: String,
+}
+
+impl Answer {
+    /// Of the message that answers a `tools/call`.
+    fn of(message: &Value) -> Self {
+        let text = message["result"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self {
+            error: message.get("error").is_some() || message["result"]["isError"] == json!(true),
+            text: if text.is_empty() {
+                message["error"].to_string()
+            } else {
+                text
+            },
+        }
+    }
 }
 
 /// The binary over stdio, with the person's own key in its environment.
@@ -548,22 +651,7 @@ impl Server {
         if matches!(self.protocol, Protocol::Stateless) {
             params["_meta"] = meta();
         }
-        let answer = self.request("tools/call", params);
-        let text = answer["result"]["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Answer {
-            error: answer.get("error").is_some() || answer["result"]["isError"] == json!(true),
-            text: if text.is_empty() {
-                answer["error"].to_string()
-            } else {
-                text
-            },
-        }
+        Answer::of(&self.request("tools/call", params))
     }
 
     fn ok(&mut self, name: &str, arguments: &Value) {
@@ -784,7 +872,7 @@ fn a_question_about_a_pull_request_asks_the_repositories_beside_the_search() {
         {
             let mut log = api.log();
             log.found = true;
-            log.hold = Some((SEARCH, vec![VCS_SEARCH]));
+            log.hold = vec![(SEARCH, vec![VCS_SEARCH])];
         }
         let answer = Server::start(&machine, &api, protocol).call(
             "search",
@@ -848,7 +936,7 @@ fn a_recall_reads_its_evidence_while_it_runs() {
             {
                 let mut log = api.log();
                 log.found = true;
-                log.hold = Some((RECALL, beside.clone()));
+                log.hold = vec![(RECALL, beside.clone())];
             }
             let arguments = in_the_project(arguments);
             Server::start(&machine, &api, protocol).ok(tool, &arguments);
@@ -885,7 +973,7 @@ fn context_and_init_learn_the_account_beside_their_other_requests() {
             ),
         ] {
             let (machine, api) = (Machine::new(), Api::start());
-            api.log().hold = Some((held, vec!["GET /auth/me"]));
+            api.log().hold = vec![(held, vec!["GET /auth/me"])];
             let mut arguments = in_the_project(arguments);
             if tool == "init" {
                 arguments["folder_path"] = json!(machine.repo);
@@ -899,6 +987,317 @@ fn context_and_init_learn_the_account_beside_their_other_requests() {
                 "{protocol:?} {tool}: {order:#?}"
             );
         }
+    }
+}
+
+/// The state of an index that only the API knows, the session before a
+/// compaction and the messages that wait.
+const ASKED_BESIDE_INIT: [&str; 3] = [
+    "GET /projects/33333333-3333-4333-8333-333333333333/index/status",
+    "POST /session/restore",
+    "GET /coordination/inbox",
+];
+
+/// An `init` after a compaction, for a folder that this machine does not have.
+fn init_after_a_compaction() -> Value {
+    in_the_project(json!({
+        "folder_path": "/home/ada/shop",
+        "session_id": "the-session-before",
+        "is_post_compact": true,
+    }))
+}
+
+/// `run` with each kind of server: a local one that was started before, spoken
+/// to in either protocol, and a gateway. It gets the server's name, its API and
+/// a way to call `init`.
+fn on_each_server(run: impl Fn(&str, &Api, &mut dyn FnMut(&Value) -> Answer)) {
+    for protocol in [Protocol::Sessions, Protocol::Stateless] {
+        let (machine, api) = (Machine::new(), Api::start());
+        let mut server = server_in_the_folder(&machine, &api, protocol);
+        run(&format!("{protocol:?}"), &api, &mut |arguments| {
+            server.call("init", arguments)
+        });
+    }
+    let api = Api::start();
+    let gateway = Gateway::start(&api);
+    run("gateway", &api, &mut |arguments| {
+        let answer = gateway.call("ada~1", "a-session", "init", arguments);
+        let message = answer
+            .lines()
+            .map(|line| line.trim_start_matches("data:").trim())
+            .find_map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .ok()
+                    .filter(Value::is_object)
+            });
+        Answer::of(&message.unwrap_or_else(|| panic!("the gateway: {answer}")))
+    });
+}
+
+/// [`init_after_a_compaction`], as each kind of server sends it on. By then the
+/// API is as `set` makes it. `check` gets the answer and what the API was asked
+/// for it.
+fn init_through_each_server(set: impl Fn(&mut Log), check: impl Fn(&str, &Answer, &Log)) {
+    on_each_server(|server, api, init| {
+        api.forget();
+        set(&mut api.log());
+        let answer = init(&init_after_a_compaction());
+        check(server, &answer, &api.log());
+    });
+}
+
+/// They were asked for one after another, each after the one before had been
+/// answered. The API here holds the answer to the session until it was asked for
+/// all of them.
+#[test]
+fn init_asks_for_all_else_beside_its_session() {
+    init_through_each_server(
+        |log| log.hold = vec![("POST /session/init", ASKED_BESIDE_INIT.to_vec())],
+        |server, answer, log| {
+            assert!(!answer.error, "{server}: {}", answer.text);
+            let at = |event: &str| log.order.iter().position(|seen| seen == event);
+            let started = at("answered POST /session/init");
+            for call in ASKED_BESIDE_INIT {
+                let asked = at(&format!("asked {call}"));
+                assert!(
+                    asked.is_some() && started.is_some() && asked < started,
+                    "{server} {call}: {:#?}",
+                    log.order
+                );
+                let times = log.asked.iter().filter(|asked| asked.call == call).count();
+                assert_eq!(times, 1, "{server} {call}: {:#?}", log.order);
+            }
+            for shown in [
+                "Project index is ready (7 files",
+                "Restored in",
+                "A message for",
+            ] {
+                assert!(
+                    answer.text.contains(shown),
+                    "{server} {shown}: {}",
+                    answer.text
+                );
+            }
+        },
+    );
+}
+
+/// The API can start the session in another project than the one it was sent.
+/// What was asked for the first one is not shown.
+#[test]
+fn init_shows_only_what_it_asked_for_the_project_it_starts_in() {
+    init_through_each_server(
+        |log| log.starts_in = Some(FOLDER_PROJECT_ID),
+        |server, answer, _| {
+            assert!(!answer.error, "{server}: {}", answer.text);
+            let shown: Vec<&str> = answer
+                .text
+                .lines()
+                .filter(|line| {
+                    ["index is ready", "Restored in", "A message for"]
+                        .iter()
+                        .any(|part| line.contains(part))
+                })
+                .collect();
+            assert_eq!(shown.len(), 3, "{server}: {}", answer.text);
+            for line in shown {
+                assert!(
+                    !line.contains(PROJECT_ID)
+                        && (line.contains(FOLDER_PROJECT_ID) || line.contains("(9 files")),
+                    "{server}: {line}"
+                );
+            }
+        },
+    );
+}
+
+/// An index can get ready while the session starts, and the sync bridge can
+/// confirm the checkout. `init` then says what holds after the start, not what
+/// it was told before.
+#[test]
+fn init_looks_again_at_an_index_that_was_not_ready_before_its_start() {
+    let not_ready: fn(bool, &str) -> Value = |started, query| match started {
+        true => an_index(7, query, true),
+        false => json!({"indexed": false, "indexed_file_count": 0}),
+    };
+    let not_confirmed: fn(bool, &str) -> Value = |started, query| an_index(7, query, started);
+    for index in [not_ready, not_confirmed] {
+        init_through_each_server(
+            |log| {
+                log.index = Some(index);
+                log.hold = vec![("POST /session/init", vec![ASKED_BESIDE_INIT[0]])];
+            },
+            |server, answer, log| {
+                assert!(
+                    answer.text.contains("Project index is ready (7 files")
+                        && !answer.text.contains("did not confirm"),
+                    "{server}: {} {:#?}",
+                    answer.text,
+                    log.order
+                );
+            },
+        );
+    }
+}
+
+/// One session can go from one checkout to another. What it was told of the
+/// first says nothing of the second.
+#[test]
+fn init_shows_the_index_of_the_checkout_it_names() {
+    // As many files as the letters of the checkout's name add up to.
+    let files_of = |query: &str| query.bytes().map(usize::from).sum::<usize>();
+    on_each_server(|server, api, init| {
+        let shown = ["/home/ada/shop", "/home/ada/shop-of-another-branch"].map(|folder| {
+            api.forget();
+            api.log().index =
+                Some(|_, query| an_index(query.bytes().map(usize::from).sum(), query, true));
+            let mut arguments = init_after_a_compaction();
+            arguments["folder_path"] = json!(folder);
+            let answer = init(&arguments);
+            let asked = api.asked();
+            let of_the_index: Vec<&Asked> = asked
+                .iter()
+                .filter(|asked| asked.call == ASKED_BESIDE_INIT[0])
+                .collect();
+            assert_eq!(of_the_index.len(), 1, "{server} {folder}: {asked:#?}");
+            let files = files_of(&of_the_index[0].query);
+            assert!(
+                answer
+                    .text
+                    .contains(&format!("Project index is ready ({files} files")),
+                "{server} {folder}: {files} {}",
+                answer.text
+            );
+            files
+        });
+        assert_ne!(shown[0], shown[1], "{server}");
+    });
+}
+
+/// What was saved of a session can stand under the id its client's hooks know,
+/// and the start is what links the two: a restore that came before it found
+/// nothing, and is asked for again.
+#[test]
+fn init_restores_a_session_that_only_its_start_makes_known() {
+    init_through_each_server(
+        |log| {
+            log.linked_by_the_start = true;
+            log.hold = vec![("POST /session/init", vec!["POST /session/restore"])];
+        },
+        |server, answer, log| {
+            assert!(
+                !answer.error && answer.text.contains("Restored in"),
+                "{server}: {} {:#?}",
+                answer.text,
+                log.order
+            );
+        },
+    );
+}
+
+/// A refused request starts the session again as it was and is sent once more.
+/// Beside a start that would put back the scope this start replaces: there it
+/// waits for the start, and is then asked for again.
+#[test]
+fn a_refusal_beside_an_init_does_not_start_the_session_as_it_was() {
+    on_each_server(|server, api, init| {
+        let mut before = init_after_a_compaction();
+        before["folder_path"] = json!("/home/ada/shop-of-another-branch");
+        let started = init(&before);
+        assert!(!started.error, "{server}: {}", started.text);
+        api.forget();
+        {
+            let mut log = api.log();
+            log.refuses_beside_a_start = true;
+            log.hold = vec![("POST /session/init", ASKED_BESIDE_INIT.to_vec())];
+        }
+        let answer = init(&init_after_a_compaction());
+        let log = api.log();
+        let statuses = |call: &str| -> Vec<u16> {
+            let of_the_call = log.asked.iter().filter(|asked| asked.call == call);
+            of_the_call.map(|asked| asked.status).collect()
+        };
+        assert_eq!(
+            statuses("POST /session/init"),
+            [200],
+            "{server}: {:#?}",
+            log.order
+        );
+        for call in ASKED_BESIDE_INIT {
+            assert_eq!(
+                statuses(call),
+                [403, 200],
+                "{server} {call}: {:#?}",
+                log.order
+            );
+        }
+        for shown in [
+            "Project index is ready (7 files",
+            "Restored in",
+            "A message for",
+        ] {
+            assert!(
+                !answer.error && answer.text.contains(shown),
+                "{server} {shown}: {}",
+                answer.text
+            );
+        }
+    });
+}
+
+/// A session that the API refuses to start is said to be refused at once. The
+/// API here answers the restore only long after.
+#[test]
+fn an_init_that_is_refused_waits_for_nothing_else() {
+    init_through_each_server(
+        |log| {
+            log.refuses_to_start = true;
+            log.hold = vec![
+                ("POST /session/init", ASKED_BESIDE_INIT.to_vec()),
+                ("POST /session/restore", vec!["GET /never"]),
+            ];
+        },
+        |server, answer, log| {
+            assert!(
+                answer.error && answer.text.contains("This session cannot start"),
+                "{server}: {}",
+                answer.text
+            );
+            assert!(
+                !log.order
+                    .contains(&"answered POST /session/restore".to_string()),
+                "{server}: {:#?}",
+                log.order
+            );
+        },
+    );
+}
+
+/// The question about the index names its workspace in a header, and a local
+/// server has none to name before its first start: that one asks after it.
+#[test]
+fn a_first_init_asks_for_the_index_in_the_workspace_it_starts_in() {
+    for protocol in [Protocol::Sessions, Protocol::Stateless] {
+        let (machine, api) = (Machine::new(), Api::start());
+        api.log().waiting = true;
+        let answer =
+            Server::start(&machine, &api, protocol).call("init", &init_after_a_compaction());
+        assert!(
+            answer.text.contains("Project index is ready (7 files"),
+            "{protocol:?}: {}",
+            answer.text
+        );
+        let of_the_index: Vec<Asked> = api
+            .asked()
+            .into_iter()
+            .filter(|asked| asked.call == ASKED_BESIDE_INIT[0])
+            .collect();
+        assert_eq!(of_the_index.len(), 1, "{protocol:?}: {of_the_index:#?}");
+        assert_eq!(
+            of_the_index[0].workspace.as_deref(),
+            Some(WORKSPACE_ID),
+            "{protocol:?}"
+        );
     }
 }
 

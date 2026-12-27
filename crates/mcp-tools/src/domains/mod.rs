@@ -24,6 +24,7 @@ pub mod hosted_tools;
 pub mod hosted_tools_contract;
 pub mod index_keeper;
 mod init_answer;
+mod init_beside;
 pub mod integrations;
 pub(crate) mod linked_workspaces;
 pub(crate) mod lookup;

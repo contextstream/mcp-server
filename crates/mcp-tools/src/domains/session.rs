@@ -78,6 +78,7 @@ use crate::domains::account_mode::{
     format_account_context_block, parse_account_mode_override, refresh_account_execution_state,
 };
 use crate::domains::grounding::looks_like_historical_status_claim;
+use crate::domains::init_beside::{self, Aside, Asked, AskedBeside, IndexStatusRequest};
 use crate::domains::lookup::{
     self, Lookup, LookupAction, LookupCandidate, LookupContext, RecordKind,
 };
@@ -470,13 +471,15 @@ enum InitIndexStatus {
     Unavailable,
 }
 
+fn index_status_confirms_the_checkout(status: &Value) -> bool {
+    !ContextStreamClient::project_index_status_is_checkout_scoped(status)
+        || ContextStreamClient::project_index_status_matches_checkout(status)
+}
+
 fn classify_init_index_status(status: Value) -> InitIndexStatus {
-    let checkout_scope_confirmed =
-        !ContextStreamClient::project_index_status_is_checkout_scoped(&status)
-            || ContextStreamClient::project_index_status_matches_checkout(&status);
     InitIndexStatus::Ready {
+        checkout_scope_confirmed: index_status_confirms_the_checkout(&status),
         status,
-        checkout_scope_confirmed,
     }
 }
 
@@ -500,68 +503,60 @@ fn init_checkout_unconfirmed_notice(count: i64, age_hours: Option<i64>) -> Strin
     )
 }
 
+async fn index_status_of(
+    client: ContextStreamClient,
+    (project_id, folder_path): IndexStatusRequest,
+) -> Result<Value> {
+    client
+        .refresh_project_index_status_for_checkout(project_id, folder_path.as_deref())
+        .await
+}
+
+/// Whether a state of the index from before the session started is still one to
+/// show: it is ready, for this very checkout if there is a way to name it. Any
+/// other can be out of date by then.
+fn index_status_holds(answer: &Result<Value>) -> bool {
+    let Ok(status) = answer else {
+        return false;
+    };
+    let confirmed = index_status_confirms_the_checkout(status);
+    init_index_status_reports_ready(status, confirmed)
+        && (confirmed || ContextStreamClient::project_index_status_cannot_match_checkout(status))
+}
+
 async fn project_index_status_for_init(
     client: ContextStreamClient,
     project_id: Uuid,
     folder_path: Option<String>,
+    asked: Option<Asked<IndexStatusRequest>>,
 ) -> InitIndexStatus {
-    if let Some(cached) =
-        client.cached_project_index_status_for_checkout(project_id, folder_path.as_deref())
-    {
-        return classify_init_index_status(cached);
+    let request = (project_id, folder_path);
+    let asked = asked.filter(|asked| asked.is(&request));
+    if asked.is_none() {
+        let kept =
+            client.cached_project_index_status_for_checkout(project_id, request.1.as_deref());
+        if let Some(kept) = kept {
+            return classify_init_index_status(kept);
+        }
     }
 
-    let session_key = mcp_client::get_task_session_key();
-    let caller_cache_identity = mcp_client::get_task_caller_cache_identity();
-    let auth_override = mcp_client::get_task_auth_override();
-    let config_override = mcp_client::get_task_config_override();
-    let installation_id = mcp_client::get_task_installation_id();
-    let task = tokio::spawn(async move {
-        with_caller_auth(
-            session_key,
-            caller_cache_identity,
-            auth_override,
-            config_override,
-            || async move {
-                if let Some(installation_id) = installation_id {
-                    mcp_client::run_with_installation_id(installation_id, || async move {
-                        client
-                            .project_index_status_cached_for_checkout(
-                                project_id,
-                                folder_path.as_deref(),
-                            )
-                            .await
-                    })
-                    .await
-                } else {
-                    client
-                        .project_index_status_cached_for_checkout(
-                            project_id,
-                            folder_path.as_deref(),
-                        )
-                        .await
-                }
-            },
-        )
-        .await
-    });
-
-    match tokio::time::timeout(INIT_INDEX_STATUS_FAST_PATH_BUDGET, task).await {
-        Ok(Ok(Ok(status))) => classify_init_index_status(status),
-        Ok(Ok(Err(err))) if is_not_found_error(&err) => InitIndexStatus::NotFound,
-        Ok(Ok(Err(err))) => {
-            tracing::debug!(
-                project_id = %project_id,
-                error = %err,
-                "init project index-status warmup failed"
-            );
-            InitIndexStatus::Unavailable
+    // In a task of its own: past the budget it goes on, and what it learns is
+    // kept for the calls that follow.
+    let status = init_beside::answer(asked, request, init_beside::always, |request| {
+        let status = Aside::send(index_status_of(client, request));
+        async move {
+            let ended = || Err(Error::Tool("it ended without an answer".to_string()));
+            status.answer().await.unwrap_or_else(ended)
         }
+    });
+    match tokio::time::timeout(INIT_INDEX_STATUS_FAST_PATH_BUDGET, status).await {
+        Ok(Ok(status)) => classify_init_index_status(status),
+        Ok(Err(err)) if is_not_found_error(&err) => InitIndexStatus::NotFound,
         Ok(Err(err)) => {
             tracing::debug!(
                 project_id = %project_id,
                 error = %err,
-                "init project index-status warmup task failed"
+                "init project index-status warmup failed"
             );
             InitIndexStatus::Unavailable
         }
@@ -1497,6 +1492,121 @@ impl InitTool {
     pub fn new(client: ContextStreamClient, session: Arc<SessionManager>) -> Self {
         Self { client, session }
     }
+
+    /// The request for the messages that wait for the agent of `session_id`.
+    async fn inbox_request(
+        &self,
+        (workspace_id, project_id): (Option<Uuid>, Option<Uuid>),
+        folder: Option<&str>,
+        session_id: &str,
+    ) -> mcp_client::CoordinationInboxParams {
+        let is_http = self.client.config().await.is_http_transport;
+        let machine = (!is_http)
+            .then(ContextStreamClient::local_machine_id)
+            .flatten();
+        let identity = mcp_client::agent_handle::resolve_caller_identity(is_http, folder, machine);
+        mcp_client::CoordinationInboxParams {
+            workspace_id,
+            project_id,
+            agent_id: self.session.state().await.coordination_agent_id,
+            session_id: Some(session_id.to_string()),
+            device_id: identity.device_id,
+            limit: Some((crate::domains::coordination::NOTICE_RENDER_LIMIT + 1) as i64),
+            ..mcp_client::CoordinationInboxParams::of_the_caller()
+        }
+    }
+
+    /// Send what this `init` will ask for, as far as `known` settles it.
+    async fn ask_beside(&self, asked: &mut AskedBeside, known: KnownAtInit<'_>) {
+        if let (true, (_, Some(project_id)), Some(folder)) =
+            (known.index_status, known.scope, known.folder)
+        {
+            let client = self.client.clone();
+            let request = (project_id, Some(folder.to_string()));
+            let asked = &mut asked.index_status;
+            let is_asked = asked.as_ref().is_some_and(|asked| asked.is(&request));
+            // What an earlier call learned a moment ago is used as it is.
+            let is_known = || {
+                has_index_of_its_own(folder)
+                    || client
+                        .cached_project_index_status_for_checkout(project_id, Some(folder))
+                        .is_some()
+            };
+            if is_asked || !is_known() {
+                let send = |request| index_status_of(client, request);
+                if known.started {
+                    init_beside::settle(asked, request, index_status_holds, send);
+                } else {
+                    init_beside::ask(asked, request, send);
+                }
+            }
+        }
+        if let Some(session_id) = known.restores {
+            let client = self.client.clone();
+            let request = restore_request(known.scope, session_id);
+            init_beside::ask(&mut asked.restore, request, |request| async move {
+                client.session_restore_context(request).await
+            });
+        }
+        if let Some(session_id) = known.reads_inbox_of {
+            let client = self.client.clone();
+            let request = self.inbox_request(known.scope, known.folder, session_id);
+            init_beside::ask(&mut asked.inbox, request.await, |request| async move {
+                client.coordination_inbox_v3(request).await
+            });
+        }
+    }
+}
+
+/// What an `init` knows of the requests that go out beside its session.
+struct KnownAtInit<'a> {
+    /// Whether the session has started.
+    started: bool,
+    /// The workspace and the project.
+    scope: (Option<Uuid>, Option<Uuid>),
+    folder: Option<&'a str>,
+    /// Whether the state of the index can be asked for already.
+    index_status: bool,
+    /// The session to restore after a compaction.
+    restores: Option<&'a str>,
+    /// The session whose messages are read.
+    reads_inbox_of: Option<&'a str>,
+}
+
+/// Whether this machine knows the state of the folder's index, or is about to
+/// make one: then `init` does not ask the API for it.
+fn has_index_of_its_own(folder: &str) -> bool {
+    std::path::Path::new(folder).is_dir()
+        || ContextStreamClient::is_project_indexed(folder)
+        || ContextStreamClient::local_index_awaits_selection_catch_up(folder)
+}
+
+/// The request to restore `session_id` after a compaction.
+fn restore_request(
+    (workspace_id, project_id): (Option<Uuid>, Option<Uuid>),
+    session_id: &str,
+) -> SessionRestoreContextParams {
+    SessionRestoreContextParams {
+        session_id: Some(session_id.to_string()),
+        workspace_id,
+        project_id,
+        trigger: Some("manual_post_compact".to_string()),
+        include_durable_context: Some(true),
+        max_snapshots: Some(3),
+        snapshot_id: None,
+    }
+}
+
+/// The messages that came with the answer to an `init`, in the form of the
+/// inbox.
+fn inbox_within(result: &Value) -> Option<Value> {
+    result.get("coordination_inbox").cloned().or_else(|| {
+        result
+            .get("coordination_notices")
+            .and_then(Value::as_array)
+            .filter(|notices| !notices.is_empty())
+            .map(|notices| serde_json::json!({ "notices": notices }))
+    })
 }
 
 /// The workspace and the project an `init` answer resolved, read in one
@@ -3444,6 +3554,29 @@ impl ToolHandler for InitTool {
                 .save(),
         };
 
+        // What needs only the scope of the session's answer is asked for
+        // beside it, when that scope is settled before.
+        let mut asked = AskedBeside::default();
+        if workspace_id.is_some() && project_id.is_some() {
+            // The question about the index names no workspace. It goes out for
+            // the connection's, else for the default one, which this start is
+            // about to set.
+            let index_status = get_task_auth_override().is_some()
+                || self.client.config().await.default_workspace_id == workspace_id;
+            let before = init_session_id
+                .as_deref()
+                .or(previous_session_id.as_deref());
+            let known = KnownAtInit {
+                started: false,
+                scope: (workspace_id, project_id),
+                folder: input.folder_path.as_deref(),
+                index_status,
+                restores: before.filter(|_| is_post_compact),
+                reads_inbox_of: init_session_id.as_deref().filter(|_| !is_unseen_start()),
+            };
+            self.ask_beside(&mut asked, known).await;
+        }
+
         // Which account asks, and whether it keeps learning on: neither
         // depends on the session's answer, so both are asked beside it.
         let account_read = AccountRead::start(&self.client);
@@ -3612,6 +3745,36 @@ impl ToolHandler for InitTool {
         self.client
             .set_defaults(resolved_workspace_id, resolved_project_id)
             .await;
+
+        // The session to restore after a compaction: the one given, else the
+        // one this process was in before it, else the one just opened.
+        let opened = self.session.state().await;
+        let restore_session_id = init_session_id
+            .clone()
+            .or(previous_session_id)
+            .or(opened.session_id.clone())
+            .filter(|_| is_post_compact);
+        // The session whose messages are read: the API's own id for it when
+        // the caller gave none, so that a first call without one is not left
+        // out.
+        let effective_init_session = init_session_id
+            .clone()
+            .or(opened.api_session_id)
+            .or(opened.session_id);
+        // The scope is settled now: what was not asked for it yet goes out
+        // before the work on local files below, not after it.
+        let reads_inbox = resolved_workspace_id.is_some()
+            && !is_unseen_start()
+            && inbox_within(&result).is_none();
+        let known = KnownAtInit {
+            started: true,
+            scope: (resolved_workspace_id, resolved_project_id),
+            folder: folder_path_owned.as_deref(),
+            index_status: true,
+            restores: restore_session_id.as_deref(),
+            reads_inbox_of: effective_init_session.as_deref().filter(|_| reads_inbox),
+        };
+        self.ask_beside(&mut asked, known).await;
 
         // Persist folder -> workspace/project mapping globally so subsequent
         // sessions from the same (or child) path resolve without needing the
@@ -4203,6 +4366,7 @@ impl ToolHandler for InitTool {
                         self.client.clone(),
                         pid,
                         Some(folder_path.clone()),
+                        asked.index_status.take(),
                     )
                     .await
                 } else {
@@ -4417,17 +4581,8 @@ impl ToolHandler for InitTool {
             }
         }
 
-        // Restore the session given, else the one this process was in before
-        // compaction, else the one init just opened. Never post without one:
-        // the API answers that with a raw parse error.
-        let restore_session_id = if is_post_compact {
-            match init_session_id.clone().or(previous_session_id) {
-                Some(session_id) => Some(session_id),
-                None => self.session.state().await.session_id,
-            }
-        } else {
-            None
-        };
+        // Never ask for a restore without a session: the API answers that with
+        // a raw parse error.
         if is_post_compact && restore_session_id.is_none() {
             const NOTHING_RESTORED: &str = "[POST_COMPACTION_RESTORE] No session id is known, so nothing was restored. Pass session_id (the id the earlier init returned), or use `session(action=\"recall\", query=\"what were we doing before compaction\")`.";
             text.push_str("\n\n--- Post-Compaction Restore ---\n");
@@ -4435,18 +4590,16 @@ impl ToolHandler for InitTool {
             note_from(&mut notices, NOTHING_RESTORED);
         }
         if let Some(restore_session_id) = restore_session_id {
-            let restore = self
-                .client
-                .session_restore_context(SessionRestoreContextParams {
-                    session_id: Some(restore_session_id),
-                    workspace_id: resolved_workspace_id,
-                    project_id: resolved_project_id,
-                    trigger: Some("manual_post_compact".to_string()),
-                    include_durable_context: Some(true),
-                    max_snapshots: Some(3),
-                    snapshot_id: None,
-                })
-                .await;
+            let scope = (resolved_workspace_id, resolved_project_id);
+            // Nothing found is asked for again: what the client's hooks saved
+            // stands under its own id, which the start links to this one.
+            let restore = init_beside::answer(
+                asked.restore.take(),
+                restore_request(scope, &restore_session_id),
+                |answer| answer.as_ref().map_or(true, restore_context_was_successful),
+                |request| self.client.session_restore_context(request),
+            )
+            .await;
 
             match restore {
                 Ok(restore_result) => {
@@ -4472,13 +4625,7 @@ impl ToolHandler for InitTool {
         }
 
         // Coordination v3: presence check-in + Turn 1 pending notice delivery.
-        // Uses the API-assigned session id when the caller omitted session_id
-        // so fresh stdio/stateless init() calls never skip check-in or Turn 1 notices.
         let init_coord_state = self.session.state().await;
-        let effective_init_session = init_session_id
-            .clone()
-            .or(init_coord_state.api_session_id.clone())
-            .or(init_coord_state.session_id.clone());
         let is_http = self.client.config().await.is_http_transport;
         if let Some(session_id) = effective_init_session.clone() {
             if resolved_workspace_id.is_some() {
@@ -4508,46 +4655,20 @@ impl ToolHandler for InitTool {
                 // agents not to also call context() when init(context_hint=...) runs).
                 // Prefer any inbox payload returned inline by `/session/init`;
                 // otherwise run a bounded best-effort inbox fetch.
-                let inline_inbox = result.get("coordination_inbox").cloned().or_else(|| {
-                    result
-                        .get("coordination_notices")
-                        .and_then(Value::as_array)
-                        .filter(|arr| !arr.is_empty())
-                        .map(|arr| serde_json::json!({ "notices": arr }))
-                });
-                let init_inbox = match inline_inbox {
+                let init_inbox = match inbox_within(&result) {
                     // Left for a call whose answer the agent reads.
                     _ if is_unseen_start() => None,
                     Some(inbox) => Some(inbox),
                     None => {
-                        let identity = mcp_client::agent_handle::resolve_caller_identity(
-                            is_http,
-                            folder_path_owned.as_deref(),
-                            if is_http {
-                                None
-                            } else {
-                                ContextStreamClient::local_machine_id()
-                            },
+                        let scope = (resolved_workspace_id, resolved_project_id);
+                        let folder = folder_path_owned.as_deref();
+                        let inbox = init_beside::answer(
+                            asked.inbox.take(),
+                            self.inbox_request(scope, folder, &session_id).await,
+                            init_beside::always,
+                            |request| self.client.coordination_inbox_v3(request),
                         );
-                        match tokio::time::timeout(
-                            std::time::Duration::from_millis(450),
-                            self.client.coordination_inbox_v3(
-                                mcp_client::CoordinationInboxParams {
-                                    workspace_id: resolved_workspace_id,
-                                    project_id: resolved_project_id,
-                                    agent_id: init_coord_state.coordination_agent_id.clone(),
-                                    session_id: Some(session_id.clone()),
-                                    device_id: identity.device_id,
-                                    limit: Some(
-                                        (crate::domains::coordination::NOTICE_RENDER_LIMIT + 1)
-                                            as i64,
-                                    ),
-                                    ..Default::default()
-                                },
-                            ),
-                        )
-                        .await
-                        {
+                        match tokio::time::timeout(Duration::from_millis(450), inbox).await {
                             Ok(Ok(inbox)) => Some(inbox),
                             _ => None,
                         }
@@ -10288,7 +10409,7 @@ impl ToolHandler for ContextTool {
                         session_id: sid_c,
                         device_id: identity_c.device_id,
                         limit: Some((crate::domains::coordination::NOTICE_RENDER_LIMIT + 1) as i64),
-                        ..Default::default()
+                        ..mcp_client::CoordinationInboxParams::of_the_caller()
                     })
                     .await
             }))
@@ -18901,7 +19022,7 @@ async fn execute_session_ground(
         session_id: session_id.clone(),
         device_id: ground_identity.device_id,
         limit: Some(5),
-        ..Default::default()
+        ..mcp_client::CoordinationInboxParams::of_the_caller()
     });
     // Context Feeds grounding. Fail-open: a disabled feature gate, an error,
     // or a slow backend simply yields no [FEED] lines.

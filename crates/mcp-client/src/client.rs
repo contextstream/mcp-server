@@ -1271,6 +1271,19 @@ where
     TASK_MODEL_ID.scope(model_id, f()).await
 }
 
+tokio::task_local! {
+    /// Set around requests that go out while a session starts.
+    static BESIDE_SESSION_START: ();
+}
+
+/// Run requests beside the start of a session. A refused one is passed on as
+/// it is: it does not start the session again (the hook
+/// [`ContextStreamClient::set_session_refresh_hook`] sets), which would put
+/// back the scope that this start is about to replace.
+pub async fn run_beside_session_start<F: std::future::Future>(requests: F) -> F::Output {
+    BESIDE_SESSION_START.scope((), requests).await
+}
+
 /// Read the current task-local model id, if any.
 pub fn get_task_model_id() -> Option<String> {
     TASK_MODEL_ID.try_with(|m| m.clone()).ok()
@@ -1385,10 +1398,21 @@ where
 }
 
 fn record_api_attempt(elapsed: Duration) {
+    count_api_calls(ApiCallStats {
+        calls: 1,
+        elapsed_ms_sum: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+    });
+}
+
+/// Count requests that were made for the current tool call in a task of their
+/// own as requests of the call.
+pub fn count_api_calls(made: ApiCallStats) {
     let _ = TASK_API_CALLS.try_with(|cell| {
         let (calls, total) = cell.get();
-        let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-        cell.set((calls.saturating_add(1), total.saturating_add(elapsed_ms)));
+        cell.set((
+            calls.saturating_add(made.calls),
+            total.saturating_add(made.elapsed_ms_sum),
+        ));
     });
 }
 
@@ -2883,6 +2907,8 @@ const PROJECT_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(15);
 const PROJECT_ELSEWHERE_FOR: Duration = Duration::from_secs(10);
 const PROJECT_AGENT_MAP_CACHE_PREFIX: &str = "project_agent_map:";
 const PROJECT_INDEX_STATUS_CACHE_PREFIX: &str = "project_index_status:";
+/// Why a status response confirms no checkout: there is no way to name it.
+const CHECKOUT_WITHOUT_ROUTE: &str = "checkout_routing_scope_unavailable";
 const MEMORY_SEARCH_CACHE_PREFIX: &str = "memory_search:";
 const SESSION_RECALL_CACHE_PREFIX: &str = "session_recall:";
 const DOCS_LIST_CACHE_PREFIX: &str = "docs:list:";
@@ -6225,6 +6251,8 @@ impl ContextStreamClient {
             capture_route,
             workspace,
         } = request;
+        let allow_auth_refresh_replay =
+            allow_auth_refresh_replay && BESIDE_SESSION_START.try_with(|()| ()).is_err();
         // A request is logged by its path without the query string, and its
         // body by its size: a GET's query string and a body carry what
         // someone searched with or asked (a search's query, context's
@@ -8790,7 +8818,7 @@ impl ContextStreamClient {
             "requested": true,
             "recognized": false,
             "matched": false,
-            "reason": "checkout_routing_scope_unavailable",
+            "reason": CHECKOUT_WITHOUT_ROUTE,
         });
         if let Some(object) = status.as_object_mut() {
             object.insert("mcp_checkout_scope".to_string(), annotation);
@@ -8811,6 +8839,16 @@ impl ContextStreamClient {
             .and_then(|scope| scope.get("matched"))
             .and_then(serde_json::Value::as_bool)
             == Some(true)
+    }
+
+    /// Whether the exact checkout could not be named to the server: no later
+    /// response confirms it either.
+    pub fn project_index_status_cannot_match_checkout(status: &serde_json::Value) -> bool {
+        status
+            .get("mcp_checkout_scope")
+            .and_then(|scope| scope.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some(CHECKOUT_WITHOUT_ROUTE)
     }
 
     /// Whether the response proves that a committed canonical project index is
@@ -8928,6 +8966,20 @@ impl ContextStreamClient {
         id: Uuid,
         folder_path: Option<&str>,
     ) -> Result<serde_json::Value> {
+        if let Some(cached) = self.cached_project_index_status_for_checkout(id, folder_path) {
+            return Ok(cached);
+        }
+        self.refresh_project_index_status_for_checkout(id, folder_path)
+            .await
+    }
+
+    /// Ask for a checkout's status, whatever is cached of it, and cache the
+    /// answer.
+    pub async fn refresh_project_index_status_for_checkout(
+        &self,
+        id: Uuid,
+        folder_path: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let scope = match folder_path {
             Some(path) => match Self::checkout_routing_scope(path) {
                 Some(scope) => Some(scope),
@@ -8943,9 +8995,6 @@ impl ContextStreamClient {
             },
             None => None,
         };
-        if let Some(cached) = self.cached_project_index_status_with_scope(id, scope.as_ref()) {
-            return Ok(cached);
-        }
         let cache_key = current_answer_cache_identity().map(|caller| {
             Self::project_index_status_cache_key_for_checkout(&caller, id, scope.as_ref())
         });
@@ -26246,7 +26295,7 @@ impl SessionDecisionTraceParams {
 }
 
 /// Session restore context parameters.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SessionRestoreContextParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<Uuid>,
@@ -28265,7 +28314,7 @@ pub fn coordination_notice_path_str(
 }
 
 /// Parameters for Coordination v3 `GET /coordination/inbox`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoordinationInboxParams {
     pub workspace_id: Option<Uuid>,
     pub project_id: Option<Uuid>,
@@ -28276,6 +28325,18 @@ pub struct CoordinationInboxParams {
     pub after: Option<String>,
     pub limit: Option<i64>,
     pub include_delivered: Option<bool>,
+}
+
+impl CoordinationInboxParams {
+    /// For the agent that makes the call in hand: names its session as its
+    /// client does. By that name the API finds the agent also when it has not
+    /// heard of the call's `session_id` yet.
+    pub fn of_the_caller() -> Self {
+        Self {
+            host_session_id: crate::host_session::current().map(|session| session.id),
+            ..Self::default()
+        }
+    }
 }
 
 /// Parameters for Coordination v3 `GET /coordination/agents`.

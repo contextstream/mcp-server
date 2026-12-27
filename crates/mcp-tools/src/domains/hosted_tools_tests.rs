@@ -241,10 +241,6 @@ fn a_catalog_answer_is_read_as_it_means() {
         data: data.clone(),
         body: data,
     };
-    assert!(matches!(
-        Read::from_answer(&answer(200, json!("<!doctype html><title>Parked</title>"))),
-        Read::Unreachable
-    ));
     match Read::from_answer(&answer(200, json!({"tools": [echo_definition("api")]}))) {
         Read::Known { tools, .. } => assert_eq!(tools.len(), 1),
         other => panic!("{other:?}"),
@@ -266,6 +262,23 @@ fn a_catalog_answer_is_read_as_it_means() {
                 Read::Unreachable
             ),
             "{status}"
+        );
+    }
+    // What is no list of tools is not the API's word, whatever its status.
+    let page = json!("<!DOCTYPE html><title>Parked</title>");
+    for (status, data) in [
+        (200, page.clone()),
+        (404, page),
+        (200, json!({})),
+        (200, json!({"tools": "none"})),
+        (204, Value::Null),
+    ] {
+        assert!(
+            matches!(
+                Read::from_answer(&answer(status, data.clone())),
+                Read::Unreachable
+            ),
+            "{status} {data}"
         );
     }
 }
@@ -388,6 +401,30 @@ async fn an_accounts_own_empty_list_is_kept_without_a_second_read() {
     let kept = command_hints::read(&identity, &url).unwrap();
     assert!(kept.tools.is_empty());
     assert_eq!(named_workspace(&seen), [true]);
+}
+
+/// When a web page answers every request with a 200, the hints of a host that asks would hold no tools,
+/// and its checks would run locally until they are read again. What answers in the API's place takes no
+/// tool away.
+#[tokio::test]
+async fn a_web_page_in_the_apis_place_never_empties_the_hints() {
+    let (url, seen) = stub(Arc::new(|_, _, _| {
+        (200, "<!DOCTYPE html><title>Parked</title>".into())
+    }))
+    .await;
+    let (client, session, identity) = caller_in_workspace(&url).await;
+    let tools = parse_catalog(&json!({"tools": [check_with_hints()]}));
+    let mut before = hints_cache(&identity, &url, &tools, None, None);
+    before.written_at -= KNOWN_TTL.as_secs() + 1;
+    assert!(command_hints::write(&before).unwrap());
+    let this_run = command_hints_for_run(&client, &session, &identity, LISTING_WAIT)
+        .await
+        .unwrap();
+    assert!(this_run.tool_for("cargo check").is_some());
+    let gate = HostedToolsGate::new();
+    listing_entries(&gate, &client, &session, LISTING_WAIT, |_| false).await;
+    assert_eq!(command_hints::read(&identity, &url), Some(before));
+    assert_eq!(named_workspace(&seen).len(), 2, "both asked");
 }
 
 #[test]

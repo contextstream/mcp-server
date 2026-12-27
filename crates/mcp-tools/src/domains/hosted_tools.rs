@@ -272,15 +272,17 @@ impl Read {
 
     fn from_answer(answer: &HostedToolsAnswer) -> Self {
         match answer.status {
-            // A web page in the API's place is no catalog without tools.
-            200..=299 if answer.data.is_string() => Self::Unreachable,
-            200..=299 => Self::Known {
+            // Only an answer with a list of tools is the catalog. A web page in the API's place (a
+            // parked domain, a hotel's sign-in page, a proxy) is a 200 too, and says nothing of what
+            // the caller has.
+            200..=299 if answer.data.get("tools").is_some_and(Value::is_array) => Self::Known {
                 tools: Arc::new(parse_catalog(&answer.data)),
                 speculative_checks: parse_speculative_checks(&answer.data),
                 account_wide: offers_tools(&answer.data),
             },
             401 | 403 => Self::Refused,
-            404 => Self::Known {
+            // An API without the route answers in JSON or with no body.
+            404 if !answer.body.is_string() => Self::Known {
                 tools: Arc::new(Vec::new()),
                 speculative_checks: None,
                 account_wide: true,

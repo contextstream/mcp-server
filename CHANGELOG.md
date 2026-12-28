@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.229
 
 - **`check` and `verify` look at the checkout your agent works in.** `check` always ran for the folder where the session had started, and so did a `verify` that named no folder. An agent that had moved into a git worktree got the answer for the first checkout: its change could break a test, and `check` still said that all had passed. A call now names the folder (`cwd`, as an absolute path), the checkout around that folder is the one that is checked, and the answer ends with it: `[checkout: /home/you/shop-fix]`.
   - Nothing is guessed any more. A call from Claude Code that names no folder is asked to name it. Codex says its folder with every call by itself. For other clients the session's folder still counts when the repository has no other checkout on the machine.

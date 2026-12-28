@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.230
 
 - **A check runs on your machine when the files of another Git repository are in the checkout.** That is a submodule that is checked out, or a clone inside your project that Git does not ignore. Its files belong to the other repository and are not part of what is sent. You read which folder it was. Worktrees of the same repository, as agents make them, do not count. The editor's verification gates let such a checkout through, because it can have no receipt.
 - **When a checkout is not sent, `run` says why.** It names a file that is over the size limit or a setting that turns snapshots off. Before, it only said that the checkout could not be described. The `check` tool now also names the command that your agent should run instead.

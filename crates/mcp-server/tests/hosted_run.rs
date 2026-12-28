@@ -430,6 +430,101 @@ async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothi
     }
 }
 
+/// Puts a repository of its own into the checkout, in the folder `lib`: as a submodule, or as a clone
+/// that the checkout does not track.
+fn put_another_repository(cli: &Cli, submodule: bool) {
+    let git = |at: &std::path::Path, args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        // Git takes no submodule from a folder of the disk by itself.
+        command.args(["-c", "protocol.file.allow=always"]);
+        command.args(["-c", "user.name=test", "-c", "user.email=test@example.test"]);
+        let ended = command
+            .args(args)
+            .current_dir(at)
+            .env("HOME", cli.home.path());
+        assert!(ended.status().unwrap().success(), "git {args:?}");
+    };
+    let library = cli.home.path().join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    git(&library, &["init", "-q"]);
+    std::fs::write(library.join("x.txt"), "x\n").unwrap();
+    git(&library, &["add", "-A"]);
+    git(&library, &["commit", "--no-gpg-sign", "-qm", "first"]);
+    let from = library.to_str().unwrap();
+    let put = if submodule {
+        &["submodule", "add", "-q", from, "lib"][..]
+    } else {
+        &["clone", "-q", from, "lib"]
+    };
+    git(cli.repo.path(), put);
+}
+
+/// What reads another repository's files runs where they are, once and with its own end, and the
+/// person reads which folder it was. A submodule is seen before the service is asked.
+#[tokio::test]
+async fn a_check_beside_another_repositorys_files_runs_here() {
+    let why = "lib is a git repository of its own, and its files are not sent";
+    for (submodule, most_calls) in [(true, 0), (false, 1)] {
+        for remote_only in [false, true] {
+            let (worker_url, opened) = scripted_worker(vec![vec![accepted(), ran()]]).await;
+            let (api, calls) = calls_api(worker_url).await;
+            let cli = Cli::new(api);
+            put_another_repository(&cli, submodule);
+            let options = if remote_only {
+                &["--remote-only"][..]
+            } else {
+                &[]
+            };
+            let ended = cli.run(options).output().await.unwrap();
+            if remote_only {
+                let said = format!("the service gave no result ({why})");
+                assert_not_run(&cli, &ended, &said);
+            } else {
+                assert_local(&ended);
+                let said = format!("contextstream: running it here instead ({why})");
+                assert_eq!(stderr_lines(&ended), [said], "{submodule}");
+            }
+            assert!(opened.lock().unwrap().is_empty(), "{submodule}");
+            assert!(calls.load(Ordering::SeqCst) <= most_calls, "{submodule}");
+        }
+    }
+}
+
+/// Whatever else keeps a checkout from being sent, the person reads it where it is theirs to know.
+#[tokio::test]
+async fn a_checkout_that_is_not_sent_says_why() {
+    type Put = fn(&std::path::Path);
+    let reasons: [(Put, &str); 3] = [
+        (
+            |repo| {
+                std::fs::create_dir(repo.join(".contextstream")).unwrap();
+                let off = r#"{"checkout_snapshot": false}"#;
+                std::fs::write(repo.join(".contextstream/config.json"), off).unwrap();
+            },
+            "this project turns checkout snapshots off (checkout_snapshot in .contextstream/config.json)",
+        ),
+        (
+            |repo| std::fs::write(repo.join("huge.bin"), vec![0u8; 17 << 20]).unwrap(),
+            "huge.bin is 17 MB, over the per-file limit",
+        ),
+        (
+            |repo| std::fs::write(repo.join(".git/index"), "no index").unwrap(),
+            "this checkout could not be described",
+        ),
+    ];
+    for (put, why) in reasons {
+        let (worker_url, opened) = scripted_worker(vec![vec![accepted(), ran()]]).await;
+        let (api, _) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        put(cli.repo.path());
+        let ended = cli.run(&[]).output().await.unwrap();
+        assert_local(&ended);
+        let said = format!("contextstream: running it here instead ({why})");
+        assert_eq!(stderr_lines(&ended), [said]);
+        assert!(opened.lock().unwrap().is_empty(), "{why}");
+    }
+}
+
 /// What the command came to there is the end, whatever its host says of it and whatever this machine has: `sh` and
 /// `PATH` are here, for which the same results are run here again without the flag. The last line says what the host
 /// doubts, and tells the command's own 78 from an end without a result.

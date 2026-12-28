@@ -1685,7 +1685,7 @@ async fn a_run_without_a_made_result_streams_its_output_and_ends_with_its_status
     )
     .await
     .unwrap();
-    let snapshot = pending.finish(&tool.name).await.unwrap();
+    let snapshot = pending.finish().await.unwrap();
     let call = stream_call(&data).unwrap();
     assert_eq!((call.command, call.cwd), ("run the thing", "pkg"));
 
@@ -1738,7 +1738,7 @@ async fn the_hello_names_how_the_output_is_taken_and_describes_the_environment()
     )
     .await
     .unwrap();
-    let snapshot = pending.finish(&tool.name).await.unwrap();
+    let snapshot = pending.finish().await.unwrap();
     let call = stream_call(&data).unwrap();
     let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
     drive_stream(&call, &snapshot, Delivery::Buffered, events)
@@ -1791,7 +1791,7 @@ async fn a_stream_that_cannot_be_used_says_why_before_any_socket_is_opened() {
     )
     .await
     .unwrap();
-    let snapshot = pending.finish(&tool.name).await.unwrap();
+    let snapshot = pending.finish().await.unwrap();
     let call = stream_call(&data).unwrap();
     let (events, _inbox) = tokio::sync::mpsc::unbounded_channel();
     let reason = drive_stream(&call, &snapshot, Delivery::Streamed, events)
@@ -1861,6 +1861,97 @@ async fn a_snapshot_that_cannot_be_finished_ends_the_call_though_it_may_already_
         .filter(|s| s.method == "POST" && s.path == "/mcp/hosted-tools/check/call")
         .count();
     assert!(posts <= 1, "{posts}");
+}
+
+/// Puts a repository of its own into `repo`, in the folder `lib`: as a submodule, or as a clone that
+/// this one does not track.
+fn put_another_repository(repo: &Path, submodule: bool) -> tempfile::TempDir {
+    let library = tempfile::tempdir().unwrap();
+    let from = library.path().to_str().unwrap();
+    git_here(library.path(), &["init", "-q"]);
+    std::fs::write(library.path().join("x.txt"), "x\n").unwrap();
+    git_here(library.path(), &["add", "-A"]);
+    let me = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git_here(
+        library.path(),
+        &[&me[..], &["commit", "-q", "-m", "first"]].concat(),
+    );
+    if submodule {
+        // Git takes no submodule from a folder of the disk by itself.
+        let allowed = ["-c", "protocol.file.allow=always"];
+        let add = ["submodule", "add", "-q", from, "lib"];
+        git_here(repo, &[&allowed[..], &add].concat());
+    } else {
+        git_here(repo, &["clone", "-q", from, "lib"]);
+    }
+    library
+}
+
+/// How often the API was asked for a call of `check`.
+fn calls_of_check(seen: &StdMutex<Vec<Seen>>) -> usize {
+    let is_a_call = |s: &&Seen| s.method == "POST" && s.path == "/mcp/hosted-tools/check/call";
+    seen.lock().unwrap().iter().filter(is_a_call).count()
+}
+
+/// The caller reads which folder it is, and nothing of the checkout goes anywhere. A submodule is
+/// seen before the API is asked; a clone is found while it is asked, as whatever changed is.
+#[tokio::test]
+async fn a_checkout_with_another_repositorys_files_is_left_to_the_caller() {
+    for (submodule, most_calls) in [(true, 0), (false, 1)] {
+        let (ws_url, sockets) = frames_service(vec![Step::Json(made_result())]).await;
+        let (url, api_seen) = stream_api(stream_answer(&ws_url, "frames/1")).await;
+        let client = client_in_workspace(&url);
+        let (repo, session) = changed_checkout(&client).await;
+        let _library = put_another_repository(repo.path(), submodule);
+        let tool = check_tool(&client, &session).await;
+        let arguments = json!({"command": "run the thing"});
+        let result = run(&client, &session, &tool, arguments).await;
+        let result = unnamed(&repo, result);
+        assert_eq!(beside_why(&result), json!({}), "{submodule}");
+        assert_eq!(
+            text_of(&result),
+            [
+                "check was not run: it needs a snapshot of this checkout and none was taken (lib \
+                 is a git repository of its own, and its files are not sent). Do what it was for \
+                 yourself."
+            ],
+            "{submodule}"
+        );
+        assert!(sockets.lock().unwrap().is_empty(), "{submodule}");
+        assert!(calls_of_check(&api_seen) <= most_calls, "{submodule}");
+    }
+}
+
+/// A machine that is warmed up for such a checkout would wait for checks that never come.
+#[tokio::test]
+async fn a_checkout_with_another_repositorys_files_is_not_warmed_up() {
+    let answer = |ws_url: &str| {
+        json!({
+            "stream": {
+                "url": ws_url, "token": "call-token-prep", "protocol": "frames/1",
+                "request": {
+                    "id": "call-prep-1", "repo_key": "repo-key-1", "cwd": "", "command": ":prepare",
+                    "prepare": true, "timeout_s": 600, "wait_s": 5,
+                }
+            },
+            "call": {"id": "call-prep-1"}
+        })
+    };
+    for submodule in [None, Some(true), Some(false)] {
+        let done = json!({"type": "result", "ran": true, "prepared": true, "exit": 0});
+        let (ws_url, sockets) = frames_service(vec![Step::Json(done)]).await;
+        let (url, api_seen) = prepare_stream_api(answer(&ws_url)).await;
+        let client = client_in_workspace(&url);
+        let (repo, session) = changed_checkout(&client).await;
+        let _library = submodule.map(|submodule| put_another_repository(repo.path(), submodule));
+        let _ = check_tool(&client, &session).await;
+        let ttl = Duration::from_secs(600);
+        let warmed = fire_and_forget_prepare_with(&client, &session, repo.path(), None, ttl).await;
+        assert_eq!(warmed, submodule.is_none(), "{submodule:?}");
+        let asked = usize::from(submodule.is_none());
+        assert_eq!(calls_of_check(&api_seen), asked, "{submodule:?}");
+        assert_eq!(sockets.lock().unwrap().len(), asked, "{submodule:?}");
+    }
 }
 
 #[tokio::test]
@@ -4191,7 +4282,7 @@ impl KeptRun {
         )
         .await
         .unwrap();
-        let snapshot = pending.finish(&tool.name).await.unwrap();
+        let snapshot = pending.finish().await.unwrap();
         Self {
             client,
             session,

@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_client::check_routing::{self, Outcome, Route};
+use mcp_client::checkout_snapshot::SnapshotError;
 use mcp_client::command_hints::{self, CachedTool};
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::grant_session;
@@ -138,6 +139,16 @@ impl Declined {
             reason: reason.into(),
             for_the_command: false,
         }
+    }
+
+    /// The checkout has no snapshot, so none of it was sent. The person reads what it is about their
+    /// checkout or their settings, and not what git or the disk said.
+    fn without_a_snapshot(error: &SnapshotError) -> Self {
+        let theirs = match error {
+            SnapshotError::Git { .. } | SnapshotError::Io(_) | SnapshotError::NotHeld => None,
+            _ => frames::display_text(&error.to_string()),
+        };
+        Self::for_now(theirs.unwrap_or_else(|| "this checkout could not be described".into()))
     }
 
     /// The reason given for the service's `result` frame of a run that did not run.
@@ -833,7 +844,7 @@ async fn try_remote_inner(
         Ok(None) => {
             return Remote::NotAsked(format!("the hosted tool {} takes no checkout", tool.name))
         }
-        Err(_) => return Remote::Here(Declined::for_now("this checkout could not be described")),
+        Err(error) => return Remote::Here(Declined::without_a_snapshot(&error)),
     };
     let mut arguments = serde_json::Map::new();
     arguments.insert(
@@ -928,11 +939,9 @@ async fn try_remote_inner(
             Err(message) => return Remote::Here(Declined::for_now(message)),
         };
         if let Some(begun) = pending.take() {
-            taken = match begun.finish(&tool.name).await {
+            taken = match begun.finish().await {
                 Ok(snapshot) => Some(snapshot),
-                Err(_) => {
-                    return Remote::Here(Declined::for_now("this checkout could not be described"))
-                }
+                Err(error) => return Remote::Here(Declined::without_a_snapshot(&error)),
             };
             // A type check's inputs that git ignores go with it, exactly as they are here: read
             // from the command the service is sent.

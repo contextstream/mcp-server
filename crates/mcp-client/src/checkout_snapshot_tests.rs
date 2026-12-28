@@ -552,9 +552,16 @@ async fn a_subfolder_is_snapshotted_as_its_whole_repository() {
     let fields = snapshot.request_fields();
     assert_eq!(
         fields.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        ["base_tree", "deletes", "overlay", "root", "target_tree"]
-            .into_iter()
-            .collect()
+        [
+            "base_tree",
+            "deletes",
+            "nested_whole",
+            "overlay",
+            "root",
+            "target_tree"
+        ]
+        .into_iter()
+        .collect()
     );
     assert_eq!(
         fields["overlay"][0],
@@ -587,16 +594,289 @@ async fn names_git_cannot_list_on_a_line_are_still_snapshotted() {
     );
 }
 
+/// What a case of [`checkouts_with_a_repository_in_them`] does to a checkout. The other folder is
+/// a repository with one commit.
+type Put = fn(&Path, &Path);
+
+fn add_submodule(dir: &Path, library: &Path) {
+    let from = library.to_str().unwrap();
+    // Git takes no submodule from a folder of the disk by itself.
+    let allowed = ["-c", "protocol.file.allow=always"];
+    git_ok(
+        dir,
+        &[&allowed[..], &["submodule", "add", "-q", from, "lib"]].concat(),
+    );
+}
+
+fn commit_submodule(dir: &Path, library: &Path) {
+    add_submodule(dir, library);
+    commit_all(dir, "lib");
+}
+
+fn clone_to(dir: &Path, library: &Path, at: &str) {
+    git_ok(dir, &["clone", "-q", library.to_str().unwrap(), at]);
+}
+
+/// Checkouts with another repository somewhere in them: what puts it there, the folder that keeps
+/// the checkout from a snapshot, and whether that is known before the changes are listed.
+fn checkouts_with_a_repository_in_them() -> Vec<(&'static str, Put, Option<&'static str>, bool)> {
+    vec![
+        ("none", |_, _| {}, None, false),
+        ("a submodule", commit_submodule, Some("lib"), true),
+        ("one that is staged alone", add_submodule, Some("lib"), true),
+        (
+            "one that was never checked out",
+            |dir, library| {
+                commit_submodule(dir, library);
+                git_ok(dir, &["submodule", "deinit", "-q", "-f", "lib"]);
+            },
+            None,
+            false,
+        ),
+        (
+            "one whose folder is gone",
+            |dir, library| {
+                commit_submodule(dir, library);
+                git_ok(dir, &["submodule", "deinit", "-q", "-f", "lib"]);
+                std::fs::remove_dir(dir.join("lib")).unwrap();
+            },
+            None,
+            false,
+        ),
+        (
+            "the second of two",
+            |dir, library| {
+                commit_submodule(dir, library);
+                git_ok(dir, &["submodule", "deinit", "-q", "-f", "lib"]);
+                clone_to(dir, library, "other");
+                commit_all(dir, "other");
+            },
+            Some("other"),
+            true,
+        ),
+        (
+            "one that .gitmodules does not name",
+            |dir, library| {
+                clone_to(dir, library, "lib");
+                commit_all(dir, "lib");
+            },
+            Some("lib"),
+            false,
+        ),
+        (
+            "one that was taken out of the tree and is still there",
+            |dir, library| {
+                commit_submodule(dir, library);
+                git_ok(dir, &["rm", "-q", "--cached", "lib"]);
+            },
+            Some("lib"),
+            false,
+        ),
+        (
+            "a clone",
+            |dir, library| clone_to(dir, library, "lib"),
+            Some("lib"),
+            false,
+        ),
+        (
+            "a clone beside new files",
+            |dir, library| {
+                write(dir, "tools/build.sh", "true\n");
+                clone_to(dir, library, "tools/lib");
+            },
+            Some("tools/lib"),
+            false,
+        ),
+        (
+            "a repository with files and no commit",
+            |dir, _| {
+                git_ok(dir, &["init", "-q", "lib"]);
+                write(dir, "lib/x.txt", "x\n");
+            },
+            Some("lib"),
+            false,
+        ),
+        (
+            "a repository with nothing in it",
+            |dir, _| {
+                git_ok(dir, &["init", "-q", "lib"]);
+            },
+            None,
+            false,
+        ),
+        (
+            "a clone that git ignores",
+            |dir, library| {
+                write(dir, ".gitignore", "ignored.log\nlib/\n");
+                clone_to(dir, library, "lib");
+            },
+            None,
+            false,
+        ),
+        (
+            "a clone in an install that a service makes itself",
+            |dir, library| clone_to(dir, library, "node_modules/lib"),
+            None,
+            false,
+        ),
+        (
+            "a worktree of its own",
+            |dir, _| {
+                git_ok(dir, &["worktree", "add", "-q", ".claude/worktrees/agent-1"]);
+            },
+            None,
+            false,
+        ),
+        (
+            "a worktree of its own that names its folder from there",
+            |dir, _| {
+                git_ok(dir, &["worktree", "add", "-q", "agent-1"]);
+                write(dir, "agent-1/.git", "gitdir: ../.git/worktrees/agent-1\n");
+            },
+            None,
+            false,
+        ),
+        (
+            "a worktree of its own that was added like a folder",
+            |dir, _| {
+                git_ok(dir, &["worktree", "add", "-q", "agent-1"]);
+                commit_all(dir, "everything");
+            },
+            None,
+            false,
+        ),
+        (
+            "a worktree of its own, and a clone",
+            |dir, library| {
+                git_ok(dir, &["worktree", "add", "-q", "agent-1"]);
+                clone_to(dir, library, "lib");
+            },
+            Some("lib"),
+            false,
+        ),
+        (
+            "a worktree of another repository",
+            |dir, library| {
+                let at = dir.join("lib");
+                let add = ["worktree", "add", "-q", "--detach", at.to_str().unwrap()];
+                git_ok(library, &add);
+            },
+            Some("lib"),
+            false,
+        ),
+        (
+            "a worktree of a submodule",
+            |dir, library| {
+                commit_submodule(dir, library);
+                git_ok(&dir.join("lib"), &["worktree", "add", "-q", "../lib2"]);
+                git_ok(dir, &["submodule", "deinit", "-q", "-f", "lib"]);
+            },
+            Some("lib2"),
+            false,
+        ),
+        (
+            "a repository whose git folder lies elsewhere",
+            |dir, library| {
+                let at = library.join(".git/worktrees");
+                std::fs::create_dir_all(&at).unwrap();
+                let apart = format!("--separate-git-dir={}", at.join("lib").display());
+                let from = library.to_str().unwrap();
+                git_ok(dir, &["clone", "-q", &apart, from, "lib"]);
+            },
+            Some("lib"),
+            false,
+        ),
+    ]
+}
+
+/// No tree of a repository has the files of another one in its checkout. A folder of it that has
+/// none, and what the ignore rules or an install leave out anyway, takes nothing away.
 #[tokio::test]
-async fn a_nested_repository_is_not_part_of_the_snapshot() {
+async fn a_checkout_with_another_repositorys_files_has_no_snapshot() {
+    for (name, put, kept_by, at_once) in checkouts_with_a_repository_in_them() {
+        let library = tempfile::tempdir().unwrap();
+        git_ok(library.path(), &["init", "-q"]);
+        write(library.path(), "x.txt", "x\n");
+        commit_all(library.path(), "first");
+        let repo = repo_with_history();
+        let dir = repo.path();
+        put(dir, library.path());
+
+        // Whichever folder of the checkout is asked about, it is about the whole.
+        for folder in [dir.to_path_buf(), dir.join("src")] {
+            let begun = CheckoutSnapshot::begin(&folder).await.err();
+            let taken = CheckoutSnapshot::capture(&folder).await;
+            let computed = compute_target_tree(&folder).await;
+            let Some(kept_by) = kept_by else {
+                assert!(begun.is_none(), "{name}: {begun:?}");
+                let snapshot = taken.unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(snapshot.request_fields()["nested_whole"], true, "{name}");
+                let of_another = |e: &&Entry| e.path.starts_with("lib") || e.path.contains("agent");
+                assert_eq!(snapshot.overlay.iter().find(of_another), None, "{name}");
+                assert_eq!(computed, Some(snapshot.target_tree.clone()), "{name}");
+                continue;
+            };
+            let words =
+                format!("{kept_by} is a git repository of its own, and its files are not sent");
+            let error = taken.err().map(|error| error.to_string());
+            assert_eq!(error, Some(words.clone()), "{name}");
+            let begun = begun.map(|error| error.to_string());
+            assert_eq!(begun, at_once.then_some(words), "{name}");
+            // What ran here is still told by the tree that this repository has.
+            assert!(computed.is_some(), "{name}");
+        }
+    }
+}
+
+/// A linked worktree keeps its submodules' own folders beside its `worktrees` entry, and another
+/// worktree of the project may lie in it as in the first checkout.
+#[tokio::test]
+async fn a_worktree_is_looked_through_like_the_first_checkout() {
+    let library = tempfile::tempdir().unwrap();
+    git_ok(library.path(), &["init", "-q"]);
+    write(library.path(), "x.txt", "x\n");
+    commit_all(library.path(), "first");
+    let repo = repo_with_history();
+    commit_submodule(repo.path(), library.path());
+    let beside = tempfile::tempdir().unwrap();
+    let worktree = beside.path().join("feature");
+    git_ok(
+        repo.path(),
+        &["worktree", "add", "-q", worktree.to_str().unwrap()],
+    );
+    git_ok(&worktree, &["worktree", "add", "-q", "agent-2"]);
+    let snapshot = CheckoutSnapshot::capture(&worktree).await.unwrap();
+    assert_eq!(snapshot.target_tree, snapshot.base_tree);
+
+    let allowed = ["-c", "protocol.file.allow=always"];
+    let update = ["submodule", "update", "-q", "--init"];
+    git_ok(&worktree, &[&allowed[..], &update].concat());
+    let error = CheckoutSnapshot::capture(&worktree).await.err();
+    assert!(
+        matches!(&error, Some(SnapshotError::OtherRepository(folder)) if folder == "lib"),
+        "{error:?}"
+    );
+}
+
+/// The files of a former submodule that the project has made its own are sent like any others.
+#[tokio::test]
+async fn a_submodule_that_became_the_projects_own_files_is_sent() {
+    let library = tempfile::tempdir().unwrap();
+    git_ok(library.path(), &["init", "-q"]);
+    write(library.path(), "x.txt", "x\n");
+    commit_all(library.path(), "first");
     let repo = repo_with_history();
     let dir = repo.path();
-    let nested = dir.join("tools/inner");
-    std::fs::create_dir_all(&nested).unwrap();
-    git_ok(&nested, &["init", "-q"]);
-    write(&nested, "x.txt", "x\n");
+    commit_submodule(dir, library.path());
+    git_ok(dir, &["rm", "-q", "--cached", "lib"]);
+    std::fs::remove_file(dir.join("lib/.git")).unwrap();
+    git_ok(dir, &["add", "lib"]);
     let snapshot = CheckoutSnapshot::capture(dir).await.unwrap();
-    assert!(snapshot.overlay.is_empty(), "{:?}", snapshot.overlay);
+    assert_eq!(
+        paths(&snapshot.overlay),
+        [("lib/x.txt".to_string(), "100644".to_string())]
+    );
+    assert_eq!(snapshot.target_tree, git_ok(dir, &["write-tree"]));
 }
 
 #[tokio::test]

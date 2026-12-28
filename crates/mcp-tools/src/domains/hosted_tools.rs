@@ -1163,7 +1163,8 @@ impl PendingSnapshot {
         tool: &str,
         arguments: &Value,
     ) -> Result<CheckoutSnapshot, ToolResult> {
-        let mut snapshot = self.finish(tool).await?;
+        let taken = self.finish().await;
+        let mut snapshot = taken.map_err(|error| snapshot_refusal(tool, &error))?;
         if let Some(command) = arguments["command"].as_str() {
             let folder = arguments["cwd"].as_str();
             if let Err(why) = snapshot.carry_type_check_inputs(folder, command).await {
@@ -1175,38 +1176,28 @@ impl PendingSnapshot {
         Ok(snapshot)
     }
 
-    /// The finished snapshot, or the result that tells the caller why there is none.
-    pub async fn finish(mut self, tool: &str) -> Result<CheckoutSnapshot, ToolResult> {
-        let Some(task) = self.task.take() else {
-            return Err(no_outcome(format!(
-                "{tool} was not run: the snapshot of this checkout was not taken"
-            )));
+    /// The finished snapshot, or why there is none.
+    pub async fn finish(mut self) -> Result<CheckoutSnapshot, SnapshotError> {
+        let taken = match self.task.take() {
+            Some(task) => task.await.ok(),
+            None => None,
         };
-        match task.await {
-            Ok(Ok(snapshot)) => Ok(snapshot),
-            Ok(Err(error)) => Err(snapshot_refusal(tool, &error)),
-            Err(_) => Err(no_outcome(format!(
-                "{tool} was not run: the snapshot of this checkout could not be taken"
-            ))),
-        }
+        taken.unwrap_or_else(|| Err(SnapshotError::Io("it could not be finished".into())))
     }
 }
 
 /// Begin the snapshot a tool asks for (`None` for a tool that asks for none) of
-/// the checkout `folder` is in, or give the result that tells the caller it
-/// cannot be taken. Refusals that do not need the whole checkout (the person's
-/// switches, no repository) come at once, before anything is sent anywhere.
+/// the checkout `folder` is in, or say why it cannot be taken. Refusals that do
+/// not need the whole checkout (the person's switches, no repository, a
+/// submodule's files in it) come at once, before anything is sent anywhere.
 pub async fn begin_snapshot(
     tool: &HostedTool,
     folder: &Path,
-) -> Result<Option<PendingSnapshot>, ToolResult> {
+) -> Result<Option<PendingSnapshot>, SnapshotError> {
     if !tool.takes_a_checkout() {
         return Ok(None);
     }
-    let start = match CheckoutSnapshot::begin(folder).await {
-        Ok(start) => start,
-        Err(error) => return Err(snapshot_refusal(&tool.name, &error)),
-    };
+    let start = CheckoutSnapshot::begin(folder).await?;
     let identity = start.identity();
     let folder = start.folder().to_string();
     let task = tokio::spawn(start.complete());
@@ -1439,7 +1430,7 @@ async fn run_as(
     let mut pending = match checkout_top {
         Some(top) => match begin_snapshot(tool, top).await {
             Ok(pending) => pending,
-            Err(refusal) => return refusal,
+            Err(error) => return snapshot_refusal(&tool.name, &error),
         },
         None => None,
     };

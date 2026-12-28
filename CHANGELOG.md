@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **A check runs on your machine when the files of another Git repository are in the checkout.** That is a submodule that is checked out, or a clone inside your project that Git does not ignore. Its files belong to the other repository and are not part of what is sent. You read which folder it was. Worktrees of the same repository, as agents make them, do not count.
+- **When a checkout is not sent, `run` says why.** It names a file that is over the size limit or a setting that turns snapshots off. Before, it only said that the checkout could not be described.
+
 ## 1.0.229
 
 - **`check` and `verify` look at the checkout your agent works in.** `check` always ran for the folder where the session had started, and so did a `verify` that named no folder. An agent that had moved into a git worktree got the answer for the first checkout: its change could break a test, and `check` still said that all had passed. A call now names the folder (`cwd`, as an absolute path), the checkout around that folder is the one that is checked, and the answer ends with it: `[checkout: /home/you/shop-fix]`.

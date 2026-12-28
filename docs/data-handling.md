@@ -112,6 +112,13 @@ reasons stay local on the streamed `check` path. A tool that takes an HTTP
 snapshot attachment receives the repository identity, both tree IDs, change
 counts and withheld path names and reasons.
 
+A snapshot is of one repository. When files of another one lie in the
+checkout, in a submodule or in a clone that Git does not ignore, no snapshot
+is taken. The check runs on your machine, and you read which folder it was.
+Worktrees of the same repository, a submodule that is not checked out and
+whatever Git ignores do not count. The stream says that the checkout was
+looked through for this.
+
 `CONTEXTSTREAM_CHECKOUT_SNAPSHOT=off` stops snapshots. You can also commit
 `"checkout_snapshot": false` in `.contextstream/config.json`, or restrict
 eligible repositories with `CONTEXTSTREAM_CHECKOUT_SNAPSHOT_REPOS`.

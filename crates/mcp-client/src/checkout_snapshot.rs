@@ -28,6 +28,12 @@
 //!   [`CheckoutSnapshot::withheld`], and the target tree is built without them.
 //! - It does not answer for an object it does not hold: a request is
 //!   answered only for blobs of the base tree and of the changes.
+//! - It does not hold another repository's files. Git keeps a submodule as the
+//!   id of a commit and names an untracked clone as one folder, so no tree of
+//!   this repository has what is in them. A checkout with such files has no
+//!   snapshot ([`SnapshotError::OtherRepository`]): what reads them runs where
+//!   they are. Passed over are the repository's own worktrees, which are other
+//!   copies of the same project, and whatever git ignores.
 //!
 //! Whether a snapshot may be taken is the person's call: see [`refusal`].
 
@@ -92,6 +98,9 @@ pub enum SnapshotError {
     /// The changes are over a limit.
     #[error("{0}")]
     TooLarge(String),
+    /// A folder with files in it is a repository of its own, so no tree of this one has them.
+    #[error("{0} is a git repository of its own, and its files are not sent")]
+    OtherRepository(String),
     /// A request named an object the snapshot does not hold.
     #[error("the request names an object this snapshot does not hold")]
     NotHeld,
@@ -710,11 +719,15 @@ impl SnapshotStart {
 
         // The scratch index is made while git lists the changes; a checkout with
         // none needs neither it nor a tree of its own: its tree is its base.
-        let (prepared, listed) = tokio::join!(
+        let (prepared, listed, submodule) = tokio::join!(
             prepare_scratch_index(&env, temp.path(), &base_tree),
             overlay(&env, limits),
+            submodule_with_files(&repo),
         );
-        let (overlay, deletes, withheld) = listed?;
+        let (overlay, deletes, withheld, untracked) = listed?;
+        if let Some(folder) = submodule?.or(untracked) {
+            return Err(SnapshotError::OtherRepository(folder));
+        }
         let target_tree = if overlay.is_empty() && deletes.is_empty() {
             base_tree.clone()
         } else {
@@ -804,6 +817,12 @@ impl CheckoutSnapshot {
         }) {
             return Err(SnapshotError::Refused(reason));
         }
+        // Where there may be a submodule, it is said before a caller asks anybody for anything.
+        if repo.join(".gitmodules").exists() {
+            if let Some(folder) = submodule_with_files(&repo).await? {
+                return Err(SnapshotError::OtherRepository(folder));
+            }
+        }
 
         let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let relative = canonical(folder)
@@ -846,6 +865,9 @@ impl CheckoutSnapshot {
         fields.insert("deletes".into(), json!(self.deletes));
         // Output then names this checkout's files, not the service's copy of them.
         fields.insert("root".into(), json!(self.root.to_string_lossy()));
+        // No file of another repository is missing from it ([`SnapshotError::OtherRepository`]):
+        // a submodule that its tree names has no files here either.
+        fields.insert("nested_whole".into(), json!(true));
         if !self.exact.is_empty() {
             fields.insert("exact".into(), json!(self.exact));
         }
@@ -1183,6 +1205,58 @@ fn listed(record: &[u8]) -> Option<Listed> {
     })
 }
 
+/// Whether `folder`, which git takes for a repository of its own, has files that
+/// belong to another repository than `repo`. A submodule that was never checked
+/// out has none, and is as empty here as it is in the tree.
+async fn has_another_repositorys_files(repo: &Path, folder: &Path) -> bool {
+    let is_file = |entry: std::io::Result<std::fs::DirEntry>| {
+        !entry.is_ok_and(|entry| entry.file_name() == ".git")
+    };
+    let holds_files = std::fs::read_dir(folder).is_ok_and(|mut entries| entries.any(is_file));
+    holds_files && !is_own_worktree(repo, folder).await
+}
+
+/// The first submodule with files here, committed or only staged. [`overlay`]
+/// has git say nothing of submodules.
+async fn submodule_with_files(repo: &Path) -> Result<Option<String>, SnapshotError> {
+    let staged = git(repo, &[], None, &["ls-files", "-s", "-z"]).await?;
+    for row in staged.split(|byte| *byte == 0) {
+        // "160000 <commit> <stage>\t<path>"
+        if !row.starts_with(b"160000 ") {
+            continue;
+        }
+        let row = String::from_utf8_lossy(row);
+        if let Some((_, path)) = row.split_once('\t') {
+            if has_another_repositorys_files(repo, &repo.join(path)).await {
+                return Ok(Some(path.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `folder` is a worktree of `repo` itself, as agents put theirs in
+/// `.claude/worktrees`: another copy of the same project. Its `.git` is a file
+/// that names a folder in the repository's own `worktrees`; a submodule's names
+/// one in `modules`.
+async fn is_own_worktree(repo: &Path, folder: &Path) -> bool {
+    let Ok(said) = std::fs::read_to_string(folder.join(".git")) else {
+        return false;
+    };
+    let Some(named) = said.trim().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let Ok(common) = git(repo, &[], None, &["rev-parse", "--git-common-dir"]).await else {
+        return false;
+    };
+    // Either path may be relative, and either may lead through a link.
+    let real = |from: &Path, path: &str| std::fs::canonicalize(from.join(path.trim())).ok();
+    match (real(folder, named), real(repo, &text(&common))) {
+        (Some(named), Some(common)) => named.parent() == Some(common.join("worktrees").as_path()),
+        _ => false,
+    }
+}
+
 /// Whether git takes the mode of a file from the disk (`core.fileMode`).
 async fn modes_count(repo: &Path) -> bool {
     let asked = ["config", "--type=bool", "--get", "core.fileMode"];
@@ -1242,11 +1316,12 @@ async fn added_beside_the_index(
 
 /// The work tree against HEAD: changed, added and untracked files (with the
 /// ignore rules honoured, and never an install a service makes itself), each
-/// with its blob written to the private store, and the deleted paths.
+/// with its blob written to the private store, and the deleted paths. Last, the
+/// first untracked folder whose files are another repository's.
 async fn overlay(
     env: &GitEnv,
     limits: Limits,
-) -> Result<(Vec<Entry>, Vec<String>, Vec<Withheld>), SnapshotError> {
+) -> Result<(Vec<Entry>, Vec<String>, Vec<Withheld>, Option<String>), SnapshotError> {
     let repo = &env.repo;
     let mut args: Vec<String> = [
         "status",
@@ -1291,6 +1366,7 @@ async fn overlay(
     let mut seen = BTreeSet::new();
     let mut changed: Vec<Listed> = Vec::new();
     let mut deletes: Vec<String> = Vec::new();
+    let mut another: Option<String> = None;
     let records = status.split(|b| *b == 0).chain(tracked.split(|b| *b == 0));
     for one in records.filter_map(listed) {
         if !seen.insert(one.path.clone()) {
@@ -1303,8 +1379,13 @@ async fn overlay(
             // Not there, or its folder is a file now.
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => deletes.push(path),
             Err(e) => return Err(SnapshotError::Io(format!("{path}: {e}"))),
-            // A nested repository, or a folder git lists as one entry.
-            Ok(meta) if meta.is_dir() && untracked => {}
+            // Another repository: git lists it as one entry, `lib/`, and none of its files.
+            Ok(meta) if meta.is_dir() && untracked => {
+                if another.is_none() && has_another_repositorys_files(repo, &repo.join(&path)).await
+                {
+                    another = Some(path.trim_end_matches('/').to_string());
+                }
+            }
             // A folder took the place of a tracked file. What is in it is listed by itself.
             Ok(meta) if meta.is_dir() => deletes.push(path),
             // A link took the place of a tracked file's folder, and leads to another file.
@@ -1476,7 +1557,7 @@ async fn overlay(
             path,
         });
     }
-    Ok((entries, deletes, withheld))
+    Ok((entries, deletes, withheld, another))
 }
 
 #[cfg(unix)]
@@ -1630,7 +1711,7 @@ pub async fn compute_target_tree(cwd: &Path) -> Option<String> {
         prepare_scratch_index(&env, temp.path(), &base_tree),
         overlay(&env, relaxed_limits),
     );
-    let (entries, deletes, _withheld) = listed.ok()?;
+    let (entries, deletes, _withheld, _another) = listed.ok()?;
     if entries.is_empty() && deletes.is_empty() {
         return Some(base_tree);
     }

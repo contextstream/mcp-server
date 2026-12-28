@@ -1071,11 +1071,15 @@ fn no_outcome(words: String) -> ToolResult {
     }
 }
 
-/// Why a snapshot a tool asked for was not taken, in words the caller reads.
-fn snapshot_refusal(tool: &str, error: &SnapshotError) -> ToolResult {
-    no_outcome(format!(
-        "{tool} was not run: it needs a snapshot of this checkout and none was taken ({error}). Do what it was for yourself."
-    ))
+/// Why a snapshot that a call to `tool` needs was not taken, and what to do instead: the
+/// command that it was to run, where it has one.
+fn snapshot_refusal(tool: &str, arguments: &Value, why: &str) -> ToolResult {
+    let Some(command) = arguments["command"].as_str() else {
+        return no_outcome(format!(
+            "{tool} was not run: it needs a snapshot of this checkout and none was taken ({why}). Do what it was for yourself."
+        ));
+    };
+    not_run(tool, command, arguments["cwd"].as_str().unwrap_or(""), why)
 }
 
 /// Results of calls whose caller gave up on them (its own timeout came first),
@@ -1164,13 +1168,12 @@ impl PendingSnapshot {
         arguments: &Value,
     ) -> Result<CheckoutSnapshot, ToolResult> {
         let taken = self.finish().await;
-        let mut snapshot = taken.map_err(|error| snapshot_refusal(tool, &error))?;
+        let mut snapshot =
+            taken.map_err(|error| snapshot_refusal(tool, arguments, &error.to_string()))?;
         if let Some(command) = arguments["command"].as_str() {
             let folder = arguments["cwd"].as_str();
             if let Err(why) = snapshot.carry_type_check_inputs(folder, command).await {
-                return Err(no_outcome(format!(
-                    "{tool} was not run: {why}. Do what it was for yourself."
-                )));
+                return Err(snapshot_refusal(tool, arguments, &why));
             }
         }
         Ok(snapshot)
@@ -1430,7 +1433,7 @@ async fn run_as(
     let mut pending = match checkout_top {
         Some(top) => match begin_snapshot(tool, top).await {
             Ok(pending) => pending,
-            Err(error) => return snapshot_refusal(&tool.name, &error),
+            Err(error) => return snapshot_refusal(&tool.name, &arguments, &error.to_string()),
         },
         None => None,
     };

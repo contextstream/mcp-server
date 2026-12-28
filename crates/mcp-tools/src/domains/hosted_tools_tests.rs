@@ -864,13 +864,7 @@ async fn a_check_that_never_ran_says_so_and_why_in_both_parts() {
             None,
             "check: the API named no stream for this call",
         ),
-        (
-            200,
-            json!({}),
-            &loose,
-            None,
-            "check was not run: it needs a snapshot of this checkout and none was taken",
-        ),
+        (200, json!({}), &loose, None, "check was not run remotely: "),
         (
             200,
             json!({}),
@@ -1911,14 +1905,37 @@ async fn a_checkout_with_another_repositorys_files_is_left_to_the_caller() {
         assert_eq!(
             text_of(&result),
             [
-                "check was not run: it needs a snapshot of this checkout and none was taken (lib \
-                 is a git repository of its own, and its files are not sent). Do what it was for \
-                 yourself."
+                "check was not run remotely: lib is a git repository of its own, and its files \
+                 are not sent. Run it yourself: run the thing"
             ],
             "{submodule}"
         );
         assert!(sockets.lock().unwrap().is_empty(), "{submodule}");
         assert!(calls_of_check(&api_seen) <= most_calls, "{submodule}");
+    }
+}
+
+/// An agent that reads why its check did not run reads what to run instead, and where. A tool that
+/// runs no command of the caller's has nothing to name.
+#[test]
+fn what_to_do_when_a_checkout_is_not_sent() {
+    let said = |arguments: Value| text_of(&snapshot_refusal("check", &arguments, "a reason"));
+    for (arguments, wanted) in [
+        (
+            json!({"command": "npm test"}),
+            "check was not run remotely: a reason. Run it yourself: npm test",
+        ),
+        (
+            json!({"command": "npm test", "cwd": "web"}),
+            "check was not run remotely: a reason. Run it yourself: npm test (from the folder web)",
+        ),
+        (
+            json!({"cwd": "web"}),
+            "check was not run: it needs a snapshot of this checkout and none was taken (a \
+             reason). Do what it was for yourself.",
+        ),
+    ] {
+        assert_eq!(said(arguments.clone()), [wanted], "{arguments}");
     }
 }
 

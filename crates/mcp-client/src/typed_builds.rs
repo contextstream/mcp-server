@@ -38,10 +38,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::check_routing::{
-    checkout_key, is_assignment, repository_of, unix_secs, without_queue_wrapper,
-};
+use crate::check_routing::{checkout_key, is_assignment, unix_secs, without_queue_wrapper};
 use crate::checkout_snapshot::CheckoutSnapshot;
+use crate::checkouts::repository_of;
 use crate::frames::{has_login_in_url, tells_of_a_secret};
 use crate::shell_line;
 

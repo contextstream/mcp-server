@@ -18,6 +18,7 @@ pub mod auth;
 pub mod cache;
 pub mod check_routing;
 pub mod checkout_snapshot;
+pub mod checkouts;
 pub mod client;
 pub mod client_session;
 pub mod coach;

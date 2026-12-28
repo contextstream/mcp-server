@@ -119,7 +119,9 @@ Turn on remote checks with `contextstream-mcp remote-checks on` (add `--more-eng
 for Java/Kotlin, .NET, Ruby, PHP, C/C++, Bun, Deno, Dart, Elixir, Zig, and Swift) or
 `session(action="remote_checks", enabled=true)`. In a local MCP session,
 `check` runs supported tests, lints, type checks and builds on your dedicated VM using
-a snapshot of your checkout. From a shell, use `contextstream-mcp run -- <command>`.
+a snapshot of your checkout. The call names the folder it is about (`cwd`), so an agent
+in a git worktree gets that worktree checked, and the answer says which checkout it was.
+From a shell, use `contextstream-mcp run -- <command>`.
 If the worker declines the check, `run` runs the command on your machine for free.
 [MachineStream pricing](https://machinestream.io/pricing) ·
 [Supported toolchains](https://machinestream.io/docs/support).

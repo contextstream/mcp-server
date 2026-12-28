@@ -15,11 +15,21 @@
 //! It is the client's own word, like its name. The API files it under the
 //! person whose credential the call carries; it decides nothing about what a
 //! call may read or change.
+//!
+//! Codex also says which folder a call comes from ([`folder_of_call`]), to a
+//! server that asks for it ([`CODEX_SANDBOX`]). [`folder`] is the folder of
+//! the call in hand.
 
 use serde_json::Value;
+use std::path::PathBuf;
 
 /// Where Codex describes the turn a tool call belongs to, in its `_meta`.
 const CODEX_TURN: &str = "x-codex-turn-metadata";
+
+/// Where Codex says beside a tool call what holds for the commands of the same
+/// turn, the folder they run in with it. It says it to a server that names
+/// this among its `experimental` capabilities.
+pub const CODEX_SANDBOX: &str = "codex/sandbox-state-meta";
 
 /// A session as its client names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +88,31 @@ pub async fn run_with<F: std::future::Future>(session: Option<HostSession>, call
 /// for a client that does not say.
 pub fn current() -> Option<HostSession> {
     HOST_SESSION.try_with(Clone::clone).ok().flatten()
+}
+
+/// The folder the params of a `tools/call` request come from, when the client
+/// says it: a path or a `file:` URI, and a whole one.
+pub fn folder_of_call(params: &Value) -> Option<PathBuf> {
+    let said = params.get("_meta")?.get(CODEX_SANDBOX)?.get("sandboxCwd")?;
+    let said = said.as_str()?;
+    crate::checkouts::folder_of_uri(said)
+        .or_else(|| Some(PathBuf::from(said)))
+        .filter(|folder| folder.is_absolute())
+}
+
+tokio::task_local! {
+    static HOST_FOLDER: Option<PathBuf>;
+}
+
+/// Runs a tool call that comes from `folder`, as far as its client says.
+pub async fn run_from<F: std::future::Future>(folder: Option<PathBuf>, call: F) -> F::Output {
+    HOST_FOLDER.scope(folder, call).await
+}
+
+/// The folder the call in hand comes from. `None` outside a tool call and for a
+/// client that does not say.
+pub fn folder() -> Option<PathBuf> {
+    HOST_FOLDER.try_with(Clone::clone).ok().flatten()
 }
 
 /// Names the session the call in hand comes from in the body of a request,
@@ -199,6 +234,38 @@ mod tests {
             HostSession::of_call(&from_codex(json!({"session_id": format!(" {SESSION} ")}))),
             named(SESSION, None)
         );
+    }
+
+    #[tokio::test]
+    async fn codex_says_which_folder_a_call_comes_from() {
+        let from = |folder: Value| {
+            let said = json!({"sandboxCwd": folder, "sandboxPolicy": {"type": "read-only"}});
+            folder_of_call(&json!({"name": "check", "_meta": {CODEX_SANDBOX: said}}))
+        };
+        let here = std::env::temp_dir().join("my shop");
+        let shown = here.to_str().unwrap();
+        assert_eq!(from(json!(shown)), Some(here.clone()));
+        #[cfg(unix)]
+        assert_eq!(
+            from(json!(format!("file://{}", shown.replace(' ', "%20")))),
+            Some(here.clone())
+        );
+        for said in [json!("web"), json!(""), json!("https://a/b"), json!(7)] {
+            assert_eq!(from(said.clone()), None, "{said}");
+        }
+        for params in [
+            json!({"name": "check"}),
+            json!({"name": "check", "arguments": {"_meta": {CODEX_SANDBOX: {"sandboxCwd": shown}}}}),
+            from_codex(json!({"sandboxCwd": shown})),
+        ] {
+            assert_eq!(folder_of_call(&params), None, "{params}");
+        }
+        assert_eq!(folder(), None);
+        assert_eq!(
+            run_from(Some(here.clone()), async { folder() }).await,
+            Some(here)
+        );
+        assert_eq!(folder(), None);
     }
 
     #[tokio::test]

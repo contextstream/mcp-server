@@ -10,7 +10,9 @@
 //! in) and is never used for authorization or to change what a tool does or
 //! may read. It decides one thing about an answer, the form it is sent in: a
 //! coding agent's client gets the text of an answer that says everything in
-//! its text ([`model_reads_tool_text`], `crate::text_answers`).
+//! its text ([`model_reads_tool_text`], `crate::text_answers`). And one about a
+//! check that does not name its folder: whether the session's may stand for it
+//! (`crate::call_folder`).
 
 use serde_json::Value;
 use std::future::Future;

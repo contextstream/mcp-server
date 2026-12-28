@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::domains::hosted_tools::Scope;
 use crate::domains::slipstream::listing_workspace;
 use crate::peer;
 
@@ -514,10 +515,17 @@ pub(crate) async fn verify_consumer_contracts(
     let Some(snap) = snapshot else {
         return;
     };
-    let Some(workspace_id) = listing_workspace(client, session).await else {
+    let scope = match Scope::of_the_call() {
+        Some(scope) => scope,
+        None => Scope {
+            workspace: listing_workspace(client, session).await,
+            project: session.state().await.project_id,
+        },
+    };
+    let Some(workspace_id) = scope.workspace else {
         return;
     };
-    let project_id = session.state().await.project_id.map(|id| id.to_string());
+    let project_id = scope.project.map(|id| id.to_string());
     let (changed_paths, contract_files) = collect_contract_inputs(snap).await;
     if changed_paths.is_empty() {
         return;

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::call_folder::{self, CallFolder};
 use crate::registry::ToolHandler;
 use crate::schema::SchemaBuilder;
 
@@ -201,7 +202,7 @@ pub(super) async fn session_action(
 pub struct VerifyInput {
     pub changed_paths: Option<Vec<String>>,
     pub scope: Option<String>,
-    pub cwd: Option<String>,
+    pub cwd: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -246,35 +247,6 @@ impl VerifyTool {
         }
     }
 
-    async fn resolve_cwd(&self, raw_cwd: Option<&str>) -> std::result::Result<PathBuf, String> {
-        let session_folder = self.session.state().await.folder_path.map(PathBuf::from);
-        let own_folder = mcp_client::own_folder(&self.client.config().await);
-        let candidate = match raw_cwd.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                let path = PathBuf::from(raw);
-                if path.is_absolute() {
-                    path
-                } else if let Some(base) = session_folder {
-                    base.join(path)
-                } else if let Some(curr) = own_folder {
-                    curr.join(path)
-                } else {
-                    path
-                }
-            }
-            None => session_folder.or(own_folder).ok_or_else(|| {
-                "verify requires a local checkout folder or explicit `cwd`.".to_string()
-            })?,
-        };
-        if !candidate.is_dir() {
-            return Err(format!(
-                "verify: `cwd` does not exist or is not a directory: {}",
-                candidate.display()
-            ));
-        }
-        Ok(candidate)
-    }
-
     async fn resolve_workspace_id(&self) -> Option<Uuid> {
         if let Some(ws) = super::slipstream::listing_workspace(&self.client, &self.session).await {
             return Some(ws);
@@ -317,7 +289,7 @@ impl ToolHandler for VerifyTool {
     }
 
     fn input_schema(&self) -> Value {
-        SchemaBuilder::new()
+        let mut schema = SchemaBuilder::new()
             .array(
                 "changed_paths",
                 "Optional repository-relative changed file paths. If omitted, discovered from local git status/diff.",
@@ -330,12 +302,9 @@ impl ToolHandler for VerifyTool {
                 &["targeted", "full"],
                 false,
             )
-            .string(
-                "cwd",
-                "Optional working directory override for local checkout discovery and execution.",
-                false,
-            )
-            .build()
+            .build();
+        call_folder::ask_for_it(&mut schema);
+        schema
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
@@ -356,45 +325,45 @@ impl ToolHandler for VerifyTool {
             ));
         }
 
-        let cwd = match self.resolve_cwd(parsed.cwd.as_deref()).await {
-            Ok(dir) => dir,
-            Err(msg) => return Ok(ToolResult::error(msg)),
-        };
+        let place =
+            match call_folder::of_call(&self.client, &self.session, parsed.cwd.as_ref()).await {
+                Ok(place) => place,
+                Err(unplaced) => return Ok(ToolResult::error(unplaced.words(TOOL_NAME))),
+            };
+        let mut result = self.verify(started, parsed, scope, &place).await;
+        // The changes of the whole checkout are verified, whichever folder of it the call names.
+        place.whole().name_in(&mut result);
+        // What the commands printed stands in the text alone, as with `check`.
+        Ok(crate::text_answers::for_a_model(result))
+    }
+}
 
-        let explicit_cwd = parsed
-            .cwd
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-
+impl VerifyTool {
+    /// Verifies the checkout at `place`.
+    async fn verify(
+        &self,
+        started: Instant,
+        parsed: VerifyInput,
+        scope: String,
+        place: &CallFolder,
+    ) -> ToolResult {
         let (exec_dir, repo_key, discovered_paths) =
-            discover_checkout_context(&cwd, parsed.changed_paths.is_none()).await;
+            discover_checkout_context(&place.folder, parsed.changed_paths.is_none()).await;
 
         let (changed_paths, has_unsafe_path) = match parsed.changed_paths {
             Some(ref paths) => normalize_and_validate_paths(paths),
             None => normalize_and_validate_paths(&discovered_paths),
         };
 
-        let session_folder = self.session.state().await.folder_path;
-        let cwd_matches_session = if !explicit_cwd {
-            true
-        } else if let Some(sf) = session_folder.as_deref() {
-            let s_canon = std::fs::canonicalize(sf).unwrap_or_else(|_| PathBuf::from(sf));
-            let s_root = git_toplevel(&s_canon)
-                .await
-                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-                .unwrap_or(s_canon);
-            let e_canon = std::fs::canonicalize(&exec_dir).unwrap_or_else(|_| exec_dir.clone());
-            s_root == e_canon
-        } else {
-            false
-        };
-
-        let workspace_id = self.resolve_workspace_id().await;
-        let project_id = if cwd_matches_session {
-            self.resolve_project_id().await
-        } else {
-            None
+        // Another repository than the session's goes by its own link, and each check as the plan it
+        // is of.
+        let its_own = super::hosted_tools::Scope::of(&self.client, &self.session, place).await;
+        let (workspace_id, project_id) = match &its_own {
+            Some(its) => (its.workspace, its.project),
+            None => (
+                self.resolve_workspace_id().await,
+                self.resolve_project_id().await,
+            ),
         };
 
         let mut tier = "full".to_string();
@@ -532,26 +501,22 @@ impl ToolHandler for VerifyTool {
             });
             let mut result = ToolResult::with_structured(
                 format!(
-                    "✗ verify found no runnable verification commands in {}",
+                    "✗ verify found no runnable verification commands in {} · {reason}",
                     exec_dir.display()
                 ),
                 payload,
             );
             result.is_error = true;
-            return Ok(result);
+            return result;
         }
 
-        let hosted_check = if cwd_matches_session {
-            super::hosted_tools::find(
-                &super::hosted_tools::HostedToolsGate::global(),
-                &self.client,
-                &self.session,
-                "check",
-            )
-            .await
-        } else {
-            None
-        };
+        let hosted_check = super::hosted_tools::find(
+            &super::hosted_tools::HostedToolsGate::global(),
+            &self.client,
+            &self.session,
+            "check",
+        )
+        .await;
 
         let mut commands_run: Vec<Value> = Vec::new();
         let mut all_passed = true;
@@ -573,15 +538,18 @@ impl ToolHandler for VerifyTool {
                     output_tail: "The Verification Map command or working directory is no longer usable in this checkout.".into(),
                 }
             } else if let Some(ref tool) = hosted_check {
-                let args = match cmd.cwd.as_deref().filter(|s| !s.is_empty()) {
-                    Some(sub) => json!({ "command": cmd.command, "cwd": sub }),
-                    None => json!({ "command": cmd.command }),
+                let below = cmd.cwd.as_deref().unwrap_or_default();
+                let there = CallFolder {
+                    folder: exec_dir.join(below),
+                    checkout: Some(exec_dir.clone()),
                 };
-                let remote_res = super::hosted_tools::run_with_trace(
+                let remote_res = super::hosted_tools::run_in(
                     &self.client,
                     &self.session,
                     tool,
-                    args,
+                    json!({ "command": cmd.command }),
+                    &there,
+                    its_own.clone(),
                     verification_trace_id,
                 )
                 .await;
@@ -656,33 +624,69 @@ impl ToolHandler for VerifyTool {
             "elapsed_ms": elapsed_ms,
         });
 
+        let why = match reason.trim() {
+            "" => String::new(),
+            reason => format!(" · {reason}"),
+        };
+        let ran = command_lines(&commands, &commands_run);
         let summary = if all_passed {
             format!(
-                "✓ verify ({tier}) passed · {} command(s) · {} ms · {}",
+                "✓ verify ({tier}) passed · {} command(s) · {elapsed_ms} ms{why}{ran}",
                 commands_run.len(),
-                elapsed_ms,
-                reason
             )
         } else {
             let cmd_name = failed_command.as_deref().unwrap_or("<unknown>");
             let code_label = failed_exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            if failure_output.is_empty() {
-                format!(
-                    "✗ verify ({tier}) failed on `{cmd_name}` (exit {code_label}) · {elapsed_ms} ms"
-                )
-            } else {
-                format!(
-                    "✗ verify ({tier}) failed on `{cmd_name}` (exit {code_label}) · {elapsed_ms} ms\n\n{failure_output}"
-                )
-            }
+            let output = match failure_output.is_empty() {
+                true => String::new(),
+                false => format!("\n\n{failure_output}"),
+            };
+            format!(
+                "✗ verify ({tier}) failed on `{cmd_name}` (exit {code_label}) · {elapsed_ms} ms{why}{ran}{output}"
+            )
         };
 
         let mut result = ToolResult::with_structured(summary, payload);
         result.is_error = !all_passed;
-        Ok(result)
+        result
     }
+}
+
+/// The most commands an answer lists.
+const COMMANDS_LISTED: usize = 20;
+
+/// What became of each planned command, a line for each. `ran` are the entries of `commands_run`;
+/// a failure ends the list, and the commands after it were not run.
+fn command_lines(planned: &[PlanCheckCommand], ran: &[Value]) -> String {
+    let mut lines = String::new();
+    for (at, command) in planned.iter().enumerate().take(COMMANDS_LISTED) {
+        let folder = match command.cwd.as_deref().map(str::trim) {
+            None | Some("" | ".") => String::new(),
+            Some(folder) => format!(" in {folder}"),
+        };
+        let end = match ran.get(at) {
+            None => "not run".to_string(),
+            Some(one) => {
+                let end = match (one["passed"].as_bool(), one["exit_code"].as_i64()) {
+                    (Some(true), _) => "passed".to_string(),
+                    (_, Some(exit)) => format!("failed (exit {exit})"),
+                    (_, None) => "failed".to_string(),
+                };
+                let side = match one["ran_remotely"].as_bool() {
+                    Some(true) => "remotely",
+                    _ => "here",
+                };
+                format!("{end}, ran {side} in {} ms", one["elapsed_ms"])
+            }
+        };
+        lines.push_str(&format!("\n- `{}`{folder}: {end}", command.command));
+    }
+    if planned.len() > COMMANDS_LISTED {
+        lines.push_str(&format!("\n- and {} more", planned.len() - COMMANDS_LISTED));
+    }
+    lines
 }
 
 pub(crate) fn is_safe_in_tree_path(path: &str) -> bool {
@@ -947,13 +951,14 @@ pub(crate) fn detect_local_full_commands(root: &Path) -> Vec<PlanCheckCommand> {
     commands
 }
 
-fn interpret_hosted_check_outcome(result: &ToolResult) -> ExecOutcome {
-    let ran_flag = result
-        .structured_content
-        .as_ref()
-        .and_then(|s| s.get("ran"))
-        .and_then(Value::as_bool);
+/// Whether a check's answer says that nothing ran, or that nobody knows how it ended: the
+/// command is for this machine to run.
+pub(super) fn is_for_here(answer: &ToolResult) -> bool {
+    let fields = answer.structured_content.as_ref();
+    fields.and_then(|fields| fields.get("ran")) == Some(&Value::Bool(false))
+}
 
+fn interpret_hosted_check_outcome(result: &ToolResult) -> ExecOutcome {
     let text = result
         .content
         .iter()
@@ -964,19 +969,7 @@ fn interpret_hosted_check_outcome(result: &ToolResult) -> ExecOutcome {
         .collect::<Vec<_>>()
         .join("\n");
 
-    if ran_flag == Some(false)
-        || text.starts_with(super::hosted_tools::CREDIT_MESSAGE)
-        || (result.is_error
-            && ran_flag != Some(true)
-            && (text.contains("was not run: it needs a snapshot of this checkout")
-                || text.contains("was not run: the snapshot of this checkout")
-                || text.contains("could not be reached:")
-                || text.contains("check failed (HTTP 502)")
-                || text.contains("check failed (HTTP 503)")
-                || text.contains("check failed (HTTP 504)")
-                || text.contains("the API named no stream for this call")
-                || text.contains("the API described no run for this call")))
-    {
+    if is_for_here(result) {
         return ExecOutcome::FallbackLocal;
     }
 
@@ -1389,6 +1382,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_says_why_it_found_nothing_to_run() {
+        let empty = tempfile::tempdir().unwrap();
+        let config = Config {
+            api_key: Some("test-key".to_string()),
+            ..Config::default()
+        };
+        let client = ContextStreamClient::new(config.clone());
+        let session = Arc::new(SessionManager::new(client.clone(), config));
+        let tool = VerifyTool::new(Arc::new(client), session);
+        let arguments = json!({"cwd": empty.path(), "scope": "full"});
+        let result = tool.execute(arguments).await.unwrap();
+        assert!(result.is_error);
+        let mcp_types::tool::ContentItem::Text { text } = &result.content[0] else {
+            panic!("{result:?}");
+        };
+        let why = " · Full verification requested via scope=full.";
+        assert!(
+            text.starts_with("✗ verify found no runnable verification commands in "),
+            "{text}"
+        );
+        assert!(text.ends_with(why), "{text}");
+    }
+
+    #[tokio::test]
     async fn verify_stops_on_first_failure_with_diagnostics() {
         let fixture = init_cargo_workspace_fixture();
         let ws = Uuid::new_v4();
@@ -1448,6 +1465,24 @@ mod tests {
             .expect("verify failure result");
 
         assert!(result.is_error);
+        // The text alone says what ran, what did not, and what the failed one printed.
+        let mcp_types::tool::ContentItem::Text { text } = &result.content[0] else {
+            panic!("{:?}", result.content);
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0]
+                .starts_with("✗ verify (targeted) failed on `echo boom >&2 && exit 7` (exit 7) · "),
+            "{text}"
+        );
+        assert!(
+            lines[0].ends_with(" ms · Selected 2 targeted commands"),
+            "{text}"
+        );
+        assert!(lines[1].starts_with("- `echo first-ok`: passed, ran here in "));
+        assert!(lines[2].starts_with("- `echo boom >&2 && exit 7`: failed (exit 7), ran here in "));
+        assert_eq!(lines[3], "- `echo should-not-run`: not run");
+        assert!(lines[4..].contains(&"boom"), "{text}");
         let structured = result.structured_content.expect("structuredContent");
         assert_eq!(structured["passed"], false);
         assert_eq!(structured["exit_code"], 7);
@@ -1456,7 +1491,40 @@ mod tests {
     }
 
     #[test]
-    fn interpret_hosted_check_falls_back_on_not_run_or_out_of_credits() {
+    fn an_answer_lists_each_planned_command_and_what_became_of_it() {
+        let planned = |command: &str, cwd: Option<&str>| PlanCheckCommand {
+            command: command.to_string(),
+            cwd: cwd.map(str::to_string),
+            ..PlanCheckCommand::default()
+        };
+        let ran = |passed: bool, exit: Option<i32>, remotely: bool| json!({"passed": passed, "exit_code": exit, "ran_remotely": remotely, "elapsed_ms": 5});
+        assert_eq!(
+            command_lines(
+                &[
+                    planned("npm test", Some("web")),
+                    planned("cargo test", Some(".")),
+                    planned("go test ./...", None),
+                    planned("npm run lint", Some("web")),
+                ],
+                &[
+                    ran(true, Some(0), true),
+                    ran(true, Some(0), false),
+                    ran(false, None, true),
+                ],
+            ),
+            "\n- `npm test` in web: passed, ran remotely in 5 ms\
+             \n- `cargo test`: passed, ran here in 5 ms\
+             \n- `go test ./...`: failed, ran remotely in 5 ms\
+             \n- `npm run lint` in web: not run"
+        );
+        let many: Vec<_> = (0..25).map(|n| planned(&format!("t{n}"), None)).collect();
+        let lines = command_lines(&many, &[]);
+        assert_eq!(lines.matches("not run").count(), 20);
+        assert!(lines.ends_with("\n- `t19`: not run\n- and 5 more"));
+    }
+
+    #[test]
+    fn a_check_without_an_outcome_is_run_here_and_one_that_ran_counts() {
         let not_run = ToolResult {
             content: vec![mcp_types::tool::ContentItem::text("not run")],
             structured_content: Some(json!({ "ran": false })),
@@ -1465,15 +1533,6 @@ mod tests {
         };
         assert!(matches!(
             interpret_hosted_check_outcome(&not_run),
-            ExecOutcome::FallbackLocal
-        ));
-
-        let no_credits = ToolResult::error(format!(
-            "{} Run the command locally.",
-            crate::domains::hosted_tools::CREDIT_MESSAGE
-        ));
-        assert!(matches!(
-            interpret_hosted_check_outcome(&no_credits),
             ExecOutcome::FallbackLocal
         ));
 
@@ -1494,27 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn interpret_hosted_check_falls_back_on_5xx_and_snapshot_join_failures_only() {
-        for err_msg in [
-            "check failed (HTTP 502)",
-            "check failed (HTTP 503)",
-            "check failed (HTTP 504)",
-            "check was not run: the snapshot of this checkout could not be taken",
-            "check was not run: the snapshot of this checkout was not taken",
-            "check: the API named no stream for this call",
-            "check: the API described no run for this call",
-        ] {
-            let res = ToolResult::error(err_msg);
-            assert!(
-                matches!(
-                    interpret_hosted_check_outcome(&res),
-                    ExecOutcome::FallbackLocal
-                ),
-                "expected local fallback for `{err_msg}`"
-            );
-        }
-
-        // Real check failures (especially with ran: true) must remain remote failures.
+    fn a_failed_check_is_a_failure_whatever_it_printed() {
         let real_fail = ToolResult {
             content: vec![mcp_types::tool::ContentItem::text(
                 "test result: FAILED. check failed (HTTP 503) in mock test",

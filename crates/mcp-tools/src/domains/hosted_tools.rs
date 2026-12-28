@@ -27,6 +27,7 @@
 //!
 //! A hosted tool never shadows a tool the registry has.
 
+use crate::call_folder::{self, CallFolder};
 use crate::domains::slipstream::listing_workspace;
 use crate::peer;
 use mcp_client::checkout_snapshot::{CheckoutSnapshot, SnapshotError};
@@ -105,12 +106,22 @@ pub enum Attachment {
 }
 
 impl HostedTool {
-    /// The tool's `tools/list` entry.
+    /// Whether a call to the tool is about a checkout on the caller's machine.
+    pub fn takes_a_checkout(&self) -> bool {
+        self.attachments.contains(&Attachment::CheckoutSnapshot)
+    }
+
+    /// The tool's `tools/list` entry. One that is about a checkout asks for the folder it is about
+    /// ([`call_folder`]).
     pub fn list_entry(&self) -> Value {
+        let mut input_schema = self.input_schema.clone();
+        if self.takes_a_checkout() {
+            call_folder::ask_for_it(&mut input_schema);
+        }
         let mut entry = serde_json::json!({
             "name": self.name,
             "description": self.description,
-            "inputSchema": self.input_schema,
+            "inputSchema": input_schema,
         });
         if let Some(title) = &self.title {
             entry["title"] = Value::String(title.clone());
@@ -832,6 +843,9 @@ pub fn prefetch(
 
 /// The workspace the caller works in, as the API is told it.
 async fn workspace_of(client: &ContextStreamClient, session: &SessionManager) -> Option<String> {
+    if let Some(scope) = Scope::of_the_call() {
+        return scope.workspace.map(|id| id.to_string());
+    }
     listing_workspace(client, session)
         .await
         .map(|id| id.to_string())
@@ -839,6 +853,9 @@ async fn workspace_of(client: &ContextStreamClient, session: &SessionManager) ->
 
 /// The project the caller works in, when known to the session, request auth, or local config.
 async fn project_of(client: &ContextStreamClient, session: &SessionManager) -> Option<String> {
+    if let Some(scope) = Scope::of_the_call() {
+        return scope.project.map(|id| id.to_string());
+    }
     let state = session.state().await;
     if let Some(project_id) = state.project_id {
         return Some(project_id.to_string());
@@ -999,17 +1016,64 @@ pub async fn enrich_frame_diagnostics_within(
     }
 }
 
-/// The checkout a call is about: the session's folder, else this process's.
-async fn checkout_folder(session: &SessionManager) -> Option<std::path::PathBuf> {
-    if let Some(folder) = session.state().await.folder_path {
-        return Some(folder.into());
+/// Whose a call is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Scope {
+    pub workspace: Option<uuid::Uuid>,
+    pub project: Option<uuid::Uuid>,
+}
+
+tokio::task_local! {
+    /// The scope of the call in hand, when that is not the session's.
+    static SCOPE: Scope;
+}
+
+impl Scope {
+    /// The workspace and project of a call about another repository than the session's: what its
+    /// folder is linked to, else the session's workspace and no project. `None` for a call about
+    /// the session's own.
+    pub(crate) async fn of(
+        client: &ContextStreamClient,
+        session: &SessionManager,
+        place: &CallFolder,
+    ) -> Option<Self> {
+        if call_folder::is_the_sessions(client, session, place).await {
+            return None;
+        }
+        let folder = place.folder.to_string_lossy();
+        let linked = mcp_session::auto_init::resolve_workspace(&folder).await;
+        Some(match linked {
+            Some(link) => Self {
+                workspace: Some(link.workspace_id),
+                project: link.project_id,
+            },
+            None => Self {
+                workspace: listing_workspace(client, session).await,
+                project: None,
+            },
+        })
     }
-    mcp_client::own_folder(&session.client().config().await)
+
+    /// See [`SCOPE`].
+    pub(super) fn of_the_call() -> Option<Self> {
+        SCOPE.try_with(Clone::clone).ok()
+    }
+}
+
+/// The answer to a call that has no outcome to tell, and why. It says so in both its parts: a
+/// program looks at `ran`, and a client may show its model the fields alone.
+fn no_outcome(words: String) -> ToolResult {
+    ToolResult {
+        structured_content: Some(serde_json::json!({"ran": false, "reason": words})),
+        content: vec![ContentItem::text(words)],
+        is_error: true,
+        meta: None,
+    }
 }
 
 /// Why a snapshot a tool asked for was not taken, in words the caller reads.
 fn snapshot_refusal(tool: &str, error: &SnapshotError) -> ToolResult {
-    ToolResult::error(format!(
+    no_outcome(format!(
         "{tool} was not run: it needs a snapshot of this checkout and none was taken ({error}). Do what it was for yourself."
     ))
 }
@@ -1103,7 +1167,7 @@ impl PendingSnapshot {
         if let Some(command) = arguments["command"].as_str() {
             let folder = arguments["cwd"].as_str();
             if let Err(why) = snapshot.carry_type_check_inputs(folder, command).await {
-                return Err(ToolResult::error(format!(
+                return Err(no_outcome(format!(
                     "{tool} was not run: {why}. Do what it was for yourself."
                 )));
             }
@@ -1114,38 +1178,32 @@ impl PendingSnapshot {
     /// The finished snapshot, or the result that tells the caller why there is none.
     pub async fn finish(mut self, tool: &str) -> Result<CheckoutSnapshot, ToolResult> {
         let Some(task) = self.task.take() else {
-            return Err(ToolResult::error(format!(
+            return Err(no_outcome(format!(
                 "{tool} was not run: the snapshot of this checkout was not taken"
             )));
         };
         match task.await {
             Ok(Ok(snapshot)) => Ok(snapshot),
             Ok(Err(error)) => Err(snapshot_refusal(tool, &error)),
-            Err(_) => Err(ToolResult::error(format!(
+            Err(_) => Err(no_outcome(format!(
                 "{tool} was not run: the snapshot of this checkout could not be taken"
             ))),
         }
     }
 }
 
-/// Begin the snapshot a tool asks for (`None` for a tool that asks for none),
-/// or give the result that tells the caller it cannot be taken. Refusals that
-/// do not need the whole checkout (the person's switches, no repository) come
-/// at once, before anything is sent anywhere.
+/// Begin the snapshot a tool asks for (`None` for a tool that asks for none) of
+/// the checkout `folder` is in, or give the result that tells the caller it
+/// cannot be taken. Refusals that do not need the whole checkout (the person's
+/// switches, no repository) come at once, before anything is sent anywhere.
 pub async fn begin_snapshot(
-    session: &SessionManager,
     tool: &HostedTool,
+    folder: &Path,
 ) -> Result<Option<PendingSnapshot>, ToolResult> {
-    if !tool.attachments.contains(&Attachment::CheckoutSnapshot) {
+    if !tool.takes_a_checkout() {
         return Ok(None);
     }
-    let Some(folder) = checkout_folder(session).await else {
-        return Err(ToolResult::error(format!(
-            "{} was not run: it needs a snapshot of this checkout and there is no folder",
-            tool.name
-        )));
-    };
-    let start = match CheckoutSnapshot::begin(&folder).await {
+    let start = match CheckoutSnapshot::begin(folder).await {
         Ok(start) => start,
         Err(error) => return Err(snapshot_refusal(&tool.name, &error)),
     };
@@ -1187,7 +1245,7 @@ impl CallRefusal {
 
     fn into_result(self) -> ToolResult {
         match self {
-            Self::OutOfCredits => ToolResult::error(format!(
+            Self::OutOfCredits => no_outcome(format!(
                 "{CREDIT_MESSAGE} Run the command locally. {ADD_CREDITS}"
             )),
             Self::Other(result) => result,
@@ -1252,6 +1310,13 @@ async fn call_api_with_trace(
     if tool.name == "check" && credit_cooldown(client, false).await {
         return Err(CallRefusal::OutOfCredits);
     }
+    let refused = |words: String| {
+        CallRefusal::Other(if tool.takes_a_checkout() {
+            no_outcome(words)
+        } else {
+            ToolResult::error(words)
+        })
+    };
     let mut body = serde_json::json!({ "arguments": arguments });
     if let Some(workspace) = workspace_of(client, session).await {
         body["workspace_id"] = Value::String(workspace);
@@ -1268,10 +1333,10 @@ async fn call_api_with_trace(
     {
         Ok(answer) => answer,
         Err(error) => {
-            return Err(CallRefusal::Other(ToolResult::error(format!(
+            return Err(refused(format!(
                 "{} could not be reached: {error}",
                 tool.name
-            ))))
+            )))
         }
     };
     if tool.name == "check" && answer.insufficient_credits() {
@@ -1279,62 +1344,104 @@ async fn call_api_with_trace(
         return Err(CallRefusal::OutOfCredits);
     }
     if !answer.is_success() {
-        return Err(CallRefusal::Other(ToolResult::error(
-            answer
-                .error_message()
-                .unwrap_or_else(|| format!("{} failed (HTTP {})", tool.name, answer.status)),
-        )));
+        return Err(refused(answer.error_message().unwrap_or_else(|| {
+            format!("{} failed (HTTP {})", tool.name, answer.status)
+        })));
     }
     Ok(answer.data)
 }
 
-/// Run a call to `tool` with `arguments`. Every failure is a tool error the
-/// caller reads, never a protocol error.
+/// Run a call to `tool` with `arguments`, as whoever called gave them. Every
+/// failure is a tool error the caller reads, never a protocol error. A call that
+/// is about a checkout is run in the one it names, and its answer says which
+/// that is ([`call_folder`]). Such an answer is the command's output, a failed
+/// one's too, so a coding agent's client gets its text alone
+/// ([`crate::text_answers::for_a_model`]).
 pub async fn run(
     client: &ContextStreamClient,
     session: &SessionManager,
     tool: &HostedTool,
     arguments: Value,
 ) -> ToolResult {
-    run_with_trace(client, session, tool, arguments, None).await
+    if !tool.takes_a_checkout() {
+        let grant_off = grant_session::off_in_env();
+        return run_as(client, session, tool, arguments, None, None, grant_off).await;
+    }
+    let named = call_folder::named_in(&arguments);
+    crate::text_answers::for_a_model(match call_folder::of_call(client, session, named).await {
+        Ok(place) => {
+            let scope = Scope::of(client, session, &place).await;
+            let mut result = run_in(client, session, tool, arguments, &place, scope, None).await;
+            place.name_in(&mut result);
+            result
+        }
+        Err(unplaced) => no_outcome(unplaced.words(&tool.name)),
+    })
 }
 
-pub(crate) async fn run_with_trace(
+/// Run a call to `tool`, which is about a checkout, at `place`, whatever folder
+/// its `arguments` name. It is of the session's workspace and project unless
+/// `scope` says of which it is.
+pub(crate) async fn run_in(
     client: &ContextStreamClient,
     session: &SessionManager,
     tool: &HostedTool,
-    arguments: Value,
+    mut arguments: Value,
+    place: &CallFolder,
+    scope: Option<Scope>,
     verification_trace_id: Option<uuid::Uuid>,
 ) -> ToolResult {
-    let grant_off = grant_session::off_in_env();
-    run_as(
+    if let Some(arguments) = arguments.as_object_mut() {
+        // The API takes the folder from the top of the checkout, for a tool that runs in one.
+        arguments.remove(call_folder::ARGUMENT);
+        let below = place.below_top();
+        let known = tool.input_schema.pointer("/properties/cwd").is_some();
+        if known && !below.is_empty() {
+            arguments.insert(call_folder::ARGUMENT.to_string(), Value::String(below));
+        }
+    }
+    let run = run_as(
         client,
         session,
         tool,
         arguments,
+        Some(place.top()),
         verification_trace_id,
-        grant_off,
-    )
-    .await
+        grant_session::off_in_env(),
+    );
+    match scope {
+        Some(scope) => SCOPE.scope(scope, run).await,
+        None => run.await,
+    }
 }
 
-/// [`run_with_trace`], with whether the session grant is switched off
+/// Run a call to `tool`, for the checkout whose top folder is `checkout` where
+/// it is about one. `grant_off`: the session grant is switched off
 /// ([`grant_session::ENV_SWITCH`]).
 async fn run_as(
     client: &ContextStreamClient,
     session: &SessionManager,
     tool: &HostedTool,
     arguments: Value,
+    checkout_top: Option<&Path>,
     verification_trace_id: Option<uuid::Uuid>,
     grant_off: bool,
 ) -> ToolResult {
     let streamed = tool.transport == Transport::Stream;
     let workspace = workspace_of(client, session).await.unwrap_or_default();
-    let kept = format!("{}\0{}\0{}", tool.name, workspace, arguments);
+    let top = checkout_top.map(|top| top.display().to_string());
+    let kept = format!(
+        "{}\0{workspace}\0{}\0{arguments}",
+        tool.name,
+        top.unwrap_or_default()
+    );
     // Held until the call is over: the snapshot owns the objects it will be asked for.
-    let mut pending = match begin_snapshot(session, tool).await {
-        Ok(pending) => pending,
-        Err(refusal) => return refusal,
+    let mut pending = match checkout_top {
+        Some(top) => match begin_snapshot(tool, top).await {
+            Ok(pending) => pending,
+            Err(refusal) => return refusal,
+        },
+        None => None,
     };
     let mut snapshot: Option<CheckoutSnapshot> = None;
     let mut checkout: Option<Value> = None;
@@ -2409,12 +2516,12 @@ where
     let call = match stream_call(data) {
         Ok(call) => call,
         Err(message) => {
-            let result = ToolResult::error(format!("{name}: {message}"));
+            let result = no_outcome(format!("{name}: {message}"));
             return (Streamed::NotRun(result), None);
         }
     };
     let Some(snapshot) = snapshot else {
-        let result = ToolResult::error(format!(
+        let result = no_outcome(format!(
             "{name} was not run: it needs a snapshot of this checkout and none was taken"
         ));
         return (Streamed::NotRun(result), None);
@@ -2659,14 +2766,9 @@ fn no_result(name: &str, command: &str, cwd: &str) -> ToolResult {
     } else {
         format!(" (from the folder {cwd})")
     };
-    ToolResult {
-        content: vec![ContentItem::text(format!(
-            "{name}: {NO_EXIT}. It has neither passed nor failed. Run it again, or yourself: {command}{place}"
-        ))],
-        structured_content: Some(serde_json::json!({"ran": false})),
-        is_error: true,
-        meta: None,
-    }
+    no_outcome(format!(
+        "{name}: {NO_EXIT}. It has neither passed nor failed. Run it again, or yourself: {command}{place}"
+    ))
 }
 
 /// The caller is told that the call was not run remotely and what to do instead.
@@ -2676,14 +2778,9 @@ fn not_run(name: &str, command: &str, cwd: &str, reason: &str) -> ToolResult {
     } else {
         format!(" (from the folder {cwd})")
     };
-    ToolResult {
-        content: vec![ContentItem::text(format!(
-            "{name} was not run remotely: {reason}. Run it yourself: {command}{place}"
-        ))],
-        structured_content: Some(serde_json::json!({"ran": false})),
-        is_error: true,
-        meta: None,
-    }
+    no_outcome(format!(
+        "{name} was not run remotely: {reason}. Run it yourself: {command}{place}"
+    ))
 }
 
 fn reason_of(error: &ExchangeError) -> &'static str {
@@ -3358,10 +3455,6 @@ fn classify_diagnostic_block(
     new_only_files: &[String],
     old_only_files: &[String],
 ) -> DiagDisposition {
-    if block.kind == DiagBlockKind::ExitFooter {
-        return DiagDisposition::KeepNew;
-    }
-
     let hdr_lower = lines[block.start].trim().to_ascii_lowercase();
     let hdr_new_id = !new_items.is_empty() && line_matches_identity(&hdr_lower, new_items);
     let hdr_old_id = !old_items.is_empty() && line_matches_identity(&hdr_lower, old_items);
@@ -3482,10 +3575,20 @@ fn trim_diagnostic_slice(
     let old_only_files: Vec<String> = old_files.difference(&new_files).cloned().collect();
 
     let blocks = segment_diagnostic_blocks(&lines, new_items, old_items, &shared_codes);
+    // The last line says how the command ended. A model that is shown the text alone learns it
+    // from nothing else, so the other lines leave room for it.
+    let ending = blocks
+        .iter()
+        .find(|block| block.kind == DiagBlockKind::ExitFooter)
+        .map(|block| lines[block.start]);
+    let max_bytes = max_bytes.saturating_sub(ending.map_or(0, |line| line.len() + 1));
     let mut out = String::new();
     let mut budget_exhausted = false;
 
     for block in blocks {
+        if block.kind == DiagBlockKind::ExitFooter {
+            continue;
+        }
         let disp = classify_diagnostic_block(
             &lines,
             block,
@@ -3502,9 +3605,7 @@ fn trim_diagnostic_slice(
             continue;
         }
         for line in &lines[block.start..block.end] {
-            if block.kind != DiagBlockKind::ExitFooter
-                && (line.trim().is_empty() || is_noisy_passing_line(line))
-            {
+            if line.trim().is_empty() || is_noisy_passing_line(line) {
                 continue;
             }
             let sep = usize::from(!out.is_empty());
@@ -3520,6 +3621,12 @@ fn trim_diagnostic_slice(
         if budget_exhausted {
             break;
         }
+    }
+    if let Some(line) = ending {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
     }
     out
 }

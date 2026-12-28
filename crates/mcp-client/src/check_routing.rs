@@ -45,6 +45,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::checkouts::repository_of;
 use crate::command_hints::ENV_SWITCH;
 
 /// A check that took at most this long here stays here: the hosted runner's
@@ -710,28 +711,6 @@ pub fn checkout_key(cwd: &Path) -> String {
         .unwrap_or(folder.as_path())
         .to_string_lossy()
         .into_owned()
-}
-
-/// The folder git keeps the repository of a checkout in: one for all its worktrees. `None` for a
-/// folder that is no checkout (any more).
-pub(crate) fn repository_of(checkout: &Path) -> Option<PathBuf> {
-    // A small text file of git's.
-    let pointer = |path: &Path| {
-        use std::io::Read;
-        let mut text = String::new();
-        let file = path.is_file().then(|| std::fs::File::open(path).ok())??;
-        file.take(4096).read_to_string(&mut text).ok()?;
-        Some(text)
-    };
-    let dot_git = checkout.join(".git");
-    let git = if dot_git.is_dir() {
-        dot_git
-    } else {
-        // A worktree's `.git` is a file that names its own folder in the repository's.
-        checkout.join(pointer(&dot_git)?.strip_prefix("gitdir:")?.trim())
-    };
-    let common = pointer(&git.join("commondir")).map(|common| git.join(common.trim()));
-    common.unwrap_or(git).canonicalize().ok()
 }
 
 /// What happened to a command, to remember.

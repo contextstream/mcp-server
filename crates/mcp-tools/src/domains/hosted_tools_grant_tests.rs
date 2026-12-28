@@ -10,6 +10,20 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
+/// A call for the checkout its session works in.
+async fn run_as(
+    client: &ContextStreamClient,
+    session: &SessionManager,
+    tool: &HostedTool,
+    arguments: Value,
+    trace: Option<uuid::Uuid>,
+    grant_off: bool,
+) -> ToolResult {
+    let folder = session.state().await.folder_path.unwrap();
+    let top = Some(Path::new(&folder));
+    super::super::run_as(client, session, tool, arguments, top, trace, grant_off).await
+}
+
 const CALL: &str = "/mcp/hosted-tools/check/call";
 const GRANT: &str = "/mcp/hosted-tools/grant";
 

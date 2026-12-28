@@ -28,6 +28,13 @@ token. The CLI and the MCP `check` tool share this stream protocol. Editor
 hooks can start background `:prepare` and opted-in speculative checks through
 the same path. The hosted MCP gateway cannot read the editor's checkout.
 
+A server runs for a whole session, and an agent may move into another checkout
+meanwhile. So `check` and `verify` do not take the folder the server was started
+in for granted. `crates/mcp-tools/src/call_folder.rs` places each call: at the
+folder it names, else at the one Codex says beside it, else at the session's if
+no other checkout can be meant. Otherwise the call is refused. It is then made
+for that checkout, with the workspace and project of its folder.
+
 An explicit `check` or `run` carries a random run key in the stream's first
 message. A worker that keeps runs says so once it has the checkout, and then
 keeps the run for up to a minute if the stream breaks before the result. The

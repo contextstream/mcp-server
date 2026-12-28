@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **`check` and `verify` look at the checkout your agent works in.** `check` always ran for the folder where the session had started, and so did a `verify` that named no folder. An agent that had moved into a git worktree got the answer for the first checkout: its change could break a test, and `check` still said that all had passed. A call now names the folder (`cwd`, as an absolute path), the checkout around that folder is the one that is checked, and the answer ends with it: `[checkout: /home/you/shop-fix]`.
+  - Nothing is guessed any more. A call from Claude Code that names no folder is asked to name it. Codex says its folder with every call by itself. For other clients the session's folder still counts when the repository has no other checkout on the machine.
+  - The folder may belong to another repository where ContextStream is on. The check then runs under the workspace that folder is linked to, also remotely for `verify`, which kept such checks on your machine. A folder where ContextStream is off is never checked.
+- **Your agent reads what the command printed.** Some clients show their model only the data beside an answer. In Claude Code a passing `npm test` was a line of JSON, and in Codex a failing one came without the failure's text. Coding agents now get the text of `check` and `verify` alone, also when the check failed or did not run. In it, `verify` lists each command with its folder, where it ran and how it ended, and a shortened failure keeps the line with its exit code.
+  - Programs still get both parts, with two new fields: `checkout`, and `reason` when the check did not run.
+  - Migration: a program that gives a coding agent's name as its `clientInfo.name` and reads `structuredContent` should give a name of its own.
+- **`verify` no longer counts a refused call as a failed check.** When the service turned a command down, for instance because too many had been started within a minute, `verify` could report that your check had failed. It now runs that command on your machine.
+
 ## 1.0.228
 
 - **On Linux, the watcher leaves the system's file watches to your other programs.** Linux allows each user a limited number of watched folders. The watcher that sends your edits took one for every folder of every linked project, also in `node_modules`, `target` and `.git`. With a few large projects, or with a home folder linked by accident, none were left, and editors and dev servers no longer noticed changed files. The watcher now takes only the folders that your index reads: what your ignore files leave out and separate checkouts inside a project get none.

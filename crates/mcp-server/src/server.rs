@@ -1833,9 +1833,12 @@ async fn run_stdio_tool_calls(
             mcp_tools::client_identity::client_name_from_params(&params).or(client_name);
         let response = mcp_client::host_session::run_with(
             mcp_client::host_session::HostSession::of_call(&params),
-            mcp_tools::client_identity::run_with_client_name(
-                client_name,
-                mcp_tools::peer::run_with_call_peer(call_peer, handled),
+            mcp_client::host_session::run_from(
+                mcp_client::host_session::folder_of_call(&params),
+                mcp_tools::client_identity::run_with_client_name(
+                    client_name,
+                    mcp_tools::peer::run_with_call_peer(call_peer, handled),
+                ),
             ),
         )
         .await;
@@ -1965,6 +1968,17 @@ fn harness_from_initialize_params(params: &serde_json::Value) -> Option<HarnessI
         .and_then(|client| client.get("name"))
         .and_then(serde_json::Value::as_str)
         .and_then(HarnessId::from_client_hint)
+}
+
+/// Asks Codex to say with each call which folder it comes from
+/// (`mcp_tools::call_folder`): it does so for a server that names this among
+/// its capabilities, in the answer to `initialize` or to `server/discover`.
+fn ask_codex_for_its_folder(answer: &mut serde_json::Value, params: &serde_json::Value) {
+    let name = mcp_tools::client_identity::client_name_from_params(params);
+    if name.as_deref().and_then(HarnessId::from_client_hint) == Some(HarnessId::Codex) {
+        let asked = mcp_client::host_session::CODEX_SANDBOX;
+        answer["capabilities"]["experimental"][asked] = serde_json::json!({});
+    }
 }
 
 fn grounding_source(tool_name: &str) -> Option<ReadinessEvidenceSource> {
@@ -2765,7 +2779,9 @@ async fn handle_request_dispatch(
         // say whether the folder is on (`transport::stdio_roots`). The listing
         // reads what it needs itself.
         "server/discover" if roots_may_decide(Some(method), &params) => {
-            json_rpc_result(id, build_contextstream_stateless_discover_result())
+            let mut result = build_contextstream_stateless_discover_result();
+            ask_codex_for_its_folder(&mut result, &params);
+            json_rpc_result(id, result)
         }
         "server/discover" => {
             // A stateless client lists tools right after this, with no initialize: read
@@ -2784,7 +2800,9 @@ async fn handle_request_dispatch(
                     session.clone(),
                 );
             }
-            json_rpc_result(id, build_contextstream_stateless_discover_result())
+            let mut result = build_contextstream_stateless_discover_result();
+            ask_codex_for_its_folder(&mut result, &params);
+            json_rpc_result(id, result)
         }
 
         "resources/list" if registry.is_coach_surface() => {
@@ -2843,6 +2861,9 @@ async fn handle_request_dispatch(
                     (**client).clone(),
                     session.clone(),
                 );
+            }
+            if !review_cred_only {
+                ask_codex_for_its_folder(&mut result, &params);
             }
             if !review_cred_only && lists_hosted_tools(registry) {
                 result["capabilities"]["tools"]["listChanged"] = serde_json::Value::Bool(true);
@@ -3142,10 +3163,12 @@ async fn handle_request_dispatch(
             };
 
             // A hosted tool's result carries its own structured part (how the run went), which
-            // the caller is meant to read; review-credential `capsule` responses also carry
+            // a program is meant to read; review-credential `capsule` responses also carry
             // structured verdict/validation problems when returned, and `verify` / `ms_verify`
             // carries structured tier/escalation/commands diagnostics. The structured parts of the
-            // other tools stay off this wire.
+            // other tools stay off this wire. A coding agent's client gets the text of a check
+            // alone (`text_answers::for_a_model`): some of them show their model nothing else
+            // where an answer has fields.
             let include_structured = include_workflow_contract
                 || hosted_tool.is_some()
                 || (review_cred_only && tool_name == "capsule")
@@ -4438,7 +4461,7 @@ mod tests {
         (
             // Phase 2.1 graph-driven smart target selection (`verify` / `ms_verify`).
             "verify",
-            "75c84c9c83f400ea7666b882b827294e12941462e58b4ec5dd6f0b9f9870dd05",
+            "98912a239d56b151b8789985dea72b5c5469a8b2647be8fe6b1706561ad454d9",
         ),
         (
             "workspace",

@@ -22,6 +22,12 @@
 //! The rule is applied where a call ends (`ToolRegistry::execute`), not where
 //! a result is written out: `search` and `context` measure their own budgets
 //! with that writer, and must measure what is really sent.
+//!
+//! It concerns answers over HTTP that are no errors. The local server sends an
+//! answer's fields for a few tools only. Two of them are about a command's run,
+//! `check` and `verify`: their answer is what the command printed, which stands
+//! in the text alone. They ask for the text themselves, and also for a check
+//! that failed ([`for_a_model`]).
 
 use mcp_types::tool::{ContentItem, ToolResult};
 use serde_json::Value;
@@ -224,6 +230,16 @@ pub(crate) fn for_its_reader(
         );
     }
     result
+}
+
+/// `result`, whose text says all of it, a failure's too: for a coding agent's client marked to
+/// go out as that text alone, on every transport. A program gets both parts.
+pub(crate) fn for_a_model(result: ToolResult) -> ToolResult {
+    if crate::client_identity::model_reads_tool_text() {
+        result.mark_text_is_the_answer()
+    } else {
+        result
+    }
 }
 
 fn text_chars_of(item: &ContentItem) -> usize {

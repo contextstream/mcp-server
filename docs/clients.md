@@ -169,6 +169,26 @@ storing it.
 ## Remote checks and verification hooks
 
 Use a local MCP connection to run `check` or `verify` against your checkout.
+Each call names the folder it is about: `cwd`, the absolute path of the folder
+the agent works in. That may be another checkout than the one the session
+started in, such as a git worktree. The checkout around the folder is the one
+that is checked, `check` runs its command in that folder, and the last line of
+the answer names it: `[checkout: /home/you/shop-fix, in web]`.
+
+When a call names no folder, its command runs from the root of a checkout, and
+which one depends on the client:
+
+- Codex says beside every call which folder it works in. The checkout around
+  that folder is the one.
+- A call from Claude Code is not run. The answer asks for the folder, since the
+  session, or an agent it started, may have moved into a worktree.
+- For any other client it is the session's checkout, unless the repository has
+  another one on this machine. Then the answer asks for the folder.
+
+Coding agents get the answer as text. Other MCP clients also get it as fields
+in `structuredContent`. Those of `check` are `ran`, `exit`, `checkout` and more,
+and `reason` when the command did not run.
+
 You can also run a supported command with `contextstream-mcp run -- <command>`
 from the checkout, including when your editor uses the hosted MCP connection.
 Claude Code's managed Bash hook can route matching shell commands this way.

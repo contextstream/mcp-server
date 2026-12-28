@@ -828,7 +828,7 @@ async fn try_remote_inner(
     };
 
     // The call is made while the rest of the snapshot is taken: it needs only who the repository is.
-    let pending = match begin_snapshot(&session, &tool).await {
+    let pending = match begin_snapshot(&tool, cwd).await {
         Ok(Some(pending)) => pending,
         Ok(None) => {
             return Remote::NotAsked(format!("the hosted tool {} takes no checkout", tool.name))

@@ -177,6 +177,35 @@ fn text_of(result: &ToolResult) -> Vec<String> {
         .collect()
 }
 
+/// The fields of an answer that has no outcome: they say so, and why in the words of its text.
+/// Without those two.
+fn beside_why(result: &ToolResult) -> Value {
+    let mut fields = result.structured_content.clone().unwrap_or_default();
+    let fields = fields.as_object_mut().expect("fields");
+    assert_eq!(fields.remove("ran"), Some(json!(false)));
+    assert_eq!(fields.remove("reason"), Some(json!(text_of(result)[0])));
+    assert!(result.is_error);
+    json!(fields)
+}
+
+/// An answer about the checkout `repo` without what names it: its last text, and a field.
+fn unnamed(repo: &tempfile::TempDir, mut result: ToolResult) -> ToolResult {
+    let top = mcp_client::checkouts::real(repo.path()).unwrap();
+    let named = match result.content.pop() {
+        Some(ContentItem::Text { text }) => text,
+        other => panic!("{other:?}"),
+    };
+    let line = format!("[checkout: {}", top.display());
+    assert!(
+        named == format!("{line}]") || named.starts_with(&format!("{line}, in ")),
+        "{named}"
+    );
+    if let Some(Value::Object(fields)) = &mut result.structured_content {
+        assert_eq!(fields.remove("checkout"), Some(json!(top)));
+    }
+    result
+}
+
 #[test]
 fn the_catalog_keeps_only_usable_definitions() {
     let tools = parse_catalog(&json!({"tools": [
@@ -777,6 +806,111 @@ async fn a_tool_that_needs_a_snapshot_is_not_called_without_one() {
     );
 }
 
+/// The answer to a check in `folder`, from a client that calls itself `name`, when the API answers
+/// its call with `status` and `body`.
+async fn checked(status: u16, body: Value, folder: &Path, name: Option<&str>) -> ToolResult {
+    let mut definition = echo_definition("stream");
+    definition["name"] = json!("check");
+    definition["attachments"] = json!(["checkout_snapshot"]);
+    let (url, _) = stub(Arc::new(move |method, path, _| match (method, path) {
+        ("GET", "/mcp/hosted-tools") => (200, json!({"tools": [definition]}).to_string()),
+        ("POST", "/mcp/hosted-tools/check/call") => (status, body.to_string()),
+        _ => (404, "{}".to_string()),
+    }))
+    .await;
+    let client = client_in_workspace(&url);
+    let session = session_for(&client);
+    let folder = Some(folder.to_string_lossy().to_string());
+    session.initialize(None, None, folder, None).await;
+    let tool = check_tool(&client, &session).await;
+    let arguments = json!({"command": "run the thing"});
+    let call = run(&client, &session, &tool, arguments);
+    crate::client_identity::run_with_client_name(name.map(str::to_string), call).await
+}
+
+/// `verify` goes by the field `ran`: it took a refusal of the API for a check that had failed.
+#[tokio::test]
+async fn a_check_that_never_ran_says_so_and_why_in_both_parts() {
+    let refusal = |code: &str, message: &str| json!({"success": false, "error": {"code": code, "message": message}});
+    let (repo, _) = changed_checkout(&client("http://127.0.0.1:9")).await;
+    let loose = tempfile::tempdir().unwrap();
+    for (status, body, folder, name, why) in [
+        (
+            403,
+            refusal("FORBIDDEN", "Not enabled for this workspace"),
+            &repo,
+            None,
+            "Not enabled for this workspace",
+        ),
+        (
+            429,
+            refusal("RATE_LIMITED", "Too many checks in this minute"),
+            &repo,
+            None,
+            "Too many checks in this minute",
+        ),
+        (502, Value::Null, &repo, None, "check failed (HTTP 502)"),
+        (
+            402,
+            refusal("INSUFFICIENT_CREDITS", "20 more are needed"),
+            &repo,
+            None,
+            CREDIT_MESSAGE,
+        ),
+        (
+            200,
+            json!({"call": {}}),
+            &repo,
+            None,
+            "check: the API named no stream for this call",
+        ),
+        (
+            200,
+            json!({}),
+            &loose,
+            None,
+            "check was not run: it needs a snapshot of this checkout and none was taken",
+        ),
+        (
+            200,
+            json!({}),
+            &repo,
+            Some("claude-code"),
+            "check was not run: the call does not say which checkout it is about",
+        ),
+    ] {
+        let result = checked(status, body, folder.path(), name).await;
+        let text = text_of(&result).remove(0);
+        assert!(text.starts_with(why), "{text}");
+        let mut beside = beside_why(&result);
+        if name.is_none() {
+            beside.as_object_mut().unwrap().remove("checkout").unwrap();
+        }
+        assert_eq!(beside, json!({}), "{why}");
+        assert!(
+            crate::domains::remote_checks::is_for_here(&result),
+            "{result:?}"
+        );
+    }
+}
+
+/// A coding agent's client may show its model the fields alone, and the output is in the text.
+#[tokio::test]
+async fn a_coding_agent_gets_the_text_of_a_check_alone_and_a_program_both_parts() {
+    let (repo, _) = changed_checkout(&client("http://127.0.0.1:9")).await;
+    for (name, is_an_agents) in [
+        (Some("claude-code"), true),
+        (Some("codex-mcp-client"), true),
+        (Some("Visual Studio Code"), true),
+        (Some("a-program"), false),
+        (None, false),
+    ] {
+        let answer = checked(403, json!({}), repo.path(), name).await;
+        assert_eq!(answer.text_is_the_answer(), is_an_agents, "{name:?}");
+        assert!(answer.structured_content.is_some(), "{name:?}");
+    }
+}
+
 // ---- Streams: a call answered over frames ------------------------------------------------------
 
 use futures::{SinkExt, StreamExt};
@@ -998,6 +1132,73 @@ async fn changed_checkout(client: &ContextStreamClient) -> (tempfile::TempDir, S
     (repo, session)
 }
 
+/// A tool that is about no checkout says in its text alone that it was refused, and one whose
+/// definition has no `cwd` is told none.
+#[tokio::test]
+async fn a_tool_is_told_and_answers_only_what_its_definition_has() {
+    let mut about_files = echo_definition("api");
+    about_files["name"] = json!("count");
+    about_files["attachments"] = json!(["checkout_snapshot"]);
+    let mut with_folder = about_files.clone();
+    with_folder["name"] = json!("list");
+    with_folder["input_schema"]["properties"]["cwd"] = json!({"type": "string"});
+    let definitions = [echo_definition("api"), about_files, with_folder];
+    let (url, seen) = stub(Arc::new(move |method, path, _| match (method, path) {
+        ("GET", "/mcp/hosted-tools") => (200, json!({"tools": definitions}).to_string()),
+        _ => (403, "{}".to_string()),
+    }))
+    .await;
+    let client = client_in_workspace(&url);
+    let (repo, session) = changed_checkout(&client).await;
+    std::fs::create_dir(repo.path().join("web")).unwrap();
+    let arguments = json!({"text": "hello", "cwd": repo.path().join("web")});
+    for (name, told) in [
+        ("echo", arguments.clone()),
+        ("count", json!({"text": "hello"})),
+        ("list", json!({"text": "hello", "cwd": "web"})),
+    ] {
+        let tool = defined(&client, &session, name).await;
+        let result = run(&client, &session, &tool, arguments.clone()).await;
+        assert_eq!(text_of(&result)[0], format!("{name} failed (HTTP 403)"));
+        assert!(result.is_error);
+        let fields = result.structured_content;
+        assert_eq!(fields.is_some(), name != "echo", "{name}: {fields:?}");
+        let sent = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(sent.body["arguments"], told, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_about_another_repository_has_the_scope_of_that_one() {
+    let client = client_in_workspace("http://127.0.0.1:9");
+    let session = session_for(&client);
+    let id = |text: &str| Some(uuid::Uuid::parse_str(text).unwrap());
+    let ours = "33333333-3333-4333-8333-333333333333";
+    let theirs = "44444444-4444-4444-8444-444444444444";
+    session
+        .initialize(id(WORKSPACE), id(ours), None, None)
+        .await;
+    let whose = || async {
+        let workspace = workspace_of(&client, &session).await;
+        (workspace, project_of(&client, &session).await)
+    };
+    let said = |text: &str| Some(text.to_string());
+    assert_eq!(whose().await, (said(WORKSPACE), said(ours)));
+    for project in [None, id(ours)] {
+        let workspace = id(theirs);
+        let scope = Scope { workspace, project };
+        let project = project.map(|id| id.to_string());
+        assert_eq!(SCOPE.scope(scope, whose()).await, (said(theirs), project));
+    }
+}
+
+/// The snapshot of the session's folder, begun.
+async fn begun(session: &SessionManager, tool: &HostedTool) -> PendingSnapshot {
+    let folder = session.state().await.folder_path.unwrap();
+    let begun = begin_snapshot(tool, Path::new(&folder)).await;
+    begun.unwrap().unwrap()
+}
+
 async fn check_tool(client: &ContextStreamClient, session: &SessionManager) -> HostedTool {
     defined(client, session, "check").await
 }
@@ -1040,7 +1241,7 @@ async fn a_stream_call_runs_over_frames_and_returns_what_the_service_made() {
     .await;
     let (url, api_seen) = stream_api(stream_answer(&ws_url, "frames/1")).await;
     let client = client_in_workspace(&url);
-    let (_repo, session) = changed_checkout(&client).await;
+    let (repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
     assert_eq!(tool.transport, Transport::Stream);
 
@@ -1051,6 +1252,7 @@ async fn a_stream_call_runs_over_frames_and_returns_what_the_service_made() {
         json!({"command": "run the thing"}),
     )
     .await;
+    let result = unnamed(&repo, result);
     // The command's own result is returned as the service made it.
     assert!(result.is_error, "{result:?}");
     assert_eq!(text_of(&result), ["1 test failed"]);
@@ -1121,7 +1323,7 @@ async fn a_run_the_service_declines_is_handed_back_to_the_caller() {
     .await;
     let (url, _) = stream_api(stream_answer(&ws_url, "frames/1")).await;
     let client = client_in_workspace(&url);
-    let (_repo, session) = changed_checkout(&client).await;
+    let (repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
     let result = run(
         &client,
@@ -1130,12 +1332,13 @@ async fn a_run_the_service_declines_is_handed_back_to_the_caller() {
         json!({"command": "run the thing"}),
     )
     .await;
+    let result = unnamed(&repo, result);
     assert!(result.is_error);
     assert_eq!(
         text_of(&result),
         ["check was not run remotely: the service declined to run it. Run it yourself: run the thing (from the folder pkg)"]
     );
-    assert_eq!(result.structured_content, Some(json!({"ran": false})));
+    assert_eq!(beside_why(&result), json!({}));
 }
 
 #[tokio::test]
@@ -1151,7 +1354,7 @@ async fn a_declined_run_includes_the_workers_reason_in_text_and_structured_conte
     answer["stream"]["request"]["cwd"] = json!("");
     let (url, _) = stream_api(answer).await;
     let client = client_in_workspace(&url);
-    let (_repo, session) = changed_checkout(&client).await;
+    let (repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
     let result = run(
         &client,
@@ -1160,16 +1363,15 @@ async fn a_declined_run_includes_the_workers_reason_in_text_and_structured_conte
         json!({"command": "npx tsc --noEmit"}),
     )
     .await;
+    let result = unnamed(&repo, result);
     assert!(result.is_error);
     assert_eq!(
         text_of(&result),
         ["check was not run remotely: the remote machine can't match this one (the session runs Node 26 and this host runs Node 22 or 24 or 20). Run it yourself: npx tsc --noEmit"]
     );
     assert_eq!(
-        result.structured_content,
-        Some(
-            json!({"ran": false, "declined_reason": reason, "refused_code": "node_version_mismatch"})
-        )
+        beside_why(&result),
+        json!({"declined_reason": reason, "refused_code": "node_version_mismatch"})
     );
 }
 
@@ -1280,7 +1482,7 @@ async fn heartbeats_become_progress_and_pass_on_nothing_the_service_said() {
     .await;
     let (url, _) = stream_api(stream_answer(&ws_url, "frames/1")).await;
     let client = client_in_workspace(&url);
-    let (_repo, session) = changed_checkout(&client).await;
+    let (repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
     let channel = Arc::new(Recording::default());
     let peer = crate::peer::CallPeer::new(channel.clone(), Some(json!("progress-1")), false);
@@ -1294,6 +1496,7 @@ async fn heartbeats_become_progress_and_pass_on_nothing_the_service_said() {
         ),
     )
     .await;
+    let result = unnamed(&repo, result);
     assert_eq!(text_of(&result), ["1 test failed"]);
     let sent = channel.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 3, "{sent:?}");
@@ -1339,7 +1542,7 @@ async fn stage_progress_frames_forward_step_total_and_message_with_progress_toke
     .await;
     let (url, _) = stream_api(stream_answer(&ws_url, "frames/1")).await;
     let client = client_in_workspace(&url);
-    let (_repo, session) = changed_checkout(&client).await;
+    let (repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
     let channel = Arc::new(Recording::default());
     let peer = crate::peer::CallPeer::new(channel.clone(), Some(json!("chain-tok-42")), false);
@@ -1353,6 +1556,7 @@ async fn stage_progress_frames_forward_step_total_and_message_with_progress_toke
         ),
     )
     .await;
+    let result = unnamed(&repo, result);
     assert_eq!(text_of(&result), ["1 test failed"]);
     let sent = channel.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 5, "{sent:?}");
@@ -1384,7 +1588,7 @@ async fn a_call_given_up_on_is_picked_up_by_the_same_call_asked_again() {
     let (ws_url, sockets) = frames_service(vec![Step::Json(made_result())]).await;
     let (url, api_seen) = stream_api(stream_answer(&ws_url, "frames/1")).await;
     let client = client_in_workspace(&url);
-    let (_repo, session) = changed_checkout(&client).await;
+    let (repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
     let arguments = json!({"command": "run the thing", "note": "given-up"});
 
@@ -1395,10 +1599,12 @@ async fn a_call_given_up_on_is_picked_up_by_the_same_call_asked_again() {
     let first =
         crate::peer::run_with_call_peer(peer, run(&client, &session, &tool, arguments.clone()))
             .await;
+    let first = unnamed(&repo, first);
     assert_eq!(text_of(&first), ["1 test failed"]);
 
     // Asked again, it is the same result at once: no second run, no second call to the API.
     let again = run(&client, &session, &tool, arguments.clone()).await;
+    let again = unnamed(&repo, again);
     assert_eq!(text_of(&again), ["1 test failed"]);
     assert_eq!(again.structured_content, first.structured_content);
     assert_eq!(sockets.lock().unwrap().len(), 1);
@@ -1415,6 +1621,7 @@ async fn a_call_given_up_on_is_picked_up_by_the_same_call_asked_again() {
 
     // It is handed out once: a third ask runs again.
     let third = run(&client, &session, &tool, arguments).await;
+    let third = unnamed(&repo, third);
     assert_eq!(text_of(&third), ["1 test failed"]);
     assert_eq!(sockets.lock().unwrap().len(), 2);
     assert_eq!(posts(&api_seen), 2);
@@ -1439,9 +1646,19 @@ async fn a_call_nobody_gave_up_on_is_run_each_time_and_a_changed_checkout_is_a_n
         .with_request_id(Some(&json!(4102)));
     crate::peer::run_with_call_peer(peer, run(&client, &session, &tool, arguments.clone())).await;
     assert_eq!(sockets.lock().unwrap().len(), 3);
+    // The same files in another checkout are another one.
+    let copy = tempfile::tempdir().unwrap();
+    git_here(copy.path(), &["init", "-q"]);
+    let from = repo.path().to_str().unwrap();
+    git_here(copy.path(), &["pull", "-q", from, "HEAD"]);
+    std::fs::copy(repo.path().join("a.txt"), copy.path().join("a.txt")).unwrap();
+    let mut there = arguments.clone();
+    there["cwd"] = json!(copy.path());
+    unnamed(&copy, run(&client, &session, &tool, there).await);
+    assert_eq!(sockets.lock().unwrap().len(), 4);
     std::fs::write(repo.path().join("a.txt"), "changed once more\n").unwrap();
     run(&client, &session, &tool, arguments).await;
-    assert_eq!(sockets.lock().unwrap().len(), 4);
+    assert_eq!(sockets.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -1457,7 +1674,7 @@ async fn a_run_without_a_made_result_streams_its_output_and_ends_with_its_status
     let client = client_in_workspace(&url);
     let (_repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
-    let pending = begin_snapshot(&session, &tool).await.unwrap().unwrap();
+    let pending = begun(&session, &tool).await;
     let arguments = json!({"command": "run the thing"});
     let data = call_api(
         &client,
@@ -1511,7 +1728,7 @@ async fn the_hello_names_how_the_output_is_taken_and_describes_the_environment()
     let client = client_in_workspace(&url);
     let (_repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
-    let pending = begin_snapshot(&session, &tool).await.unwrap().unwrap();
+    let pending = begun(&session, &tool).await;
     let data = call_api(
         &client,
         &session,
@@ -1564,7 +1781,7 @@ async fn a_stream_that_cannot_be_used_says_why_before_any_socket_is_opened() {
     let client = client_in_workspace(&url);
     let (_repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
-    let pending = begin_snapshot(&session, &tool).await.unwrap().unwrap();
+    let pending = begun(&session, &tool).await;
     let data = call_api(
         &client,
         &session,
@@ -1589,7 +1806,8 @@ async fn a_stream_that_cannot_be_used_says_why_before_any_socket_is_opened() {
     let plain = parse_catalog(&json!({"tools": [
         {"name": "plain", "description": "x", "input_schema": {"type": "object"}},
     ]}));
-    assert!(begin_snapshot(&session, &plain[0]).await.unwrap().is_none());
+    let nowhere = begin_snapshot(&plain[0], Path::new("/nowhere")).await;
+    assert!(nowhere.unwrap().is_none());
 }
 
 #[test]
@@ -2017,6 +2235,7 @@ async fn a_whole_call_says_what_its_command_left_there() {
         let tool = check_tool(&client, &session).await;
         let arguments = json!({"command": command, "cwd": "pkg"});
         let result = run(&client, &session, &tool, arguments).await;
+        let result = unnamed(&repo, result);
         let text = text_of(&result);
         assert_eq!(
             (text[0].as_str(), result.is_error),
@@ -2068,10 +2287,7 @@ fn interpret_gives_the_gateways_reason_for_a_command_it_does_not_run() {
         text_of(&result),
         [format!("check was not run remotely: the service declined to run it ({reason}). Run it yourself: cargo test -- 'a b'")]
     );
-    assert_eq!(
-        result.structured_content,
-        Some(json!({"ran": false, "declined_reason": reason}))
-    );
+    assert_eq!(beside_why(&result), json!({"declined_reason": reason}));
 }
 
 /// A result that says the command ran, and not how it ended, was reported as "exited with status 0": a pass nobody saw.
@@ -2086,8 +2302,7 @@ fn a_run_that_does_not_say_how_it_ended_is_never_a_pass() {
         let Streamed::NotRun(result) = interpret("check", "cargo test", "pkg", &frame) else {
             panic!("taken for a result: {frame}");
         };
-        assert!(result.is_error, "{frame}");
-        assert_eq!(result.structured_content, Some(json!({"ran": false})));
+        assert_eq!(beside_why(&result), json!({}), "{frame}");
         assert_eq!(
             text_of(&result),
             ["check: the result did not arrive (the service said that it ran, and not how it ended). It has neither passed nor failed. Run it again, or yourself: cargo test (from the folder pkg)"]
@@ -2510,6 +2725,41 @@ async fn run_fails_open_when_diagnose_endpoint_fails_or_times_out() {
         assert!(text.contains("src/auth.rs:42 [E0308]"), "{mode}: {text}");
         assert!(!text.contains("src/old.rs"), "{mode}: {text}");
     }
+}
+
+#[test]
+fn a_shortened_failure_still_says_how_the_command_ended() {
+    let failure = json!({"file": "test/sum.test.js", "test": "sums", "depth": 0});
+    let noise: String = (0..400)
+        .map(|n| format!("error: detail number {n} of the failure\n"))
+        .collect();
+    let raw = format!("not ok 1 - sums\n{noise}[exit 1, 0.5 s, warm]");
+    for (new, old) in [(json!([failure]), json!([])), (json!([]), json!([failure]))] {
+        let run = json!({"failures": [failure], "failing_on_base": {"new": new, "old": old}});
+        let text = format_diagnostic_report(&run, &raw).unwrap();
+        assert_eq!(text.lines().last(), Some("[exit 1, 0.5 s, warm]"), "{text}");
+        assert_eq!(text.matches("[exit 1").count(), 1);
+        assert!(
+            text.len() * 2 < raw.len(),
+            "{} of {}",
+            text.len(),
+            raw.len()
+        );
+    }
+    // It takes its room from the other lines, down to none.
+    let items = [failure];
+    for most in [22, 40, 512, 4096] {
+        let slice = trim_diagnostic_slice(&raw, &items, &[], most);
+        assert!(slice.ends_with("[exit 1, 0.5 s, warm]"), "{most}: {slice}");
+        assert!(slice.len() <= most, "{most}: {}", slice.len());
+    }
+    // It stands there once, also where the failed test has a name like it.
+    let exits = [json!({"file": "test/exit.test.js", "test": "exit 1", "depth": 0})];
+    let short = "not ok 1 - exit 1\n[exit 1, 0.5 s]";
+    assert_eq!(trim_diagnostic_slice(short, &exits, &[], 512), short);
+    // Only the last line is that line, and an output without one stays without.
+    let slice = trim_diagnostic_slice("[exit 1, 0.5 s]\nerror: it broke", &items, &[], 512);
+    assert_eq!(slice, "error: it broke");
 }
 
 #[test]
@@ -3930,7 +4180,7 @@ impl KeptRun {
         let client = client_in_workspace(&url);
         let (repo, session) = changed_checkout(&client).await;
         let tool = check_tool(&client, &session).await;
-        let pending = begin_snapshot(&session, &tool).await.unwrap().unwrap();
+        let pending = begun(&session, &tool).await;
         let checkout = pending.identity.clone();
         let data = call_api(
             &client,
@@ -4413,7 +4663,7 @@ async fn a_check_whose_stream_is_cut_is_joined_and_returns_what_the_run_made() {
     .await;
     let (url, api_seen) = stream_api(stream_answer(&ws_url, "frames/1")).await;
     let client = client_in_workspace(&url);
-    let (_repo, session) = changed_checkout(&client).await;
+    let (repo, session) = changed_checkout(&client).await;
     let tool = check_tool(&client, &session).await;
     let channel = Arc::new(Recording::default());
     let peer = crate::peer::CallPeer::new(channel.clone(), Some(json!("progress-9")), false);
@@ -4427,6 +4677,7 @@ async fn a_check_whose_stream_is_cut_is_joined_and_returns_what_the_run_made() {
         ),
     )
     .await;
+    let result = unnamed(&repo, result);
     assert_eq!(text_of(&result), ["1 test failed"]);
     assert_eq!(posts(&api_seen), 2);
     let sockets = sockets.lock().unwrap().clone();

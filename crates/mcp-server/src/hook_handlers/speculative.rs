@@ -1187,7 +1187,7 @@ mod tests {
                     &client,
                     &session,
                     &tool,
-                    json!({"command":cmd}),
+                    json!({"command":cmd,"cwd":cwd}),
                 )
                 .await;
                 let elapsed = start.elapsed();

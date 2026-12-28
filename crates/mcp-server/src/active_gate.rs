@@ -6,13 +6,15 @@
 //!
 //! - **The local server** ([`LocalActiveGate`]) asks the machine's own rule
 //!   (`mcp_session::active`) for the folder it was started in (else for its
-//!   client's one root), and for a folder a call names in `folder_path`. It
-//!   also says what a session init states about creating a project.
+//!   client's one root), and for a folder a call names: in `folder_path`, or
+//!   a check in `cwd`. It also says what a session init states about creating
+//!   a project.
 //! - **The hosted gateway** cannot read the caller's disk; the caller's
 //!   machine states its answer in a header
 //!   (`mcp_client::folder_active::ACTIVE_HEADER`) and `transport::http`
 //!   answers with the same results from here.
 
+use mcp_client::checkouts::folder_of_uri;
 use mcp_client::folder_active::OFF_FOLDER_REFUSAL;
 use mcp_session::active::{
     parse_active_env, resolve_active_in, ActiveContext, ActiveDecision, ActiveReason,
@@ -22,9 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-/// How deep a call's arguments are searched for a `folder_path`: the call's
-/// own, and those of an operation it carries (`execute_operation`,
-/// `batch_operations`).
+/// How deep a call's arguments are searched for a folder: the call's own, and
+/// those of an operation it carries (`execute_operation`, `batch_operations`).
 const FOLDER_ARGUMENT_DEPTH: usize = 5;
 
 /// The `tools/list` result of an off folder.
@@ -41,9 +42,9 @@ pub fn refused_call_result() -> Value {
     })
 }
 
-/// Every `folder_path` a call names, its own and those of the operations it
-/// carries.
-fn named_folders<'a>(value: &'a Value, depth: usize, found: &mut Vec<&'a str>) {
+/// What a call says in every argument `name`, its own and those of the
+/// operations it carries.
+fn said_in<'a>(name: &str, value: &'a Value, depth: usize, found: &mut Vec<&'a str>) {
     if depth == 0 {
         return;
     }
@@ -51,29 +52,47 @@ fn named_folders<'a>(value: &'a Value, depth: usize, found: &mut Vec<&'a str>) {
         Value::Object(map) => {
             for (key, value) in map {
                 match value {
-                    Value::String(folder) if key == "folder_path" => {
-                        if !folder.trim().is_empty() {
-                            found.push(folder);
+                    Value::String(said) if key == name => {
+                        if !said.trim().is_empty() {
+                            found.push(said);
                         }
                     }
-                    _ => named_folders(value, depth - 1, found),
+                    _ => said_in(name, value, depth - 1, found),
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                named_folders(item, depth - 1, found);
+                said_in(name, item, depth - 1, found);
             }
         }
         _ => {}
     }
 }
 
+/// Every `folder_path` a call names.
+fn named_folders(arguments: &Value) -> Vec<&str> {
+    let mut found = Vec::new();
+    said_in("folder_path", arguments, FOLDER_ARGUMENT_DEPTH, &mut found);
+    found
+}
+
+/// The folders of the checks a call asks for (`mcp_tools::call_folder`). One
+/// named by a relative path is no other folder than the session's.
+fn checked_folders(arguments: &Value) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let argument = mcp_tools::call_folder::ARGUMENT;
+    said_in(argument, arguments, FOLDER_ARGUMENT_DEPTH, &mut found);
+    let folders = found
+        .into_iter()
+        .filter_map(|cwd| mcp_tools::call_folder::absolute(cwd.trim()));
+    folders.collect()
+}
+
 /// The first `folder_path` a call names, its own or an operation's it
 /// carries (the same search [`LocalActiveGate::call_is_refused`] makes).
 pub(crate) fn first_named_folder(arguments: &Value) -> Option<String> {
-    let mut named = Vec::new();
-    named_folders(arguments, FOLDER_ARGUMENT_DEPTH, &mut named);
+    let named = named_folders(arguments);
     named.first().map(|folder| folder.trim().to_string())
 }
 
@@ -123,39 +142,6 @@ pub(crate) fn the_one_session_folder(
         1 => found.pop().map(|(folder, _)| folder),
         _ => None,
     }
-}
-
-/// The folder a root's `uri` names: a `file:` URI on this machine,
-/// percent-decoded. None for any other root.
-pub(crate) fn root_folder(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let path = rest.strip_prefix("localhost").unwrap_or(rest);
-    if !path.starts_with('/') {
-        return None;
-    }
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%' {
-            let hex = bytes.get(at + 1..at + 3)?;
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            decoded.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
-            at += 3;
-        } else {
-            decoded.push(bytes[at]);
-            at += 1;
-        }
-    }
-    let path = String::from_utf8(decoded).ok()?;
-    // `file:///C:/work` is `C:/work` on Windows.
-    let drive = path.as_bytes();
-    if cfg!(windows) && drive.len() >= 3 && drive[0] == b'/' && drive[2] == b':' {
-        return Some(PathBuf::from(&path[1..]));
-    }
-    Some(PathBuf::from(path))
 }
 
 /// What the client said its roots are (`roots/list`).
@@ -253,7 +239,7 @@ impl LocalActiveGate {
                     listed
                         .iter()
                         .filter_map(|root| root.get("uri").and_then(Value::as_str))
-                        .filter_map(root_folder),
+                        .filter_map(folder_of_uri),
                     self.context.home.as_deref(),
                 );
             }
@@ -320,6 +306,7 @@ impl LocalActiveGate {
     /// Whether a tool call comes from an off folder.
     ///
     /// - It names folders (`folder_path`): refused when one of them is off.
+    ///   So is a check of an off folder (`cwd`).
     /// - It names none: it follows the session. Refused after an `init` for
     ///   an off folder was refused, until an `init` for a folder that is on
     ///   succeeds ([`Self::note_call_answered`]). Otherwise judged by the
@@ -332,14 +319,17 @@ impl LocalActiveGate {
         arguments: &Value,
         session_folder: Option<&str>,
     ) -> bool {
-        let mut named = Vec::new();
-        named_folders(arguments, FOLDER_ARGUMENT_DEPTH, &mut named);
+        let named = named_folders(arguments);
         if !named.is_empty() {
             let refused = named.into_iter().any(|folder| !self.folder_is_on(folder));
             if refused && is_init_call(tool_name, arguments) {
                 self.session_refused.store(true, Ordering::SeqCst);
             }
             return refused;
+        }
+        let checked = checked_folders(arguments);
+        if !checked.is_empty() && !is_init_call(tool_name, arguments) {
+            return checked.iter().any(|folder| !self.decision(folder).is_on());
         }
         if self.session_refused.load(Ordering::SeqCst) {
             return true;
@@ -373,9 +363,7 @@ impl LocalActiveGate {
         if !succeeded || !is_init_call(tool_name, arguments) {
             return;
         }
-        let mut named = Vec::new();
-        named_folders(arguments, FOLDER_ARGUMENT_DEPTH, &mut named);
-        if !named.is_empty() {
+        if !named_folders(arguments).is_empty() {
             self.session_refused.store(false, Ordering::SeqCst);
         }
     }
@@ -582,6 +570,44 @@ mod tests {
         let gate = machine.gate(Some(&work), None);
         assert!(gate.session_is_on());
         assert_eq!(gate.skip_project_creation(&text(&work)), Some(false));
+    }
+
+    #[test]
+    fn a_check_is_judged_by_the_folder_it_is_about() {
+        let machine = Machine::new(None, Vec::new());
+        let on = machine.folder("on");
+        let off = machine.folder("off");
+        machine.write(None, vec![ActiveEntry::path(text(&off), ActiveState::Off)]);
+        let check = |cwd: &str| json!({ "command": "npm test", "cwd": cwd });
+        for start in [&on, &off] {
+            let gate = machine.gate(Some(start), None);
+            let refused = |call: Value| gate.call_is_refused("check", &call, None);
+            assert!(!refused(check(&text(&on.join("web")))));
+            assert!(refused(check(&text(&off.join("web")))));
+            let routed =
+                |folder: &Path| json!({ "name": "verify", "arguments": { "cwd": text(folder) } });
+            assert!(!gate.call_is_refused("execute_operation", &routed(&on), None));
+            assert!(gate.call_is_refused("execute_operation", &routed(&off), None));
+            let both = json!({ "operations": [routed(&on), routed(&off)] });
+            assert!(gate.call_is_refused("batch_operations", &both, None));
+            // A relative path and none are the session's folder.
+            for cwd in ["web", "", " "] {
+                assert_eq!(refused(check(cwd)), start == &off, "{cwd:?}");
+            }
+            // A folder named the other tools' way decides, and an init knows no other.
+            let both = json!({ "cwd": text(&off), "folder_path": text(&on) });
+            assert!(!gate.call_is_refused("project", &both, None));
+            let init = json!({ "cwd": text(&off) });
+            assert_eq!(gate.call_is_refused("init", &init, None), start == &off);
+        }
+        assert_eq!(first_named_folder(&check(&text(&on))), None);
+
+        // After a refused init a check of a folder that is on is served, and moves nothing.
+        let gate = machine.gate(Some(&machine.home), None);
+        assert!(init_of(&gate, &off));
+        assert!(!gate.call_is_refused("check", &check(&text(&on)), None));
+        gate.note_call_answered("check", &check(&text(&on)), true);
+        assert!(folderless(&gate));
     }
 
     #[test]
@@ -901,7 +927,7 @@ mod tests {
 
     #[test]
     fn a_root_names_a_folder_by_its_file_uri() {
-        let folder = root_folder;
+        let folder = folder_of_uri;
         assert_eq!(folder("file:///work/app"), Some(PathBuf::from("/work/app")));
         assert_eq!(
             folder("file://localhost/work/app"),

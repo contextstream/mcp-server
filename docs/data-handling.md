@@ -117,7 +117,8 @@ checkout, in a submodule or in a clone that Git does not ignore, no snapshot
 is taken. The check runs on your machine, and you read which folder it was.
 Worktrees of the same repository, a submodule that is not checked out and
 whatever Git ignores do not count. The stream says that the checkout was
-looked through for this.
+looked through for this. Nor is a snapshot taken when a changed file has a
+name that is not UTF-8.
 
 `CONTEXTSTREAM_CHECKOUT_SNAPSHOT=off` stops snapshots. You can also commit
 `"checkout_snapshot": false` in `.contextstream/config.json`, or restrict

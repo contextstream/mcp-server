@@ -594,6 +594,76 @@ async fn names_git_cannot_list_on_a_line_are_still_snapshotted() {
     );
 }
 
+/// Linux takes any bytes for a name. One that is no text stands in no request, so a change to such
+/// a file keeps the checkout here. One that nobody changed is in the commit as it is.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_change_to_a_file_whose_name_is_no_text_is_not_passed_over() {
+    use std::os::unix::ffi::OsStrExt;
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    type Put = fn(&Path, &std::ffi::OsStr);
+    let cases: [(&str, Put, bool); 5] = [
+        (
+            "new",
+            |dir, odd| std::fs::write(dir.join(odd), "new\n").unwrap(),
+            true,
+        ),
+        (
+            "changed",
+            |dir, odd| {
+                std::fs::write(dir.join(odd), "old\n").unwrap();
+                commit_all(dir, "odd");
+                std::fs::write(dir.join(odd), "changed\n").unwrap();
+            },
+            true,
+        ),
+        (
+            "deleted",
+            |dir, odd| {
+                std::fs::write(dir.join(odd), "old\n").unwrap();
+                commit_all(dir, "odd");
+                std::fs::remove_file(dir.join(odd)).unwrap();
+            },
+            true,
+        ),
+        (
+            "a submodule",
+            |dir, odd| {
+                std::fs::create_dir(dir.join(odd)).unwrap();
+                git_ok(&dir.join(odd), &["init", "-q"]);
+                write(&dir.join(odd), "x.txt", "x\n");
+                commit_all(&dir.join(odd), "first");
+                commit_all(dir, "odd");
+            },
+            true,
+        ),
+        (
+            "as it was committed",
+            |dir, odd| {
+                std::fs::write(dir.join(odd), "old\n").unwrap();
+                commit_all(dir, "odd");
+                write(dir, "a.txt", "changed\n");
+            },
+            false,
+        ),
+    ];
+    for (name, put, stays) in cases {
+        let repo = repo_with_history();
+        put(repo.path(), odd);
+        let error = CheckoutSnapshot::capture(repo.path()).await.err();
+        let said = "the name of caf\u{fffd}.txt is not UTF-8, so the file cannot be sent";
+        assert_eq!(
+            error.map(|error| error.to_string()).as_deref(),
+            stays.then_some(said),
+            "{name}"
+        );
+        // No tree tells of the change either.
+        let computed = compute_target_tree(repo.path()).await;
+        let told = !stays || name == "a submodule";
+        assert_eq!(computed.is_some(), told, "{name}");
+    }
+}
+
 /// What a case of [`checkouts_with_a_repository_in_them`] does to a checkout. The other folder is
 /// a repository with one commit.
 type Put = fn(&Path, &Path);

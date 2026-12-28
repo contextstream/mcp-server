@@ -101,6 +101,9 @@ pub enum SnapshotError {
     /// A folder with files in it is a repository of its own, so no tree of this one has them.
     #[error("{0} is a git repository of its own, and its files are not sent")]
     OtherRepository(String),
+    /// A change to a file whose name is not UTF-8. A request holds names as text.
+    #[error("the name of {0} is not UTF-8, so the file cannot be sent")]
+    NameIsNoText(String),
     /// A request named an object the snapshot does not hold.
     #[error("the request names an object this snapshot does not hold")]
     NotHeld,
@@ -1225,8 +1228,12 @@ async fn submodule_with_files(repo: &Path) -> Result<Option<String>, SnapshotErr
         if !row.starts_with(b"160000 ") {
             continue;
         }
+        let is_text = std::str::from_utf8(row).is_ok();
         let row = String::from_utf8_lossy(row);
         if let Some((_, path)) = row.split_once('\t') {
+            if !is_text {
+                return Err(SnapshotError::NameIsNoText(path.to_string()));
+            }
             if has_another_repositorys_files(repo, &repo.join(path)).await {
                 return Ok(Some(path.to_string()));
             }
@@ -1368,7 +1375,11 @@ async fn overlay(
     let mut deletes: Vec<String> = Vec::new();
     let mut another: Option<String> = None;
     let records = status.split(|b| *b == 0).chain(tracked.split(|b| *b == 0));
-    for one in records.filter_map(listed) {
+    for record in records {
+        let Some(one) = listed(record) else { continue };
+        if std::str::from_utf8(record).is_err() {
+            return Err(SnapshotError::NameIsNoText(one.path));
+        }
         if !seen.insert(one.path.clone()) {
             continue;
         }

@@ -659,8 +659,7 @@ async fn a_change_to_a_file_whose_name_is_no_text_is_not_passed_over() {
         );
         // No tree tells of the change either.
         let computed = compute_target_tree(repo.path()).await;
-        let told = !stays || name == "a submodule";
-        assert_eq!(computed.is_some(), told, "{name}");
+        assert_eq!(computed.is_none(), stays, "{name}");
     }
 }
 
@@ -892,8 +891,8 @@ async fn a_checkout_with_another_repositorys_files_has_no_snapshot() {
             assert_eq!(error, Some(words.clone()), "{name}");
             let begun = begun.map(|error| error.to_string());
             assert_eq!(begun, at_once.then_some(words), "{name}");
-            // What ran here is still told by the tree that this repository has.
-            assert!(computed.is_some(), "{name}");
+            // Nor is it told by a tree, for the same one without those files may have passed.
+            assert_eq!(computed, None, "{name}");
         }
     }
 }

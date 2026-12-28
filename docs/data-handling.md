@@ -419,7 +419,9 @@ of the refs Git is sending. The editor's pre-tool gate uses the checkout tree,
 computed locally with the snapshot exclusions. The requests carry no file
 contents, checkout path, shell command text or task text. A push can also send
 its ordinary metadata when Git capture is enabled. The local hook lets the
-action proceed if the policy or receipt lookup fails.
+action proceed if the policy or receipt lookup fails. The editor's gate also
+does so in a checkout with another repository's files in it: such a checkout
+is never sent, so it can have no receipt.
 
 ### Verification maps
 

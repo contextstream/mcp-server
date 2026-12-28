@@ -6,8 +6,9 @@
 //! - ContextStream `progress(status="completed")` and `entity(kind="ticket", action="update", status="resolved"|"closed")` (`complete`)
 //! - Git `pre-push` hook (`push`)
 //!
-//! Fail-open on offline/404/timeout/non-git directories and bypassed when
-//! `CONTEXTSTREAM_HOSTED_TOOLS=off`.
+//! Fail-open on offline/404/timeout/non-git directories, and in a checkout with
+//! another repository's files in it, which is never sent and so can have no
+//! receipt. Bypassed when `CONTEXTSTREAM_HOSTED_TOOLS=off`.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1284,6 +1285,47 @@ mod tests {
             }
         });
         (format!("http://{addr}"), handle)
+    }
+
+    /// A checkout with another repository's files in it is never sent, so no check could ever
+    /// give it a receipt: a gate that asked for one would block it for good.
+    #[tokio::test]
+    async fn a_checkout_that_is_never_sent_is_let_through() {
+        let _guard = crate::env_test_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let names = ["HOME", command_hints::ENV_SWITCH];
+        let before = names.map(|name| (name, std::env::var_os(name)));
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::remove_var(command_hints::ENV_SWITCH);
+
+        let repo = tempfile::tempdir().unwrap();
+        init_git_repo(repo.path());
+        let clone = repo.path().join("lib");
+        let ws = "11111111-1111-1111-1111-111111111111";
+        let (url, _srv) = spawn_slow_receipt_server(Duration::ZERO, false).await;
+        let client = build_client(&url, "test-key", Some(ws), None);
+        let blocks = || async {
+            let gate = GateKind::Push;
+            check_gate_with_client(&client, "id", Some(ws), None, gate, repo.path(), None)
+                .await
+                .unwrap_or_else(|PastLimit| panic!("there is no limit"))
+                .is_some()
+        };
+        assert!(blocks().await);
+        std::fs::create_dir(&clone).unwrap();
+        init_git_repo(&clone);
+        assert!(!blocks().await);
+        std::fs::remove_dir_all(&clone).unwrap();
+        assert!(blocks().await);
+
+        for (name, value) in before {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 
     /// The hook's limit bounds the gate's API calls only. Past the limit

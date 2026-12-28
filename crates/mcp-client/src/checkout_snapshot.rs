@@ -1646,14 +1646,16 @@ async fn finish_target_tree(
 /// Compute the checkout's `target_tree` OID without modifying `.git/index` or
 /// `.git/objects`, using the exact same exclusions (`node_modules`, Cargo
 /// `target`, `.contextignore`/`.contextstream/ignore`, and credential files) as
-/// [`CheckoutSnapshot`]. Returns `None` when `cwd` is outside a git repository
-/// or on git failure.
+/// [`CheckoutSnapshot`]. Returns `None` when `cwd` is outside a git repository,
+/// on git failure, and where the files of another repository are in the
+/// checkout: a check that passed on this tree somewhere else never saw them, so
+/// it proves nothing here.
 pub async fn compute_target_tree(cwd: &Path) -> Option<String> {
     let (repo, other_ids) = top_of(cwd).await.ok()?;
     if other_ids {
         return None;
     }
-    let (status_res, head_res) = tokio::join!(
+    let (status_res, head_res, submodule) = tokio::join!(
         git(
             &repo,
             &[],
@@ -1673,7 +1675,11 @@ pub async fn compute_target_tree(cwd: &Path) -> Option<String> {
             None,
             &["rev-parse", "-q", "--verify", "HEAD^{tree}"]
         ),
+        submodule_with_files(&repo),
     );
+    if submodule.ok()?.is_some() {
+        return None;
+    }
     let base_tree = match head_res {
         Ok(out) if is_oid(&text(&out)) => text(&out),
         _ => EMPTY_TREE.to_string(),
@@ -1722,7 +1728,10 @@ pub async fn compute_target_tree(cwd: &Path) -> Option<String> {
         prepare_scratch_index(&env, temp.path(), &base_tree),
         overlay(&env, relaxed_limits),
     );
-    let (entries, deletes, _withheld, _another) = listed.ok()?;
+    let (entries, deletes, _withheld, another) = listed.ok()?;
+    if another.is_some() {
+        return None;
+    }
     if entries.is_empty() && deletes.is_empty() {
         return Some(base_tree);
     }

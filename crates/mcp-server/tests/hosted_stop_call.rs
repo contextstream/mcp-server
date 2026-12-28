@@ -5,7 +5,7 @@ use axum::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -181,6 +181,43 @@ async fn an_answer_with_a_message_is_printed_as_the_system_message() {
         &[json!({"session_key":"example","turn":0,
         "message":"Ready.","stop_hook_active":false,"tree":null,"repo_key":null,"entries":[]})]
     );
+}
+
+/// With the files of another repository in the checkout the reply goes without a tree: a check
+/// that passed on the same one somewhere else never saw them. What ran here is told as ever.
+#[tokio::test]
+async fn a_checkout_with_another_repositorys_files_is_told_by_what_ran_here() {
+    let home = Home::new(json!({})).await;
+    let top = home.root.path();
+    let init = |folder: &Path| {
+        let mut git = std::process::Command::new("git");
+        git.args(["init", "-q"]).arg(folder);
+        assert!(git.status().unwrap().success());
+    };
+    init(top);
+    let why = "contextstream: running it here instead (lib is a git repository of its own, and \
+               its files are not sent)\n";
+    let check = |id: &str| {
+        json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":id,
+            "tool_input":{"command":"contextstream-mcp run -- npm test"},"duration_ms":5,
+            "tool_response":{"stdout":"# pass 1\n# fail 0\n","stderr":why,"interrupted":false}})
+    };
+    home.hook("git-bash-observed", "on", check("toolu_1")).await;
+    home.stop(false).await;
+
+    init(&top.join("lib"));
+    std::fs::write(top.join("lib/x.txt"), "x\n").unwrap();
+    home.hook("git-bash-observed", "on", check("toolu_2")).await;
+    home.stop(false).await;
+
+    let bodies = home.bodies.lock().unwrap();
+    assert!(bodies[0]["tree"].is_string(), "{}", bodies[0]);
+    assert!(bodies[1]["tree"].is_null(), "{}", bodies[1]);
+    for (turn, body) in bodies.iter().enumerate() {
+        let told = body["entries"].as_array().unwrap();
+        let passed = |e: &&Value| e["kind"] == "command" && e["ok"] == true;
+        assert_eq!(told.iter().filter(passed).count(), 1, "turn {turn}: {body}");
+    }
 }
 
 #[tokio::test]

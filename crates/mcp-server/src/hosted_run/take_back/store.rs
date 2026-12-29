@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::SystemTime;
 
 use mcp_client::check_routing::EVIDENCE_MAX_AGE;
 use sha2::{Digest, Sha256};
@@ -46,8 +47,11 @@ const IGNORE: &str = ".gitignore";
 const IGNORED: &str = "# Test executables `contextstream-mcp run --tests-here` took back.\n*\n";
 /// What the name of a file on its way in ends with.
 const PART: &str = ".part";
-/// The most files the hello names as here already.
+/// The most files the hello names as here already, and the most the folder keeps besides those the
+/// last call named.
 pub(super) const HAVE_MAX: usize = 64;
+/// The most bytes the folder keeps; what the last call named stays whatever its size.
+const KEPT_MAX: u64 = 2 << 30;
 /// How many pieces of a stream wait for its decoder at most: beyond that the stream waits.
 const WAITING: usize = 8;
 /// How much is read or written at once.
@@ -201,27 +205,80 @@ impl Store {
         let _ = replace(&self.held, BUILT_AT, at.as_os_str().as_bytes());
     }
 
-    /// Keep only the files a call named: one checkout keeps its newest set.
-    pub fn keep_only(&self, names: &BTreeSet<&str>) {
+    /// Keep the files a call `named`, and besides them the ones the calls before it named, so that
+    /// the tests of several packages can take turns: as many as fit in [`KEPT_MAX`], the last named
+    /// first, and none that no call named for a week. A file's time says when a call last named it.
+    pub fn keep(&self, named: &BTreeSet<&str>) {
+        self.keep_within(named, KEPT_MAX);
+    }
+
+    fn keep_within(&self, named: &BTreeSet<&str>, most: u64) {
+        let now = SystemTime::now();
+        let mut kept = read_kept(&self.held);
+        let mut bytes = 0;
+        let mut others = Vec::new();
         for entry in std::fs::read_dir(&self.held)
             .into_iter()
             .flatten()
             .flatten()
         {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
+            let Some(name) = entry
+                .file_name()
+                .to_str()
+                .filter(|name| plain_name(name))
+                .map(str::to_string)
+            else {
                 continue;
             };
-            if plain_name(name)
-                && !names.contains(name)
-                && entry.metadata().is_ok_and(|meta| meta.is_file())
-            {
-                let _ = std::fs::remove_file(entry.path());
+            let Some(meta) = entry.metadata().ok().filter(|meta| meta.is_file()) else {
+                continue;
+            };
+            if named.contains(name.as_str()) {
+                bytes += meta.len();
+                named_now(&entry.path(), &meta, now, kept.get_mut(&name));
+            } else {
+                let named_at = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                others.push((named_at, name, meta.len()));
             }
         }
-        let mut kept = read_kept(&self.held);
-        kept.retain(|name, _| names.contains(name.as_str()));
+        others.sort_by(|(one, first, _), (other, second, _)| {
+            other.cmp(one).then_with(|| first.cmp(second))
+        });
+        let mut besides = 0;
+        for (named_at, name, size) in others {
+            // A time to come is a clock that was set back: as good as now.
+            let age = now.duration_since(named_at).unwrap_or_default();
+            if besides < HAVE_MAX && age <= EVIDENCE_MAX_AGE && bytes + size <= most {
+                besides += 1;
+                bytes += size;
+            } else {
+                let _ = std::fs::remove_file(self.held.join(&name));
+            }
+        }
+        kept.retain(|name, _| is_here(&self.held, name));
         write_kept(&self.held, &kept);
+    }
+}
+
+/// Set the time of the file at `path`, whose `meta` was just read, to `now`, and with it the one its
+/// sha256 is `kept` by: the file is the same, and is not read again for it.
+fn named_now(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    now: SystemTime,
+    kept: Option<&mut (u64, i64, String)>,
+) {
+    let was = stamp(meta);
+    let Ok(file) = in_folder().read(true).open(path) else {
+        return;
+    };
+    if file.set_modified(now).is_err() {
+        return;
+    }
+    if let (Some(kept), Ok(meta)) = (kept, file.metadata()) {
+        if (kept.0, kept.1) == was {
+            (kept.0, kept.1) = stamp(&meta);
+        }
     }
 }
 
@@ -987,7 +1044,7 @@ mod tests {
             store.have(),
             BTreeMap::from([("api-1".to_string(), sha(b"one"))])
         );
-        store.keep_only(&BTreeSet::new());
+        store.keep_within(&BTreeSet::new(), 0);
         assert!(!moved.join("api-1").exists());
         assert!(store.dir().join("api-9").exists());
     }
@@ -1005,7 +1062,7 @@ mod tests {
         let opened = Store::open(root.path());
         if let Ok(store) = &opened {
             // What a run does once the executables it named are here.
-            store.keep_only(&BTreeSet::new());
+            store.keep_within(&BTreeSet::new(), 0);
         }
         for name in ["notes", "draft.part"] {
             assert!(
@@ -1122,7 +1179,7 @@ mod tests {
         // Under an executable's name.
         std::os::unix::fs::symlink(&mine, dir.join("api-2")).unwrap();
         assert!(!store.have().contains_key("api-2"));
-        store.keep_only(&BTreeSet::from(["api-1"]));
+        store.keep_within(&BTreeSet::from(["api-1"]), 0);
         assert!(untouched(), "the file the link leads to was removed");
         assert!(dir.join("api-1").exists());
     }
@@ -1183,8 +1240,19 @@ mod tests {
         assert_eq!(store.have()["api-2"], "2".repeat(64));
     }
 
+    /// The files in the folder, its own dot-files aside.
+    fn files(store: &Store) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(store.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn at_most_the_newest_are_named_and_a_run_keeps_only_the_files_it_named() {
+    fn at_most_the_newest_are_named_and_kept_besides_those_a_call_named() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         let start = SystemTime::now() - Duration::from_secs(1000);
@@ -1198,15 +1266,89 @@ mod tests {
         let have = store.have();
         assert_eq!(have.len(), HAVE_MAX);
         assert!(!have.contains_key("api-05") && have.contains_key("api-06"));
-        store.keep_only(&BTreeSet::from(["api-69", "api-68"]));
-        let mut left: Vec<String> = std::fs::read_dir(store.dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| !name.starts_with('.'))
-            .collect();
-        left.sort();
-        assert_eq!(left, ["api-68", "api-69"]);
-        assert_eq!(store.have().len(), 2);
+        // The two a call named, and the newest of the others besides.
+        store.keep(&BTreeSet::from(["api-00", "api-01"]));
+        let left = files(&store);
+        assert_eq!(left.len(), HAVE_MAX + 2);
+        assert!(!left.iter().any(|name| name == "api-05"), "{left:?}");
+        for name in ["api-00", "api-01", "api-06", "api-69"] {
+            assert!(left.iter().any(|kept| kept == name), "{name}: {left:?}");
+        }
+        // Those named are the newest now, whenever they came.
+        let have = store.have();
+        assert_eq!(have.len(), HAVE_MAX);
+        assert!(have.contains_key("api-00") && have.contains_key("api-01"));
+        assert!(!have.contains_key("api-06") && !have.contains_key("api-07"));
+    }
+
+    /// Two packages' tests take turns in one checkout: neither call removes what the other brought.
+    /// What is here of others goes by when a call last named it, by the room, and after a week.
+    #[test]
+    fn a_call_keeps_what_the_calls_before_it_named_within_the_room_and_a_week() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let dir = store.dir().to_path_buf();
+        let put = |name: &str, bytes: usize, age: Duration| {
+            std::fs::write(dir.join(name), vec![b'x'; bytes]).unwrap();
+            let file = File::options().write(true).open(dir.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        let minutes = |count: u64| Duration::from_secs(60 * count);
+        put("api-1", 40, minutes(30));
+        put("cli-1", 30, minutes(20));
+        put("web-1", 20, minutes(10));
+        put("old-1", 1, EVIDENCE_MAX_AGE + minutes(1));
+        std::fs::write(dir.join("api-2.part"), b"on its way").unwrap();
+        // There is room for all: only the one that no call named for a week goes.
+        store.keep_within(&BTreeSet::from(["api-1"]), 1000);
+        assert_eq!(files(&store), ["api-1", "api-2.part", "cli-1", "web-1"]);
+        // Room for exactly these three.
+        store.keep_within(&BTreeSet::from(["api-1"]), 90);
+        assert_eq!(files(&store), ["api-1", "api-2.part", "cli-1", "web-1"]);
+        // With less room the one named longest ago goes first: not the one that came first, which
+        // the call before this one named.
+        store.keep_within(&BTreeSet::from(["web-1"]), 89);
+        assert_eq!(files(&store), ["api-1", "api-2.part", "web-1"]);
+        // What a call named stays, however little room there is; the rest makes way.
+        store.keep_within(&BTreeSet::from(["api-1"]), 39);
+        assert_eq!(files(&store), ["api-1", "api-2.part"]);
+        // One that does not fit does not take the room of a smaller one named before it.
+        put("cli-1", 30, minutes(2));
+        put("web-1", 20, minutes(3));
+        store.keep_within(&BTreeSet::from(["api-1"]), 65);
+        assert_eq!(files(&store), ["api-1", "api-2.part", "web-1"]);
+        // A clock that was set back since: still here.
+        let file = File::options().write(true).open(dir.join("web-1")).unwrap();
+        file.set_modified(SystemTime::now() + minutes(60)).unwrap();
+        store.keep(&BTreeSet::from(["api-1"]));
+        assert_eq!(files(&store), ["api-1", "api-2.part", "web-1"]);
+    }
+
+    /// A file a call names again gets a new time, and with it the sha256 kept for it: a gigabyte is
+    /// not read again for having been used. One changed behind the client's back is read.
+    #[test]
+    fn a_file_named_again_is_not_read_again() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let dir = store.dir().to_path_buf();
+        let past = SystemTime::now() - Duration::from_secs(1000);
+        for name in ["api-1", "api-2"] {
+            std::fs::write(dir.join(name), name).unwrap();
+            let file = File::options().write(true).open(dir.join(name)).unwrap();
+            file.set_modified(past).unwrap();
+            remember(&dir, name, &"1".repeat(64));
+        }
+        std::fs::write(dir.join("api-2"), b"another").unwrap();
+        store.keep(&BTreeSet::from(["api-1", "api-2"]));
+        let touched = std::fs::metadata(dir.join("api-1")).unwrap();
+        assert!(touched.modified().unwrap() > past + Duration::from_secs(900));
+        assert_eq!(
+            store.have(),
+            BTreeMap::from([
+                ("api-1".to_string(), "1".repeat(64)),
+                ("api-2".to_string(), sha(b"another")),
+            ])
+        );
     }
 
     #[test]

@@ -132,6 +132,11 @@ pub enum Event {
     Artifact(Value),
     /// A piece of the file the last [`Event::Artifact`] named: an `A` frame.
     ArtifactData(Vec<u8>),
+    /// Where the service has this checkout for the run, said before the
+    /// command starts to a call that asked for files back (`take`): the
+    /// `tree_at` of an `info` frame, as the service sent it. What is built
+    /// there carries this path.
+    TreeAt(String),
 }
 
 /// The most characters of an `info` frame's text that are passed on.
@@ -145,9 +150,9 @@ pub const INFO_TEXT_MAX: usize = 500;
 /// this client instead carries something besides, and its text is a label
 /// for a log: `accepted` (with the machine's name in the text), `beat`,
 /// `kept`, `joined` and `have`, the gateway's `gateway_timings_ms`, a stage's
-/// `stage`, `step` and `total`. A field this client does not know is taken
-/// the same way, so nothing a newer service says to a newer client is shown
-/// by this one.
+/// `stage`, `step` and `total`, a take-back's `tree_at`. A field this client
+/// does not know is taken the same way, so nothing a newer service says to a
+/// newer client is shown by this one.
 fn said_for_the_person(frame: &Value) -> Option<String> {
     let fields = frame.as_object()?;
     if fields.keys().any(|key| key != "type" && key != "text") {
@@ -155,6 +160,12 @@ fn said_for_the_person(frame: &Value) -> Option<String> {
     }
     let text = fields.get("text").and_then(Value::as_str)?;
     display_line(text, INFO_TEXT_MAX)
+}
+
+/// Where an `info` frame says the service has this checkout, when it says it.
+fn tree_at_from_info(frame: &Value) -> Option<String> {
+    let path = frame.get("tree_at").and_then(Value::as_str)?;
+    Some(path.to_string())
 }
 
 fn stage_progress_from_info(frame: &Value) -> Option<Event> {
@@ -697,8 +708,8 @@ impl StreamEnd {
 #[derive(Debug, Clone)]
 pub struct Stop(watch::Receiver<bool>);
 
-/// The giving end of a [`Stop`].
-#[derive(Debug)]
+/// The giving end of a [`Stop`]. Any of its clones gives it.
+#[derive(Debug, Clone)]
 pub struct Stopper(watch::Sender<bool>);
 
 /// A [`Stop`] and the [`Stopper`] that sets it.
@@ -1296,6 +1307,7 @@ where
                         }
                         Some("info") => {
                             let event = stage_progress_from_info(&message)
+                                .or_else(|| tree_at_from_info(&message).map(Event::TreeAt))
                                 .or_else(|| said_for_the_person(&message).map(Event::Info))
                                 .unwrap_or(Event::Heartbeat);
                             let _ = events.send(event);

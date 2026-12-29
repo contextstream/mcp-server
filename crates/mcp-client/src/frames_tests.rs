@@ -1234,6 +1234,52 @@ async fn the_files_a_run_sends_back_are_passed_on_in_order() {
     );
 }
 
+/// Where the service has the checkout comes before the output of what it
+/// builds there, as the service said it. It is this client's to act on: no
+/// line for the person. A `tree_at` that is no text says nothing.
+#[tokio::test]
+async fn where_the_service_has_the_checkout_is_passed_on_as_it_said_it() {
+    let repo = changed_repo(0);
+    let snapshot = CheckoutSnapshot::capture(repo.path()).await.unwrap();
+    let hello = hello_for(&snapshot).await;
+    let (client, mut worker) = pair().await;
+    let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let service = tokio::spawn(async move {
+        worker.recv().await.unwrap();
+        worker.recv().await.unwrap();
+        for said in [
+            json!({"type": "info", "tree_at": "/srv/at/family/tree"}),
+            json!({"type": "info", "tree_at": "/srv/other", "text": "building"}),
+            json!({"type": "info", "tree_at": 7}),
+            json!({"type": "info", "text": "a word for you"}),
+        ] {
+            worker.send_json(said).await;
+        }
+        worker.send(b'O', b"   Compiling api\n").await;
+        worker
+            .send_json(json!({"type": "result", "ran": true, "exit": 0}))
+            .await;
+    });
+    exchange(client, &hello, &snapshot, Duration::from_secs(30), events)
+        .await
+        .unwrap();
+    service.await.unwrap();
+    let mut got = Vec::new();
+    while let Ok(event) = seen.try_recv() {
+        got.push(event);
+    }
+    assert_eq!(
+        got,
+        vec![
+            Event::TreeAt("/srv/at/family/tree".to_string()),
+            Event::TreeAt("/srv/other".to_string()),
+            Event::Heartbeat,
+            Event::Info("a word for you".to_string()),
+            Event::Output(b"   Compiling api\n".to_vec()),
+        ]
+    );
+}
+
 /// The client puts what a call asks to take back into the request it was
 /// given (`take`); the hello carries it as it is, and only as an object.
 #[test]

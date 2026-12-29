@@ -35,9 +35,12 @@
 //! here for it. With `--remote-only` nothing is compiled here either way: where the executables
 //! that came back cannot run here, a line says why and the command ends with 78.
 //!
-//! Where the executables' path is not this checkout and the kernel does not let this user bind
-//! it, that is said before the next build and not after it: the path is kept from one build to
-//! the next ([`store::Store::built_at`]).
+//! Where the executables could not run at the path they are built at (it is not this checkout, and
+//! the kernel does not let this user bind it, say), nothing is built for them: the service says the
+//! path before it compiles (`tree_at`), and the call is stopped there. The path is kept from one
+//! call to the next ([`store::Store::built_at`]), and the next one is not made. With `--no-run` in
+//! the line the executables come back all the same and none is run: a line for each says how to
+//! start it by hand.
 
 use std::path::Path;
 use std::time::Instant;
@@ -93,7 +96,8 @@ pub(super) trait TakeBack: Send {
     /// The hello's `take`: the kind, this machine, and what is here already.
     fn request(&self) -> Value;
     /// What the service sends while the call runs: the files it sends back are written here.
-    fn receive(&mut self, event: Event);
+    /// False once the call would bring nothing that can be used: it is stopped then.
+    fn receive(&mut self, event: Event) -> bool;
     /// Where the call says how much of those files it has taken, for the service to pace
     /// itself by: every call of the run sends it on (`take_ack`).
     fn acknowledged(&self) -> Acknowledged;

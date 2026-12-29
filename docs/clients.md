@@ -341,10 +341,14 @@ arrives. The test executables then come back to `target/take-back/` in your
 checkout, each checked against its SHA-256, and run here in cargo's order:
 from their package's folder, with the arguments after `--`, the line's
 variables and `CARGO_MANIFEST_DIR`. The last line names both halves, for
-example `[built remotely: 41.0 s; ran here: 12.3 s]`. An executable already
-in `target/take-back/` isn't sent again, and the folder keeps only the
-newest set. It is always `target/take-back/` under the checkout's root:
-`CARGO_TARGET_DIR` doesn't move it. Two runs in one checkout take turns.
+example `[built remotely: 41.0 s; ran here: 12.3 s]`. It is always
+`target/take-back/` under the checkout's root: `CARGO_TARGET_DIR` doesn't
+move it. Two runs in one checkout take turns.
+
+An executable already in `target/take-back/` isn't sent again. The folder
+keeps the ones your last runs used, so you can test several packages in turn:
+up to 2 GB in all, though never fewer than the last run brought, and none that
+no run used for a week.
 
 Each executable's SHA-256 arrives on the same stream as its bytes. The check
 shows that the transfer is whole and that the file is the one the service
@@ -364,15 +368,22 @@ can't handle ends that process and not `run`.
 A test executable carries the path its checkout had where it was compiled.
 When that isn't your checkout's path, `run` starts each executable in a user
 and mount namespace of its own, in which your checkout appears at that path;
-no other process sees it. If the kernel doesn't allow that, or the path would
-hide your checkout, your home folder, the temporary folder or the place a
-symlinked `target` keeps `take-back/` in, `run` prints the two commands an
-administrator can run once to link that path to your checkout, then runs the
-line here. It keeps the path for 7 days in `target/take-back/.built-at`, so the
-next run says this before it asks the runner to build anything. The path can
-change: remove that file, and the next run asks the runner for it again. Before
-the first build the path isn't known; where the kernel refuses such namespaces,
-`run` says so first.
+no other process sees it. That fails if the kernel doesn't allow it, or if the
+path would hide your checkout, your home folder, the temporary folder or the
+place a symlinked `target` keeps `take-back/` in. The runner says the path
+before it compiles, so `run` then stops it there and nothing is built. It
+prints the two commands an administrator can run once to link that path to your
+checkout, then runs the line here. It keeps the path for 7 days in
+`target/take-back/.built-at`, so the next run says this without asking the
+runner. The path can change: remove that file, and the next run asks for it
+again.
+
+With `--no-run` among cargo's arguments, the executables come back and none is
+run, also where they couldn't run by themselves:
+`contextstream-mcp run --tests-here -- cargo test -p api --no-run`. `run`
+prints the command that starts each one as cargo would. Where the path they
+were built at doesn't lead to your checkout, a test that reads a file through
+`env!("CARGO_MANIFEST_DIR")` fails.
 
 `--tests-here` needs Linux on x86_64 or aarch64 with glibc, and an account
 that may take test executables back. Otherwise, or when any step on the way

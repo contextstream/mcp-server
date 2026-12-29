@@ -587,7 +587,8 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// caller's timeout) first gives the returned stop, so a remote run in flight closes its stream
 /// with a closing frame: the service then stops the run at once, where a stream that just
 /// breaks leaves a kept run going for a caller that will not come back. The process then ends
-/// as that signal ends it. With no remote run in flight it ends at once, as it always did.
+/// as that signal ends it. With no remote run in flight it ends at once, as it always did. The
+/// stop's other end comes with it, for a caller that has no use for the run any more.
 ///
 /// The signals are waited for on a thread of their own: the command may later run here, and that
 /// blocks the thread everything else is on. They are watched before this returns, however late
@@ -595,8 +596,9 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// signal that comes before the thread does waits for it. The stream used to open after a fixed
 /// wait for the thread to register them, unwatched whenever a busy host started it later. On
 /// Windows, Ctrl-C and Ctrl-Break are watched the same way.
-fn stop_on_signal() -> frames::Stop {
+fn stop_on_signal() -> (frames::Stopper, frames::Stop) {
     let (stopper, stop) = frames::stop_switch();
+    let switch = (stopper.clone(), stop);
     REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
     let (hand_over, handed) = std::sync::mpsc::channel::<(tokio::runtime::Runtime, StopSignals)>();
     let watch = move || {
@@ -624,13 +626,13 @@ fn stop_on_signal() -> frames::Stop {
         .spawn(watch)
         .is_err()
     {
-        return stop;
+        return switch;
     }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return stop;
+        return switch;
     };
     let signals = {
         let _context = runtime.enter();
@@ -641,7 +643,12 @@ fn stop_on_signal() -> frames::Stop {
         // of another runtime.
         runtime.shutdown_background();
     }
-    stop
+    switch
+}
+
+/// Whether a signal asked this process to stop.
+fn stopped_by_signal() -> bool {
+    STOP_SIGNAL.load(Ordering::SeqCst) != 0
 }
 
 /// The signals that ask this process to stop.
@@ -908,7 +915,7 @@ async fn try_remote_inner(
     let mut pending = Some(pending);
     let mut taken: Option<mcp_client::checkout_snapshot::CheckoutSnapshot> = None;
     let mut session_tried = false;
-    let mut stopping: Option<frames::Stop> = None;
+    let mut stopping: Option<(frames::Stopper, frames::Stop)> = None;
     // Twice at most: a call its session left unmade, with nothing run and nothing shown, is
     // made once more, as before.
     loop {
@@ -991,6 +998,13 @@ async fn try_remote_inner(
             return Remote::Here(Declined::for_now("this checkout could not be described"));
         };
 
+        let (stopper, stop) = match &stopping {
+            Some(switch) => {
+                REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
+                switch.clone()
+            }
+            None => stopping.insert(stop_on_signal()).clone(),
+        };
         let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let writer = async {
             let mut wrote = false;
@@ -1018,10 +1032,13 @@ async fn try_remote_inner(
                             write_stderr_line(&line);
                         }
                     }
-                    // The files a call takes back, and the rest the receiver has no use for.
+                    // The files a call takes back, and the rest the receiver has no use for. A call
+                    // that would bring it nothing it can use is stopped, as Ctrl-C stops one.
                     event => {
                         if let Some(take) = take.as_deref_mut() {
-                            take.receive(event);
+                            if !take.receive(event) {
+                                stopper.stop();
+                            }
                         }
                     }
                 }
@@ -1039,13 +1056,6 @@ async fn try_remote_inner(
                     again
                 })
                 .map_err(|refusal| refusal.reason())
-        };
-        let stop = match &stopping {
-            Some(stop) => {
-                REMOTE_IN_FLIGHT.store(true, Ordering::SeqCst);
-                stop.clone()
-            }
-            None => stopping.insert(stop_on_signal()).clone(),
         };
         let mut unmade = None;
         let (result, wrote) = tokio::join!(
@@ -2345,7 +2355,7 @@ mod tests {
     async fn the_stop_signals_are_watched_before_a_late_watcher_thread_starts() {
         let watched_before = stop_seam::WATCHES.load(Ordering::SeqCst);
         let held = stop_seam::hold_watchers();
-        let stop = stop_on_signal();
+        let (_, stop) = stop_on_signal();
         let watched = stop_seam::WATCHES.load(Ordering::SeqCst) - watched_before;
         drop(held);
         // No remote run is in flight in this test process any more.

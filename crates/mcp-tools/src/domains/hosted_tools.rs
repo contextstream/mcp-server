@@ -2564,7 +2564,10 @@ where
                     peer.progress(progress, total, Some(&text)).await;
                 }
                 // A tool call takes nothing back: only `contextstream-mcp run` asks for files.
-                Event::Output(_) | Event::Artifact(_) | Event::ArtifactData(_) => {}
+                Event::Output(_)
+                | Event::Artifact(_)
+                | Event::ArtifactData(_)
+                | Event::TreeAt(_) => {}
             }
         }
     };

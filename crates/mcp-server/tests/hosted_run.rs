@@ -2848,6 +2848,21 @@ mod tests_here {
         )
     }
 
+    /// Where the service has the checkout, said before it compiles there.
+    fn told(tree_at: &Path) -> Act {
+        json_frame(json!({"type": "info", "tree_at": tree_at}))
+    }
+
+    /// The two commands that link the path `tree_at` to the checkout, as an administrator would.
+    fn link(checkout: &Checkout, tree_at: &Path) -> String {
+        format!(
+            "mkdir -p {} && ln -s {} {}",
+            tree_at.parent().unwrap().display(),
+            checkout.root().display(),
+            tree_at.display()
+        )
+    }
+
     /// An API whose `check` takes `cargo test` lines and answers each call with a stream at
     /// `worker_url`; the account may take test executables back when `allowed`. The body of each
     /// call is kept.
@@ -2933,7 +2948,11 @@ mod tests_here {
         let tree_at = built_at(&checkout);
         let file = script("api", &tree_at, 3);
         let (worker_url, opened) = scripted_worker(vec![[
-            vec![output("   Compiling api v0.1.0\n")],
+            vec![
+                accepted(),
+                told(&tree_at),
+                output("   Compiling api v0.1.0\n"),
+            ],
             frames_of(EXE, &file, &sha256(&file), 5),
             vec![built(&tree_at, &[&file])],
         ]
@@ -3282,17 +3301,201 @@ mod tests_here {
             .unwrap();
         assert_ran_as_typed(&checkout, &output);
         let said = String::from_utf8_lossy(&output.stderr);
-        let link = format!(
-            "mkdir -p {} && ln -s {} {}",
-            tree_at.parent().unwrap().display(),
-            checkout.root().display(),
-            tree_at.display()
-        );
-        assert!(said.contains(&link), "{said}");
+        assert!(said.contains(&link(&checkout, &tree_at)), "{said}");
     }
 
-    /// The first build tells the path. Until something here leads to it, the next runs end before
-    /// anything is built; once an administrator linked it, the tests are built and run again.
+    /// The service says where it has the checkout before it compiles there. Where what it would
+    /// build could not run here, the call ends at that word: the service is told to stop, nothing
+    /// is waited for or built, and the next run does not ask, as the path is kept.
+    #[tokio::test]
+    async fn tests_here_ends_the_call_before_a_build_whose_executables_could_not_run() {
+        for options in [&["--remote-only"][..], &[]] {
+            let mut checkout = Checkout::new();
+            let tree_at = checkout.elsewhere();
+            // No result ever comes: a client that waited for one would wait for a minute.
+            let (worker_url, opened) =
+                scripted_worker(vec![vec![accepted(), kept(), told(&tree_at)]]).await;
+            let (api, bodies) = take_api(worker_url, true).await;
+            checkout.cli.url = api;
+            for (options, first) in [(options, true), (&["--remote-only"][..], false)] {
+                let began = Instant::now();
+                let output = checkout
+                    .run(LINE, options)
+                    .env(REFUSE, "1")
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(began.elapsed() < Duration::from_secs(30), "{output:?}");
+                let said = String::from_utf8_lossy(&output.stderr).into_owned();
+                for word in [
+                    &format!("user namespaces are refused here ({REFUSE} is set)"),
+                    &link(&checkout, &tree_at),
+                    "with --no-run in the line",
+                ] {
+                    assert_eq!(said.matches(word).count(), 1, "{word}: {said}");
+                }
+                // Only a path that may have changed since is said to be the last build's.
+                assert_eq!(said.contains(".built-at"), !first, "{said}");
+                if options.is_empty() {
+                    assert_ran_as_typed(&checkout, &output);
+                } else {
+                    assert_eq!(output.status.code(), Some(78), "{output:?}");
+                }
+                assert_eq!(bodies.lock().unwrap().len(), 1, "{said}");
+            }
+            wait_until_ended(&opened, 0).await;
+            assert_eq!(
+                opened.lock().unwrap()[0].closed,
+                Some((1000, "stopped".to_string())),
+                "the service is told that nobody waits for the build"
+            );
+            assert!(checkout.kept().is_empty());
+        }
+    }
+
+    /// A path that leads to the checkout is all an executable needs: nothing is asked of the
+    /// kernel, and the build goes on where it would refuse.
+    #[tokio::test]
+    async fn tests_here_builds_where_the_path_the_service_says_leads_to_the_checkout() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        std::fs::create_dir_all(tree_at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(checkout.root(), &tree_at).unwrap();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, _) = scripted_worker(vec![[
+            vec![told(&tree_at)],
+            sent(EXE, &file),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat()])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let output = checkout
+            .run(LINE, &["--remote-only"])
+            .env(REFUSE, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("namespaces"),
+            "{output:?}"
+        );
+    }
+
+    /// `--no-run` among cargo's words: the service builds the same line, the executables come back
+    /// and none is run, also where they could not run by themselves. Each is named with the words
+    /// that start it as cargo would.
+    #[tokio::test]
+    async fn tests_here_with_no_run_brings_the_executables_and_says_how_to_start_them() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let file = script("api", &tree_at, 3);
+        let (worker_url, opened) = scripted_worker(vec![
+            vec![told(&tree_at)],
+            [
+                vec![told(&tree_at)],
+                sent(EXE, &file),
+                vec![built(&tree_at, &[&file])],
+            ]
+            .concat(),
+        ])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        // The path is known, and that nothing can run at it here: it does not stand in the way.
+        let refused = checkout
+            .run(LINE, &["--remote-only"])
+            .env(REFUSE, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(78), "{refused:?}");
+        let output = checkout
+            .run("cargo test --no-run -p api -- --exact one", &[])
+            .env(REFUSE, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(checkout.kept(), [EXE]);
+        assert_eq!(opened.lock().unwrap()[1].hello["command"], SENT);
+        let lines = stderr_lines(&output);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("[built remotely: 2.5 s; not run (--no-run)]"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains(&format!(
+                "look for this checkout at {}, which does not lead here",
+                tree_at.display()
+            ))),
+            "{lines:?}"
+        );
+        // The words that are to start it do.
+        let start = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("contextstream:   "))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let started = std::process::Command::new("sh")
+            .args(["-c", start])
+            .output()
+            .unwrap();
+        assert_eq!(started.status.code(), Some(3), "{started:?}");
+        let folder = checkout.root().join("crates/api");
+        let printed = String::from_utf8_lossy(&started.stdout);
+        for line in [
+            format!("api cwd={}", folder.display()),
+            format!("api manifest={}", folder.display()),
+        ] {
+            assert!(printed.lines().any(|seen| seen == line), "{printed}");
+        }
+    }
+
+    /// Two packages' tests take turns in one checkout: each line runs its own executables alone,
+    /// and what the other brought is still here, so it is not sent again.
+    #[tokio::test]
+    async fn tests_here_keeps_what_another_packages_line_brought() {
+        const OTHER: &str = "cli-fedcba9876543210";
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.root();
+        let (api_file, cli_file) = (script("api", &tree_at, 0), script("cli", &tree_at, 0));
+        let (worker_url, opened) = scripted_worker(vec![
+            [sent(EXE, &api_file), vec![built(&tree_at, &[&api_file])]].concat(),
+            [sent(OTHER, &cli_file), vec![built(&tree_at, &[&cli_file])]].concat(),
+            [same(EXE, &api_file), vec![built(&tree_at, &[&api_file])]].concat(),
+        ])
+        .await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        for (line, runs, not) in [
+            (LINE, "api cwd=", "cli cwd="),
+            ("cargo test -p cli", "cli cwd=", "api cwd="),
+            (LINE, "api cwd=", "cli cwd="),
+        ] {
+            let output = checkout.run(line, &[]).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains(runs) && !stdout.contains(not), "{stdout}");
+        }
+        assert_eq!(checkout.kept(), [EXE, OTHER]);
+        let opened = opened.lock().unwrap().clone();
+        let have = |index: usize| opened[index].hello["take"].get("have").cloned();
+        assert_eq!(have(0), None);
+        assert_eq!(have(1), Some(json!({EXE: sha256(&api_file)})));
+        assert_eq!(
+            have(2),
+            Some(json!({EXE: sha256(&api_file), OTHER: sha256(&cli_file)}))
+        );
+    }
+
+    /// A service that says the path only with what it built: until something here leads to it, the
+    /// next runs end before anything is built; once an administrator linked it, the tests are built
+    /// and run again.
     #[tokio::test]
     async fn tests_here_says_before_the_next_build_that_its_executables_could_not_run() {
         let mut checkout = Checkout::new();
@@ -3303,17 +3506,6 @@ mod tests_here {
         let (worker_url, _) = scripted_worker(vec![once, again]).await;
         let (api, bodies) = take_api(worker_url, true).await;
         checkout.cli.url = api;
-        let link = format!(
-            "mkdir -p {} && ln -s {} {}",
-            tree_at.parent().unwrap().display(),
-            checkout.root().display(),
-            tree_at.display()
-        );
-        let first_of_all = format!(
-            "contextstream: user namespaces are refused here ({REFUSE} is set): the tests can run \
-             here only where the path they are built at leads to this checkout, and this build \
-             tells that path"
-        );
         let kept_in = checkout.root().join("target/take-back/.built-at");
         for (options, first) in [
             (&["--remote-only"][..], true),
@@ -3327,10 +3519,8 @@ mod tests_here {
                 .await
                 .unwrap();
             let said = stderr_lines(&output);
-            // Before the build that tells the path, the refusal alone is known; after it, all of it.
-            assert_eq!(said.first() == Some(&first_of_all), first, "{said:?}");
             let last = said.last().unwrap();
-            assert!(last.contains(&link), "{said:?}");
+            assert!(last.contains(&link(&checkout, &tree_at)), "{said:?}");
             // Where nothing was built for it, the line names the file the path was kept in.
             let removed = format!("removing {} has the next run ask", kept_in.display());
             assert_eq!(last.contains(&removed), !first, "{said:?}");
@@ -3391,7 +3581,7 @@ mod tests_here {
         assert_not_run(
             &checkout.cli,
             &blocked,
-            "the tests cannot run at the path they were built at: user namespaces are refused here",
+            "the tests cannot run at the path they are built at: user namespaces are refused here",
         );
         let said = String::from_utf8_lossy(&blocked.stderr);
         assert!(said.contains(kept_in.to_str().unwrap()), "{said}");
@@ -3400,36 +3590,6 @@ mod tests_here {
         let asked = run().await.unwrap();
         assert_eq!(asked.status.code(), Some(3), "{asked:?}");
         assert_eq!(bodies.lock().unwrap().len(), 1);
-    }
-
-    /// Whether the kernel refuses namespaces is asked before the first build with a path of no meaning. In the
-    /// temporary folder itself that path covered a checkout that lies there, and the failure to bind it was said to
-    /// be the kernel's refusal, just before the tests ran.
-    #[tokio::test]
-    async fn tests_here_says_nothing_of_a_refusal_for_a_checkout_in_the_temporary_folder() {
-        if let Some(why) = namespaces_refused() {
-            eprintln!("not checked, as the kernel does refuse them here: {why}");
-            return;
-        }
-        let mut checkout = Checkout::new();
-        let tree_at = checkout.root();
-        let file = script("api", &tree_at, 3);
-        let (worker_url, _) =
-            scripted_worker(vec![
-                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
-            ])
-            .await;
-        let (api, _) = take_api(worker_url, true).await;
-        checkout.cli.url = api;
-        let output = checkout
-            .run(LINE, &[])
-            .env("TMPDIR", tree_at.parent().unwrap())
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert!(!said.contains("refused"), "{said}");
     }
 
     /// A library an executable needs that is not here, as `ldd` says it: nothing runs, and the status is `run`'s own,
@@ -3535,40 +3695,40 @@ mod tests_here {
     /// The test switch that refuses namespaces, given as one of the line's own variables: the
     /// executables run with those, and so does the helper that binds the path for each. The
     /// question asked of the kernel before any executable runs is asked as they will run, and the
-    /// line runs here as typed; no executable ends 125.
+    /// line runs here as typed; no executable ends 125. So is the one asked before they are built,
+    /// where the service says the path then: here it says nothing after it.
     #[tokio::test]
     async fn tests_here_asks_the_kernel_with_the_lines_own_variables() {
-        let mut checkout = Checkout::new();
-        let tree_at = checkout.elsewhere();
-        let file = script("api", &tree_at, 3);
-        let (worker_url, _) =
-            scripted_worker(vec![
-                [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat()
-            ])
-            .await;
-        let (api, _) = take_api(worker_url, true).await;
-        checkout.cli.url = api;
-        // Named, as no hint takes a line that begins with a variable.
-        let output = checkout
-            .run(&format!("{REFUSE}=1 {LINE}"), &["--tool", "check"])
-            .output()
-            .await
-            .unwrap();
-        assert_ran_as_typed(&checkout, &output);
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            said.contains(&format!(
-                "user namespaces are refused here ({REFUSE} is set)"
-            )),
-            "{said}"
-        );
-        let link = format!(
-            "mkdir -p {} && ln -s {} {}",
-            tree_at.parent().unwrap().display(),
-            checkout.root().display(),
-            tree_at.display()
-        );
-        assert!(said.contains(&link), "{said}");
+        for before in [false, true] {
+            let mut checkout = Checkout::new();
+            let tree_at = checkout.elsewhere();
+            let file = script("api", &tree_at, 3);
+            let acts = match before {
+                true => vec![told(&tree_at)],
+                false => [sent(EXE, &file), vec![built(&tree_at, &[&file])]].concat(),
+            };
+            let (worker_url, _) = scripted_worker(vec![acts]).await;
+            let (api, _) = take_api(worker_url, true).await;
+            checkout.cli.url = api;
+            // Named, as no hint takes a line that begins with a variable.
+            let output = checkout
+                .run(&format!("{REFUSE}=1 {LINE}"), &["--tool", "check"])
+                .output()
+                .await
+                .unwrap();
+            assert_ran_as_typed(&checkout, &output);
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                said.contains(&format!(
+                    "user namespaces are refused here ({REFUSE} is set)"
+                )),
+                "{before}: {said}"
+            );
+            assert!(
+                said.contains(&link(&checkout, &tree_at)),
+                "{before}: {said}"
+            );
+        }
     }
 
     /// A stream that decodes to far more than the size the service named, through the decoder's

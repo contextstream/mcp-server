@@ -2,11 +2,14 @@
 
 /// What take-back adds to cargo's arguments: compile only, and say what was built.
 pub(super) const ADDED: &str = "--no-run --message-format=json-render-diagnostics";
+/// Cargo's word for "compile the tests and run none": typed, the executables come back and stay.
+pub(super) const NO_RUN: &str = "--no-run";
 
 /// A line that is one `cargo test`, taken apart.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TestLine {
-    /// What the service runs: the line up to its first `--`, as typed, and [`ADDED`].
+    /// What the service runs: the line up to its first `--`, as typed, and [`ADDED`]. The same
+    /// with a [`NO_RUN`] in the line and without: what is built is the same.
     pub remote: String,
     /// The `NAME=value` words before `cargo`: the executables run with them, as under cargo.
     pub assignments: Vec<(String, String)>,
@@ -15,6 +18,8 @@ pub(super) struct TestLine {
     /// `--no-fail-fast` is among cargo's arguments: every executable runs, whatever the one before
     /// it did.
     pub no_fail_fast: bool,
+    /// [`NO_RUN`] is among cargo's arguments: the executables come back and none is run.
+    pub no_run: bool,
 }
 
 /// Why a line is not taken, when it is not one simple command whose words the shell takes as they
@@ -60,20 +65,28 @@ impl TestLine {
             Some(at) => (&rest[..at], &rest[at + 1..]),
             None => (&rest[..], &rest[rest.len()..]),
         };
-        if let Some(flag) = cargo.iter().find_map(|word| added_already(&word.text)) {
-            return Err(format!(
-                "the line already has {flag}, which take-back adds itself"
-            ));
+        if cargo.iter().any(|word| says_its_format(&word.text)) {
+            return Err(
+                "the line already has --message-format, which take-back adds itself".to_string(),
+            );
         }
         if cargo.iter().any(|word| word.text == "--doc") {
             return Err("take-back does not take doctests back (--doc)".to_string());
         }
         let end = split.map_or(line.len(), |at| rest[at].start);
+        let mut remote = String::new();
+        let mut from = 0;
+        for word in cargo.iter().filter(|word| word.text == NO_RUN) {
+            remote.push_str(line[from..word.start].trim_end());
+            from = word.end;
+        }
+        remote.push_str(&line[from..end]);
         Ok(Self {
-            remote: format!("{} {ADDED}", line[..end].trim()),
+            remote: format!("{} {ADDED}", remote.trim()),
             assignments,
             test_args: tests.iter().map(|word| word.text.clone()).collect(),
             no_fail_fast: cargo.iter().any(|word| word.text == "--no-fail-fast"),
+            no_run: from > 0,
         })
     }
 }
@@ -83,23 +96,18 @@ fn only_operators(word: &str) -> bool {
     !word.is_empty() && word.chars().all(|ch| ";&|<>()".contains(ch))
 }
 
-/// The flag of [`ADDED`] that `word` is, if it is one.
-fn added_already(word: &str) -> Option<&'static str> {
-    if word == "--no-run" {
-        Some("--no-run")
-    } else if word == "--message-format" || word.starts_with("--message-format=") {
-        Some("--message-format")
-    } else {
-        None
-    }
+/// Whether `word` tells cargo how to print its messages, which take-back does itself.
+fn says_its_format(word: &str) -> bool {
+    word == "--message-format" || word.starts_with("--message-format=")
 }
 
-/// A word of the line: its text as the program gets it, where it starts in the line, and how many
-/// of its first bytes were written bare, before any quote or escape (a `NAME=` is an assignment
-/// only when it is bare).
+/// A word of the line: its text as the program gets it, where it starts and ends in the line, and
+/// how many of its first bytes were written bare, before any quote or escape (a `NAME=` is an
+/// assignment only when it is bare).
 struct Word {
     text: String,
     start: usize,
+    end: usize,
     bare: usize,
     quoted: bool,
 }
@@ -109,6 +117,7 @@ impl Word {
         Self {
             text: String::new(),
             start,
+            end: start,
             bare: 0,
             quoted: false,
         }
@@ -152,10 +161,11 @@ const SPECIAL: &[char] = &[
 fn words(line: &str) -> Option<Vec<Word>> {
     let mut words = Vec::new();
     let mut word: Option<Word> = None;
+    let ended = |word: Option<Word>, end: usize| word.map(|word| Word { end, ..word });
     let mut chars = line.char_indices();
     while let Some((at, ch)) = chars.next() {
         match ch {
-            ' ' | '\t' => words.extend(word.take()),
+            ' ' | '\t' => words.extend(ended(word.take(), at)),
             '\'' => {
                 let word = word.get_or_insert_with(|| Word::at(at));
                 word.quoted = true;
@@ -186,7 +196,7 @@ fn words(line: &str) -> Option<Vec<Word>> {
             _ => word.get_or_insert_with(|| Word::at(at)).push(ch),
         }
     }
-    words.extend(word);
+    words.extend(ended(word, line.len()));
     Some(words)
 }
 
@@ -207,6 +217,7 @@ mod tests {
                 assignments: Vec::new(),
                 test_args: Vec::new(),
                 no_fail_fast: false,
+                no_run: false,
             }
         );
         assert_eq!(
@@ -242,7 +253,11 @@ mod tests {
         assert!(taken("cargo test --no-fail-fast -p api").no_fail_fast);
         assert!(!taken("cargo test -p api -- --no-fail-fast").no_fail_fast);
         // After the split, a flag take-back adds is the tests' own.
-        assert_eq!(taken("cargo test -- --no-run").test_args, ["--no-run"]);
+        let line = taken("cargo test -- --no-run");
+        assert_eq!(
+            (&line.test_args[..], line.no_run),
+            (&["--no-run".to_string()][..], false)
+        );
         // A split with nothing after it.
         let line = taken("cargo test -p api --");
         assert_eq!(line.remote, format!("cargo test -p api {ADDED}"));
@@ -310,10 +325,45 @@ mod tests {
         }
     }
 
+    /// What is built is the same whether the tests are to run or not, so the service is sent the
+    /// same line: it is as warm for the one as for the other.
+    #[test]
+    fn with_no_run_the_service_is_sent_the_line_it_is_sent_without() {
+        for (line, without) in [
+            ("cargo test --no-run", "cargo test"),
+            ("cargo test --no-run -p api", "cargo test -p api"),
+            ("cargo test -p api --no-run", "cargo test -p api"),
+            (
+                "cargo test -p api  --no-run  --lib",
+                "cargo test -p api  --lib",
+            ),
+            (
+                "cargo test -p api '--no-run' --lib",
+                "cargo test -p api --lib",
+            ),
+            (
+                "cargo test -p api --no-run -- --exact one",
+                "cargo test -p api",
+            ),
+            ("cargo test --no-run -p api --no-run", "cargo test -p api"),
+            (
+                "A=ü cargo +nightly test --no-run -p 'ä'",
+                "A=ü cargo +nightly test -p 'ä'",
+            ),
+        ] {
+            let taken = taken(line);
+            assert!(taken.no_run, "{line}");
+            assert_eq!(taken.remote, format!("{without} {ADDED}"), "{line}");
+        }
+        // As an option's value, or as part of a word, it is not cargo's flag.
+        for line in ["cargo test --features=--no-run", "cargo test --no-running"] {
+            assert!(!taken(line).no_run, "{line}");
+        }
+    }
+
     #[test]
     fn a_line_with_a_flag_take_back_adds_or_with_doctests_only_says_why_it_is_not_taken() {
         for (line, flag) in [
-            ("cargo test --no-run", "--no-run"),
             ("cargo test --message-format=json", "--message-format"),
             (
                 "cargo test --message-format json -p api",

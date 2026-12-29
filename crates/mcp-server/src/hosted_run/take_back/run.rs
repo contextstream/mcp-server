@@ -14,8 +14,8 @@ use super::super::{
     try_remote, write_remote_receipt, write_stderr_line, RemoteRunReceipt, RunOptions,
 };
 use super::bound;
-use super::line::TestLine;
-use super::store::Store;
+use super::line::{TestLine, NO_RUN};
+use super::store::{Store, FOLDER};
 use super::taking::{Host, Taken, Taking, Verdict};
 use super::{here_as_typed, RUNNING};
 
@@ -41,13 +41,22 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
         Ok(store) => store,
         Err(why) => return here(why, false),
     };
-    if let Err(why) = can_run_what_comes(&store, &root, &line) {
+    if let Err(why) = could_run_the_last_build(&store, &root, &line) {
         drop(store);
         return here(why, false);
     }
+    // The service says where it has the checkout before it compiles there: kept for the next run,
+    // which then need not ask, and this call ends where what is built could not run here.
+    let runs_at = |at: &Path| {
+        store.keep_built_at(at);
+        can_run_at(at, &root, &store, &line).map_err(|why| cannot_run(&why, at, &root))
+    };
     let mut asked_again = false;
     loop {
         let mut taking = Taking::new(host.clone(), store.have(), store.held().to_path_buf());
+        if !line.no_run {
+            taking = taking.stopped_unless(&runs_at);
+        }
         // The local queue wrappers the person named, as `run` reads them for the line it sends.
         let mut wrappers = check_routing::queue_wrappers_in_env();
         let (remote, shown) = try_remote(
@@ -99,55 +108,45 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
     }
 }
 
-/// Before anything is built: why its executables could not run here, as far as that is known.
-/// They carry the path the service builds this checkout at, which the last build told. Where it
-/// is not this checkout and the kernel does not let this user bind it, the build would be for
-/// nothing; the path may have changed since, so what it is kept in is named. Where no path is
-/// known yet, only a build tells it, and with it what an administrator can do: a line says so
-/// where the kernel refuses, and the build goes on.
-fn can_run_what_comes(store: &Store, root: &Path, line: &TestLine) -> Result<(), String> {
-    match store.built_at() {
-        Some(at) if bound::resolves_to(&at, root) => Ok(()),
-        Some(at) => can_bind(&at, root, &[], store.dir(), &line.assignments).map_err(|why| {
-            let why = format!(
-                "{why}; that path is the last build's, and removing {} has the next run ask for \
-                 it again",
-                bound::quoted(&store.built_at_file())
-            );
-            cannot_bind(&why, &at, root)
-        }),
-        None => {
-            // Asked with a path in a folder made for the question, and empty: what matters is
-            // whether the kernel lets this user in at all, and the helper covers the folder it
-            // binds in. In the temporary folder itself it would cover a checkout that lies there,
-            // and fail for that. Where no such folder can be made, nothing is said.
-            let refused = tempfile::tempdir().ok().and_then(|empty| {
-                let any = empty.path().join("tree");
-                bound::probe(&any, root, root, &line.assignments)
-                    .err()
-                    .filter(|why| why.starts_with(bound::REFUSED))
-            });
-            if let Some(why) = refused {
-                write_stderr_line(&format!(
-                    "contextstream: {why}: the tests can run here only where the path they are \
-                     built at leads to this checkout, and this build tells that path"
-                ));
-            }
-            Ok(())
-        }
-    }
+/// Before the service is asked: why what it builds could not run here, as far as the last build
+/// told. The path may have changed since, so what it is kept in is named. Where no path is known,
+/// the service says it before it compiles. A line whose tests are not to run is always built.
+fn could_run_the_last_build(store: &Store, root: &Path, line: &TestLine) -> Result<(), String> {
+    let Some(at) = store.built_at().filter(|_| !line.no_run) else {
+        return Ok(());
+    };
+    can_run_at(&at, root, store, line).map_err(|why| {
+        let why = format!(
+            "{why}; that path is the last build's, and removing {} has the next run ask for it \
+             again",
+            bound::quoted(&store.built_at_file())
+        );
+        cannot_run(&why, &at, root)
+    })
 }
 
-/// Why the tests cannot run at `at`, the path they are built at, and what an administrator can do.
-fn cannot_bind(why: &str, at: &Path, root: &Path) -> String {
+/// Whether executables built with the checkout at `at` could run here: that path is this checkout,
+/// or this user can bind it there for them.
+fn can_run_at(at: &Path, root: &Path, store: &Store, line: &TestLine) -> Result<(), String> {
+    if bound::resolves_to(at, root) {
+        return Ok(());
+    }
+    can_bind(at, root, &[], store.dir(), &line.assignments)
+}
+
+/// Why the tests cannot run at `at`, the path they are built at, how to have their executables all
+/// the same, and what an administrator can do.
+fn cannot_run(why: &str, at: &Path, root: &Path) -> String {
     format!(
-        "the tests cannot run at the path they were built at: {why}; for them to run here with \
-         no namespace, an administrator can run once: {}",
+        "the tests cannot run at the path they are built at: {why}; with {NO_RUN} in the line \
+         their executables come back to {FOLDER} all the same, for you to start; for them to run \
+         here with no namespace, an administrator can run once: {}",
         bound::advice(at, root)
     )
 }
 
-/// Run the executables a call brought back, in cargo's order.
+/// Run the executables a call brought back, in cargo's order; where the line says that none is to
+/// run, leave them with a word on how to start each.
 fn run_taken(
     taken: Taken,
     line: &TestLine,
@@ -163,7 +162,7 @@ fn run_taken(
         .iter()
         .map(|executable| executable.name.as_str())
         .collect();
-    store.keep_only(&names);
+    store.keep(&names);
     let runs: Vec<(PathBuf, PathBuf)> = taken
         .executables
         .iter()
@@ -174,6 +173,20 @@ fn run_taken(
             )
         })
         .collect();
+    if line.no_run {
+        for said in how_to_start(&runs, &taken.tree_at, root) {
+            write_stderr_line(&format!("contextstream: {said}"));
+        }
+        let said = last_line(taken.built, None);
+        return ended(
+            command,
+            cwd,
+            Some(built_there(0, taken.built, &said)),
+            &said,
+            0,
+            options,
+        );
+    }
     let mut missing: Vec<String> = Vec::new();
     for library in runs
         .iter()
@@ -201,7 +214,7 @@ fn run_taken(
     } else {
         if let Err(why) = can_bind(&taken.tree_at, root, &runs, store.dir(), &line.assignments) {
             drop(store);
-            let why = cannot_bind(&why, &taken.tree_at, root);
+            let why = cannot_run(&why, &taken.tree_at, root);
             return here_as_typed(command, cwd, why, taken.shown, options);
         }
         Some(taken.tree_at.as_path())
@@ -229,23 +242,53 @@ fn run_taken(
             }
         }
     }
-    let said = last_line(taken.built, started.elapsed());
-    let receipt = RemoteRunReceipt {
+    let said = last_line(taken.built, Some(started.elapsed()));
+    let receipt = built_there(exit, taken.built, &said);
+    ended(command, cwd, Some(receipt), &said, exit, options)
+}
+
+/// The receipt of a line built on the service that ended here with `exit` and the line `said`. Its
+/// folder and command are put in at its end ([`ended`]).
+fn built_there(exit: i32, seconds: Option<f64>, said: &str) -> RemoteRunReceipt {
+    RemoteRunReceipt {
         written_at_ms: now_unix_ms(),
         cwd: String::new(),
         command: String::new(),
         exit,
-        seconds: taken.built,
+        seconds,
         ran_seconds: None,
         cached: false,
-        line: said.clone(),
+        line: said.to_string(),
         ran_here_because: None,
         hosted_output_shown: false,
         kept_here: false,
         not_run_because: None,
         stays_there: None,
-    };
-    ended(command, cwd, Some(receipt), &said, exit, options)
+    }
+}
+
+/// What a person is told of executables that were brought back and are not run: for each the words
+/// that start it as cargo would, and where the tests look for the checkout when that is not here.
+fn how_to_start(runs: &[(PathBuf, PathBuf)], tree_at: &Path, root: &Path) -> Vec<String> {
+    if runs.is_empty() {
+        return vec!["the line builds no test executable".to_string()];
+    }
+    let mut said = vec!["built remotely, and none was run; to start them as cargo would:".into()];
+    said.extend(runs.iter().map(|(executable, folder)| {
+        let folder = bound::quoted(folder);
+        format!(
+            "  cd {folder} && CARGO_MANIFEST_DIR={folder} {}",
+            bound::quoted(executable)
+        )
+    }));
+    if !bound::resolves_to(tree_at, root) {
+        said.push(format!(
+            "their tests look for this checkout at {}, which does not lead here: one that reads \
+             a file through env!(\"CARGO_MANIFEST_DIR\") fails",
+            tree_at.display()
+        ));
+    }
+    said
 }
 
 /// Whether the executables can run with the checkout bound at `at`: the folders they need stay
@@ -365,12 +408,16 @@ fn package_folder(root: &Path, package: &str) -> PathBuf {
     }
 }
 
-/// The last line: how long the build took on the service, and the tests here.
-fn last_line(built: Option<f64>, ran: Duration) -> String {
-    let ran = ran.as_secs_f64();
-    match built {
-        Some(built) => format!("[built remotely: {built:.1} s; ran here: {ran:.1} s]"),
-        None => format!("[built remotely; ran here: {ran:.1} s]"),
+/// The last line: how long the build took on the service, and the tests here; none for a line whose
+/// tests are not to run.
+fn last_line(built: Option<f64>, ran: Option<Duration>) -> String {
+    let built = built.map_or_else(String::new, |built| format!(": {built:.1} s"));
+    match ran {
+        Some(ran) => format!(
+            "[built remotely{built}; ran here: {:.1} s]",
+            ran.as_secs_f64()
+        ),
+        None => format!("[built remotely{built}; not run ({NO_RUN})]"),
     }
 }
 
@@ -381,12 +428,61 @@ mod tests {
     #[test]
     fn the_last_line_names_both_halves() {
         assert_eq!(
-            last_line(Some(175.04), Duration::from_millis(208_300)),
+            last_line(Some(175.04), Some(Duration::from_millis(208_300))),
             "[built remotely: 175.0 s; ran here: 208.3 s]"
         );
         assert_eq!(
-            last_line(None, Duration::from_secs(2)),
+            last_line(None, Some(Duration::from_secs(2))),
             "[built remotely; ran here: 2.0 s]"
+        );
+        assert_eq!(
+            last_line(Some(175.04), None),
+            "[built remotely: 175.0 s; not run (--no-run)]"
+        );
+        assert_eq!(
+            last_line(None, None),
+            "[built remotely; not run (--no-run)]"
+        );
+    }
+
+    #[test]
+    fn executables_that_are_not_run_are_named_with_the_words_that_start_them() {
+        let base = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(base.path()).unwrap().join("my repo");
+        std::fs::create_dir_all(root.join("crates/api")).unwrap();
+        let runs = [
+            (root.join("target/take-back/api-1"), root.join("crates/api")),
+            (root.join("target/take-back/all-2"), root.clone()),
+        ];
+        let at = |path: &str| format!("'{}{path}'", root.display());
+        let starts = [
+            "built remotely, and none was run; to start them as cargo would:".to_string(),
+            format!(
+                "  cd {} && CARGO_MANIFEST_DIR={} {}",
+                at("/crates/api"),
+                at("/crates/api"),
+                at("/target/take-back/api-1")
+            ),
+            format!(
+                "  cd {} && CARGO_MANIFEST_DIR={} {}",
+                at(""),
+                at(""),
+                at("/target/take-back/all-2")
+            ),
+        ];
+        // Built at a path that leads here: they find the checkout.
+        assert_eq!(how_to_start(&runs, &root, &root), starts);
+        // At another: that is said, once.
+        let said = how_to_start(&runs, Path::new("/srv/at/f/tree"), &root);
+        assert_eq!(said[..3], starts);
+        assert_eq!(said.len(), 4);
+        assert!(
+            said[3].contains(" at /srv/at/f/tree, which does not lead here"),
+            "{said:?}"
+        );
+        assert_eq!(
+            how_to_start(&[], &root, &root),
+            ["the line builds no test executable"]
         );
     }
 

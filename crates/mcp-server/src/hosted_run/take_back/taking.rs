@@ -107,11 +107,19 @@ pub(super) enum Verdict {
     AsRun(Remote, bool),
 }
 
+/// Asked of the path the service has the checkout at, before it compiles there: why what is built
+/// at it could not run here, when it could not.
+pub(super) type RunsAt<'a> = &'a (dyn Fn(&Path) -> Result<(), String> + Sync);
+
 /// One call that takes the test executables back.
-pub(super) struct Taking {
+pub(super) struct Taking<'a> {
     host: Host,
     have: BTreeMap<String, String>,
     dir: PathBuf,
+    /// Asked before the service compiles; none where the executables are not to run.
+    runs_at: Option<RunsAt<'a>>,
+    /// Why what the service was about to build could not run here: the call was stopped for it.
+    for_nothing: Option<String>,
     /// The executable whose frames are coming.
     open: Option<Open>,
     /// The name and the path of each executable the call began.
@@ -148,7 +156,7 @@ struct Open {
     arrived: u64,
 }
 
-impl Taking {
+impl<'a> Taking<'a> {
     /// A call from this `host`, with `have` in the take-back folder `dir`.
     pub fn new(host: Host, have: BTreeMap<String, String>, dir: PathBuf) -> Self {
         let (acknowledger, acknowledged) = frames::acknowledgements();
@@ -156,6 +164,8 @@ impl Taking {
             host,
             have,
             dir,
+            runs_at: None,
+            for_nothing: None,
             open: None,
             begun: Vec::new(),
             executables: Vec::new(),
@@ -170,9 +180,33 @@ impl Taking {
         }
     }
 
+    /// The same call, stopped before the service compiles where `runs_at` says that what it builds
+    /// could not run here.
+    pub fn stopped_unless(mut self, runs_at: RunsAt<'a>) -> Self {
+        self.runs_at = Some(runs_at);
+        self
+    }
+
+    /// The service says where it has the checkout, before it compiles there. False where what it
+    /// would build could not run here. A word that is no path of a folder says nothing.
+    fn told(&mut self, tree_at: &str) -> bool {
+        let at = Path::new(tree_at);
+        let Some(runs_at) = self.runs_at.filter(|_| at.is_absolute()) else {
+            return true;
+        };
+        self.for_nothing = runs_at(at).err();
+        self.for_nothing.is_none()
+    }
+
     /// What the call came to, `remote` being what `run` made of it and `shown` whether output
     /// was shown before it did not run there.
     pub fn verdict(self, remote: Remote, shown: bool) -> Verdict {
+        // Made once more, it would come to the same.
+        if let Some(why) = &self.for_nothing {
+            if over_without_a_result(&remote, super::super::stopped_by_signal()) {
+                return Verdict::Here(why.clone(), self.wrote);
+            }
+        }
         match remote {
             Remote::Doubted(0, ..) => self.taken(),
             Remote::Stopped | Remote::OutOfCredits | Remote::Doubted(..) => {
@@ -444,7 +478,18 @@ impl Taking {
     }
 }
 
-impl TakeBack for Taking {
+/// Whether a call that nobody had a use for any more ended as `remote` for that: stopped, or over
+/// without a result. A person's own stop, `by_signal`, is theirs, and a result that came all the
+/// same is read as any other.
+fn over_without_a_result(remote: &Remote, by_signal: bool) -> bool {
+    match remote {
+        Remote::Stopped => !by_signal,
+        Remote::Here(_) | Remote::Broken(_) => true,
+        _ => false,
+    }
+}
+
+impl TakeBack for Taking<'_> {
     fn prepare(&mut self, answer: &mut Value) -> Result<(), String> {
         if !kinds_allowed(answer).contains(&KIND) {
             return Err("take-back is not on for this account".to_string());
@@ -467,8 +512,9 @@ impl TakeBack for Taking {
         take
     }
 
-    fn receive(&mut self, event: Event) {
+    fn receive(&mut self, event: Event) -> bool {
         match event {
+            Event::TreeAt(path) => return self.told(&path),
             Event::Artifact(frame) => match frame.get("type").and_then(Value::as_str) {
                 Some("artifact") => self.begin(&frame),
                 Some("artifact_end") => {
@@ -486,6 +532,7 @@ impl TakeBack for Taking {
             Event::ArtifactData(piece) => self.data(piece),
             _ => {}
         }
+        true
     }
 
     fn acknowledged(&self) -> Acknowledged {
@@ -647,7 +694,7 @@ mod tests {
         }
     }
 
-    fn taking(dir: &tempfile::TempDir) -> Taking {
+    fn taking(dir: &tempfile::TempDir) -> Taking<'static> {
         Taking::new(host(), BTreeMap::new(), dir.path().to_path_buf())
     }
 
@@ -739,6 +786,75 @@ mod tests {
         // What goes into the request always says the host, and is never null.
         let asked = &with["stream"]["request"]["take"];
         assert!(asked["host"]["triple"].is_string() && asked["host"]["glibc"].is_string());
+    }
+
+    /// The service says where it builds before it compiles. Where what it builds there could not
+    /// run here the call is of no use from then on, and however it ends without a result, it is
+    /// not made once more. A result that came all the same is read as any other.
+    #[test]
+    fn a_call_ends_at_a_path_what_is_built_could_not_run_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let runs_at = |at: &Path| {
+            asked.lock().unwrap().push(at.display().to_string());
+            match at.starts_with("/srv/bad") {
+                true => Err("nothing runs there".to_string()),
+                false => Ok(()),
+            }
+        };
+        let told = |path: &str| Event::TreeAt(path.to_string());
+        let mut good = taking(&dir).stopped_unless(&runs_at);
+        assert!(good.receive(Event::Heartbeat));
+        assert!(good.receive(told("/srv/good/tree")));
+        // No path of a folder: as if nothing had been said.
+        for odd in ["", ".", "srv/bad/tree"] {
+            assert!(good.receive(told(odd)), "{odd:?}");
+        }
+        assert_eq!(good.verdict(Remote::Stopped, false), {
+            Verdict::AsRun(Remote::Stopped, false)
+        });
+        assert_eq!(*asked.lock().unwrap(), ["/srv/good/tree"]);
+        // A line whose tests are not to run asks nothing.
+        assert!(taking(&dir).receive(told("/srv/bad/tree")));
+        let bad = || {
+            let mut bad = taking(&dir).stopped_unless(&runs_at);
+            assert!(!bad.receive(told("/srv/bad/tree")));
+            bad
+        };
+        for ended in [
+            Remote::Stopped,
+            Remote::Here(Declined::for_now("the machine was busy")),
+            Remote::Broken("the stream was cut".to_string()),
+        ] {
+            assert_eq!(
+                bad().verdict(ended, false),
+                Verdict::Here("nothing runs there".to_string(), false)
+            );
+        }
+        // Output that was shown before it is said to have been.
+        let mut shown = bad();
+        shown.ended(&Err(cut()), true);
+        assert_eq!(
+            shown.verdict(Remote::Stopped, false),
+            Verdict::Here("nothing runs there".to_string(), true)
+        );
+        // Cargo's own failure there is the line's result, and a build that was over before the
+        // word to stop reached it brought its executables back.
+        let failed = Remote::Ran(101, "[ran remotely: 1.0 s]".to_string(), None);
+        assert_eq!(
+            bad().verdict(failed, false),
+            Verdict::Failed(101, "[ran remotely: 1.0 s]".to_string(), None)
+        );
+        let mut over = bad();
+        over.ended(&result(took(0)), false);
+        assert!(matches!(over.verdict(ran(), false), Verdict::Run(_)));
+        assert_eq!(
+            bad().verdict(Remote::OutOfCredits, false),
+            Verdict::AsRun(Remote::OutOfCredits, false)
+        );
+        // Ctrl-C at that very moment ends `run`, and nothing is run here for it.
+        assert!(over_without_a_result(&Remote::Stopped, false));
+        assert!(!over_without_a_result(&Remote::Stopped, true));
     }
 
     #[test]

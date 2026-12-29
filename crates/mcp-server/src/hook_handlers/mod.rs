@@ -6,7 +6,10 @@
 mod access_tokens;
 pub(crate) mod answer;
 pub mod antigravity;
+mod asks;
+pub use asks::ANSWER_HOOK;
 mod capsule_intent;
+mod check_in;
 pub(crate) mod check_timing;
 pub mod client_model_extractor;
 pub mod coaching_turn;
@@ -810,6 +813,8 @@ pub const HOOKS: &[(&str, OffAnswer)] = &[
     (run_progress::EVENT_HOOK, OffAnswer::Silent),
     (compliance::SEND_HOOK, OffAnswer::Silent),
     (orders::WAIT_HOOK, OffAnswer::Silent),
+    (asks::ANSWER_HOOK, OffAnswer::Silent),
+    (asks::CARD_HOOK, OffAnswer::Silent),
     ("user-prompt-submit", OffAnswer::EmptyJson),
     ("pre-tool-use", OffAnswer::EmptyJson),
     ("package-bouncer", OffAnswer::EmptyJson),
@@ -1241,6 +1246,11 @@ async fn run_handler(name: &str) -> Result<()> {
         // Claude Code `UserPromptSubmit`, in the background: waits for
         // something that wakes a session that rests.
         orders::WAIT_HOOK => orders::wait().await,
+        // Claude Code `PermissionRequest`, beside a question: waits for its
+        // answer from the Agent Hub.
+        asks::ANSWER_HOOK => asks::wait().await,
+        // Detached: says on the Agent Hub what a card of the session asks for.
+        asks::CARD_HOOK => asks::show().await,
         // Detached mid-run notice poll started by a tool-call hook.
         hook_rules::FETCH_HOOK => hook_rules::run_fetch().await,
         journal::upload::SEND_HOOK => journal::upload::run().await,
@@ -1551,7 +1561,7 @@ mod tests {
     /// patterns of its arms.
     fn names_run_handler_matches() -> Vec<String> {
         use super::{
-            compliance, hook_rules, journal, mid_run_notices, orders, post_tool_use, prewarm,
+            asks, compliance, hook_rules, journal, mid_run_notices, orders, post_tool_use, prewarm,
             run_progress, speculative, transcript_capture,
         };
         let named = [
@@ -1583,6 +1593,8 @@ mod tests {
             ),
             ("run_progress::EVENT_HOOK", run_progress::EVENT_HOOK),
             ("orders::WAIT_HOOK", orders::WAIT_HOOK),
+            ("asks::ANSWER_HOOK", asks::ANSWER_HOOK),
+            ("asks::CARD_HOOK", asks::CARD_HOOK),
         ];
         let source = include_str!("mod.rs");
         let opening = ["async fn run_handler(name: &str)", " -> Result<()> {"].concat();

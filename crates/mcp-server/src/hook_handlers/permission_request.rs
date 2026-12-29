@@ -1,7 +1,8 @@
 //! PermissionRequest hook handler.
 //!
 //! Captures permission escalation requests and injects a safety reminder for
-//! potentially destructive commands.
+//! potentially destructive commands. Has the card that opened shown on the
+//! Agent Hub.
 
 use anyhow::Result;
 
@@ -12,6 +13,7 @@ use super::{read_stdin_json, write_stdout_json, HookOutput};
 pub async fn handle() -> Result<()> {
     let input = read_stdin_json()?;
     let cwd = extract_cwd(&input);
+    super::asks::card_opened(&input, &cwd);
     let config = load_config(&cwd);
 
     let command = input

@@ -1890,6 +1890,11 @@ impl ClaudeHookSpec {
         self.hook_name == crate::hook_handlers::WAIT_HOOK
     }
 
+    /// Whether the hook stays beside the session and waits for its person.
+    fn waits(&self) -> bool {
+        self.wakes() || self.hook_name == crate::hook_handlers::ANSWER_HOOK
+    }
+
     /// The matcher setup writes for this hook. For the PostToolUse hook that is
     /// `matcher` plus every ContextStream tool whose answer the hooks read
     /// (`run_progress::ANSWERS_READ`), from that one list: a tool the hook
@@ -1920,12 +1925,12 @@ struct JsonHookSpec {
 }
 
 /// The hooks that setup writes for Claude Code on this kind of machine. What
-/// wakes a session does not run on Windows (`hook_handlers::orders`), so it is
-/// not set up there.
+/// waits beside a session does not run on Windows (`hook_handlers::orders`), so
+/// it is not set up there.
 fn claude_hook_specs(windows: bool) -> impl Iterator<Item = &'static ClaudeHookSpec> {
     CLAUDE_HOOK_SPECS
         .iter()
-        .filter(move |spec| !(windows && spec.wakes()))
+        .filter(move |spec| !(windows && spec.waits()))
 }
 
 const CLAUDE_HOOK_SPECS: &[ClaudeHookSpec] = &[
@@ -2064,6 +2069,14 @@ const CLAUDE_HOOK_SPECS: &[ClaudeHookSpec] = &[
         matcher: None,
         hook_name: "permission-request",
         timeout: 10,
+    },
+    // Runs as long as the question stands there, which its person can answer in
+    // the terminal all the same (`hook_handlers::asks`).
+    ClaudeHookSpec {
+        event: ClaudeHookEvent::PermissionRequest,
+        matcher: Some("AskUserQuestion"),
+        hook_name: crate::hook_handlers::ANSWER_HOOK,
+        timeout: crate::hook_handlers::WAIT_LIMIT_S,
     },
     // The session's working directory changed: ContextStream is on or off by
     // folder, and a session that walks into a folder where it is on is told
@@ -6063,6 +6076,26 @@ mod windows_hook_shell_tests {
             validate_claude_hook_specs_for_platform(hooks, &win_managed(), true),
             Ok(claude_hook_specs(true).count())
         );
+    }
+
+    #[test]
+    fn what_waits_for_an_answer_runs_for_questions_alone_and_not_on_windows() {
+        let entries = |windows| -> Vec<Value> {
+            let config = generate_contextstream_hooks_for_platform("contextstream-mcp", windows);
+            let hooks = serde_json::to_value(config).expect("serialize");
+            let entries = hooks["PermissionRequest"].as_array().unwrap().iter();
+            entries
+                .filter(|entry| entry.to_string().contains(" hook wait-for-answer "))
+                .cloned()
+                .collect()
+        };
+        assert!(entries(true).is_empty());
+        let entries = entries(false);
+        assert_eq!(entries.len(), 1, "{entries:#?}");
+        assert_eq!(entries[0]["matcher"], "AskUserQuestion");
+        let handler = &entries[0]["hooks"][0];
+        assert_eq!(handler["timeout"], 12 * 60 * 60);
+        assert!(handler.get("asyncRewake").is_none(), "{handler:#}");
     }
 
     #[test]

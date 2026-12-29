@@ -3283,7 +3283,7 @@ fn workspace_from_codex_toml(text: &str) -> Option<String> {
 /// Start `contextstream-mcp hook <subcommand>` detached, hand it `job` on
 /// stdin, and return without waiting. Its own process group keeps it alive
 /// when the host reaps the hook's group.
-fn spawn_detached_hook(subcommand: &str, job: &Value) {
+pub(super) fn spawn_detached_hook(subcommand: &str, job: &Value) {
     if cfg!(test) {
         return;
     }
@@ -3313,7 +3313,7 @@ fn spawn_detached_hook(subcommand: &str, job: &Value) {
         return;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        // A few KB: fits the pipe buffer, so this never waits on the child.
+        // Some KB: fits the pipe buffer, so this never waits on the child.
         let _ = serde_json::to_writer(&mut stdin, job);
     }
 }
@@ -3527,6 +3527,18 @@ pub(super) async fn mark_notices_delivered(
     notice_ids: &[String],
     session_id: Option<&str>,
 ) -> bool {
+    mark_notices(config, notice_ids, DELIVERED, session_id).await
+}
+
+const DELIVERED: &str = "delivered";
+
+/// Tells the API what became of the notices: `state` as it has it.
+pub(super) async fn mark_notices(
+    config: &ApiConfig,
+    notice_ids: &[String],
+    state: &str,
+    session_id: Option<&str>,
+) -> bool {
     let valid: Vec<&String> = notice_ids
         .iter()
         .filter(|id| !id.trim().is_empty())
@@ -3536,7 +3548,7 @@ pub(super) async fn mark_notices_delivered(
     }
     let mut body = serde_json::json!({
         "notice_ids": valid,
-        "state": "delivered",
+        "state": state,
     });
     if let Some(ref ws) = config.workspace_id {
         body["workspace_id"] = serde_json::json!(ws);
@@ -3560,7 +3572,7 @@ pub(super) async fn mark_notices_delivered(
         .await;
     match resp {
         Ok(r) if mcp_client::http::taken(&r) => true,
-        Ok(r) if r.status().as_u16() == 404 => {
+        Ok(r) if r.status().as_u16() == 404 && state == DELIVERED => {
             // Older backend without batch mark: try per-notice /delivered with workspace_id.
             let ws_query = config
                 .workspace_id
@@ -3747,6 +3759,7 @@ fn prune_stale_sessions() {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("lock"));
             let _ = std::fs::remove_file(super::orders::seat_of(&path));
+            let _ = std::fs::remove_file(super::asks::seat_of(&path));
             let _ = std::fs::remove_file(standing_reset_marker(&path));
         }
     }

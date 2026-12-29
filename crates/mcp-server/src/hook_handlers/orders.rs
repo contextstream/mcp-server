@@ -29,7 +29,9 @@
 //! per session, and it holds one line to the API open. Where the person did not
 //! choose that their idle agents may be woken, the API says so at once and it
 //! ends: so the choice counts from the next prompt on. It waits only beside a
-//! session that somebody sits at in a terminal ([`is_attended`]).
+//! session that somebody sits at in a terminal ([`is_attended`]). While a
+//! question of the session stands open on the hub (`super::asks`), it holds
+//! back: what its person writes then is the answer.
 //!
 //! `CONTEXTSTREAM_MID_RUN_NOTICES=0` turns all of it off, and
 //! `CONTEXTSTREAM_WAKE_IDLE=false` the waking alone.
@@ -47,7 +49,7 @@ use super::common;
 use super::durable_capture::sha256_hex;
 use super::mid_run_notices::{self as notices, MidRunSessionState, ResolvedHookScope, Writer};
 use super::run_progress::Actor;
-use super::HookOutput;
+use super::{asks, HookOutput};
 
 /// Hook name of the waiter, which Claude Code starts in the background with
 /// each prompt.
@@ -146,6 +148,9 @@ pub(crate) struct Ordered {
     /// person typed, so it is never held.
     #[serde(default, skip_serializing_if = "is_zero")]
     prompted_ms: u64,
+    /// When a question of it was last answered from the hub.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    answered_ms: u64,
     /// Since when it rests. Zero while a reply runs.
     #[serde(default, skip_serializing_if = "is_zero")]
     rests_ms: u64,
@@ -171,6 +176,26 @@ pub(crate) struct Ordered {
 impl Ordered {
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether the reply or the session ended after `then`.
+    pub(super) fn is_over_since(&self, then: u64) -> bool {
+        self.rests_ms.max(self.ended_ms) > then
+    }
+
+    /// Whether the session went on after `then`, or ended.
+    pub(super) fn went_on_since(&self, then: u64) -> bool {
+        self.is_over_since(then) || self.prompted_ms.max(self.answered_ms) > then
+    }
+
+    /// The client gets the answer to a question of it.
+    pub(super) fn is_answered(&mut self) {
+        self.answered_ms = notices::now_unix_ms();
+    }
+
+    /// The agent gets what `id` says, and no waiter says it again.
+    pub(super) fn woke_for(&mut self, id: &str) {
+        notices::push_bounded(&mut self.woken_for, id.to_owned(), MAX_WOKEN_FOR);
     }
 
     /// What holds the session at `now`.
@@ -556,6 +581,8 @@ pub(crate) fn session_over(input: &Value, cwd: &str) {
 // Waking
 // ============================================================================
 
+/// What a waiter's line listens for.
+const WAKE: &str = "wake";
 /// From this version on, Claude Code hands the agent what a background hook
 /// that ends with 2 says. One too old to know such hooks would run the waiter
 /// ahead of the prompt and hold it, so where the version is not known, or
@@ -566,11 +593,11 @@ const WAKES: i32 = 2;
 /// Not asked again for this long, where the API has no such line: an older
 /// one, or a workspace without the Agent Hub's cards.
 const NO_LINE_FOR_MS: u64 = 60 * 60 * 1000;
-/// How long the client lets the waiter run, in seconds: setup writes it.
+/// How long the client lets a hook that waits run, in seconds: setup writes it.
 pub(crate) const WAIT_LIMIT_S: u64 = 12 * 60 * 60;
 /// It ends by itself before that: the client would tell the person of a hook
 /// that failed.
-const SITS_FOR_MS: u64 = (WAIT_LIMIT_S - 10 * 60) * 1000;
+pub(super) const SITS_FOR_MS: u64 = (WAIT_LIMIT_S - 10 * 60) * 1000;
 /// A waiter this old gives way to the one that the next prompt starts, so that
 /// a session in use always has one.
 const GIVES_WAY_AFTER_MS: u64 = 60 * 60 * 1000;
@@ -589,9 +616,9 @@ const JUST_OVER_MS: u64 = 500;
 /// The client cuts what a hook says at 10,000 characters.
 const MAX_SAID: usize = 9_000;
 /// The API says something on the line several times a minute.
-const LINE_IS_DEAD_AFTER: Duration = Duration::from_secs(120);
+pub(super) const LINE_IS_DEAD_AFTER: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const FIRST_PAUSE: Duration = Duration::from_secs(2);
+pub(super) const FIRST_PAUSE: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_secs(5 * 60);
 
 fn wakes_idle_sessions() -> bool {
@@ -614,21 +641,21 @@ fn claude_code_version(ai_agent: &str) -> Option<(u32, u32, u32)> {
 /// goes on as if a hook that waits were part of its work: `claude -p` and what
 /// the SDK or an editor opened do not end before the hook does (2.1.345 even
 /// holds the prompt back), and one in the background is never shown as done.
-fn is_attended() -> bool {
+pub(super) fn is_attended() -> bool {
     let is = |mark: &str, value: &str| std::env::var(mark).is_ok_and(|said| said == value);
     is("CLAUDE_CODE_ENTRYPOINT", "cli") && is("CLAUDE_CODE_SESSION_ATTENDED", "1")
 }
 
-/// The process of the Claude Code that started this hook, when it is one that
-/// a background hook can wake. Not on Windows, where nothing here tells whether
-/// that process still runs: a waiter it left behind would sit for hours.
-fn client_that_wakes() -> Option<u32> {
-    if !cfg!(unix) || !is_attended() {
+/// The process of the Claude Code that started this hook, when it is of version
+/// `since` or newer. Not on Windows, where nothing here tells whether that
+/// process still runs: what it left behind would sit for hours.
+pub(super) fn claude_code_since(since: (u32, u32, u32)) -> Option<u32> {
+    if !cfg!(unix) {
         return None;
     }
     let version = claude_code_version(&std::env::var("AI_AGENT").ok()?)?;
     let process = std::env::var("CLAUDE_PID").ok()?.trim().parse().ok()?;
-    (version >= WAKES_SINCE && notices::process_is_running(process)).then_some(process)
+    (version >= since && notices::process_is_running(process)).then_some(process)
 }
 
 /// `hook wait-for-orders`: waits, beside the session, for something that wakes
@@ -647,7 +674,10 @@ async fn something_to_wake_for(input: &Value) -> Option<String> {
     if !wakes_idle_sessions() || Carries::of(input) != Some(Carries::Stop) {
         return None;
     }
-    let client = client_that_wakes()?;
+    if !is_attended() {
+        return None;
+    }
+    let client = claude_code_since(WAKES_SINCE)?;
     let cwd = common::extract_cwd(input);
     let key = key_of(input, &cwd)?;
     let now = notices::now_unix_ms();
@@ -756,6 +786,69 @@ enum Followed {
     Lost,
 }
 
+/// Why there is no line to the API.
+pub(super) enum NoLine {
+    /// It has none, or none for this person.
+    Refused,
+    /// To be opened again.
+    Lost,
+}
+
+/// Opens a line on which the API tells what its person does on the hub for the
+/// session: what it `listens_for`.
+pub(super) async fn open_line(
+    scope: &ResolvedHookScope,
+    key: &str,
+    listens_for: &str,
+) -> Result<reqwest::Response, NoLine> {
+    let config = &scope.config;
+    let mut query: Vec<(&str, String)> = vec![("listens_for", listens_for.into())];
+    for (name, value) in [
+        ("workspace_id", &config.workspace_id),
+        ("session_id", &scope.coordination_session_id),
+        ("host_session_id", &scope.host_session_id),
+    ] {
+        if let Some(value) = value {
+            query.push((name, value.clone()));
+        }
+    }
+    let typed = ordered_of(key).map_or(0, |ordered| ordered.typed_ms);
+    if typed > 0 {
+        let ago = notices::now_unix_ms().saturating_sub(typed);
+        query.push(("typed_ago_ms", ago.to_string()));
+    }
+    let answer = super::api_http_client()
+        .get(format!(
+            "{}/api/v1/coordination/orders/stream",
+            config.api_url
+        ))
+        .query(&query)
+        .header("X-API-Key", &config.api_key)
+        .header("Accept", "text/event-stream")
+        // Compressed, an event would wait for the next ones.
+        .header("Accept-Encoding", "identity")
+        .send();
+    match tokio::time::timeout(CONNECT_TIMEOUT, answer).await {
+        Ok(Ok(line)) if line.status().is_success() => Ok(line),
+        Ok(Ok(line)) if matches!(line.status().as_u16(), 400..=407 | 410 | 501) => {
+            Err(NoLine::Refused)
+        }
+        _ => Err(NoLine::Lost),
+    }
+}
+
+/// Whether a line that the API ends with `said` can be opened again.
+pub(super) fn tries_again(said: &Value) -> bool {
+    said.get("retryable").and_then(Value::as_bool) == Some(true)
+}
+
+/// The ids of what people wrote to the agent, in what the API says on a line.
+pub(super) fn written_in(said: &Value) -> Option<Vec<String>> {
+    let orders = Order::all_in(said)?.into_iter();
+    let written = orders.filter(|order| order.does == Does::Read);
+    Some(written.map(|order| order.id).collect())
+}
+
 struct Waiter {
     scope: ResolvedHookScope,
     key: String,
@@ -768,15 +861,10 @@ struct Waiter {
 impl Waiter {
     /// Holds a line to the API open and does what comes on it.
     async fn follow(&mut self) -> Followed {
-        let Ok(answer) = tokio::time::timeout(CONNECT_TIMEOUT, self.open()).await else {
-            return Followed::Lost;
-        };
-        let mut line = match answer {
-            Ok(line) if line.status().is_success() => line,
-            Ok(line) if matches!(line.status().as_u16(), 400..=407 | 410 | 501) => {
-                return Followed::Refused
-            }
-            _ => return Followed::Lost,
+        let mut line = match open_line(&self.scope, &self.key, WAKE).await {
+            Ok(line) => line,
+            Err(NoLine::Refused) => return Followed::Refused,
+            Err(NoLine::Lost) => return Followed::Lost,
         };
         let mut read = Vec::new();
         let mut heard = Instant::now();
@@ -813,42 +901,10 @@ impl Waiter {
         }
     }
 
-    async fn open(&self) -> reqwest::Result<reqwest::Response> {
-        let config = &self.scope.config;
-        let mut query: Vec<(&str, String)> = vec![("listens_for", "wake".into())];
-        for (name, value) in [
-            ("workspace_id", &config.workspace_id),
-            ("session_id", &self.scope.coordination_session_id),
-            ("host_session_id", &self.scope.host_session_id),
-        ] {
-            if let Some(value) = value {
-                query.push((name, value.clone()));
-            }
-        }
-        let typed = ordered_of(&self.key).map_or(0, |ordered| ordered.typed_ms);
-        if typed > 0 {
-            let ago = notices::now_unix_ms().saturating_sub(typed);
-            query.push(("typed_ago_ms", ago.to_string()));
-        }
-        super::api_http_client()
-            .get(format!(
-                "{}/api/v1/coordination/orders/stream",
-                config.api_url
-            ))
-            .query(&query)
-            .header("X-API-Key", &config.api_key)
-            .header("Accept", "text/event-stream")
-            // Compressed, an event would wait for the next ones.
-            .header("Accept-Encoding", "identity")
-            .send()
-            .await
-    }
-
     /// One thing the API says on the line.
     fn hears(&mut self, said: &Value) -> Option<Followed> {
         let Some(orders) = Order::all_in(said) else {
-            let tries_again = said.get("retryable").and_then(Value::as_bool) == Some(true);
-            return Some(if tries_again {
+            return Some(if tries_again(said) {
                 Followed::Lost
             } else {
                 Followed::Refused
@@ -886,7 +942,7 @@ impl Waiter {
     /// What the session is to read, once it rests. Each thing is said once,
     /// whether a waiter says it or a tool hook.
     async fn wakes(&mut self) -> Option<String> {
-        if self.to_say.is_empty() {
+        if self.to_say.is_empty() || asks::stands_open(&self.key) {
             return None;
         }
         let entry = notices::read_session_entry_fast(&self.key)?;
@@ -903,11 +959,7 @@ impl Waiter {
             let is_news = self.update(|entry| {
                 let is_news = !entry.ordered.woken_for.contains(&order.id)
                     && (order.does != Does::Read || notices::take_unshown(entry, &order.id));
-                notices::push_bounded(
-                    &mut entry.ordered.woken_for,
-                    order.id.clone(),
-                    MAX_WOKEN_FOR,
-                );
+                entry.ordered.woke_for(&order.id);
                 is_news
             });
             if is_news == Some(true) && self.is_wanted(&order).await {
@@ -966,7 +1018,7 @@ fn rests(entry: &MidRunSessionState, now: u64) -> bool {
 }
 
 /// Takes the whole events out of what was `read` so far: what each says.
-fn take_events(read: &mut Vec<u8>) -> Vec<Value> {
+pub(super) fn take_events(read: &mut Vec<u8>) -> Vec<Value> {
     const END: &[u8] = b"\n\n";
     let mut said = Vec::new();
     while let Some(at) = read.windows(END.len()).position(|bytes| bytes == END) {
@@ -993,12 +1045,12 @@ fn text_of<'a>(input: &'a Value, name: &str) -> &'a str {
 /// Under which name the session's state is kept. `None` where the notices are
 /// off, and for a hook that names no session: what holds one agent must not
 /// hold another one in the same folder.
-fn key_of(input: &Value, cwd: &str) -> Option<String> {
+pub(super) fn key_of(input: &Value, cwd: &str) -> Option<String> {
     let is_named = common::host_session_key(input).is_some();
     (is_named && notices::mid_run_notices_enabled()).then(|| notices::session_state_key(input, cwd))
 }
 
-fn ordered_of(key: &str) -> Option<Ordered> {
+pub(super) fn ordered_of(key: &str) -> Option<Ordered> {
     notices::read_session_entry_fast(key).map(|entry| entry.ordered)
 }
 
@@ -1007,9 +1059,9 @@ fn update<T>(input: &Value, key: &str, change: impl FnOnce(&mut Ordered) -> T) -
     notices::update_session_entry_for_hook(input, key, |entry| change(&mut entry.ordered))
 }
 
-/// Writes for a waiter, which says nothing about whether the session is at
-/// work.
-fn write<T>(key: &str, change: impl FnOnce(&mut MidRunSessionState) -> T) -> Option<T> {
+/// Writes for what waits beside the session, which says nothing about whether
+/// it is at work.
+pub(super) fn write<T>(key: &str, change: impl FnOnce(&mut MidRunSessionState) -> T) -> Option<T> {
     notices::write_session_entry(Writer::Watcher, key, Some(Duration::from_secs(5)), change)
 }
 

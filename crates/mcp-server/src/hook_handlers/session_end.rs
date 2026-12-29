@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
 
+use super::common::ApiConfig;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
 
 /// Handle the Stop/SessionEnd hook.
@@ -51,7 +52,7 @@ pub async fn handle() -> Result<()> {
     // The session's last edits reach the index before it is gone.
     super::dirty_drain::flush_best_effort(&cwd, std::time::Duration::from_secs(3)).await;
 
-    let config = load_config(&input, &cwd);
+    let (config, saves_by_default) = load_config(&input, &cwd);
 
     if config.api_key.is_empty() {
         write_stdout_json(&HookOutput::empty())?;
@@ -84,7 +85,7 @@ pub async fn handle() -> Result<()> {
     // 1) What the person said of this conversation (`save_choice`)
     // 2) Hook payload override (`transcripts_enabled` / `save_transcript`)
     // 3) Environment / .mcp.json policy
-    let save_transcript = super::common::saves(&input, || config.save_transcript_default)
+    let save_transcript = super::common::saves(&input, || saves_by_default)
         && super::save_choice::may_be_copied_whole(&input);
 
     if save_transcript && !stats.messages.is_empty() {
@@ -92,7 +93,11 @@ pub async fn handle() -> Result<()> {
     }
 
     // Mark the coordination agent session offline so dead sessions don't absorb live deliveries.
-    let offline_fut = report_coordination_offline(&config, &input, &cwd, session_id);
+    let mut offline = serde_json::json!({"status": "offline"});
+    if !matches!(session_id, "" | "unknown") {
+        offline["session_id"] = serde_json::json!(session_id);
+    }
+    let offline_fut = super::check_in::check_in(&config, &input, &cwd, offline);
     // Save summary event
     let summary_fut = save_summary_event(&config, session_id, &stats, reason);
     let (_, _) = tokio::join!(offline_fut, summary_fut);
@@ -102,88 +107,27 @@ pub async fn handle() -> Result<()> {
     Ok(())
 }
 
-/// Best-effort presence transition to `offline` when the session ends.
-async fn report_coordination_offline(
-    config: &ApiConfig,
-    input: &Value,
-    cwd: &str,
-    fallback_session_id: &str,
-) {
-    if !super::mid_run_notices::mid_run_notices_enabled() {
-        return;
-    }
-    let host_sid = super::common::host_session_key(input);
-    let api_sid = host_sid
-        .as_deref()
-        .and_then(super::durable_capture::session_api_session_id);
-    let session_id = api_sid.or_else(|| host_sid.clone()).or_else(|| {
-        (!fallback_session_id.is_empty() && fallback_session_id != "unknown")
-            .then(|| fallback_session_id.to_string())
-    });
-    let Some(session_id) = session_id else {
-        return;
-    };
-    let mut body = serde_json::json!({
-        "session_id": session_id,
-        "status": "offline",
-        "transport": "hook",
-    });
-    if let Some(ref ws) = config.workspace_id {
-        body["workspace_id"] = serde_json::json!(ws);
-    }
-    if let Some(ref proj) = config.project_id {
-        body["project_id"] = serde_json::json!(proj);
-    }
-    if let Some(host) = host_sid {
-        body["host_session_id"] = serde_json::json!(host);
-    }
-    if let Some(dev_id) = mcp_client::ContextStreamClient::local_machine_id() {
-        body["device_id"] = serde_json::json!(dev_id);
-    }
-    if let Some(dev_name) = mcp_client::agent_handle::local_device_name() {
-        body["device_name"] = serde_json::json!(dev_name);
-    }
-    if let Some(title) = super::mid_run_notices::derive_agent_title(input, cwd) {
-        body["title"] = serde_json::json!(title);
-    }
-    let _ = super::api_http_client()
-        .post(format!("{}/api/v1/coordination/check-in", config.api_url))
-        .header("X-API-Key", &config.api_key)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .timeout(std::time::Duration::from_millis(800))
-        .send()
-        .await;
-}
-
 // ============================================================================
 // Config Loading
 // ============================================================================
 
-struct ApiConfig {
-    api_key: String,
-    api_url: String,
-    workspace_id: Option<String>,
-    project_id: Option<String>,
-    save_transcript_default: bool,
-}
-
 /// The session's transcript and summary are saved where its context comes
-/// from: the scope and key the prompt hook asks for it with.
-fn load_config(input: &Value, cwd: &str) -> ApiConfig {
+/// from: the scope and key the prompt hook asks for it with. And whether
+/// transcripts are saved there by default.
+fn load_config(input: &Value, cwd: &str) -> (ApiConfig, bool) {
     let resolved = super::common::session_transcript_hook_config(
         input,
         cwd,
         "CONTEXTSTREAM_SESSION_END_SAVE_TRANSCRIPT",
         true,
     );
-    ApiConfig {
+    let config = ApiConfig {
         api_key: resolved.api_key,
         api_url: resolved.api_url,
         workspace_id: resolved.workspace_id,
         project_id: resolved.project_id,
-        save_transcript_default: resolved.save_transcript_default,
-    }
+    };
+    (config, resolved.save_transcript_default)
 }
 
 // ============================================================================

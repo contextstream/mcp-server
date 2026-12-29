@@ -1,5 +1,6 @@
-//! What a person orders their agent to do on the Agent Hub reaches it: a stop
-//! at its next tool call, and what wakes a session that rests.
+//! What a person does on the Agent Hub reaches their agent: a stop at its next
+//! tool call, what wakes a session that rests, and the answer to a question
+//! that stands open in it.
 //!
 //! Each test runs the hook binary the way Claude Code or Codex does, in a home
 //! of its own, against a local API that keeps the orders as the real one does.
@@ -17,6 +18,8 @@ const WORKSPACE_ID: &str = "11111111-1111-4111-8111-111111111111";
 const PROJECT_ID: &str = "33333333-3333-4333-8333-333333333333";
 const FIRST: &str = "01900000-0000-7000-8000-000000000001";
 const SECOND: &str = "01900000-0000-7000-8000-000000000002";
+const THIRD: &str = "01900000-0000-7000-8000-000000000003";
+const FOURTH: &str = "01900000-0000-7000-8000-000000000004";
 /// How Claude Code marks its hooks, and what its agent runs in a shell.
 const ITS_HOOKS: &str = "claude-code_2-1-358_harness";
 const ITS_SHELL: &str = "claude-code_2-1-358_agent";
@@ -52,6 +55,8 @@ struct Orders {
     refuses: Option<u16>,
     /// The hub misses that something was said to the agent.
     is_deaf: bool,
+    /// What people wrote to the agent.
+    messages: Vec<Value>,
     asked: Vec<Asked>,
 }
 
@@ -94,6 +99,38 @@ impl Hub {
                 at: Instant::now(),
             });
         });
+    }
+
+    /// Somebody writes to the agent.
+    fn writes(&self, id: &str, words: &str, by_you: bool) {
+        let message =
+            json!({"id": id, "words": words, "by_you": by_you, "at": "2026-01-01T12:00:00Z"});
+        self.change(|orders| orders.messages.push(message));
+        self.orders(id, "read");
+    }
+
+    /// The last check-in of the session: how it stands, and what it waits for.
+    fn stands(&self) -> Option<(String, Value)> {
+        let (_, said) = self.asked("POST /coordination/check-in").pop()?;
+        Some((
+            said["status"].as_str()?.to_string(),
+            said["waiting"].clone(),
+        ))
+    }
+
+    /// What the session waits for, once the hub is told that it `is_so`.
+    fn waits_soon(&self, limit: Duration, is_so: impl Fn(&str, &Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let stands = self.stands();
+            if let Some((status, waiting)) = &stands {
+                if is_so(status, waiting) {
+                    return waiting.clone();
+                }
+            }
+            assert!(started.elapsed() < limit, "after {limit:?}: {stands:#?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn lifts(&self, id: &str) {
@@ -149,7 +186,13 @@ impl Hub {
             return answer(&mut stream, status, &json!({"success": false}));
         }
         let data = match call.as_str() {
-            "GET /coordination/orders/stream" => return self.follow(stream),
+            "GET /coordination/orders/stream" => {
+                return self.follow(stream, query.contains("listens_for=answer"))
+            }
+            "GET /tracking/queue" => {
+                let orders = self.orders.0.lock().expect("orders");
+                json!({"messages": orders.messages})
+            }
             "POST /context/hook" => self.hook(&body),
             "POST /coordination/deliveries/mark" => {
                 self.change(|orders| {
@@ -158,6 +201,9 @@ impl Hub {
                         orders
                             .open
                             .retain(|given| !said.contains(&given.order["id"]));
+                    }
+                    if body["state"] == "acked" {
+                        orders.messages.retain(|m| !said.contains(&m["id"]));
                     }
                 });
                 json!({})
@@ -205,8 +251,10 @@ impl Hub {
         json!({"id": id, "holds": holds})
     }
 
-    /// The line of a waiter: what is open, at once and with every change.
-    fn follow(&self, mut stream: TcpStream) -> Option<()> {
+    /// The line of what waits beside a session: what is open, at once and with
+    /// every change. One that `takes_answers` stays open whether or not its
+    /// person's idle agents may be woken.
+    fn follow(&self, mut stream: TcpStream, takes_answers: bool) -> Option<()> {
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
@@ -224,7 +272,7 @@ impl Hub {
             };
             stream.write_all(says.as_bytes()).ok()?;
             told = Some(now);
-            if !orders.wakes {
+            if !orders.wakes && !takes_answers {
                 return Some(());
             }
             let wait = Duration::from_secs(1);
@@ -275,17 +323,39 @@ impl Process {
         child.try_wait().expect("wait").is_some()
     }
 
-    /// How it ended: its status, and what it wrote to standard error.
-    fn ends_within(mut self, limit: Duration) -> (Option<i32>, String) {
+    fn output_within(mut self, limit: Duration) -> Output {
         let started = Instant::now();
         while !self.has_ended() {
             assert!(started.elapsed() < limit, "it still runs after {limit:?}");
             std::thread::sleep(Duration::from_millis(50));
         }
         let ended = self.0.take().expect("child").wait_with_output();
-        let ended = ended.expect("output");
+        ended.expect("output")
+    }
+
+    /// How it ended: its status, and what it wrote to standard error.
+    fn ends_within(self, limit: Duration) -> (Option<i32>, String) {
+        let ended = self.output_within(limit);
         let said = String::from_utf8_lossy(&ended.stderr).trim().to_string();
         (ended.status.code(), said)
+    }
+
+    /// What it answered its client: null for not a word.
+    fn answers_within(self, limit: Duration) -> Value {
+        let ended = self.output_within(limit);
+        assert!(ended.status.success(), "{}", ended.status);
+        let said = String::from_utf8_lossy(&ended.stdout).trim().to_string();
+        if said.is_empty() {
+            return Value::Null;
+        }
+        serde_json::from_str(&said).expect("JSON")
+    }
+
+    /// As the client ends the hook of a card that its person dismissed.
+    fn is_asked_to_end(&self) {
+        let id = self.0.as_ref().expect("child").id().to_string();
+        let ended = Command::new("kill").args(["-TERM", &id]).status();
+        assert!(ended.expect("kill").success());
     }
 
     fn is_killed(&mut self) {
@@ -412,6 +482,40 @@ impl Session {
     fn prompt(&self, words: &str) {
         let input = self.input("UserPromptSubmit", json!({ "prompt": words }));
         self.hook("user-prompt-submit", &input);
+    }
+
+    fn log(&self) -> PathBuf {
+        self.home.join("session.jsonl")
+    }
+
+    /// The client writes a line to the session's log.
+    fn logs(&self, mut line: Value) {
+        line["timestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.log());
+        writeln!(log.expect("log"), "{line}").expect("line");
+    }
+
+    /// The agent calls a tool, and the client shows its person a card for it:
+    /// what the hooks are given.
+    fn opens_card(&self, id: &str, tool: &str, given: &Value) -> Value {
+        self.logs(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [
+            {"type": "tool_use", "id": id, "name": tool, "input": given}]}}),
+        );
+        self.input(
+            "PermissionRequest",
+            json!({"tool_name": tool, "tool_input": given, "transcript_path": self.log()}),
+        )
+    }
+
+    /// The call `id` has its result: its person answered the card, there or on
+    /// the hub.
+    fn call_is_over(&self, id: &str) {
+        self.logs(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "…"}]}}));
     }
 
     /// The hook that waits beside the session, as the client starts it.
@@ -859,4 +963,210 @@ fn a_waiter_ends_when_its_client_is_gone() {
     session.client.is_killed();
     let ended = waiter.ends_within(Duration::from_secs(20));
     assert_eq!(ended, (Some(0), String::new()));
+}
+
+// ============================================================================
+// A card that stands open
+// ============================================================================
+
+const WAIT_FOR_ANSWER: &str = "wait-for-answer";
+const SOON: Duration = Duration::from_secs(10);
+
+fn two_questions() -> Value {
+    json!({"questions": [
+        {"question": "Which database?", "header": "Database", "multiSelect": false, "options": [
+            {"label": "Postgres (Recommended)", "description": "What the shop runs on."},
+            {"label": "SQLite", "description": "One file."},
+        ]},
+        {"question": "Which features?", "header": "Features", "multiSelect": true, "options": [
+            {"label": "Search", "description": ""}, {"label": "Print", "description": ""},
+        ]},
+    ]})
+}
+
+#[test]
+fn a_question_is_answered_on_the_hub() {
+    let session = Session::of_claude_code();
+    let hub = &session.hub;
+    // Written before the question stood there: it answers something else.
+    hub.writes(THIRD, "Good morning", true);
+    let asked = two_questions();
+    let input = session.opens_card("t1", "AskUserQuestion", &asked);
+    // The client starts both: what shows any card, and what waits for the
+    // answer.
+    let opened = Instant::now();
+    session.hook("permission-request", &input);
+    let hook = session.starts(WAIT_FOR_ANSWER, &input);
+    let first = hub.waits_soon(SOON, |_, waiting| waiting["takes_answer"] == true);
+    assert_eq!(first["on"], "person");
+    assert_eq!(first["question"], "Which database? (1 of 2)");
+    assert_eq!(
+        first["options"][0],
+        json!({"label": "Postgres", "detail": "What the shop runs on.", "recommended": true})
+    );
+
+    // A teammate's words are no answer.
+    hub.writes(SECOND, "SQLite", false);
+    std::thread::sleep(Duration::from_millis(500));
+    hub.writes(FIRST, "postgres", true);
+    let second = hub.waits_soon(SOON, |_, waiting| {
+        waiting["question"] == "Which features? (2 of 2)"
+    });
+    assert_eq!(second["several"], true);
+    assert!(second["for_ms"].as_u64().expect("a time") < 1_000);
+
+    // By now the other one shows a card that nobody else speaks for.
+    std::thread::sleep(Duration::from_millis(9_500).saturating_sub(opened.elapsed()));
+    hub.writes(FOURTH, "print, search", true);
+    let answer = hook.answers_within(SOON);
+    let decision = &answer["hookSpecificOutput"]["decision"];
+    assert_eq!(decision["behavior"], "allow", "{answer:#}");
+    assert_eq!(decision["updatedInput"]["questions"], asked["questions"]);
+    assert_eq!(
+        decision["updatedInput"]["answers"],
+        json!({"Which database?": "Postgres (Recommended)", "Which features?": "Print, Search"})
+    );
+
+    // The hub shows both as read, and that the session waits for nothing, also
+    // before the session's log says that the call is over.
+    std::thread::sleep(Duration::from_millis(2_500));
+    let marked = hub.asked("POST /coordination/deliveries/mark");
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0].1["state"], "acked");
+    assert_eq!(marked[0].1["notice_ids"], json!([FIRST, FOURTH]));
+    assert_eq!(hub.stands(), Some(("working".into(), Value::Null)));
+}
+
+#[test]
+fn a_question_that_is_answered_in_the_terminal_is_taken_back() {
+    let session = Session::of_claude_code();
+    let input = session.opens_card("t1", "AskUserQuestion", &two_questions());
+    let hook = session.starts(WAIT_FOR_ANSWER, &input);
+    let hub = &session.hub;
+    hub.waits_soon(SOON, |_, waiting| waiting["takes_answer"] == true);
+    session.call_is_over("t1");
+    assert_eq!(hook.answers_within(SOON), Value::Null);
+    assert_eq!(hub.stands(), Some(("working".into(), Value::Null)));
+    assert!(hub.asked("POST /coordination/deliveries/mark").is_empty());
+}
+
+#[test]
+fn a_question_that_is_dismissed_is_taken_back() {
+    let session = Session::of_claude_code();
+    let input = session.opens_card("t1", "AskUserQuestion", &two_questions());
+    let hook = session.starts(WAIT_FOR_ANSWER, &input);
+    let hub = &session.hub;
+    hub.waits_soon(SOON, |_, waiting| waiting["takes_answer"] == true);
+    hook.is_asked_to_end();
+    // The client ends it for good after a second and a half.
+    assert_eq!(
+        hook.answers_within(Duration::from_millis(1_400)),
+        Value::Null
+    );
+    assert_eq!(hub.stands(), Some(("working".into(), Value::Null)));
+}
+
+/// With the client that shows it, a question is gone.
+#[test]
+fn a_question_goes_with_its_client() {
+    let mut session = Session::of_claude_code();
+    let input = session.opens_card("t1", "AskUserQuestion", &two_questions());
+    let hook = session.starts(WAIT_FOR_ANSWER, &input);
+    session
+        .hub
+        .waits_soon(SOON, |_, waiting| waiting["takes_answer"] == true);
+    session.client.is_killed();
+    assert_eq!(hook.answers_within(SOON), Value::Null);
+    assert_eq!(session.hub.stands(), Some(("offline".into(), Value::Null)));
+}
+
+/// The API has no line for answers: the hub shows the question all the same,
+/// and that it is answered where the agent runs.
+#[test]
+fn a_question_that_the_hub_cannot_answer_is_shown() {
+    let session = Session::of_claude_code();
+    session.hub.change(|orders| orders.refuses = Some(404));
+    let input = session.opens_card("t1", "AskUserQuestion", &two_questions());
+    let hook = session.starts(WAIT_FOR_ANSWER, &input);
+    let waits = session
+        .hub
+        .waits_soon(SOON, |_, waiting| waiting["on"] == "person");
+    assert_eq!(waits["takes_answer"], false);
+    session.call_is_over("t1");
+    assert_eq!(hook.answers_within(SOON), Value::Null);
+}
+
+/// Anywhere else than in a terminal the client shows the card once its hooks
+/// are through.
+#[test]
+fn a_question_that_waits_for_its_hooks_is_not_held_up() {
+    for (mark, value) in [
+        ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts"),
+        ("CLAUDE_CODE_SESSION_ATTENDED", "0"),
+        ("AI_AGENT", "claude-code_2-1-356_harness"),
+    ] {
+        let mut session = Session::of_claude_code();
+        session.env.push((mark, value));
+        let input = session.opens_card("t1", "AskUserQuestion", &two_questions());
+        let hook = session.starts(WAIT_FOR_ANSWER, &input);
+        assert_eq!(hook.answers_within(SOON), Value::Null, "{mark}");
+        assert_eq!(session.hub.lines(), 0, "{mark}");
+        assert_eq!(session.hub.stands(), None, "{mark}");
+    }
+}
+
+/// What a person writes while a question stands open is the answer: a waiter
+/// does not take it for the agent's next turn.
+#[test]
+fn an_answer_wakes_nobody() {
+    let session = Session::of_claude_code();
+    session.hub.change(|orders| orders.wakes = true);
+    session.prompt("Set the shop up.");
+    session.reply_ends(&[]);
+    let mut waiter = session.waiter();
+    let input = session.opens_card("t1", "AskUserQuestion", &two_questions());
+    let hook = session.starts(WAIT_FOR_ANSWER, &input);
+    let hub = &session.hub;
+    hub.waits_soon(SOON, |_, waiting| waiting["takes_answer"] == true);
+    hub.writes(FIRST, "SQLite", true);
+    hub.waits_soon(SOON, |_, waiting| {
+        waiting["question"] == "Which features? (2 of 2)"
+    });
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert!(!waiter.has_ended(), "it took the answer");
+    hub.writes(FOURTH, "Search", true);
+    let answer = hook.answers_within(SOON);
+    let input = &answer["hookSpecificOutput"]["decision"]["updatedInput"];
+    assert_eq!(input["answers"]["Which database?"], "SQLite");
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(!waiter.has_ended(), "both were given to the client");
+}
+
+#[test]
+fn a_permission_that_stands_is_shown_and_no_more() {
+    let session = Session::of_claude_code();
+    let hub = &session.hub;
+    let answered = json!({"command": "deploy --key hunter2"});
+    let stands = json!({"command": "drop --all hunter2", "description": "hunter2"});
+    for (id, given) in [("t1", &answered), ("t2", &stands)] {
+        let input = session.opens_card(id, "Bash", given);
+        assert_eq!(session.hook("permission-request", &input), json!({}));
+    }
+    session.call_is_over("t1");
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(hub.stands(), None, "most are answered at once");
+    let waits = hub.waits_soon(SOON, |_, waiting| waiting["on"] == "approval");
+    assert_eq!(waits["question"], "May it run a command?");
+    assert!(waits["for_ms"].as_u64().expect("a time") >= 8_000);
+    // Nobody hears more of it than that.
+    let said = format!("{:?}", hub.asked("POST /coordination/check-in"));
+    assert!(!said.contains("hunter2"), "{said}");
+    assert_eq!(hub.lines(), 0, "nothing on the hub allows a call");
+
+    session
+        .logs(json!({"type": "call-started", "toolUseId": "t2", "name": "Bash", "input": stands}));
+    hub.waits_soon(SOON, |status, waiting| {
+        status == "working" && waiting.is_null()
+    });
+    assert_eq!(hub.asked("POST /coordination/check-in").len(), 2);
 }

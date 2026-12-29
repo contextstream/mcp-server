@@ -3435,7 +3435,7 @@ mod tests_here {
                 for word in [
                     &format!("user namespaces are refused here ({REFUSE} is set)"),
                     &link(&checkout, &tree_at),
-                    "with --no-run in the line",
+                    "with --no-run among cargo's arguments",
                 ] {
                     assert_eq!(said.matches(word).count(), 1, "{word}: {said}");
                 }
@@ -3487,6 +3487,77 @@ mod tests_here {
             !String::from_utf8_lossy(&output.stderr).contains("namespaces"),
             "{output:?}"
         );
+    }
+
+    /// All checkouts of a repository are built at one path. Where it leads to another one of them,
+    /// the tests would read that one's files: they are not built, and the command that is named has
+    /// the path lead here. Brought back to be started by hand, they come with a word on that.
+    #[tokio::test]
+    async fn tests_here_says_that_the_path_leads_to_another_checkout() {
+        let mut checkout = Checkout::new();
+        let tree_at = checkout.elsewhere();
+        let other = tree_at.parent().unwrap().join("another checkout");
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, &tree_at).unwrap();
+        let file = script("api", &tree_at, 3);
+        let build = [
+            vec![told(&tree_at)],
+            sent(EXE, &file),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat();
+        let again = [
+            vec![told(&tree_at)],
+            same(EXE, &file),
+            vec![built(&tree_at, &[&file])],
+        ]
+        .concat();
+        let (worker_url, _) = scripted_worker(vec![vec![told(&tree_at)], build, again]).await;
+        let (api, _) = take_api(worker_url, true).await;
+        checkout.cli.url = api;
+        let mut said = Vec::new();
+        for (line, exit) in [(LINE, 78), ("cargo test --no-run -p api", 0)] {
+            let output = checkout
+                .run(line, &["--remote-only"])
+                .env(REFUSE, "1")
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(output.status.code(), Some(exit), "{output:?}");
+            said.push(stderr_lines(&output));
+        }
+        let other = std::fs::canonicalize(&other).unwrap();
+        let words = format!(
+            "their tests look for this checkout at {}, which leads to {}: one that reads a file \
+             through env!(\"CARGO_MANIFEST_DIR\") reads that folder's file, not this checkout's",
+            tree_at.display(),
+            other.display()
+        );
+        assert!(
+            said[1].contains(&format!("contextstream: {words}")),
+            "{said:?}"
+        );
+        let (before, command) = said[0].last().unwrap().rsplit_once(": ").unwrap();
+        assert!(
+            before.ends_with(&format!(
+                "which leads to '{}' now, lead here",
+                other.display()
+            )),
+            "{before}"
+        );
+        let ran = std::process::Command::new("sh")
+            .args(["-c", command])
+            .status()
+            .unwrap();
+        assert!(ran.success(), "{command}");
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0, "{command}");
+        let output = checkout
+            .run(LINE, &["--remote-only"])
+            .env(REFUSE, "1")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
     }
 
     /// `--no-run` among cargo's words: the service builds the same line, the executables come back

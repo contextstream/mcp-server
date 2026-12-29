@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use mcp_client::check_routing;
 
 use super::super::{
-    conclude, not_run, not_run_line, now_unix_ms, remote_only_end, status_code, switched_off,
-    try_remote, write_remote_receipt, write_stderr_line, RemoteRunReceipt, RunOptions,
+    conclude, not_run, not_run_line, now_unix_ms, quoted_if_needed, remote_only_end, status_code,
+    switched_off, try_remote, write_remote_receipt, write_stderr_line, RemoteRunReceipt,
+    RunOptions,
 };
-use super::bound;
+use super::bound::{self, There};
 use super::line::{TestLine, NO_RUN};
 use super::store::{Store, FOLDER};
 use super::taking::{Host, Taken, Taking, Verdict};
@@ -138,15 +139,15 @@ fn can_run_at(at: &Path, root: &Path, store: &Store, line: &TestLine) -> Result<
 /// the same, and what an administrator can do.
 fn cannot_run(why: &str, at: &Path, root: &Path) -> String {
     format!(
-        "the tests cannot run at the path they are built at: {why}; with {NO_RUN} in the line \
-         their executables come back to {FOLDER} all the same, for you to start; for them to run \
-         here with no namespace, an administrator can run once: {}",
+        "the tests cannot run at the path they are built at: {why}; with {NO_RUN} among cargo's \
+         arguments their executables come back to {FOLDER} all the same, for you to start; for \
+         them to run here with no namespace, {}",
         bound::advice(at, root)
     )
 }
 
-/// Run the executables a call brought back, in cargo's order; where the line says that none is to
-/// run, leave them with a word on how to start each.
+/// Run the executables a call brought back, one after the other; where the line says that none is
+/// to run, leave them with a word on how to start each.
 fn run_taken(
     taken: Taken,
     line: &TestLine,
@@ -174,7 +175,7 @@ fn run_taken(
         })
         .collect();
     if line.no_run {
-        for said in how_to_start(&runs, &taken.tree_at, root) {
+        for said in how_to_start(&runs, &taken.tree_at, root, line) {
             write_stderr_line(&format!("contextstream: {said}"));
         }
         let said = last_line(taken.built, None);
@@ -268,23 +269,44 @@ fn built_there(exit: i32, seconds: Option<f64>, said: &str) -> RemoteRunReceipt 
 }
 
 /// What a person is told of executables that were brought back and are not run: for each the words
-/// that start it as cargo would, and where the tests look for the checkout when that is not here.
-fn how_to_start(runs: &[(PathBuf, PathBuf)], tree_at: &Path, root: &Path) -> Vec<String> {
+/// that start it as cargo would, the line's own variables and test arguments among them, and where
+/// the tests look for the checkout when that is not here.
+fn how_to_start(
+    runs: &[(PathBuf, PathBuf)],
+    tree_at: &Path,
+    root: &Path,
+    line: &TestLine,
+) -> Vec<String> {
     if runs.is_empty() {
         return vec!["the line builds no test executable".to_string()];
     }
     let mut said = vec!["built remotely, and none was run; to start them as cargo would:".into()];
+    let set = |(name, value): &(String, String)| format!("{name}={} ", quoted_if_needed(value));
+    let variables: String = line.assignments.iter().map(set).collect();
+    let word = |word: &String| format!(" {}", quoted_if_needed(word));
+    let arguments: String = line.test_args.iter().map(word).collect();
     said.extend(runs.iter().map(|(executable, folder)| {
         let folder = bound::quoted(folder);
         format!(
-            "  cd {folder} && CARGO_MANIFEST_DIR={folder} {}",
+            "  cd {folder} && {variables}CARGO_MANIFEST_DIR={folder} {}{arguments}",
             bound::quoted(executable)
         )
     }));
     if !bound::resolves_to(tree_at, root) {
+        let (leads, reads) = match bound::what_is_at(tree_at) {
+            There::Link(Some(other)) => (
+                format!("leads to {}", other.display()),
+                "reads that folder's file, not this checkout's",
+            ),
+            There::Own => (
+                "is a folder of its own".to_string(),
+                "reads what lies there, not this checkout's file",
+            ),
+            There::Link(None) | There::Nothing => ("does not lead here".to_string(), "fails"),
+        };
         said.push(format!(
-            "their tests look for this checkout at {}, which does not lead here: one that reads \
-             a file through env!(\"CARGO_MANIFEST_DIR\") fails",
+            "their tests look for this checkout at {}, which {leads}: one that reads a file \
+             through env!(\"CARGO_MANIFEST_DIR\") {reads}",
             tree_at.display()
         ));
     }
@@ -470,18 +492,43 @@ mod tests {
                 at("/target/take-back/all-2")
             ),
         ];
+        let line = |typed: &str| TestLine::read(typed).unwrap();
+        let plain = line("cargo test --no-run");
         // Built at a path that leads here: they find the checkout.
-        assert_eq!(how_to_start(&runs, &root, &root), starts);
+        assert_eq!(how_to_start(&runs, &root, &root, &plain), starts);
         // At another: that is said, once.
-        let said = how_to_start(&runs, Path::new("/srv/at/f/tree"), &root);
-        assert_eq!(said[..3], starts);
-        assert_eq!(said.len(), 4);
-        assert!(
-            said[3].contains(" at /srv/at/f/tree, which does not lead here"),
-            "{said:?}"
+        let (gone, other) = (base.path().join("gone"), base.path().join("other"));
+        let (dangling, elsewhere) = (base.path().join("dangling"), base.path().join("elsewhere"));
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&gone, &dangling).unwrap();
+        std::os::unix::fs::symlink(&other, &elsewhere).unwrap();
+        let other = std::fs::canonicalize(&other).unwrap();
+        let to_other = format!("leads to {}: one that reads a file through env!(\"CARGO_MANIFEST_DIR\") reads that folder's file, not this checkout's", other.display());
+        for (at, words) in [
+            (&gone, "does not lead here: one that reads a file through env!(\"CARGO_MANIFEST_DIR\") fails"),
+            (&dangling, "does not lead here: one that reads a file through env!(\"CARGO_MANIFEST_DIR\") fails"),
+            (&elsewhere, &to_other),
+            (&other, "is a folder of its own: one that reads a file through env!(\"CARGO_MANIFEST_DIR\") reads what lies there, not this checkout's file"),
+        ] {
+            let said = how_to_start(&runs, at, &root, &plain);
+            assert_eq!(said[..3], starts);
+            assert_eq!(
+                said[3..],
+                [format!("their tests look for this checkout at {}, which {words}", at.display())]
+            );
+        }
+        // The line's variables and the tests' arguments are cargo's to hand on.
+        let typed = line("RUST_LOG=debug A='x y' cargo test --no-run -- --exact 'one two'");
+        assert_eq!(
+            how_to_start(&runs[1..], &root, &root, &typed)[1],
+            format!(
+                "  cd {0} && RUST_LOG=debug A='x y' CARGO_MANIFEST_DIR={0} {1} --exact 'one two'",
+                at(""),
+                at("/target/take-back/all-2")
+            )
         );
         assert_eq!(
-            how_to_start(&[], &root, &root),
+            how_to_start(&[], &root, &root, &plain),
             ["the line builds no test executable"]
         );
     }

@@ -275,7 +275,8 @@ Without a result, `run --remote-only` exits with status 78 and says why. A
 command can end with 78 itself. The last line on stderr tells the two apart:
 
 - `[ran remotely: ...]`, or `[built remotely: ...; ran here: ...]` with
-  `--tests-here`: the status is the command's own.
+  `--tests-here` (`[built remotely: ...; not run (--no-run)]` where none was to
+  run): the status is the command's own.
 - `contextstream: not run: ...`: nothing is known to have run. Remote checks
   are off, no account is set up, no hosted tool takes the command, the account
   is out of credits, or the service declined the command or couldn't be reached.
@@ -341,17 +342,17 @@ The line must be one `cargo test` (or `cargo +toolchain test`, after any
 substitution; run it from the folder it's for. The hosted
 runner compiles cargo's part with `--no-run`, and its output prints as it
 arrives. The test executables then come back to `target/take-back/` in your
-checkout, each checked against its SHA-256, and run here in cargo's order:
+checkout, each checked against its SHA-256, and run here one after the other:
 from their package's folder, with the arguments after `--`, the line's
 variables and `CARGO_MANIFEST_DIR`. The last line names both halves, for
 example `[built remotely: 41.0 s; ran here: 12.3 s]`. It is always
 `target/take-back/` under the checkout's root: `CARGO_TARGET_DIR` doesn't
 move it. Two runs in one checkout take turns.
 
-An executable already in `target/take-back/` isn't sent again. The folder
-keeps the ones your last runs used, so you can test several packages in turn:
-up to 2 GB in all, though never fewer than the last run brought, and none that
-no run used for a week.
+An executable already in `target/take-back/` isn't sent again, as long as it is
+one of the 64 used last. So you can test several packages in turn. Each run that
+brings executables removes the others that no run used for a week, and the
+oldest of them when the folder holds more than 2 GB.
 
 Each executable's SHA-256 arrives on the same stream as its bytes. The check
 shows that the transfer is whole and that the file is the one the service
@@ -375,8 +376,10 @@ no other process sees it. That fails if the kernel doesn't allow it, or if the
 path would hide your checkout, your home folder, the temporary folder or the
 place a symlinked `target` keeps `take-back/` in. The runner says the path
 before it compiles, so `run` then stops it there and nothing is built. It
-prints the two commands an administrator can run once to link that path to your
-checkout, then runs the line here. It keeps the path for 7 days in
+prints what an administrator can run once to have that path lead to your
+checkout, then runs the line here. Your worktrees of one repository can all have
+the same path on the runner. Such a link then serves one of them at a time, and
+`run` says where it leads now. It keeps the path for 7 days in
 `target/take-back/.built-at`, so the next run says this without asking the
 runner. The path can change: remove that file, and the next run asks for it
 again.
@@ -384,9 +387,12 @@ again.
 With `--no-run` among cargo's arguments, the executables come back and none is
 run, also where they couldn't run by themselves:
 `contextstream-mcp run --tests-here -- cargo test -p api --no-run`. `run`
-prints the command that starts each one as cargo would. Where the path they
-were built at doesn't lead to your checkout, a test that reads a file through
-`env!("CARGO_MANIFEST_DIR")` fails.
+prints the command that starts each one as cargo would, with the line's
+variables and the arguments after `--`. Where the path they were built at
+doesn't lead to your checkout, a test that reads a file through
+`env!("CARGO_MANIFEST_DIR")` fails. If it leads to another checkout, the test
+reads that one's file, and its result says nothing about yours. `run` tells you
+which of the two it is.
 
 `--tests-here` needs Linux on x86_64 or aarch64 with glibc, and an account
 that may take test executables back. Otherwise, or when any step on the way

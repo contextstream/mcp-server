@@ -73,20 +73,23 @@ impl TestLine {
         if cargo.iter().any(|word| word.text == "--doc") {
             return Err("take-back does not take doctests back (--doc)".to_string());
         }
-        let end = split.map_or(line.len(), |at| rest[at].start);
+        // Cut between words, never by the blanks: a word may end with one of its own (`a\ `).
         let mut remote = String::new();
-        let mut from = 0;
-        for word in cargo.iter().filter(|word| word.text == NO_RUN) {
-            remote.push_str(line[from..word.start].trim_end());
-            from = word.end;
+        let (mut from, mut end) = (words[0].start, words[words.len() - rest.len() - 1].end);
+        for word in cargo {
+            if word.text == NO_RUN {
+                remote.push_str(&line[from..end]);
+                from = word.end;
+            }
+            end = word.end;
         }
         remote.push_str(&line[from..end]);
         Ok(Self {
-            remote: format!("{} {ADDED}", remote.trim()),
+            remote: format!("{remote} {ADDED}"),
             assignments,
             test_args: tests.iter().map(|word| word.text.clone()).collect(),
             no_fail_fast: cargo.iter().any(|word| word.text == "--no-fail-fast"),
-            no_run: from > 0,
+            no_run: cargo.iter().any(|word| word.text == NO_RUN),
         })
     }
 }
@@ -262,6 +265,10 @@ mod tests {
         let line = taken("cargo test -p api --");
         assert_eq!(line.remote, format!("cargo test -p api {ADDED}"));
         assert!(line.test_args.is_empty());
+        // A word may end with a blank that is its own.
+        let blank = taken(r"  cargo test -p a\  -- b\  ");
+        assert_eq!(blank.remote, format!(r"cargo test -p a\  {ADDED}"));
+        assert_eq!(blank.test_args, ["b "]);
         // An escaped space, and a quoted `--` that is a split all the same.
         assert_eq!(taken(r"cargo test -- a\ b").test_args, ["a b"]);
         // Globs and operators inside a quoted value are cargo's to read, as the service takes them.
@@ -346,6 +353,11 @@ mod tests {
                 "cargo test -p api",
             ),
             ("cargo test --no-run -p api --no-run", "cargo test -p api"),
+            ("cargo test --no-run --no-run", "cargo test"),
+            (
+                r"cargo test --test a\  --no-run -p b\ ",
+                r"cargo test --test a\  -p b\ ",
+            ),
             (
                 "A=ü cargo +nightly test --no-run -p 'ä'",
                 "A=ü cargo +nightly test -p 'ä'",

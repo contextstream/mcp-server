@@ -229,10 +229,11 @@ the file. That shows the transfer is whole and the file is the one the
 service announced; it says nothing about whether the service itself can be
 trusted. The client decompresses each stream in a separate process that
 reads the stream and writes the file's bytes and touches nothing else. It
-keeps the executables of your last runs, up to 2 GB and for a week, in
-`target/take-back/`, a folder it creates for your user alone (mode 0700) and
-won't use if it's a symlink, another user's, or writable by its group or by
-others. A file there, `.built-at`, holds the path the checkout had on the
+keeps the executables in `target/take-back/`, a folder it creates for your user
+alone (mode 0700) and won't use if it's a symlink, another user's, or writable
+by its group or by others. They stay until a later run brings others: it removes
+those that no run used for a week, and the oldest when the folder holds more
+than 2 GB. A file there, `.built-at`, holds the path the checkout had on the
 runner, so that the next run can tell without asking the runner whether the
 tests could run here. It is not sent.
 

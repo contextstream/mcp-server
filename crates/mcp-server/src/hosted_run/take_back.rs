@@ -22,11 +22,11 @@
 //! Taking executables back and running them trusts the service as running its build output
 //! anywhere does.
 //!
-//! The executables run here in cargo's order, from their package's folder, with the tests'
-//! arguments, the line's own variables and `CARGO_MANIFEST_DIR`. An executable carries the path its
-//! tree had on the runner; where that is not this checkout, it runs in a user and mount namespace
-//! of its own in which the checkout is bound at that path ([`bound`]). The last line names both
-//! halves: `[built remotely: 41.0 s; ran here: 12.3 s]`.
+//! The executables run here in the order the service names them, from their package's folder, with
+//! the tests' arguments, the line's own variables and `CARGO_MANIFEST_DIR`. An executable carries
+//! the path its tree had on the runner; where that is not this checkout, it runs in a user and
+//! mount namespace of its own in which the checkout is bound at that path ([`bound`]). The last
+//! line names both halves: `[built remotely: 41.0 s; ran here: 12.3 s]`.
 //!
 //! Every way out that is not "the executables ran here" ends as a command the service declined
 //! ends: a line that says why, then the command runs here as typed. Two do not. Cargo failing on
@@ -38,9 +38,9 @@
 //! Where the executables could not run at the path they are built at (it is not this checkout, and
 //! the kernel does not let this user bind it, say), nothing is built for them: the service says the
 //! path before it compiles (`tree_at`), and the call is stopped there. The path is kept from one
-//! call to the next ([`store::Store::built_at`]), and the next one is not made. With `--no-run` in
-//! the line the executables come back all the same and none is run: a line for each says how to
-//! start it by hand.
+//! call to the next ([`store::Store::built_at`]), and the next one is not made. With `--no-run`
+//! among cargo's arguments the executables come back all the same and none is run: a line for each
+//! says how to start it by hand.
 
 use std::path::Path;
 use std::time::Instant;

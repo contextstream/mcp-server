@@ -78,7 +78,7 @@ pub(super) struct Executable {
     pub package: String,
 }
 
-/// The executables of a call, all here and verified, in cargo's order.
+/// The executables of a call, all here and verified, in the order the service named them.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Taken {
     pub executables: Vec<Executable>,
@@ -124,7 +124,7 @@ pub(super) struct Taking<'a> {
     open: Option<Open>,
     /// The name and the path of each executable the call began.
     begun: Vec<(String, String)>,
-    /// The executables that came whole or were here already, in cargo's order.
+    /// The executables that came whole or were here already, in the order the service named them.
     executables: Vec<Executable>,
     /// The first thing that went wrong with them.
     trouble: Option<Failure>,

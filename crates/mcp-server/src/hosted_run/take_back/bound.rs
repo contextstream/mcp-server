@@ -85,14 +85,41 @@ pub(super) fn resolves_to(at: &Path, checkout: &Path) -> bool {
     }
 }
 
-/// The two commands an administrator runs once so that `at` is the checkout, with no namespace.
+/// What stands at `at` when that is not the checkout.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum There {
+    Nothing,
+    /// A link, and the folder it leads to; `None` where that is gone. The service builds every
+    /// checkout of a repository at one path, so it is another one of them for the most part.
+    Link(Option<PathBuf>),
+    /// A folder or a file of its own.
+    Own,
+}
+
+pub(super) fn what_is_at(at: &Path) -> There {
+    match std::fs::symlink_metadata(at) {
+        Ok(found) if found.is_symlink() => There::Link(std::fs::canonicalize(at).ok()),
+        Ok(_) => There::Own,
+        Err(_) => There::Nothing,
+    }
+}
+
+/// What an administrator does once so that `at` is the checkout, with no namespace.
 pub(super) fn advice(at: &Path, checkout: &Path) -> String {
-    format!(
-        "mkdir -p {} && ln -s {} {}",
-        quoted(at.parent().unwrap_or(at)),
-        quoted(checkout),
-        quoted(at)
-    )
+    let (here, path) = (quoted(checkout), quoted(at));
+    match what_is_at(at) {
+        There::Nothing => format!(
+            "an administrator can run once: mkdir -p {} && ln -s {here} {path}",
+            quoted(at.parent().unwrap_or(at)),
+        ),
+        // `ln -s` alone would leave the link as it is, and put one of its own in what it leads to.
+        There::Link(other) => format!(
+            "an administrator can have that path, which leads to {} now, lead here: ln -sfn {here} \
+             {path}",
+            other.map_or_else(|| "a folder that is gone".to_string(), |other| quoted(&other)),
+        ),
+        There::Own => format!("{path} would have to be a link to {here}, and it is no link"),
+    }
 }
 
 /// A path as a shell word.
@@ -495,14 +522,60 @@ mod tests {
         assert!(!resolves_to(&base.join("srv/at/none"), &checkout));
     }
 
+    /// Every checkout of a repository is built at one path, so a link that an administrator made
+    /// for one stands in the way of the next: `ln -s` alone would leave it as it is and put a link
+    /// into that other checkout. The words that are said make the path lead here.
     #[test]
-    fn the_advice_names_the_two_commands_an_administrator_runs_once() {
-        assert_eq!(
-            advice(
-                Path::new("/srv/mc/t/x/at/f/tree"),
-                Path::new("/home/u/repo")
+    fn what_an_administrator_is_told_to_run_has_the_path_lead_here() {
+        let base = tempfile::tempdir().unwrap();
+        let base = real(base.path());
+        let (checkout, other) = (base.join("my repo"), base.join("other"));
+        for folder in [&checkout, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let at = |name: &str| base.join("srv/at").join(name).join("tree");
+        for (name, leads_to) in [("linked", &other), ("dangling", &base.join("gone"))] {
+            std::fs::create_dir_all(at(name).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(leads_to, at(name)).unwrap();
+        }
+        let here = format!("'{}'", checkout.display());
+        for (name, stands, said) in [
+            ("nothing", There::Nothing, "an administrator can run once: mkdir -p "),
+            (
+                "linked",
+                There::Link(Some(other.clone())),
+                &format!("an administrator can have that path, which leads to {} now, lead here: ln -sfn ", other.display()),
             ),
-            "mkdir -p /srv/mc/t/x/at/f && ln -s /home/u/repo /srv/mc/t/x/at/f/tree"
+            (
+                "dangling",
+                There::Link(None),
+                "an administrator can have that path, which leads to a folder that is gone now, lead here: ln -sfn ",
+            ),
+        ] {
+            let path = at(name);
+            assert_eq!(what_is_at(&path), stands, "{name}");
+            let words = advice(&path, &checkout);
+            assert!(words.starts_with(said), "{words}");
+            assert!(words.ends_with(&format!(" {here} {}", path.display())), "{words}");
+            let command = words.rsplit_once(": ").unwrap().1;
+            let ran = Command::new("sh").args(["-c", command]).status().unwrap();
+            assert!(ran.success(), "{command}");
+            assert!(resolves_to(&path, &checkout), "{command}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&other).unwrap().count(),
+            0,
+            "nothing was put into it"
+        );
+        // A folder of its own is nobody's to replace by a link.
+        std::fs::create_dir_all(at("own")).unwrap();
+        assert_eq!(what_is_at(&at("own")), There::Own);
+        assert_eq!(
+            advice(&at("own"), &checkout),
+            format!(
+                "{} would have to be a link to {here}, and it is no link",
+                at("own").display()
+            )
         );
     }
 

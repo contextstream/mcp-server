@@ -2145,10 +2145,14 @@ mod tests {
         store.record("/shop", suite, RanHosted(took), at(36));
         assert!(!store.record("/shop", suite, RunDidNotCount, at(37)));
 
-        // What counted more than a week ago is no reason to try again.
-        let mut store = Store::default();
-        store.record("/shop", suite, RanHosted(took), at(0));
-        assert!(store.record("/shop", suite, RunDidNotCount, at(7 * 24 + 1)));
+        // What counted days ago is reason enough to try again, more than a week ago it is none.
+        for (days, tried_again) in [(1, true), (6, true), (8, false)] {
+            let mut store = Store::default();
+            store.record("/shop", suite, RanHosted(took), at(0));
+            let stays_here = store.record("/shop", suite, RunDidNotCount, at(days * 24 + 1));
+            assert_eq!(stays_here, !tried_again, "{days} days");
+            assert_eq!(known(&store, days * 24 + 2), (!tried_again, None));
+        }
         // A refusal is no run: it is remembered at once as before.
         let mut store = Store::default();
         store.record("/shop", suite, RanHosted(took), at(0));
@@ -2157,6 +2161,119 @@ mod tests {
         // A line too long to name is not remembered, and nobody says that it is.
         let long = "x".repeat(MAX_COMMAND_LEN + 1);
         assert!(!store.record("/shop", &long, RunDidNotCount, at(1)));
+    }
+
+    /// What the store keeps of random histories against the histories themselves, read by the
+    /// rules' own words: three checkouts of one repository and one of another run one command.
+    #[test]
+    fn what_is_kept_of_a_history_says_what_the_whole_history_says() {
+        use Outcome::{HostRefused, RanHere, RanHosted, RunDidNotCount};
+        const HOUR: u64 = 3600;
+        const DAY: u64 = 24 * HOUR;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for (file, text) in [
+            ("main/.git/HEAD", "ref: refs/heads/main\n"),
+            ("other/.git/HEAD", "ref: refs/heads/main\n"),
+            ("main/.git/worktrees/one/commondir", "../..\n"),
+            ("main/.git/worktrees/two/commondir", "../..\n"),
+            ("one/.git", "gitdir: ../main/.git/worktrees/one\n"),
+            ("two/.git", "gitdir: ../main/.git/worktrees/two\n"),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let checkouts = ["main", "one", "two", "other"].map(|name| checkout_key(&root.join(name)));
+        let start = SystemTime::now();
+
+        // Whether `history` of one checkout has a run there that counts at `now`: within the week,
+        // and none that did not count came after it.
+        type History = Vec<(u64, Outcome)>;
+        let counted = |history: &[(u64, Outcome)], now: u64| {
+            history
+                .iter()
+                .rev()
+                .find(|(_, outcome)| matches!(outcome, RanHosted(_) | RunDidNotCount))
+                .is_some_and(|(at, outcome)| *outcome != RunDidNotCount && now - at <= 7 * DAY)
+        };
+        // Whether the command stays in its checkout: within the day the service refused it, or a
+        // run there did not count and none counted before it, and none has counted since.
+        let stays = |history: &[(u64, Outcome)], now: u64| {
+            let since = history
+                .iter()
+                .rposition(|(_, outcome)| matches!(outcome, RanHosted(_)))
+                .map_or(0, |last| last + 1);
+            (since..history.len()).any(|index| {
+                let (at, outcome) = history[index];
+                let says_so = match outcome {
+                    HostRefused => true,
+                    RunDidNotCount => !counted(&history[..index], at),
+                    _ => false,
+                };
+                says_so && now - at <= DAY
+            })
+        };
+
+        let mut seen = [0_u32; 4];
+        for seed in 1..=300_u64 {
+            // xorshift: the same histories every time.
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |most: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) % most
+            };
+            let mut store = Store::default();
+            let mut histories: [History; 4] = Default::default();
+            let mut now = 0;
+            for step in 0..40 {
+                now += [0, HOUR, 5 * HOUR, 30 * HOUR, 4 * DAY][below(5) as usize];
+                let at = below(4) as usize;
+                let took = Duration::from_secs(1 + below(300));
+                let outcome = [
+                    RanHere(took),
+                    RanHosted(took),
+                    HostRefused,
+                    RunDidNotCount,
+                    RunDidNotCount,
+                ][below(5) as usize];
+                let time = start + Duration::from_secs(now);
+                histories[at].push((now, outcome));
+                let kept = store.record(&checkouts[at], "npm test", outcome, time);
+                assert_eq!(
+                    kept,
+                    stays(&histories[at], now),
+                    "{seed}, {step}: {histories:?}"
+                );
+                for (asked, checkout) in checkouts.iter().enumerate() {
+                    let mut known = Evidence::default();
+                    store.fill(&mut known, checkout, "npm test", &[], time);
+                    let own = &histories[asked];
+                    assert_eq!(
+                        (known.refused_lately, known.there.is_some()),
+                        (stays(own, now), counted(own, now)),
+                        "{seed}, {step}, checkout {asked}: {histories:?}"
+                    );
+                    // The first three are one repository's.
+                    let others: Vec<&History> = (0..3)
+                        .filter(|other| asked < 3 && *other != asked)
+                        .map(|other| &histories[other])
+                        .collect();
+                    let elsewhere = others.iter().any(|history| stays(history, now))
+                        && !others.iter().any(|history| counted(history, now));
+                    assert_eq!(
+                        store.refused_elsewhere(checkout, "npm test", time),
+                        elsewhere,
+                        "{seed}, {step}, checkout {asked}: {histories:?}"
+                    );
+                    seen[usize::from(stays(own, now)) + 2 * usize::from(elsewhere)] += 1;
+                }
+            }
+        }
+        // Each answer came up often enough to be worth the walk.
+        assert!(seen.iter().all(|count| *count > 1000), "{seen:?}");
     }
 
     /// Whoever remembers says whether it did: a store that cannot be written keeps nothing here.

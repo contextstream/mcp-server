@@ -1992,6 +1992,13 @@ async fn a_run_that_did_not_count_for_now_is_made_once_more() {
                 last && kept,
                 "{calls}, {at}: {said}"
             );
+            let receipt = std::fs::read(cli.cache_file("remote-run-receipt-")).unwrap();
+            let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+            assert_eq!(
+                receipt["kept_here"] == true,
+                last && kept,
+                "{calls}, {at}: {receipt}"
+            );
             change_times(&cli, slow_here);
         }
         let path = std::env::var_os("PATH").unwrap();
@@ -2078,22 +2085,41 @@ async fn a_run_that_did_not_count_changes_nothing_for_whoever_wants_it_there() {
     assert_local(&cli.run_command(&[], CHECK).output().await.unwrap());
     assert_eq!(sent.lock().unwrap().len(), 2);
 
-    let (worker_url, _) = scripted_worker(vec![needs(), needs()]).await;
+    // A refusal about the command itself, without a run, says the same of the next call.
+    let refused = json!({"type": "result", "ran": false, "exit": 2,
+        "refused": "this gateway does not run that command"});
+    let (worker_url, _) = scripted_worker(vec![vec![json_frame(refused)]]).await;
     let (api, sent) = queue_api(worker_url).await;
     let cli = Cli::new(api);
-    for call in 1..=2 {
-        let ran = cli
-            .run_command(&[], CHECK)
-            .env(command_hints::ENV_SWITCH, "always")
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&ran.stdout), SHOWN_BOTH);
-        assert!(
-            stderr_lines(&ran).contains(&HERE_INSTEAD.to_string()),
-            "{ran:?}"
-        );
-        assert_eq!(sent.lock().unwrap().len(), call);
+    let there = cli
+        .run_command(&["--remote-only"], CHECK)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(there.status.code(), Some(78), "{there:?}");
+    assert_local(&cli.run_command(&[], CHECK).output().await.unwrap());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // Forced by the environment, or by the line itself (named, as no hint takes a line that begins with a variable).
+    let forced_line = format!("{}=always {CHECK}", command_hints::ENV_SWITCH);
+    for (options, line, in_env) in [
+        (&[][..], CHECK, Some("always")),
+        (&["--tool", "check"][..], forced_line.as_str(), None),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![needs(), needs()]).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        for call in 1..=2 {
+            let mut run = cli.run_command(options, line);
+            run.envs(in_env.map(|value| (command_hints::ENV_SWITCH, value)));
+            let ran = run.output().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), SHOWN_BOTH, "{line}");
+            assert!(
+                stderr_lines(&ran).contains(&HERE_INSTEAD.to_string()),
+                "{ran:?}"
+            );
+            assert_eq!(sent.lock().unwrap().len(), call, "{line}");
+        }
     }
 }
 

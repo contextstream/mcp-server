@@ -212,12 +212,14 @@ service did not run. Ctrl-C stops the remote run at once.
 about it. `contextstream-mcp -v run -- <command>` says why a command runs
 locally, for example
 `contextstream: running it here: its last run took 3.1 s here`. The times are
-in `~/.contextstream/check-times.json`, for each checkout. A check typed after a
-`cd` is the checkout's it runs in, not your session's:
+in `~/.contextstream/check-times.json`, for each checkout and the folder in it
+that the check runs in: `npm test` in two packages is two checks. A check typed
+after a `cd` is the checkout's it runs in, not your session's:
 `cd ../other && npx tsc --noEmit` is judged by what is known of `../other`. In a
 checkout with no time for a check or one like it, such as a new worktree, the
-times of the repository's other checkouts count: a check that took more than 20
-seconds in one of them runs remotely from the start. A local run that ends
+times of the repository's other checkouts count, also of worktrees you have
+removed: a check that took more than 20 seconds in one of them runs remotely
+from the start. A local run that ends
 within 20 seconds with 75, 78, 126 or 127 leaves no time: a wrapper turned the
 command away or its program wasn't found, so how long that took says nothing
 about the check.
@@ -228,11 +230,12 @@ written, or a test needs what only your machine has, such as a database on
 machine, and `run` remembers it for a day, so it isn't sent again each time.
 The line before the first local run says so:
 `contextstream: running it here instead (...); for the next day it runs here right away`.
-The repository's other checkouts go by it too, unless a remote run of the
-command counted in one of them within the last week. In a checkout where one
-did, the first run that doesn't count may have been a slip, and the command is
-sent once more. A busy machine or one that ran out of memory is no reason to
-stay: the next call asks again. So does `--remote-only`, whatever is remembered.
+The repository's other checkouts go by it too, also worktrees you make later.
+One run that doesn't count says less when others did within the last week:
+`run` may then send the command once more first, and a checkout that had such a
+run of its own isn't held back by the others. A busy machine or one that ran out
+of memory is no reason to stay: the next call asks again. So does
+`--remote-only`, whatever is remembered.
 
 A build that runs remotely leaves its files there. Its output and exit status
 come back, `dist/` doesn't, and the last line says so:

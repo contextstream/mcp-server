@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mcp_client::check_routing::{self, Outcome, Route};
+use mcp_client::check_routing::{self, Outcome, Route, Why};
 use mcp_client::checkout_snapshot::SnapshotError;
 use mcp_client::command_hints::{self, CachedTool};
 use mcp_client::frames::{self, Delivery, Event};
@@ -302,20 +302,24 @@ pub async fn run_with(tool: Option<String>, command: String, options: RunOptions
     // A command typed with no tool named (`contextstream-mcp run -- cmd`, as
     // editors without the rewriting hook are told to write it) goes where the
     // evidence says. One that names its tool was routed already: by the hook,
-    // or by the person.
+    // or by the person. It too stays here where the last try found that the
+    // service cannot do it, as `run` then said it would.
     // With the switch off nothing is asked and nothing is kept.
     let off = command_hints::off_in_env() || command_hints::off_in_command(&command);
     // The local queue wrappers the person named: none unless named. Once a
     // tool's hints are read, those that apply to this line (see `try_remote`).
     let mut wrappers = check_routing::queue_wrappers_in_env();
     // Asked never to run here, the service is asked whatever the evidence says.
-    if tool.is_none() && !off && !options.remote_only {
+    if !off && !options.remote_only {
         let evidence = check_routing::evidence(&command, &wrappers, &cwd);
-        if let Route::Here(why) = check_routing::decide(&evidence) {
-            if options.verbose {
-                write_stderr_line(&here_line(&why.words(&evidence)));
+        match check_routing::decide(&evidence) {
+            Route::Here(why) if tool.is_none() || why == Why::HostRefusedIt => {
+                if options.verbose {
+                    write_stderr_line(&here_line(&why.words(&evidence)));
+                }
+                return run_here_timed(&command, &cwd);
             }
-            return run_here_timed(&command, &cwd);
+            _ => {}
         }
     }
     let started = Instant::now();

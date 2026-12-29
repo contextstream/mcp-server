@@ -17,11 +17,11 @@
 //! 4. the host refused this command for a reason about the command itself
 //!    (the gateway does not take it as written, or its tree stood in the
 //!    way) in the last day, or ran it and could not stand by the run, for a
-//!    reason that will still be there the next time: here. The same where
-//!    that was in another checkout of the repository, as long as no run there
-//!    has counted in any of them within a week. A busy machine, none to be
-//!    had or the host's own trouble is not remembered, and the next call asks
-//!    again;
+//!    reason that will still be there the next time: here. The same where the
+//!    repository's checkouts say so together ([`Store::refused_elsewhere`])
+//!    and no run there of this one's own has counted within a week. A busy
+//!    machine, none to be had or the host's own trouble is not remembered, and
+//!    the next call asks again;
 //! 5. this command was timed in both places: where it was faster;
 //! 6. timed here only: here when it took at most [`FAST_HERE`], else there;
 //! 7. timed there only: here when it was small there and the build cache
@@ -38,6 +38,11 @@
 //! Times are kept per checkout in `~/.contextstream/check-times.json`: the
 //! wall time of the last run here and of the last hosted run (never one the
 //! host answered from its cache). An entry older than a week is not evidence.
+//! A command is named as it would be typed at the checkout's top: `npm test`
+//! in `packages/db` is another check than in `packages/ui`. What happens in
+//! any checkout is also kept once for the whole repository, named by its git
+//! folder, for the worktrees to come: agents make one for each task and remove
+//! it afterwards.
 //! A command that ended here in a moment, with a status that says it did not
 //! get to run, leaves no time ([`tells_how_long`]): that moment is not how long
 //! the check takes.
@@ -45,7 +50,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -65,9 +70,12 @@ const REFUSAL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 const WARM_CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const STORE_FILE: &str = "check-times.json";
 const STORE_VERSION: u32 = 1;
-const MAX_CHECKOUTS: usize = 64;
+/// How many checkouts are kept, each repository counting as one more.
+const MAX_CHECKOUTS: usize = 256;
 const MAX_COMMANDS_PER_CHECKOUT: usize = 256;
 const MAX_COMMAND_LEN: usize = 2048;
+/// How long a process waits for another one that is writing the store, which takes it a moment.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// Commands that rewrite or list files by their formatting. They take a
 /// moment here and need this machine's files as they are right now.
@@ -190,14 +198,10 @@ pub fn forced_in_command(command: &str) -> bool {
     })
 }
 
-/// The check inside a line a hosted tool takes whole: what follows a leading
-/// `cd <folder> &&`, up to the first pipe, redirection or separator. Returns
-/// the folder, if the line changes to one, and the check. Only the check's
-/// first words are read from it (its program, its subcommand), so a `|`
-/// inside a quoted argument cutting it short does no harm.
-pub fn check_of(line: &str) -> (Option<&str>, &str) {
+/// The folder a line changes to first (`cd <folder> &&`), if it does, and the rest of the line.
+fn folder_of(line: &str) -> (Option<&str>, &str) {
     let line = line.trim();
-    let (folder, rest) = match line
+    match line
         .strip_prefix("cd ")
         .and_then(|after| after.split_once("&&"))
     {
@@ -207,7 +211,16 @@ pub fn check_of(line: &str) -> (Option<&str>, &str) {
             (Some(folder.trim()), rest.trim_start())
         }
         _ => (None, line),
-    };
+    }
+}
+
+/// The check inside a line a hosted tool takes whole: what follows a leading
+/// `cd <folder> &&`, up to the first pipe, redirection or separator. Returns
+/// the folder, if the line changes to one, and the check. Only the check's
+/// first words are read from it (its program, its subcommand), so a `|`
+/// inside a quoted argument cutting it short does no harm.
+pub fn check_of(line: &str) -> (Option<&str>, &str) {
+    let (folder, rest) = folder_of(line);
     let end = rest.find(['|', '>', '<', ';', '&']).unwrap_or(rest.len());
     let mut check = rest[..end].trim_end();
     // `2>&1`: the descriptor's digit belongs to the redirection.
@@ -508,7 +521,7 @@ pub struct Evidence {
     /// The host refused this command, for a reason about the command itself, lately, or did not
     /// stand by its run of it ([`Outcome::RunDidNotCount`]).
     pub refused_lately: bool,
-    /// The same in another checkout of the repository ([`Store::refused_elsewhere`]).
+    /// The same of the repository's checkouts together ([`Store::refused_elsewhere`]).
     pub refused_elsewhere: bool,
     /// The last run of this command here.
     pub here: Option<Duration>,
@@ -557,7 +570,7 @@ impl Why {
             Why::HostRefusedIt => {
                 let place = match evidence.refused_lately {
                     true => "",
-                    false => "in another checkout of the repository, ",
+                    false => "in one of the repository's checkouts, ",
                 };
                 format!(
                     "{place}the service refused this command within the last day, or its run there did not count"
@@ -679,16 +692,51 @@ struct Timing {
 }
 
 impl Timing {
-    fn touched_at(&self) -> u64 {
+    /// How long ago the newest thing kept here was, by this clock: one that lies ahead was kept
+    /// by a clock that was wrong, and is as far away as one that far back.
+    fn age(&self, now: u64) -> u64 {
         [self.here_at, self.there_at, self.refused_at]
             .into_iter()
             .flatten()
-            .max()
-            .unwrap_or(0)
+            .map(|at| now.abs_diff(at))
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    fn keep(&mut self, outcome: Outcome, now: u64) {
+        let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        match outcome {
+            Outcome::RanHere(elapsed) => {
+                self.here_ms = Some(millis(elapsed));
+                self.here_at = Some(now);
+            }
+            Outcome::RanHosted(elapsed) => {
+                self.there_ms = Some(millis(elapsed));
+                self.there_at = Some(now);
+                self.refused_at = None;
+            }
+            Outcome::HostRefused => self.refused_at = Some(now),
+            // A run there counted within the week, so this one may have been a slip (a test that
+            // reached for the network once): only that run is forgotten, and the command is sent
+            // once more. Another one that does not count finds nothing to forget.
+            Outcome::RunDidNotCount if self.counted_there(now) => {
+                self.there_ms = None;
+                self.there_at = None;
+            }
+            Outcome::RunDidNotCount => self.refused_at = Some(now),
+        }
+    }
+
+    fn refused(&self, now: u64) -> bool {
+        fresh(self.refused_at, REFUSAL_MAX_AGE, now)
+    }
+
+    fn counted_there(&self, now: u64) -> bool {
+        fresh(self.there_at, EVIDENCE_MAX_AGE, now)
     }
 }
 
-/// The timings of every checkout on this machine.
+/// The timings of every checkout on this machine, and of every repository, by its git folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
@@ -703,8 +751,10 @@ pub(crate) fn unix_secs(now: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether `at` is at most `max_age` away from `now`. A time further ahead than that was kept by a
+/// clock that was wrong: it would be evidence until the right one had come to it.
 fn fresh(at: Option<u64>, max_age: Duration, now: u64) -> bool {
-    at.is_some_and(|at| now.saturating_sub(at) <= max_age.as_secs())
+    at.is_some_and(|at| now.abs_diff(at) <= max_age.as_secs())
 }
 
 /// A command as the store names it: trimmed, its runs of blanks made one.
@@ -724,6 +774,37 @@ pub fn checkout_key(cwd: &Path) -> String {
         .unwrap_or(folder.as_path())
         .to_string_lossy()
         .into_owned()
+}
+
+/// The repository of a checkout as the store names it: the one git folder that all its worktrees
+/// share, which stays when one of them is removed.
+fn repository_key(checkout: &str) -> Option<String> {
+    repository_of(Path::new(checkout)).map(|folder| folder.to_string_lossy().into_owned())
+}
+
+/// A check as the store names it: the checkout it runs in, and its line as it would be typed at
+/// the top of that one. The packages of a repository have the same words for checks of their own:
+/// `npm test` in `packages/db` is `cd packages/db && npm test`.
+pub fn check_key(cwd: &Path, command: &str) -> (String, String) {
+    let (folder, line) = folder_of(command);
+    let run_in = folder.map_or_else(|| cwd.to_path_buf(), |folder| cwd.join(folder));
+    let checkout = checkout_key(&run_in);
+    let run_in = run_in.canonicalize().unwrap_or(run_in);
+    // A folder is one word here, as `folder_of` reads it.
+    let below: Vec<String> = run_in
+        .strip_prefix(&checkout)
+        .unwrap_or(Path::new(""))
+        .iter()
+        .map(|part| {
+            part.to_string_lossy()
+                .replace(|ch: char| ch.is_whitespace() || ch == '&', "?")
+        })
+        .collect();
+    let line = match below.is_empty() {
+        true => line.to_string(),
+        false => format!("cd {} && {line}", below.join("/")),
+    };
+    (checkout, line)
 }
 
 /// What happened to a command, to remember.
@@ -755,8 +836,9 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Remember `outcome` for `command` in `checkout`. Whether the command now stays here for a
-    /// day, for the host refused it or its run there did not count.
+    /// Remember `outcome` for `command` in `checkout` ([`check_key`]), and for its repository.
+    /// Whether the command now stays here for a day, for the host refused it or its run there did
+    /// not count.
     pub fn record(
         &mut self,
         checkout: &str,
@@ -769,35 +851,38 @@ impl Store {
         };
         let now = unix_secs(now);
         self.version = STORE_VERSION;
-        let commands = self.checkouts.entry(checkout.to_string()).or_default();
-        let timing = commands.entry(key).or_default();
-        let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        match outcome {
-            Outcome::RanHere(elapsed) => {
-                timing.here_ms = Some(millis(elapsed));
-                timing.here_at = Some(now);
-            }
-            Outcome::RanHosted(elapsed) => {
-                timing.there_ms = Some(millis(elapsed));
-                timing.there_at = Some(now);
-                timing.refused_at = None;
-            }
-            Outcome::HostRefused => timing.refused_at = Some(now),
-            // A run there counted within the week, so this one may have been a slip (a test that
-            // reached for the network once): only that run is forgotten, and the command is sent
-            // once more. Another one that does not count finds nothing to forget.
-            Outcome::RunDidNotCount if fresh(timing.there_at, EVIDENCE_MAX_AGE, now) => {
-                timing.there_ms = None;
-                timing.there_at = None;
-            }
-            Outcome::RunDidNotCount => timing.refused_at = Some(now),
+        self.keep(checkout, &key, outcome, now);
+        let repository = repository_key(checkout);
+        if let Some(repository) = &repository {
+            // What is refused in one checkout may be for what is in that one alone: to the
+            // others it says no more than a run that did not count.
+            let outcome = match outcome {
+                Outcome::HostRefused => Outcome::RunDidNotCount,
+                other => other,
+            };
+            self.keep(repository, &key, outcome, now);
         }
-        let stays_here = fresh(timing.refused_at, REFUSAL_MAX_AGE, now);
-        // Bounded: the entries touched longest ago go first.
+        let of = |place: &str| self.checkouts.get(place)?.get(&key);
+        let own = of(checkout);
+        own.is_some_and(|timing| timing.refused(now))
+            || !own.is_some_and(|timing| timing.counted_there(now))
+                && repository
+                    .and_then(|repository| of(&repository))
+                    .is_some_and(|timing| timing.refused(now))
+    }
+
+    /// Keep `outcome` for a command of `place`, a checkout or a repository. Bounded: what was
+    /// touched longest ago goes first.
+    fn keep(&mut self, place: &str, key: &str, outcome: Outcome, now: u64) {
+        let commands = self.checkouts.entry(place.to_string()).or_default();
+        commands
+            .entry(key.to_string())
+            .or_default()
+            .keep(outcome, now);
         while commands.len() > MAX_COMMANDS_PER_CHECKOUT {
             let Some(oldest) = commands
                 .iter()
-                .min_by_key(|(_, timing)| timing.touched_at())
+                .max_by_key(|(_, timing)| timing.age(now))
                 .map(|(key, _)| key.clone())
             else {
                 break;
@@ -808,16 +893,13 @@ impl Store {
             let Some(oldest) = self
                 .checkouts
                 .iter()
-                .min_by_key(|(_, commands)| {
-                    commands.values().map(Timing::touched_at).max().unwrap_or(0)
-                })
+                .max_by_key(|(_, commands)| commands.values().map(|timing| timing.age(now)).min())
                 .map(|(key, _)| key.clone())
             else {
                 break;
             };
             self.checkouts.remove(&oldest);
         }
-        stays_here
     }
 
     /// What the store knows of `command` in `checkout`: its own times, its
@@ -846,7 +928,7 @@ impl Store {
                 .there_ms
                 .filter(|_| recent(timing.there_at))
                 .map(Duration::from_millis);
-            evidence.refused_lately = fresh(timing.refused_at, REFUSAL_MAX_AGE, now);
+            evidence.refused_lately = timing.refused(now);
         }
         let Some(own_family) = family(behind_queue_wrapper(command, wrappers)) else {
             return;
@@ -868,44 +950,23 @@ impl Store {
         evidence.family_there = slowest_there.map(Duration::from_millis);
     }
 
-    /// Whether the other checkouts of the repository say that the host cannot do `command`: it
-    /// refused it, or its run there did not count, in one of them within the last day, and in
-    /// none of them has a run there counted within a week. What a check needs, its repository's
-    /// other checkouts need too, and agents work in many of them. Ask only for a checkout that
-    /// has no run there of its own.
+    /// Whether the checkouts of the repository say together that the host cannot do `command`:
+    /// within the last day it refused it, or did not stand by a run of it, in any of them, and that
+    /// was the second time in a row, or none of their runs there had counted within a week. What a
+    /// check needs, the repository's other checkouts need too, and agents work in many of them. Ask
+    /// only for a checkout that has no run there of its own.
     pub fn refused_elsewhere(&self, checkout: &str, command: &str, now: SystemTime) -> bool {
-        let now = unix_secs(now);
-        let Some(key) = command_key(command) else {
-            return false;
+        let known = || {
+            let key = command_key(command)?;
+            self.checkouts.get(&repository_key(checkout)?)?.get(&key)
         };
-        let refused = |timing: &Timing| fresh(timing.refused_at, REFUSAL_MAX_AGE, now);
-        let others: Vec<(&str, &Timing)> = self
-            .checkouts
-            .iter()
-            .filter(|(other, _)| other.as_str() != checkout)
-            .filter_map(|(other, commands)| Some((other.as_str(), commands.get(&key)?)))
-            .collect();
-        // Git's files are read only where one of them was refused it.
-        if !others.iter().any(|(_, timing)| refused(timing)) {
-            return false;
-        }
-        let Some(repository) = repository_of(Path::new(checkout)) else {
-            return false;
-        };
-        let of_it: Vec<&Timing> = others
-            .into_iter()
-            .filter(|(other, _)| repository_of(Path::new(other)).as_ref() == Some(&repository))
-            .map(|(_, timing)| timing)
-            .collect();
-        of_it.iter().any(|timing| refused(timing))
-            && !of_it
-                .iter()
-                .any(|timing| fresh(timing.there_at, EVIDENCE_MAX_AGE, now))
+        known().is_some_and(|timing| timing.refused(unix_secs(now)))
     }
 
     /// How long `command`, which `checkout` knows nothing of, took in the other checkouts of the
-    /// same repository: the slowest recent run in any of them, here or on the hosted runner; of
-    /// a command of its family where none has run it. `None` where they know nothing either.
+    /// same repository: the slowest recent run in any of them, also in one that is gone since, here
+    /// or on the hosted runner; of a command of its family where none has run it. `None` where they
+    /// know nothing either.
     pub fn elsewhere(
         &self,
         checkout: &str,
@@ -939,7 +1000,8 @@ impl Store {
             // Git's files are read only for a checkout that knows something.
             if of_familys.is_none()
                 || other == checkout
-                || repository_of(Path::new(other)).as_ref() != Some(&repository)
+                || Path::new(other) != repository
+                    && repository_of(Path::new(other)).as_ref() != Some(&repository)
             {
                 continue;
             }
@@ -1002,6 +1064,29 @@ pub fn tells_how_long(exit: Option<i32>, took: Duration) -> bool {
     took > FAST_HERE || !exit.is_some_and(did_not_run)
 }
 
+/// The turn of this process to read the store at `path`, change it and write it: another one that
+/// ends at the same moment would write back what it had read before. `None` where it cannot be had
+/// (a file system without locks): what the other writes at that moment may then be lost.
+fn turn_at(path: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    // A file beside the store, which is replaced as a whole each time.
+    let turn = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .ok()?;
+    let started = Instant::now();
+    while let Err(error) = fs2::FileExt::try_lock_exclusive(&turn) {
+        let held = error.raw_os_error() == fs2::lock_contended_error().raw_os_error();
+        if !held || started.elapsed() >= LOCK_WAIT {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Some(turn)
+}
+
 /// Remember `outcome` for `command` run in `cwd`. Best effort: a store that
 /// cannot be written loses one timing, nothing else. Whether the command now
 /// stays here for a day ([`Store::record`]).
@@ -1017,8 +1102,10 @@ pub fn remember_at(
     outcome: Outcome,
     now: SystemTime,
 ) -> bool {
+    let (checkout, line) = check_key(cwd, command);
+    let _turn = turn_at(path);
     let mut store = Store::read(path);
-    let stays_here = store.record(&checkout_key(cwd), command, outcome, now);
+    let stays_here = store.record(&checkout, &line, outcome, now);
     store.write(path).is_ok() && stays_here
 }
 
@@ -1074,11 +1161,11 @@ pub fn evidence_with(
         warm_cache: warm_cache(check, run_in, home, env, now),
         ..Evidence::default()
     };
-    let checkout = checkout_key(cwd);
-    store.fill(&mut evidence, &checkout, command, wrappers, now);
+    let (checkout, line) = check_key(cwd, command);
+    store.fill(&mut evidence, &checkout, &line, wrappers, now);
     evidence.refused_elsewhere = !evidence.refused_lately
         && evidence.there.is_none()
-        && store.refused_elsewhere(&checkout, command, now);
+        && store.refused_elsewhere(&checkout, &line, now);
     let nothing_known = [
         evidence.here,
         evidence.there,
@@ -1088,7 +1175,7 @@ pub fn evidence_with(
     .iter()
     .all(Option::is_none);
     if nothing_known && evidence.warm_cache == Some(true) {
-        evidence.elsewhere = store.elsewhere(&checkout, command, wrappers, now);
+        evidence.elsewhere = store.elsewhere(&checkout, &line, wrappers, now);
     }
     evidence
 }
@@ -1992,17 +2079,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("models/git")).unwrap();
+        std::fs::create_dir_all(repo.join("models")).unwrap();
         let other = temp.path().join("other");
         std::fs::create_dir_all(other.join(".git")).unwrap();
         let path = temp.path().join("state").join(STORE_FILE);
         let now = SystemTime::now();
         let unit = "go test ./models/git/ -run TestBranch -count=1";
 
-        // Timed from a subfolder, read from the root: one checkout.
         remember_at(
             &path,
-            &repo.join("models/git"),
+            &repo,
             "go  test ./models/git/   -run TestBranch -count=1",
             Outcome::RanHere(Duration::from_millis(2300)),
             now,
@@ -2029,6 +2115,13 @@ mod tests {
         assert_eq!(evidence.there, Some(Duration::from_millis(3700)));
         assert!(!evidence.refused_lately);
         assert_eq!(evidence.family_here, Some(Duration::from_millis(2300)));
+
+        // The same words in another folder are another check, of the same checkout and family.
+        let mut below = Evidence::default();
+        let (checkout, line) = check_key(&repo.join("models"), unit);
+        store.fill(&mut below, &checkout, &line, &[], now);
+        assert_eq!((below.here, below.there), (None, None));
+        assert_eq!(below.family_here, Some(Duration::from_millis(2300)));
 
         // A command not yet timed takes its family's evidence.
         let mut new = Evidence::default();
@@ -2163,32 +2256,36 @@ mod tests {
         assert!(!store.record("/shop", &long, RunDidNotCount, at(1)));
     }
 
+    /// Files as git lays out a repository at `root/main`, another one at `root/other`, and linked
+    /// worktrees of the first.
+    fn repositories(root: &Path) {
+        for name in ["main", "other"] {
+            std::fs::create_dir_all(root.join(name).join(".git")).unwrap();
+            std::fs::write(root.join(name).join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+    }
+
+    fn worktree(root: &Path, name: &str) -> PathBuf {
+        let own = format!("main/.git/worktrees/{name}");
+        std::fs::create_dir_all(root.join(&own)).unwrap();
+        std::fs::write(root.join(&own).join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join(".git"), format!("gitdir: ../{own}\n")).unwrap();
+        root.join(name)
+    }
+
     /// What the store keeps of random histories against the histories themselves, read by the
-    /// rules' own words: three checkouts of one repository and one of another run one command.
+    /// rules' own words: three checkouts of one repository, two of them removed for a new one now
+    /// and then, and one of another run one command in the same folder.
     #[test]
     fn what_is_kept_of_a_history_says_what_the_whole_history_says() {
         use Outcome::{HostRefused, RanHere, RanHosted, RunDidNotCount};
         const HOUR: u64 = 3600;
         const DAY: u64 = 24 * HOUR;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        for (file, text) in [
-            ("main/.git/HEAD", "ref: refs/heads/main\n"),
-            ("other/.git/HEAD", "ref: refs/heads/main\n"),
-            ("main/.git/worktrees/one/commondir", "../..\n"),
-            ("main/.git/worktrees/two/commondir", "../..\n"),
-            ("one/.git", "gitdir: ../main/.git/worktrees/one\n"),
-            ("two/.git", "gitdir: ../main/.git/worktrees/two\n"),
-        ] {
-            let path = root.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-        let checkouts = ["main", "one", "two", "other"].map(|name| checkout_key(&root.join(name)));
         let start = SystemTime::now();
 
-        // Whether `history` of one checkout has a run there that counts at `now`: within the week,
-        // and none that did not count came after it.
+        // Whether `history` has a run there that counts at `now`: within the week, and none that
+        // did not count came after it.
         type History = Vec<(u64, Outcome)>;
         let counted = |history: &[(u64, Outcome)], now: u64| {
             history
@@ -2197,8 +2294,8 @@ mod tests {
                 .find(|(_, outcome)| matches!(outcome, RanHosted(_) | RunDidNotCount))
                 .is_some_and(|(at, outcome)| *outcome != RunDidNotCount && now - at <= 7 * DAY)
         };
-        // Whether the command stays in its checkout: within the day the service refused it, or a
-        // run there did not count and none counted before it, and none has counted since.
+        // Whether it keeps the command here: within the day the service refused it, or a run there
+        // did not count and none counted before it, and none has counted since.
         let stays = |history: &[(u64, Outcome)], now: u64| {
             let since = history
                 .iter()
@@ -2217,6 +2314,15 @@ mod tests {
 
         let mut seen = [0_u32; 4];
         for seed in 1..=300_u64 {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            repositories(&root);
+            let mut checkouts = [
+                root.join("main"),
+                worktree(&root, "one"),
+                worktree(&root, "two"),
+                root.join("other"),
+            ];
             // xorshift: the same histories every time.
             let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut below = |most: u64| {
@@ -2226,11 +2332,19 @@ mod tests {
                 (state >> 11) % most
             };
             let mut store = Store::default();
-            let mut histories: [History; 4] = Default::default();
+            // Each checkout's own, and each repository's.
+            let mut own: [History; 4] = Default::default();
+            let mut together: [History; 2] = Default::default();
             let mut now = 0;
             for step in 0..40 {
                 now += [0, HOUR, 5 * HOUR, 30 * HOUR, 4 * DAY][below(5) as usize];
+                let time = start + Duration::from_secs(now);
                 let at = below(4) as usize;
+                if (1..=2).contains(&at) && below(4) == 0 {
+                    std::fs::remove_dir_all(&checkouts[at]).unwrap();
+                    checkouts[at] = worktree(&root, &format!("{at}-{step}"));
+                    own[at].clear();
+                }
                 let took = Duration::from_secs(1 + below(300));
                 let outcome = [
                     RanHere(took),
@@ -2239,41 +2353,347 @@ mod tests {
                     RunDidNotCount,
                     RunDidNotCount,
                 ][below(5) as usize];
-                let time = start + Duration::from_secs(now);
-                histories[at].push((now, outcome));
-                let kept = store.record(&checkouts[at], "npm test", outcome, time);
-                assert_eq!(
-                    kept,
-                    stays(&histories[at], now),
-                    "{seed}, {step}: {histories:?}"
-                );
-                for (asked, checkout) in checkouts.iter().enumerate() {
-                    let mut known = Evidence::default();
-                    store.fill(&mut known, checkout, "npm test", &[], time);
-                    let own = &histories[asked];
+                own[at].push((now, outcome));
+                // What one checkout is refused says no more to the others than such a run.
+                together[at / 3].push(match outcome {
+                    HostRefused => (now, RunDidNotCount),
+                    outcome => (now, outcome),
+                });
+                let (checkout, line) = check_key(&checkouts[at].join("web"), "npm test");
+                let kept = store.record(&checkout, &line, outcome, time);
+                for asked in 0..4 {
+                    let known = evidence_with(
+                        &store,
+                        "npm test",
+                        &[],
+                        &checkouts[asked].join("web"),
+                        None,
+                        None,
+                        |_| None,
+                        false,
+                        time,
+                    );
+                    let itself = (stays(&own[asked], now), counted(&own[asked], now));
                     assert_eq!(
                         (known.refused_lately, known.there.is_some()),
-                        (stays(own, now), counted(own, now)),
-                        "{seed}, {step}, checkout {asked}: {histories:?}"
+                        itself,
+                        "{seed}, {step}, checkout {asked}: {own:?}"
                     );
-                    // The first three are one repository's.
-                    let others: Vec<&History> = (0..3)
-                        .filter(|other| asked < 3 && *other != asked)
-                        .map(|other| &histories[other])
-                        .collect();
-                    let elsewhere = others.iter().any(|history| stays(history, now))
-                        && !others.iter().any(|history| counted(history, now));
+                    // The others are asked where its own runs there say nothing.
+                    let all = stays(&together[asked / 3], now);
                     assert_eq!(
-                        store.refused_elsewhere(checkout, "npm test", time),
-                        elsewhere,
-                        "{seed}, {step}, checkout {asked}: {histories:?}"
+                        known.refused_elsewhere,
+                        itself == (false, false) && all,
+                        "{seed}, {step}, checkout {asked}: {together:?}"
                     );
-                    seen[usize::from(stays(own, now)) + 2 * usize::from(elsewhere)] += 1;
+                    if asked == at {
+                        // What whoever ran it is told is what the next call goes by.
+                        assert_eq!(kept, itself.0 || !itself.1 && all, "{seed}, {step}");
+                    }
+                    seen[usize::from(itself.0) + 2 * usize::from(all)] += 1;
                 }
             }
         }
         // Each answer came up often enough to be worth the walk.
         assert!(seen.iter().all(|count| *count > 1000), "{seen:?}");
+    }
+
+    /// The packages of a repository have the same words for checks of their own. One that needs a
+    /// database here kept the other's off the service, and each good run of the other took its
+    /// next one that did not count for a slip.
+    #[test]
+    fn a_check_is_named_by_the_folder_it_runs_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        repositories(&root);
+        let (main, other) = (root.join("main"), root.join("other"));
+        for folder in ["packages/db", "packages/my app & more", "packages/ui/src"] {
+            std::fs::create_dir_all(main.join(folder)).unwrap();
+        }
+        let of = |checkout: &Path, line: &str| (checkout_key(checkout), line.to_string());
+        for (folder, typed, named) in [
+            ("", "npm test", "npm test"),
+            ("packages/db", "npm test", "cd packages/db && npm test"),
+            (
+                "",
+                "cd packages/db && npm test",
+                "cd packages/db && npm test",
+            ),
+            (
+                "",
+                " cd ./packages/db/ &&npm test ",
+                "cd packages/db && npm test",
+            ),
+            (
+                "packages/ui",
+                "cd ../db && npm test",
+                "cd packages/db && npm test",
+            ),
+            ("packages/db", "cd ../.. && npm test", "npm test"),
+            (
+                "packages",
+                "cd ui/src && npm test | tail -5",
+                "cd packages/ui/src && npm test | tail -5",
+            ),
+            // As one word, so that what it runs is read from the line as from any other.
+            (
+                "packages/my app & more",
+                "npm test",
+                "cd packages/my?app???more && npm test",
+            ),
+            // A folder that is not there, and one that only the shell can name.
+            (
+                "",
+                "cd packages/no && npm test",
+                "cd packages/no && npm test",
+            ),
+            (
+                "packages",
+                "cd $HERE && npm test",
+                "cd packages/$HERE && npm test",
+            ),
+            (
+                "packages",
+                "cd 'a b' && npm test",
+                "cd packages && cd 'a b' && npm test",
+            ),
+        ] {
+            assert_eq!(
+                check_key(&main.join(folder), typed),
+                of(&main, named),
+                "{folder}: {typed}"
+            );
+        }
+        assert_eq!(
+            family("cd packages/my?app???more && npm test").as_deref(),
+            Some("npm test")
+        );
+        // One that changes to another checkout is that one's; outside of any, the folder's.
+        assert_eq!(
+            check_key(&main, "cd ../other && npm test"),
+            of(&other, "npm test")
+        );
+        assert_eq!(check_key(&root, "npm test"), of(&root, "npm test"));
+
+        let path = root.join(STORE_FILE);
+        let now = SystemTime::now();
+        let known = |folder: &str| {
+            let store = Store::read(&path);
+            let evidence = evidence_with(
+                &store,
+                "npm test",
+                &[],
+                &main.join(folder),
+                None,
+                None,
+                |_| None,
+                false,
+                now,
+            );
+            (
+                evidence.refused_lately,
+                evidence.refused_elsewhere,
+                evidence.there.is_some(),
+            )
+        };
+        let run = |folder: &str, outcome| {
+            remember_at(&path, &main.join(folder), "npm test", outcome, now)
+        };
+        for round in 0..3 {
+            assert!(run("packages/db", Outcome::RunDidNotCount), "{round}");
+            assert!(
+                !run("packages/ui", Outcome::RanHosted(FAST_HERE)),
+                "{round}"
+            );
+            assert_eq!(known("packages/db"), (true, false, false), "{round}");
+            assert_eq!(known("packages/ui"), (false, false, true), "{round}");
+            assert_eq!(known(""), (false, false, false), "{round}");
+        }
+
+        // A new worktree asks what the others know of the check of that folder.
+        let next = worktree(&root, "next");
+        std::fs::create_dir(next.join("node_modules")).unwrap();
+        run("packages/db", Outcome::RanHere(FAST_HERE * 4));
+        for (folder, refused, slowest) in [
+            ("packages/db", true, FAST_HERE * 4),
+            ("packages/ui", false, FAST_HERE),
+        ] {
+            let evidence = evidence_with(
+                &Store::read(&path),
+                "npm test",
+                &[],
+                &next.join(folder),
+                None,
+                None,
+                |_| None,
+                false,
+                now,
+            );
+            assert_eq!(
+                (evidence.refused_elsewhere, evidence.elsewhere),
+                (refused, Some(slowest)),
+                "{folder}"
+            );
+        }
+    }
+
+    /// Agents make a worktree for each task and remove it afterwards. What was learned in it went
+    /// with it, so the next one learned it anew: a run there that does not count, for each task.
+    #[test]
+    fn what_a_worktree_learned_stays_when_it_is_removed_or_moved() {
+        use Outcome::{RanHere, RanHosted, RunDidNotCount};
+        let slow = FAST_HERE * 3;
+        let now = SystemTime::now();
+        // What each task's worktree learned, one after the other, and what the next one goes by:
+        // whether the service cannot do it, and how long it took elsewhere.
+        for (tasks, refused, elsewhere) in [
+            (&[][..], false, None),
+            (&[RunDidNotCount][..], true, None),
+            (&[RanHere(slow)][..], false, Some(slow)),
+            (&[RanHosted(slow)][..], false, Some(slow)),
+            (&[RanHosted(slow), RunDidNotCount][..], false, None),
+            (
+                &[RanHosted(slow), RunDidNotCount, RunDidNotCount][..],
+                true,
+                None,
+            ),
+            (&[RunDidNotCount, RanHosted(slow)][..], false, Some(slow)),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            repositories(&root);
+            let mut store = Store::default();
+            for moved in [false, true] {
+                for (index, outcome) in tasks.iter().enumerate() {
+                    let task = worktree(&root, &format!("task-{index}-{moved}"));
+                    store.record(&checkout_key(&task), "npm test", *outcome, now);
+                    match moved {
+                        true => std::fs::rename(&task, root.join(format!("was-{index}"))).unwrap(),
+                        false => std::fs::remove_dir_all(&task).unwrap(),
+                    }
+                }
+                let next = checkout_key(&worktree(&root, &format!("next-{moved}")));
+                assert_eq!(
+                    store.refused_elsewhere(&next, "npm test", now),
+                    refused,
+                    "{tasks:?}"
+                );
+                assert_eq!(
+                    store.elsewhere(&next, "npm test", &[], now),
+                    elsewhere,
+                    "{tasks:?}"
+                );
+                // Another repository learns nothing of it.
+                let other = checkout_key(&root.join("other"));
+                assert!(
+                    !store.refused_elsewhere(&other, "npm test", now),
+                    "{tasks:?}"
+                );
+                assert_eq!(
+                    store.elsewhere(&other, "npm test", &[], now),
+                    None,
+                    "{tasks:?}"
+                );
+                store = Store::default();
+            }
+        }
+    }
+
+    /// A clock that was a year ahead and is set right again: what was kept by it was evidence for
+    /// that year.
+    #[test]
+    fn a_time_that_lies_far_ahead_is_no_evidence_and_the_first_to_go() {
+        const HOUR: u64 = 3600;
+        let now = SystemTime::now();
+        let ahead = |hours: u64| now + Duration::from_secs(hours * HOUR);
+        let hosted = Outcome::RanHosted(FAST_HERE * 2);
+        for (hours, refused, timed) in [
+            (0, true, true),
+            (23, true, true),
+            (25, false, true),
+            (200, false, false),
+            (24 * 365, false, false),
+        ] {
+            let mut store = Store::default();
+            store.record("/shop", "npm test", Outcome::HostRefused, ahead(hours));
+            store.record("/shop", "npm run e2e", hosted, ahead(hours));
+            let mut evidence = Evidence::default();
+            store.fill(&mut evidence, "/shop", "npm test", &[], now);
+            assert_eq!(evidence.refused_lately, refused, "{hours}");
+            store.fill(&mut evidence, "/shop", "npm run e2e", &[], now);
+            assert_eq!(evidence.there.is_some(), timed, "{hours}");
+        }
+        // Full of such times, the store still learns.
+        let mut store = Store::default();
+        for index in 0..MAX_CHECKOUTS {
+            store.record(
+                &format!("/shop-{index}"),
+                "npm test",
+                hosted,
+                ahead(24 * 365),
+            );
+        }
+        for index in 0..MAX_COMMANDS_PER_CHECKOUT {
+            store.record(
+                "/shop-0",
+                &format!("npm run {index}"),
+                hosted,
+                ahead(24 * 365),
+            );
+        }
+        assert!(store.record("/shop-0", "npm test", Outcome::RunDidNotCount, now));
+        assert!(store.record("/new", "npm test", Outcome::RunDidNotCount, now));
+        assert_eq!(store.checkouts.len(), MAX_CHECKOUTS);
+        for checkout in ["/shop-0", "/new"] {
+            let mut evidence = Evidence::default();
+            store.fill(&mut evidence, checkout, "npm test", &[], now);
+            assert!(evidence.refused_lately, "{checkout}");
+        }
+    }
+
+    /// Checks that end at the same moment: each read the store, and the last to write it wrote
+    /// back what it had read, without what the others had learned.
+    #[test]
+    fn what_several_processes_learn_at_the_same_moment_is_all_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state").join(STORE_FILE);
+        let now = SystemTime::now();
+        let ends = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let (path, ends) = (&path, &ends);
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        ends.wait();
+                        let line = format!("npm run check-{index}-{round}");
+                        assert!(remember_at(
+                            path,
+                            Path::new("/shop"),
+                            &line,
+                            Outcome::RunDidNotCount,
+                            now
+                        ));
+                    }
+                });
+            }
+        });
+        assert_eq!(Store::read(&path).checkouts["/shop"].len(), 160);
+
+        // Whoever holds the turn for good keeps nobody from it for long.
+        let held = turn_at(&path).expect("nobody holds it");
+        let waits = Instant::now();
+        assert!(turn_at(&path).is_none());
+        assert!(remember_at(
+            &path,
+            Path::new("/shop"),
+            "npm test",
+            Outcome::HostRefused,
+            now
+        ));
+        assert!(waits.elapsed() < LOCK_WAIT * 20, "{:?}", waits.elapsed());
+        drop(held);
+        assert!(turn_at(&path).is_some());
+        assert_eq!(Store::read(&path).checkouts["/shop"].len(), 161);
     }
 
     /// Whoever remembers says whether it did: a store that cannot be written keeps nothing here.
@@ -2307,7 +2727,7 @@ mod tests {
         };
         for (evidence, words) in [
             (own, "the service refused this command within the last day, or its run there did not count"),
-            (others, "in another checkout of the repository, the service refused this command within the last day, or its run there did not count"),
+            (others, "in one of the repository's checkouts, the service refused this command within the last day, or its run there did not count"),
         ] {
             assert_eq!(decide(&evidence), Route::Here(Why::HostRefusedIt));
             assert_eq!(Why::HostRefusedIt.words(&evidence), words);
@@ -2475,6 +2895,15 @@ mod tests {
                 vec![
                     (&main, tsc, RanHosted(slow), days_ago(8)),
                     (&old, tsc, RunDidNotCount, now),
+                ],
+                refused,
+            ),
+            (
+                "it did in a third one before, and did not count in two since",
+                vec![
+                    (&main, tsc, RanHosted(slow), days_ago(6)),
+                    (&old, tsc, RunDidNotCount, days_ago(5)),
+                    (&main, tsc, RunDidNotCount, now),
                 ],
                 refused,
             ),
@@ -2670,6 +3099,22 @@ mod tests {
             start,
         );
         assert_eq!(store.checkouts["/repo"].len(), MAX_COMMANDS_PER_CHECKOUT);
+
+        // A checkout goes by the last check that ran in it, not by its first.
+        let mut store = Store::default();
+        let mut ran = |checkout: &str, command: &str, seconds: usize| {
+            let time = start + Duration::from_secs(seconds as u64);
+            store.record(checkout, command, Outcome::RanHere(FAST_HERE), time);
+        };
+        ran("/in-use", "go test ./first", 0);
+        for index in 1..MAX_CHECKOUTS {
+            ran(&format!("/repo-{index}"), "go test", index);
+        }
+        ran("/in-use", "go test ./last", MAX_CHECKOUTS);
+        ran("/new", "go test", MAX_CHECKOUTS + 1);
+        assert_eq!(store.checkouts.len(), MAX_CHECKOUTS);
+        assert!(!store.checkouts.contains_key("/repo-1"));
+        assert_eq!(store.checkouts["/in-use"].len(), 2);
     }
 
     #[test]

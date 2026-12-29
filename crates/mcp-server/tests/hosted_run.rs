@@ -1497,7 +1497,7 @@ async fn a_check_a_tool_takes_as_typed_is_sent_as_typed_with_its_program_named_a
 /// A session is in one checkout and types checks of another (`cd <other> && tsc`). What is known of
 /// the session's checkout says nothing about the other's: with its packages installed here and the
 /// other's not, the other's check goes to the hosted runner; the other way round it stays here, and
-/// the time it took is kept for the checkout it ran in.
+/// the time it took is kept for the checkout and the folder it ran in.
 #[tokio::test]
 async fn a_check_typed_after_a_cd_is_judged_and_timed_in_the_checkout_it_runs_in() {
     use std::os::unix::fs::PermissionsExt;
@@ -1561,15 +1561,19 @@ async fn a_check_typed_after_a_cd_is_judged_and_timed_in_the_checkout_it_runs_in
     )
     .unwrap();
     let checkouts = times["checkouts"].as_object().unwrap();
+    let (checkout, repository) = (
+        other.display().to_string(),
+        other.join(".git").display().to_string(),
+    );
     assert_eq!(
         checkouts.keys().collect::<Vec<_>>(),
-        [&other.display().to_string()],
+        [&checkout, &repository],
         "{times}"
     );
-    assert!(
-        checkouts[&other.display().to_string()][TYPES]["here_ms"].is_u64(),
-        "{times}"
-    );
+    for kept_for in [checkout, repository] {
+        let line = format!("cd web && {TYPES}");
+        assert!(checkouts[&kept_for][&line]["here_ms"].is_u64(), "{times}");
+    }
 }
 
 /// The check of [`a_check_whose_program_is_named_a_wrapper_is_kept_here_as_with_nothing_named`]
@@ -2007,6 +2011,27 @@ async fn a_run_that_did_not_count_for_now_is_made_once_more() {
     }
 }
 
+/// Whoever names the tool has chosen the place: a command that is fast here goes there all the same.
+#[tokio::test]
+async fn a_command_that_names_its_tool_goes_there_though_it_is_fast_here() {
+    let counts = vec![
+        accepted(),
+        output("remote-output"),
+        json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 40.0})),
+    ];
+    let (worker_url, _) = scripted_worker(vec![doubted("host", "host_resources"), counts]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let timed = cli.run_command(&[], CHECK).output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&timed.stdout), SHOWN_BOTH);
+    assert_local(&cli.run_command(&[], CHECK).output().await.unwrap());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    let mut named = cli.run_command(&["--tool", "check"], CHECK);
+    let named = named.output().await.unwrap();
+    assert_eq!(named.stdout, b"remote-output", "{named:?}");
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
 /// An agent works in a new worktree for each task. What the service could not do for the command in one checkout of the
 /// repository, it cannot do in the others; `-v` says where that was. Another repository knows nothing of it.
 #[tokio::test]
@@ -2056,12 +2081,88 @@ async fn a_run_that_did_not_count_counts_for_the_repositorys_other_checkouts() {
     assert_local(&there);
     assert_eq!(
         stderr_lines(&there),
-        ["contextstream: running it here: in another checkout of the repository, the service refused this command within the last day, or its run there did not count"]
+        ["contextstream: running it here: in one of the repository's checkouts, the service refused this command within the last day, or its run there did not count"]
     );
     assert_eq!(sent.lock().unwrap().len(), 1);
     let elsewhere = run_in(&stranger).output().await.unwrap();
     assert_eq!(String::from_utf8_lossy(&elsewhere.stdout), SHOWN_BOTH);
     assert_eq!(sent.lock().unwrap().len(), 2);
+
+    // The worktree of a task is removed after it. What it learned stays for the next one.
+    let task = |name: &str| {
+        let folder = others.path().join(name);
+        let path = folder.to_str().unwrap();
+        git(
+            cli.repo.path(),
+            &["worktree", "add", "-q", "--detach", path],
+        );
+        folder
+    };
+    let (worker_url, _) = scripted_worker(vec![needs()]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli_of_tasks = Cli::new(api);
+    let run_in = |folder: &std::path::Path| {
+        let mut run = cli_of_tasks.run_command(&["-v"], CHECK);
+        run.current_dir(folder);
+        run
+    };
+    let first = task("first-task");
+    let ran = run_in(&first).output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), SHOWN_BOTH);
+    git(
+        cli.repo.path(),
+        &["worktree", "remove", "--force", first.to_str().unwrap()],
+    );
+    assert!(!first.exists());
+    assert_local(&run_in(&task("second-task")).output().await.unwrap());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+/// The packages of a repository have the same words for tests of their own. The one that needs a service of this machine
+/// stays here, and the others are sent as before, whichever way the folder is named.
+#[tokio::test]
+async fn a_run_that_did_not_count_says_nothing_of_the_same_words_in_another_package() {
+    let counts = || {
+        vec![
+            accepted(),
+            output("remote-output"),
+            json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 40.0})),
+        ]
+    };
+    let needs = doubted("repo", "service_needed");
+    let (worker_url, _) = scripted_worker(vec![needs, counts(), counts()]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let path = std::env::var_os("PATH").unwrap();
+    let folder = |name: &str| cli.repo.path().join("packages").join(name);
+    for name in ["db", "ui"] {
+        std::fs::create_dir_all(folder(name)).unwrap();
+    }
+    let run_in = |name: &str| {
+        let mut run = cli.run_command(&[], CHECK);
+        run.current_dir(folder(name));
+        run
+    };
+    let db = run_in("db").output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&db.stdout), SHOWN_BOTH);
+    assert!(
+        stderr_lines(&db).contains(&format!("{HERE_INSTEAD}{FOR_A_DAY}")),
+        "{db:?}"
+    );
+    for round in 1..=2 {
+        change_times(&cli, slow_here);
+        let ui = run_in("ui").output().await.unwrap();
+        assert_eq!(ui.stdout, b"remote-output", "{round}: {ui:?}");
+        assert_local(&run_in("db").output().await.unwrap());
+        assert_eq!(sent.lock().unwrap().len(), 1 + round);
+    }
+    // The hook knows them apart by the folder that the line changes to.
+    change_times(&cli, slow_here);
+    for (name, stays) in [("db", true), ("ui", false)] {
+        let line = format!("cd packages/{name} && {CHECK}");
+        let handed = handed_over(&cli, &path, None, &line).await;
+        assert_eq!(handed.is_none(), stays, "{line}: {handed:?}");
+    }
 }
 
 /// `--remote-only` asks whatever is known, and what it learns counts for the next call without it. Where every check is
@@ -2082,8 +2183,12 @@ async fn a_run_that_did_not_count_changes_nothing_for_whoever_wants_it_there() {
         assert_eq!(there.stdout, b"remote-output");
         assert_eq!(sent.lock().unwrap().len(), call);
     }
-    assert_local(&cli.run_command(&[], CHECK).output().await.unwrap());
-    assert_eq!(sent.lock().unwrap().len(), 2);
+    // Neither does whoever names the tool, as the hook does, ask for more than that one: `run` said that the command
+    // stays here, and it does, however it is typed.
+    for options in [&[][..], &["--tool", "check"][..]] {
+        assert_local(&cli.run_command(options, CHECK).output().await.unwrap());
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
 
     // A refusal about the command itself, without a run, says the same of the next call.
     let refused = json!({"type": "result", "ran": false, "exit": 2,

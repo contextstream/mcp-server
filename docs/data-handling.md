@@ -787,7 +787,8 @@ out on this machine.
   without asking.
 - **What Claude Code asks you (2.1.357 or newer, not on Windows):** while a question with choices, a plan to approve or a
   permission stands open, the Agent Hub shows that to you alone (`POST /api/v1/coordination/check-in`, with the workspace
-  id, the session's ids and how long it has stood there; again every ten minutes, and once more when it is over). Of a
+  id, the session's ids and how long it has stood there; again every ten minutes, and once more when it is over). Like
+  every check-in of a hook it names the client and, unless Git capture is off, the folder's branch. Of a
   question the request has the words and the choices, unless transcripts are off or the conversation is not to be saved.
   Of a plan it says that there is one. Of a permission it says the kind, such as "May it run a command?", and for a tool
   of an MCP server that server's name, never what the call was given. All but a question in a terminal is shown after 8

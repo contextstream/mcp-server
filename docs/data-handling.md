@@ -794,6 +794,9 @@ out on this machine.
   of an MCP server that server's name, never what the call was given. All but a question in a terminal is shown after 8
   seconds. When it is over, a process on this machine reads in the session's own log (`transcript_path`). Nothing of that
   log is sent.
+- **When an error ends a reply (Claude Code):** the session's check-in says that it rests, and what holds it: its account
+  is out of usage, it has to be signed in, or an error. Of the error's text only the time is read at which the account
+  has usage again. That time is sent, the text is not. You alone see this on the Agent Hub.
 - **Answering a question from the Agent Hub:** in a terminal, a hook that runs as long as the question stands holds one
   connection open (`GET /api/v1/coordination/orders/stream`), reads what you write to the agent meanwhile
   (`GET /api/v1/tracking/queue`), and gives it to Claude Code as your answer. A teammate's or an agent's message is never

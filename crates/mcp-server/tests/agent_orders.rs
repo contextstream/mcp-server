@@ -852,6 +852,54 @@ fn a_session_that_rests_is_woken_and_told_once() {
     assert_eq!(woken, (Some(2), say("go_on", FIRST)));
 }
 
+/// An error ends the reply, as when the account is out of usage. The hub says
+/// so, and until when. The waiter stays for what it is told from there.
+#[test]
+fn a_session_whose_reply_broke_off_says_why_and_is_woken() {
+    let session = Session::of_claude_code();
+    session.hub.change(|orders| orders.wakes = true);
+    session.prompt("Export the invoices.");
+    let mut waiter = session.waiter();
+    let fails = |error: &str, says: &str, more: Value| {
+        let mut input = session.input(
+            "StopFailure",
+            json!({"error": error, "last_assistant_message": says}),
+        );
+        let more = more.as_object().expect("fields").clone();
+        input.as_object_mut().expect("fields").extend(more);
+        session.hook("stop-failure", &input);
+    };
+
+    // A subagent's error is no end of the reply.
+    fails("server_error", "API Error: 500", json!({"agent_id": "a1"}));
+    assert_eq!(session.hub.stands(), None);
+
+    let limit = "You've hit your weekly limit · resets Jan 2, 9am (UTC) · out of usage credits";
+    fails("rate_limit", limit, json!({}));
+    let (status, waits) = session.hub.stands().expect("a check-in");
+    assert_eq!(
+        (status.as_str(), &waits["on"]),
+        ("idle", &json!("rate_limit"))
+    );
+    let until = waits["until"].as_str().expect("a time");
+    assert!(until.ends_with("-01-02T09:00:00Z"), "{until}");
+    let said = format!("{:?}", session.hub.asked("POST /coordination/check-in"));
+    assert!(
+        !said.contains("weekly") && !said.contains("credits"),
+        "{said}"
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!waiter.has_ended(), "nobody let it go on");
+
+    session.hub.orders(SECOND, "go_on");
+    let woken = waiter.ends_within(Duration::from_secs(10));
+    assert_eq!(woken, (Some(2), say("go_on", SECOND)));
+
+    fails("server_error", "API Error: 500", json!({}));
+    let (status, waits) = session.hub.stands().expect("a check-in");
+    assert_eq!((status.as_str(), waits), ("idle", json!({"on": "error"})));
+}
+
 /// A message comes in two ways: with a tool call, and by a waiter. A poll that
 /// fetched it has not shown it yet.
 #[test]

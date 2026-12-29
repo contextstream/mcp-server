@@ -217,12 +217,12 @@ that the check runs in: `npm test` in two packages is two checks. A check typed
 after a `cd` is the checkout's it runs in, not your session's:
 `cd ../other && npx tsc --noEmit` is judged by what is known of `../other`. In a
 checkout with no time for a check or one like it, such as a new worktree, the
-times of the repository's other checkouts count, also of worktrees you have
-removed: a check that took more than 20 seconds in one of them runs remotely
-from the start. A local run that ends
-within 20 seconds with 75, 78, 126 or 127 leaves no time: a wrapper turned the
-command away or its program wasn't found, so how long that took says nothing
-about the check.
+times of the repository's other checkouts count: a check that took more than 20
+seconds in one of them runs remotely from the start. A run in a worktree that
+you have removed since counts until the same check runs again in another
+checkout. A local run that ends within 20 seconds with 75, 78, 126 or 127 leaves
+no time: a wrapper turned the command away or its program wasn't found, so how
+long that took says nothing about the check.
 
 Some checks can't work remotely: the service doesn't take the command as it is
 written, or a test needs what only your machine has, such as a database on
@@ -230,12 +230,15 @@ written, or a test needs what only your machine has, such as a database on
 machine, and `run` remembers it for a day, so it isn't sent again each time.
 The line before the first local run says so:
 `contextstream: running it here instead (...); for the next day it runs here right away`.
-The repository's other checkouts go by it too, also worktrees you make later.
-One run that doesn't count says less when others did within the last week:
-`run` may then send the command once more first, and a checkout that had such a
-run of its own isn't held back by the others. A busy machine or one that ran out
-of memory is no reason to stay: the next call asks again. So does
-`--remote-only`, whatever is remembered.
+When the command ran there and the run didn't count, the repository's other
+checkouts go by it too, also worktrees you make later. When it was turned away
+without a run, each of them asks once for itself: the reason may be a file that
+only one of them has. One run that doesn't count says less when others did
+within the last week: `run` may then send the command once more first, and a
+checkout that had such a run of its own isn't held back by the others. A busy
+machine or one that ran out of memory is no reason to stay: the next call asks
+again. So does `--remote-only`, whatever is remembered, and a tool that you name
+with `--tool` is asked unless it's the one that couldn't do it.
 
 A build that runs remotely leaves its files there. Its output and exit status
 come back, `dist/` doesn't, and the last line says so:
@@ -351,8 +354,9 @@ move it. Two runs in one checkout take turns.
 
 An executable already in `target/take-back/` isn't sent again, as long as it is
 one of the 64 used last. So you can test several packages in turn. Each run that
-brings executables removes the others that no run used for a week, and the
-oldest of them when the folder holds more than 2 GB.
+brings executables removes the others that no run used for a week, those that
+aren't among the 64 used last, and the oldest when the folder holds more than
+2 GB.
 
 Each executable's SHA-256 arrives on the same stream as its bytes. The check
 shows that the transfer is whole and that the file is the one the service
@@ -375,11 +379,11 @@ and mount namespace of its own, in which your checkout appears at that path;
 no other process sees it. That fails if the kernel doesn't allow it, or if the
 path would hide your checkout, your home folder, the temporary folder or the
 place a symlinked `target` keeps `take-back/` in. The runner says the path
-before it compiles, so `run` then stops it there and nothing is built. It
-prints what an administrator can run once to have that path lead to your
-checkout, then runs the line here. Your worktrees of one repository can all have
-the same path on the runner. Such a link then serves one of them at a time, and
-`run` says where it leads now. It keeps the path for 7 days in
+before it compiles, so `run` then stops it there and nothing is built. It says
+how an administrator can have that path lead to your checkout, then runs the
+line here. Your worktrees of one repository can all have the same path on the
+runner. Such a link then serves one of them at a time, and `run` says where it
+leads now. It keeps the path for 7 days in
 `target/take-back/.built-at`, so the next run says this without asking the
 runner. The path can change: remove that file, and the next run asks for it
 again.

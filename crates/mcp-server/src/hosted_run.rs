@@ -173,13 +173,13 @@ impl Declined {
         }
     }
 
-    /// Keep for the next routing decision (the hook's too) what this says of the next call.
-    /// Whether the command now stays here for a day. It does not where every check is sent
-    /// whatever is known of it.
-    fn remember(&self, command: &str, cwd: &Path) -> bool {
+    /// Keep for the next routing decision (the hook's too) what `tool`, which was asked, says of
+    /// the next call. Whether the command now stays here for a day. It does not where every check
+    /// is sent whatever is known of it.
+    fn remember(&self, command: &str, cwd: &Path, tool: Option<&str>) -> bool {
         let stays_here = self
             .next
-            .is_some_and(|outcome| check_routing::remember(cwd, command, outcome));
+            .is_some_and(|outcome| check_routing::remember_of(tool, cwd, command, outcome));
         stays_here && !check_routing::forced_in_env() && !check_routing::forced_in_command(command)
     }
 }
@@ -205,6 +205,17 @@ enum Remote {
     /// A signal asked this process to stop while the command ran on the service: its stream was closed.
     Stopped,
     OutOfCredits,
+}
+
+impl Remote {
+    /// The same end, with nothing said of the next call.
+    fn for_this_call_alone(self) -> Self {
+        match self {
+            Remote::Doubted(status, said, _) => Remote::Doubted(status, said, None),
+            Remote::Here(declined) => Remote::Here(Declined::for_now(declined.reason)),
+            other => other,
+        }
+    }
 }
 
 fn write_stderr_line(line: &str) {
@@ -302,8 +313,8 @@ pub async fn run_with(tool: Option<String>, command: String, options: RunOptions
     // A command typed with no tool named (`contextstream-mcp run -- cmd`, as
     // editors without the rewriting hook are told to write it) goes where the
     // evidence says. One that names its tool was routed already: by the hook,
-    // or by the person. It too stays here where the last try found that the
-    // service cannot do it, as `run` then said it would.
+    // or by the person. It too stays here where the last try found that this
+    // tool cannot do it, as `run` then said it would.
     // With the switch off nothing is asked and nothing is kept.
     let off = command_hints::off_in_env() || command_hints::off_in_command(&command);
     // The local queue wrappers the person named: none unless named. Once a
@@ -312,8 +323,13 @@ pub async fn run_with(tool: Option<String>, command: String, options: RunOptions
     // Asked never to run here, the service is asked whatever the evidence says.
     if !off && !options.remote_only {
         let evidence = check_routing::evidence(&command, &wrappers, &cwd);
+        let its_word = |tool: &str| evidence.refused_by.as_deref() == Some(tool);
         match check_routing::decide(&evidence) {
-            Route::Here(why) if tool.is_none() || why == Why::HostRefusedIt => {
+            Route::Here(why)
+                if tool
+                    .as_deref()
+                    .is_none_or(|tool| why == Why::HostRefusedIt && its_word(tool)) =>
+            {
                 if options.verbose {
                     write_stderr_line(&here_line(&why.words(&evidence)));
                 }
@@ -323,7 +339,7 @@ pub async fn run_with(tool: Option<String>, command: String, options: RunOptions
         }
     }
     let started = Instant::now();
-    let (remote, hosted_output_shown) = try_remote(
+    let tried = try_remote(
         tool.as_deref(),
         &command,
         &mut wrappers,
@@ -332,15 +348,7 @@ pub async fn run_with(tool: Option<String>, command: String, options: RunOptions
         None,
     )
     .await;
-    conclude(
-        remote,
-        hosted_output_shown,
-        command,
-        cwd,
-        &wrappers,
-        started,
-        options,
-    )
+    conclude(tried, command, cwd, &wrappers, started, options)
 }
 
 /// The line `-v` says for a command that is not sent: why it runs here.
@@ -353,19 +361,28 @@ fn here_line(why: &str) -> String {
 /// it never does ([`without_result`]). `wrappers` are the local queue wrappers that apply to the
 /// line, as [`try_remote`] left them.
 fn conclude(
-    remote: Remote,
-    hosted_output_shown: bool,
+    tried: Tried,
     command: String,
     cwd: PathBuf,
     wrappers: &[String],
     started: Instant,
     options: RunOptions,
 ) -> i32 {
+    let Tried {
+        remote,
+        shown: hosted_output_shown,
+        tool,
+    } = tried;
+    let tool = tool.as_deref();
+    // Nothing keeps a command here that lacks a program here.
+    let can_run_here = || missing_program(&command, wrappers).is_none();
     if options.remote_only {
         if let Some(line) = without_result(&remote, hosted_output_shown) {
             // A refusal about the command itself is remembered as always.
             if let Remote::Here(declined) = &remote {
-                declined.remember(&command, &cwd);
+                if can_run_here() {
+                    declined.remember(&command, &cwd, tool);
+                }
             }
             return remote_only_end(&line);
         }
@@ -377,7 +394,8 @@ fn conclude(
             if let Some(mut receipt) = receipt {
                 // An answer from the host's cache says nothing of how long the check takes.
                 if !receipt.cached {
-                    check_routing::remember(&cwd, &command, Outcome::RanHosted(started.elapsed()));
+                    let ran = Outcome::RanHosted(started.elapsed());
+                    check_routing::remember_of(tool, &cwd, &command, ran);
                 }
                 if !options.remote_only {
                     receipt.cwd = cwd.to_string_lossy().to_string();
@@ -391,8 +409,8 @@ fn conclude(
             status
         }
         Remote::Doubted(status, said, next) => {
-            if let Some(outcome) = next {
-                check_routing::remember(&cwd, &command, outcome);
+            if let Some(outcome) = next.filter(|_| can_run_here()) {
+                check_routing::remember_of(tool, &cwd, &command, outcome);
             }
             let sent = check_routing::without_queue_wrapper(&command, wrappers);
             let there = typed_builds::stays_there(&sent, &cwd, status == 0);
@@ -428,7 +446,7 @@ fn conclude(
                 let why = declined_and_not_here(&declined.reason, &program);
                 return not_run(&command, &cwd, why, hosted_output_shown);
             }
-            let stays_here = declined.remember(&command, &cwd);
+            let stays_here = declined.remember(&command, &cwd, tool);
             let reason = declined.reason;
             write_stderr_line(&instead_line(&reason, stays_here));
             let ran = Instant::now();
@@ -791,8 +809,25 @@ fn out_of_credits_line() -> String {
     format!("contextstream: {CREDIT_MESSAGE} Running the command locally. {ADD_CREDITS}")
 }
 
-/// Try the hosted runner. The second value says whether the hosted run's
-/// output was already written when it was not used.
+/// A try at running a command on the service.
+struct Tried {
+    /// How it came out.
+    remote: Remote,
+    /// Whether the hosted run's output was already written when it was not used.
+    shown: bool,
+    /// The tool that was asked. Its word on the next call is its own alone.
+    tool: Option<String>,
+}
+
+/// What is known of a try whatever it comes to.
+#[derive(Default)]
+struct Seen {
+    /// Output of the hosted run was written.
+    wrote: bool,
+    /// The tool that was asked.
+    tool: Option<String>,
+}
+
 /// Ask the service to run `command`. `wrappers` is left as the local queue
 /// wrappers that apply to the line: without its own program where a tool's
 /// hints take it as typed. `take` is given for a call that takes the test
@@ -804,11 +839,14 @@ async fn try_remote(
     cwd: &Path,
     options: RunOptions,
     take: Option<&mut dyn TakeBack>,
-) -> (Remote, bool) {
-    let mut wrote = false;
-    let remote = try_remote_inner(tool, command, wrappers, cwd, options, take, &mut wrote).await;
-    let shown = wrote && matches!(remote, Remote::Here(_));
-    (remote, shown)
+) -> Tried {
+    let mut seen = Seen::default();
+    let remote = try_remote_inner(tool, command, wrappers, cwd, options, take, &mut seen).await;
+    Tried {
+        shown: seen.wrote && matches!(remote, Remote::Here(_)),
+        remote,
+        tool: seen.tool,
+    }
 }
 
 async fn try_remote_inner(
@@ -818,7 +856,7 @@ async fn try_remote_inner(
     cwd: &Path,
     options: RunOptions,
     mut take: Option<&mut dyn TakeBack>,
-    wrote_output: &mut bool,
+    seen: &mut Seen,
 ) -> Remote {
     if let Some(why) = switched_off(command) {
         return Remote::NotAsked(why);
@@ -865,9 +903,10 @@ async fn try_remote_inner(
         cwd,
         std::env::var_os("PATH").as_deref(),
     );
+    let own = cache.tool_for(&sent);
     let cached = match tool {
         Some(name) => cache.tool_named(name),
-        None => cache.tool_for(&sent),
+        None => own,
     };
     let Some(cached) = cached else {
         return Remote::NotAsked(match tool {
@@ -881,6 +920,11 @@ async fn try_remote_inner(
             cached.name
         ));
     };
+
+    seen.tool = Some(cached.name.clone());
+    // Asked by its name where the command has a tool of its own, to which every call goes that names none: those are
+    // not to go by what this one says.
+    let beside_its_own = own.is_some_and(|own| own.name != cached.name);
 
     // The call is made while the rest of the snapshot is taken: it needs only who the repository is.
     let pending = match begin_snapshot(&tool, cwd).await {
@@ -1084,7 +1128,7 @@ async fn try_remote_inner(
             // This process makes no other call: its session ends with a closing frame.
             grant_session::Sessions::global().end_all().await;
         }
-        *wrote_output = wrote;
+        seen.wrote = wrote;
         if let Some(take) = take {
             take.ended(&result, wrote);
         }
@@ -1111,10 +1155,14 @@ async fn try_remote_inner(
             }
             Err(failure) => Err(failure),
         };
-        return if options.remote_only {
+        let remote = if options.remote_only {
             outcome_there(result, wrote)
         } else {
             outcome(result, wrote)
+        };
+        return match beside_its_own {
+            true => remote.for_this_call_alone(),
+            false => remote,
         };
     }
 }

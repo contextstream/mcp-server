@@ -49,7 +49,7 @@ use mcp_client::frames::{Acknowledged, Event};
 use mcp_tools::domains::hosted_tools::{Driven, NoResult};
 use serde_json::Value;
 
-use super::{Declined, Remote, RunOptions};
+use super::{Declined, Remote, RunOptions, Tried};
 
 #[cfg(all(
     target_os = "linux",
@@ -215,8 +215,11 @@ fn here_as_typed(
         return super::remote_only_end(&super::not_run_line(&super::kept_off(&reason)));
     }
     super::conclude(
-        Remote::Here(Declined::for_now(reason)),
-        shown,
+        Tried {
+            remote: Remote::Here(Declined::for_now(reason)),
+            shown,
+            tool: None,
+        },
         command.to_string(),
         cwd.to_path_buf(),
         &mcp_client::check_routing::queue_wrappers_in_env(),

@@ -232,10 +232,10 @@ reads the stream and writes the file's bytes and touches nothing else. It
 keeps the executables in `target/take-back/`, a folder it creates for your user
 alone (mode 0700) and won't use if it's a symlink, another user's, or writable
 by its group or by others. They stay until a later run brings others: it removes
-those that no run used for a week, and the oldest when the folder holds more
-than 2 GB. A file there, `.built-at`, holds the path the checkout had on the
-runner, so that the next run can tell without asking the runner whether the
-tests could run here. It is not sent.
+those that no run used for a week, those that aren't among the 64 used last, and
+the oldest when the folder holds more than 2 GB. A file there, `.built-at`, holds
+the path the checkout had on the runner, so that the next run can tell without
+asking the runner whether the tests could run here. It is not sent.
 
 For a supported failing check with structured failure details, the client
 can send a follow-up to `/api/v1/mcp/hosted-tools/calls/<call_id>/diagnose`

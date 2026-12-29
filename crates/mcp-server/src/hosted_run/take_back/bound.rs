@@ -13,6 +13,7 @@
 //! enter them after all says why on stderr and ends with 125.
 
 use std::ffi::{CString, OsStr, OsString};
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -89,36 +90,60 @@ pub(super) fn resolves_to(at: &Path, checkout: &Path) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum There {
     Nothing,
-    /// A link, and the folder it leads to; `None` where that is gone. The service builds every
-    /// checkout of a repository at one path, so it is another one of them for the most part.
-    Link(Option<PathBuf>),
+    /// A link, and the folder it leads to. The service builds every checkout of a repository at
+    /// one path, so it is another one of them for the most part.
+    Link(PathBuf),
+    /// A link to a folder that is gone.
+    Dangling,
     /// A folder or a file of its own.
     Own,
+    /// What this user cannot see, and why: the path itself, or what the link at it leads to, as
+    /// the link has it. The path may lead to the checkout all the same, or serve somebody else.
+    Unseen(Option<PathBuf>, ErrorKind),
 }
 
 pub(super) fn what_is_at(at: &Path) -> There {
     match std::fs::symlink_metadata(at) {
-        Ok(found) if found.is_symlink() => There::Link(std::fs::canonicalize(at).ok()),
-        Ok(_) => There::Own,
-        Err(_) => There::Nothing,
+        Ok(found) if !found.is_symlink() => There::Own,
+        Ok(_) => match std::fs::canonicalize(at) {
+            Ok(other) => There::Link(other),
+            Err(error) if error.kind() == ErrorKind::NotFound => There::Dangling,
+            Err(error) => There::Unseen(std::fs::read_link(at).ok(), error.kind()),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => There::Nothing,
+        Err(error) => There::Unseen(None, error.kind()),
     }
 }
 
-/// What an administrator does once so that `at` is the checkout, with no namespace.
+/// What an administrator does once so that `at` is the checkout, with no namespace. A command is
+/// said only where it takes nothing away that this user cannot see.
 pub(super) fn advice(at: &Path, checkout: &Path) -> String {
     let (here, path) = (quoted(checkout), quoted(at));
+    // `ln -s` alone would leave a link as it is, and put one of its own in what it leads to.
+    let instead = |leads_to: &str| {
+        format!(
+            "an administrator can have that path, which leads to {leads_to} now, lead here: \
+             ln -sfn {here} {path}"
+        )
+    };
     match what_is_at(at) {
+        // An administrator's own umask may keep others out of the folders this makes.
         There::Nothing => format!(
-            "an administrator can run once: mkdir -p {} && ln -s {here} {path}",
+            "an administrator can run once: (umask 022; mkdir -p {} && ln -sn {here} {path})",
             quoted(at.parent().unwrap_or(at)),
         ),
-        // `ln -s` alone would leave the link as it is, and put one of its own in what it leads to.
-        There::Link(other) => format!(
-            "an administrator can have that path, which leads to {} now, lead here: ln -sfn {here} \
-             {path}",
-            other.map_or_else(|| "a folder that is gone".to_string(), |other| quoted(&other)),
-        ),
+        There::Link(other) => instead(&quoted(&other)),
+        There::Dangling => instead("a folder that is gone"),
         There::Own => format!("{path} would have to be a link to {here}, and it is no link"),
+        There::Unseen(None, why) => format!(
+            "an administrator has to look at {path}, which this user cannot see ({why}): it has to \
+             be a link to {here}, and this user has to be let into the folders above it"
+        ),
+        There::Unseen(Some(other), why) => format!(
+            "an administrator has to look at {path}: it leads to {} now, which this user cannot \
+             see ({why}) and somebody may be using",
+            quoted(&other)
+        ),
     }
 }
 
@@ -419,6 +444,7 @@ fn mount(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn real(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).unwrap()
@@ -540,15 +566,15 @@ mod tests {
         }
         let here = format!("'{}'", checkout.display());
         for (name, stands, said) in [
-            ("nothing", There::Nothing, "an administrator can run once: mkdir -p "),
+            ("nothing", There::Nothing, "an administrator can run once: (umask 022; mkdir -p "),
             (
                 "linked",
-                There::Link(Some(other.clone())),
+                There::Link(other.clone()),
                 &format!("an administrator can have that path, which leads to {} now, lead here: ln -sfn ", other.display()),
             ),
             (
                 "dangling",
-                There::Link(None),
+                There::Dangling,
                 "an administrator can have that path, which leads to a folder that is gone now, lead here: ln -sfn ",
             ),
         ] {
@@ -556,17 +582,32 @@ mod tests {
             assert_eq!(what_is_at(&path), stands, "{name}");
             let words = advice(&path, &checkout);
             assert!(words.starts_with(said), "{words}");
-            assert!(words.ends_with(&format!(" {here} {}", path.display())), "{words}");
+            let end = format!(" {here} {}", path.display());
+            assert!(words.trim_end_matches(')').ends_with(&end), "{words}");
             let command = words.rsplit_once(": ").unwrap().1;
-            let ran = Command::new("sh").args(["-c", command]).status().unwrap();
-            assert!(ran.success(), "{command}");
+            // As an administrator whose own umask keeps everybody else out, and once more.
+            let run = || {
+                let line = format!("umask 077; {command}");
+                Command::new("sh").args(["-c", &line]).status().unwrap()
+            };
+            assert!(run().success(), "{command}");
+            assert!(resolves_to(&path, &checkout), "{command}");
+            if name == "nothing" {
+                let made = std::fs::metadata(path.parent().unwrap()).unwrap();
+                let mode = made.permissions().mode();
+                assert_eq!(mode & 0o055, 0o055, "others may enter: {mode:o}");
+            }
+            assert_eq!(run().success(), name != "nothing", "{command}");
             assert!(resolves_to(&path, &checkout), "{command}");
         }
-        assert_eq!(
-            std::fs::read_dir(&other).unwrap().count(),
-            0,
-            "nothing was put into it"
-        );
+        for folder in [&checkout, &other] {
+            assert_eq!(
+                std::fs::read_dir(folder).unwrap().count(),
+                0,
+                "nothing was put into {}",
+                folder.display()
+            );
+        }
         // A folder of its own is nobody's to replace by a link.
         std::fs::create_dir_all(at("own")).unwrap();
         assert_eq!(what_is_at(&at("own")), There::Own);
@@ -577,6 +618,77 @@ mod tests {
                 at("own").display()
             )
         );
+    }
+
+    /// Any error at the path was read as "nothing there", and at the end of its link as "gone":
+    /// the words told an administrator to make a link that was made already, or to take the path
+    /// from somebody whose folder this user may not enter.
+    #[test]
+    fn what_this_user_cannot_see_is_not_said_to_be_missing() {
+        let base = tempfile::tempdir().unwrap();
+        let base = real(base.path());
+        let (checkout, closed) = (base.join("repo"), base.join("closed"));
+        for folder in [&checkout, &closed.join("theirs")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let link = |leads_to: &Path, name: &str| {
+            let at = base.join(name);
+            std::os::unix::fs::symlink(leads_to, &at).unwrap();
+            at
+        };
+        let to_theirs = link(&closed.join("theirs"), "to-theirs");
+        let round = link(&base.join("round"), "round");
+        std::fs::write(base.join("file"), "").unwrap();
+        // A link that an administrator made for this checkout, in a folder closed to others.
+        let made = closed.join("tree");
+        std::os::unix::fs::symlink(&checkout, &made).unwrap();
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        // Root enters every folder.
+        let everything_is_open = std::fs::symlink_metadata(&made).is_ok();
+        let looped = std::fs::canonicalize(&round).unwrap_err().kind();
+        let (denied, no_folder) = (ErrorKind::PermissionDenied, ErrorKind::NotADirectory);
+        for (at, needs_a_user, stands) in [
+            (made, true, There::Unseen(None, denied)),
+            (
+                to_theirs,
+                true,
+                There::Unseen(Some(closed.join("theirs")), denied),
+            ),
+            (
+                base.join("file/tree"),
+                false,
+                There::Unseen(None, no_folder),
+            ),
+            (round.clone(), false, There::Unseen(Some(round), looped)),
+        ] {
+            if needs_a_user && everything_is_open {
+                eprintln!("skipped: run as root, who may enter {}", closed.display());
+                continue;
+            }
+            assert_eq!(what_is_at(&at), stands);
+            let words = advice(&at, &checkout);
+            let There::Unseen(leads_to, why) = stands else {
+                unreachable!()
+            };
+            let start = format!("an administrator has to look at {}", at.display());
+            assert!(words.starts_with(&start), "{words}");
+            assert!(
+                words.contains(&format!("this user cannot see ({why})")),
+                "{words}"
+            );
+            for command in ["mkdir", "ln -s", "gone"] {
+                assert!(!words.contains(command), "{words}");
+            }
+            let names = |folder: &Path| words.contains(&folder.display().to_string());
+            match leads_to {
+                Some(folder) => assert!(names(&folder), "{words}"),
+                None => assert!(names(&checkout), "{words}"),
+            }
+        }
+        mode(0o755);
     }
 
     #[test]

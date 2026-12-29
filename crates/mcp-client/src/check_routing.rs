@@ -17,11 +17,11 @@
 //! 4. the host refused this command for a reason about the command itself
 //!    (the gateway does not take it as written, or its tree stood in the
 //!    way) in the last day, or ran it and could not stand by the run, for a
-//!    reason that will still be there the next time: here. The same where the
-//!    repository's checkouts say so together ([`Store::refused_elsewhere`])
-//!    and no run there of this one's own has counted within a week. A busy
-//!    machine, none to be had or the host's own trouble is not remembered, and
-//!    the next call asks again;
+//!    reason that will still be there the next time: here. The same where such
+//!    runs in the repository's checkouts say so together
+//!    ([`Store::refused_elsewhere`]) and no run there of this one's own has
+//!    counted within a week. A busy machine, none to be had or the host's own
+//!    trouble is not remembered, and the next call asks again;
 //! 5. this command was timed in both places: where it was faster;
 //! 6. timed here only: here when it took at most [`FAST_HERE`], else there;
 //! 7. timed there only: here when it was small there and the build cache
@@ -198,13 +198,33 @@ pub fn forced_in_command(command: &str) -> bool {
     })
 }
 
-/// The folder a line changes to first (`cd <folder> &&`), if it does, and the rest of the line.
+/// The word a line begins with when it changes to a folder first.
+const CD: &str = "cd";
+
+/// The folder a line changes to first (`cd <folder> &&`), if it does, and the rest of the line. One
+/// in quotes is read without them, with the blanks in it. Another one with blanks is the shell's
+/// alone to read (a substitution, an escape): the line then has no folder here.
 fn folder_of(line: &str) -> (Option<&str>, &str) {
     let line = line.trim();
-    match line
-        .strip_prefix("cd ")
-        .and_then(|after| after.split_once("&&"))
-    {
+    let after = line
+        .strip_prefix(CD)
+        .and_then(|after| after.strip_prefix(' '))
+        .unwrap_or_default()
+        .trim_start();
+    // What the shell still makes something else of between the quotes.
+    for (quote, read) in [('\'', &[][..]), ('"', &['$', '`', '\\'][..])] {
+        let quoted = after
+            .strip_prefix(quote)
+            .and_then(|after| after.split_once(quote))
+            .and_then(|(folder, rest)| Some((folder, rest.trim_start().strip_prefix("&&")?)));
+        match quoted {
+            Some((folder, rest)) if !folder.contains(read) => {
+                return (Some(folder), rest.trim_start());
+            }
+            _ => {}
+        }
+    }
+    match after.split_once("&&") {
         Some((folder, rest))
             if !folder.trim().is_empty() && !folder.trim().contains(char::is_whitespace) =>
         {
@@ -383,7 +403,8 @@ fn program_name(program: &str) -> &str {
 pub fn family(command: &str) -> Option<String> {
     let words = words(command);
     let program = program_name(words.first()?);
-    if program.is_empty() {
+    // Behind a `cd` that only the shell can read stands some check or other.
+    if program.is_empty() || program == CD {
         return None;
     }
     let subcommand = words
@@ -521,8 +542,11 @@ pub struct Evidence {
     /// The host refused this command, for a reason about the command itself, lately, or did not
     /// stand by its run of it ([`Outcome::RunDidNotCount`]).
     pub refused_lately: bool,
-    /// The same of the repository's checkouts together ([`Store::refused_elsewhere`]).
+    /// Its runs there did not count, as the repository's checkouts say together
+    /// ([`Store::refused_elsewhere`]).
     pub refused_elsewhere: bool,
+    /// The hosted tool that either is about, where it is known: another one may do what it cannot.
+    pub refused_by: Option<String>,
     /// The last run of this command here.
     pub here: Option<Duration>,
     /// The last hosted run of this command (never an answer from its cache).
@@ -567,15 +591,11 @@ impl Why {
             Why::Forced => "every supported check is sent to the service".to_string(),
             Why::NotInstalledHere => "its program is not installed here".to_string(),
             Why::Formatter => "it formats files, which is done here".to_string(),
-            Why::HostRefusedIt => {
-                let place = match evidence.refused_lately {
-                    true => "",
-                    false => "in one of the repository's checkouts, ",
-                };
-                format!(
-                    "{place}the service refused this command within the last day, or its run there did not count"
-                )
+            Why::HostRefusedIt => match evidence.refused_lately {
+                true => "the service refused this command within the last day, or its run there did not count",
+                false => "in one of the repository's checkouts, its run on the service did not count within the last day",
             }
+            .to_string(),
             Why::FasterHere | Why::FasterThere => format!(
                 "its last run took {} here and {} on the service",
                 took(evidence.here),
@@ -689,6 +709,9 @@ struct Timing {
     there_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_at: Option<u64>,
+    /// The hosted tool that refused it then, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_by: Option<String>,
 }
 
 impl Timing {
@@ -703,7 +726,8 @@ impl Timing {
             .unwrap_or(u64::MAX)
     }
 
-    fn keep(&mut self, outcome: Outcome, now: u64) {
+    /// Keep `outcome`, which is the hosted `tool`'s where it is known.
+    fn keep(&mut self, outcome: Outcome, tool: Option<&str>, now: u64) {
         let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         match outcome {
             Outcome::RanHere(elapsed) => {
@@ -713,9 +737,18 @@ impl Timing {
             Outcome::RanHosted(elapsed) => {
                 self.there_ms = Some(millis(elapsed));
                 self.there_at = Some(now);
-                self.refused_at = None;
+                // What one tool does takes nothing back of what another one refused.
+                let of_another = tool.is_some_and(|tool| {
+                    self.refused_by
+                        .as_deref()
+                        .is_some_and(|refused_by| refused_by != tool)
+                });
+                if !of_another {
+                    self.refused_at = None;
+                    self.refused_by = None;
+                }
             }
-            Outcome::HostRefused => self.refused_at = Some(now),
+            Outcome::HostRefused => self.refuse(tool, now),
             // A run there counted within the week, so this one may have been a slip (a test that
             // reached for the network once): only that run is forgotten, and the command is sent
             // once more. Another one that does not count finds nothing to forget.
@@ -723,8 +756,13 @@ impl Timing {
                 self.there_ms = None;
                 self.there_at = None;
             }
-            Outcome::RunDidNotCount => self.refused_at = Some(now),
+            Outcome::RunDidNotCount => self.refuse(tool, now),
         }
+    }
+
+    fn refuse(&mut self, tool: Option<&str>, now: u64) {
+        self.refused_at = Some(now);
+        self.refused_by = tool.map(str::to_string);
     }
 
     fn refused(&self, now: u64) -> bool {
@@ -846,21 +884,30 @@ impl Store {
         outcome: Outcome,
         now: SystemTime,
     ) -> bool {
+        self.record_of(None, checkout, command, outcome, now)
+    }
+
+    /// [`Store::record`], with the hosted `tool` that the outcome is of.
+    fn record_of(
+        &mut self,
+        tool: Option<&str>,
+        checkout: &str,
+        command: &str,
+        outcome: Outcome,
+        now: SystemTime,
+    ) -> bool {
         let Some(key) = command_key(command) else {
             return false;
         };
         let now = unix_secs(now);
         self.version = STORE_VERSION;
-        self.keep(checkout, &key, outcome, now);
-        let repository = repository_key(checkout);
+        self.keep(checkout, &key, outcome, tool, now);
+        // What is refused with no run may be for what is in this checkout alone (a lock file behind
+        // its manifest), and another one is told in a moment. A run that did not count is one for
+        // nothing in each of them.
+        let repository = repository_key(checkout).filter(|_| outcome != Outcome::HostRefused);
         if let Some(repository) = &repository {
-            // What is refused in one checkout may be for what is in that one alone: to the
-            // others it says no more than a run that did not count.
-            let outcome = match outcome {
-                Outcome::HostRefused => Outcome::RunDidNotCount,
-                other => other,
-            };
-            self.keep(repository, &key, outcome, now);
+            self.keep(repository, &key, outcome, tool, now);
         }
         let of = |place: &str| self.checkouts.get(place)?.get(&key);
         let own = of(checkout);
@@ -873,12 +920,12 @@ impl Store {
 
     /// Keep `outcome` for a command of `place`, a checkout or a repository. Bounded: what was
     /// touched longest ago goes first.
-    fn keep(&mut self, place: &str, key: &str, outcome: Outcome, now: u64) {
+    fn keep(&mut self, place: &str, key: &str, outcome: Outcome, tool: Option<&str>, now: u64) {
         let commands = self.checkouts.entry(place.to_string()).or_default();
         commands
             .entry(key.to_string())
             .or_default()
-            .keep(outcome, now);
+            .keep(outcome, tool, now);
         while commands.len() > MAX_COMMANDS_PER_CHECKOUT {
             let Some(oldest) = commands
                 .iter()
@@ -929,6 +976,10 @@ impl Store {
                 .filter(|_| recent(timing.there_at))
                 .map(Duration::from_millis);
             evidence.refused_lately = timing.refused(now);
+            evidence.refused_by = timing
+                .refused_by
+                .clone()
+                .filter(|_| evidence.refused_lately);
         }
         let Some(own_family) = family(behind_queue_wrapper(command, wrappers)) else {
             return;
@@ -951,16 +1002,19 @@ impl Store {
     }
 
     /// Whether the checkouts of the repository say together that the host cannot do `command`:
-    /// within the last day it refused it, or did not stand by a run of it, in any of them, and that
-    /// was the second time in a row, or none of their runs there had counted within a week. What a
-    /// check needs, the repository's other checkouts need too, and agents work in many of them. Ask
-    /// only for a checkout that has no run there of its own.
+    /// within the last day it did not stand by a run of it in any of them, and that was the second
+    /// time in a row, or none of their runs there had counted within a week. What a check needs,
+    /// the repository's other checkouts need too, and agents work in many of them. Ask only for a
+    /// checkout that has no run there of its own.
     pub fn refused_elsewhere(&self, checkout: &str, command: &str, now: SystemTime) -> bool {
-        let known = || {
-            let key = command_key(command)?;
-            self.checkouts.get(&repository_key(checkout)?)?.get(&key)
-        };
-        known().is_some_and(|timing| timing.refused(unix_secs(now)))
+        self.of_the_repository(checkout, command)
+            .is_some_and(|timing| timing.refused(unix_secs(now)))
+    }
+
+    /// What is kept of `command` for the repository of `checkout`.
+    fn of_the_repository(&self, checkout: &str, command: &str) -> Option<&Timing> {
+        let key = command_key(command)?;
+        self.checkouts.get(&repository_key(checkout)?)?.get(&key)
     }
 
     /// How long `command`, which `checkout` knows nothing of, took in the other checkouts of the
@@ -1091,7 +1145,14 @@ fn turn_at(path: &Path) -> Option<std::fs::File> {
 /// cannot be written loses one timing, nothing else. Whether the command now
 /// stays here for a day ([`Store::record`]).
 pub fn remember(cwd: &Path, command: &str, outcome: Outcome) -> bool {
-    store_path().is_some_and(|path| remember_at(&path, cwd, command, outcome, SystemTime::now()))
+    remember_of(None, cwd, command, outcome)
+}
+
+/// [`remember`], with the hosted `tool` that the outcome is of: one that is named later is asked
+/// whatever another one refused ([`Evidence::refused_by`]).
+pub fn remember_of(tool: Option<&str>, cwd: &Path, command: &str, outcome: Outcome) -> bool {
+    let now = SystemTime::now();
+    store_path().is_some_and(|path| remember_in(&path, tool, cwd, command, outcome, now))
 }
 
 /// [`remember`], with the store's path and the time given.
@@ -1102,10 +1163,21 @@ pub fn remember_at(
     outcome: Outcome,
     now: SystemTime,
 ) -> bool {
+    remember_in(path, None, cwd, command, outcome, now)
+}
+
+fn remember_in(
+    path: &Path,
+    tool: Option<&str>,
+    cwd: &Path,
+    command: &str,
+    outcome: Outcome,
+    now: SystemTime,
+) -> bool {
     let (checkout, line) = check_key(cwd, command);
     let _turn = turn_at(path);
     let mut store = Store::read(path);
-    let stays_here = store.record(&checkout, &line, outcome, now);
+    let stays_here = store.record_of(tool, &checkout, &line, outcome, now);
     store.write(path).is_ok() && stays_here
 }
 
@@ -1154,8 +1226,9 @@ pub fn evidence_with(
     let check = behind_queue_wrapper(command, wrappers);
     let mut evidence = Evidence {
         forced: forced || forced_in_command(command),
-        // The line as typed runs its queue wrapper first.
-        installed: program(check).is_some_and(here)
+        // The line as typed runs its queue wrapper first. Nothing says that the program behind a
+        // `cd` that only the shell can read is not here.
+        installed: program(check).is_some_and(|program| program == CD || here(program))
             && queue_wrapper(command, wrappers).is_none_or(here),
         formatter: is_formatter(check),
         warm_cache: warm_cache(check, run_in, home, env, now),
@@ -1166,6 +1239,11 @@ pub fn evidence_with(
     evidence.refused_elsewhere = !evidence.refused_lately
         && evidence.there.is_none()
         && store.refused_elsewhere(&checkout, &line, now);
+    if evidence.refused_elsewhere {
+        evidence.refused_by = store
+            .of_the_repository(&checkout, &line)
+            .and_then(|timing| timing.refused_by.clone());
+    }
     let nothing_known = [
         evidence.here,
         evidence.there,
@@ -1503,6 +1581,31 @@ mod tests {
             (None, "go test -run \"A")
         );
         assert_eq!(check_of("cd one two && make"), (None, "cd one two"));
+        // In quotes, a folder is read as the shell reads it, unless that takes the shell.
+        for (line, folder) in [
+            ("cd 'my app' && make test", "my app"),
+            (" cd \"my app\"&& make test", "my app"),
+            ("cd  'api' && make test", "api"),
+            ("cd 'a $b `c` && d' && make test", "a $b `c` && d"),
+            ("cd '' && make test", ""),
+        ] {
+            assert_eq!(check_of(line), (Some(folder), "make test"), "{line}");
+        }
+        for (line, unread) in [
+            ("cd \"$HERE/my app\" && make test", "cd \"$HERE/my app\""),
+            ("cd \"a `b c`\" && make test", "cd \"a `b c`\""),
+            ("cd \"my \\\" app\" && make test", "cd \"my \\\" app\""),
+            ("cd my\\ app && make test", "cd my\\ app"),
+            ("cd 'my app'/web && make test", "cd 'my app'/web"),
+            ("cd 'my app' web && make test", "cd 'my app' web"),
+            (
+                "cd $(git rev-parse HEAD) && make test",
+                "cd $(git rev-parse HEAD)",
+            ),
+        ] {
+            assert_eq!(check_of(line), (None, unread), "{line}");
+            assert_eq!(family(line), None, "{line}");
+        }
         assert_eq!(
             program("cd crates/api && RUSTFLAGS=-Dwarnings cargo test -p api 2>&1 | tail -5"),
             Some("cargo")
@@ -2286,33 +2389,36 @@ mod tests {
 
         // Whether `history` has a run there that counts at `now`: within the week, and none that
         // did not count came after it.
-        type History = Vec<(u64, Outcome)>;
-        let counted = |history: &[(u64, Outcome)], now: u64| {
+        type Event = (u64, Outcome, &'static str);
+        type History = Vec<Event>;
+        let counted = |history: &[Event], now: u64| {
             history
                 .iter()
                 .rev()
-                .find(|(_, outcome)| matches!(outcome, RanHosted(_) | RunDidNotCount))
-                .is_some_and(|(at, outcome)| *outcome != RunDidNotCount && now - at <= 7 * DAY)
+                .find(|(_, outcome, _)| matches!(outcome, RanHosted(_) | RunDidNotCount))
+                .is_some_and(|(at, outcome, _)| *outcome != RunDidNotCount && now - at <= 7 * DAY)
         };
-        // Whether it keeps the command here: within the day the service refused it, or a run there
-        // did not count and none counted before it, and none has counted since.
-        let stays = |history: &[(u64, Outcome)], now: u64| {
-            let since = history
-                .iter()
-                .rposition(|(_, outcome)| matches!(outcome, RanHosted(_)))
-                .map_or(0, |last| last + 1);
-            (since..history.len()).any(|index| {
-                let (at, outcome) = history[index];
-                let says_so = match outcome {
+        // The tool for which it keeps the command here: the last one that refused it, or whose run
+        // of it did not count where none had before it, if that was within the day and no run of
+        // that tool has counted since.
+        let stays = |history: &[Event], now: u64| {
+            let index = (0..history.len()).rev().find(|index| {
+                let (at, outcome, _) = history[*index];
+                match outcome {
                     HostRefused => true,
-                    RunDidNotCount => !counted(&history[..index], at),
+                    RunDidNotCount => !counted(&history[..*index], at),
                     _ => false,
-                };
-                says_so && now - at <= DAY
-            })
+                }
+            })?;
+            let (at, _, tool) = history[index];
+            let done_since = history[index..]
+                .iter()
+                .any(|(_, outcome, by)| matches!(outcome, RanHosted(_)) && *by == tool);
+            (!done_since && now - at <= DAY).then_some(tool)
         };
 
         let mut seen = [0_u32; 4];
+        let mut others_word = 0;
         for seed in 1..=300_u64 {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
@@ -2353,14 +2459,14 @@ mod tests {
                     RunDidNotCount,
                     RunDidNotCount,
                 ][below(5) as usize];
-                own[at].push((now, outcome));
-                // What one checkout is refused says no more to the others than such a run.
-                together[at / 3].push(match outcome {
-                    HostRefused => (now, RunDidNotCount),
-                    outcome => (now, outcome),
-                });
+                let tool = ["check", "check", "check", "other"][below(4) as usize];
+                own[at].push((now, outcome, tool));
+                // What one checkout is refused without a run says nothing to the others.
+                if outcome != HostRefused {
+                    together[at / 3].push((now, outcome, tool));
+                }
                 let (checkout, line) = check_key(&checkouts[at].join("web"), "npm test");
-                let kept = store.record(&checkout, &line, outcome, time);
+                let kept = store.record_of(Some(tool), &checkout, &line, outcome, time);
                 for asked in 0..4 {
                     let known = evidence_with(
                         &store,
@@ -2373,29 +2479,40 @@ mod tests {
                         false,
                         time,
                     );
-                    let itself = (stays(&own[asked], now), counted(&own[asked], now));
+                    let (its_word, its_run) = (stays(&own[asked], now), counted(&own[asked], now));
                     assert_eq!(
                         (known.refused_lately, known.there.is_some()),
-                        itself,
+                        (its_word.is_some(), its_run),
                         "{seed}, {step}, checkout {asked}: {own:?}"
                     );
                     // The others are asked where its own runs there say nothing.
                     let all = stays(&together[asked / 3], now);
+                    let theirs = all.filter(|_| its_word.is_none() && !its_run);
                     assert_eq!(
                         known.refused_elsewhere,
-                        itself == (false, false) && all,
+                        theirs.is_some(),
                         "{seed}, {step}, checkout {asked}: {together:?}"
                     );
-                    if asked == at {
+                    // Whose word it is comes with it.
+                    let word = its_word.or(theirs);
+                    assert_eq!(known.refused_by.as_deref(), word, "{seed}, {step}, {asked}");
+                    others_word += u32::from(word == Some("other"));
+                    if asked == at && outcome != HostRefused {
                         // What whoever ran it is told is what the next call goes by.
-                        assert_eq!(kept, itself.0 || !itself.1 && all, "{seed}, {step}");
+                        let stays_here = its_word.is_some() || !its_run && all.is_some();
+                        assert_eq!(kept, stays_here, "{seed}, {step}");
+                    } else if asked == at {
+                        assert!(kept, "{seed}, {step}");
                     }
-                    seen[usize::from(itself.0) + 2 * usize::from(all)] += 1;
+                    seen[usize::from(its_word.is_some()) + 2 * usize::from(all.is_some())] += 1;
                 }
             }
         }
         // Each answer came up often enough to be worth the walk.
-        assert!(seen.iter().all(|count| *count > 1000), "{seen:?}");
+        assert!(
+            seen.iter().chain([&others_word]).all(|count| *count > 1000),
+            "{seen:?}, {others_word}"
+        );
     }
 
     /// The packages of a repository have the same words for checks of their own. One that needs a
@@ -2455,7 +2572,17 @@ mod tests {
             (
                 "packages",
                 "cd 'a b' && npm test",
-                "cd packages && cd 'a b' && npm test",
+                "cd packages/a?b && npm test",
+            ),
+            (
+                "",
+                "cd \"packages/db\" && npm test",
+                "cd packages/db && npm test",
+            ),
+            (
+                "packages",
+                "cd \"$HERE/a b\" && npm test",
+                "cd packages && cd \"$HERE/a b\" && npm test",
             ),
         ] {
             assert_eq!(
@@ -2727,11 +2854,139 @@ mod tests {
         };
         for (evidence, words) in [
             (own, "the service refused this command within the last day, or its run there did not count"),
-            (others, "in one of the repository's checkouts, the service refused this command within the last day, or its run there did not count"),
+            (others, "in one of the repository's checkouts, its run on the service did not count within the last day"),
         ] {
             assert_eq!(decide(&evidence), Route::Here(Why::HostRefusedIt));
             assert_eq!(Why::HostRefusedIt.words(&evidence), words);
         }
+    }
+
+    /// One tool could not do it, and another one that was named stayed unasked for a day. Each
+    /// refusal holds for the tool it came from, also where only the repository knows of it. One of
+    /// an older client's names none.
+    #[test]
+    fn a_refusal_names_the_tool_it_came_from() {
+        use Outcome::{HostRefused, RanHere, RanHosted, RunDidNotCount};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        repositories(&root);
+        let (main, task) = (root.join("main"), worktree(&root, "task"));
+        let path = root.join(STORE_FILE);
+        let now = SystemTime::now();
+        let ran = RanHosted(FAST_HERE);
+        let word_in = |checkout: &Path| {
+            let store = Store::read(&path);
+            let known = evidence_with(
+                &store,
+                "npm test",
+                &[],
+                checkout,
+                None,
+                None,
+                |_| None,
+                false,
+                now,
+            );
+            let refused = known.refused_lately || known.refused_elsewhere;
+            assert!(refused || known.refused_by.is_none(), "{known:?}");
+            refused.then_some(known.refused_by)
+        };
+        let named = |tool: &str| Some(Some(tool.to_string()));
+        for (tool, outcome, here, there) in [
+            (
+                Some("check"),
+                RunDidNotCount,
+                named("check"),
+                named("check"),
+            ),
+            // Another one's good run is no answer to that, and neither is one here.
+            (Some("other"), ran, named("check"), named("check")),
+            (None, RanHere(FAST_HERE), named("check"), named("check")),
+            // Its own is.
+            (Some("check"), ran, None, None),
+            (Some("check"), HostRefused, named("check"), None),
+            (Some("other"), HostRefused, named("other"), None),
+            (Some("other"), ran, None, None),
+            // Nobody said whose word it is, or whose run.
+            (None, HostRefused, Some(None), None),
+            (Some("other"), ran, None, None),
+            (Some("check"), HostRefused, named("check"), None),
+            (None, ran, None, None),
+        ] {
+            remember_in(&path, tool, &main, "npm test", outcome, now);
+            assert_eq!(word_in(&main), here, "{tool:?} {outcome:?}");
+            assert_eq!(word_in(&task), there, "{tool:?} {outcome:?}");
+        }
+        // What is kept is as an older client reads it, with one field more.
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let timing = &kept["checkouts"][&checkout_key(&main)]["npm test"];
+        assert!(
+            timing["there_at"].is_u64() && timing.get("refused_by").is_none(),
+            "{timing}"
+        );
+        remember_in(&path, Some("check"), &main, "npm test", HostRefused, now);
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains(r#""refused_by":"check""#), "{kept}");
+    }
+
+    /// A line whose `cd` only the shell can read was sent whatever was known of it: its program
+    /// was taken for `cd`, which no folder holds. It goes by what is known of the whole line.
+    #[test]
+    fn a_line_with_a_folder_that_only_the_shell_can_name_goes_by_what_is_known_of_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("queue-slot"), "").unwrap();
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let slots = vec!["queue-slot".to_string()];
+        let now = SystemTime::now();
+        let line = "cd \"$HERE/my app\" && npm test";
+        let route = |store: &Store, line: &str| {
+            decide(&evidence_with(
+                store,
+                line,
+                &slots,
+                &repo,
+                Some(&path_var),
+                None,
+                |_| None,
+                false,
+                now,
+            ))
+        };
+        let after = |outcomes: &[(&str, Outcome)]| {
+            let mut store = Store::default();
+            for (line, outcome) in outcomes {
+                let (checkout, key) = check_key(&repo, line);
+                store.record(&checkout, &key, *outcome, now);
+            }
+            store
+        };
+        assert_eq!(
+            route(&after(&[]), line),
+            Route::Hosted(Why::NothingKnown),
+            "nothing says that it cannot run here"
+        );
+        let refused = after(&[(line, Outcome::RunDidNotCount)]);
+        assert_eq!(route(&refused, line), Route::Here(Why::HostRefusedIt));
+        let fast = after(&[(line, Outcome::RanHere(FAST_HERE))]);
+        assert_eq!(route(&fast, line), Route::Here(Why::FastHere));
+        // It is no family's: another such line says nothing of this one.
+        let other = "cd \"$THERE/my app\" && npm run lint";
+        assert_eq!(
+            route(&after(&[(other, Outcome::RanHere(FAST_HERE))]), line),
+            Route::Hosted(Why::NothingKnown)
+        );
+        // Where the folder is read, so is the program: this machine has none of that name.
+        let quoted = "cd 'my app' && npm test";
+        let refused = after(&[(quoted, Outcome::RunDidNotCount)]);
+        assert_eq!(
+            route(&refused, quoted),
+            Route::Hosted(Why::NotInstalledHere)
+        );
     }
 
     /// A new worktree has its packages at once and knows nothing of its checks. What the
@@ -2858,11 +3113,20 @@ mod tests {
                 vec![(&old, tsc, RanHere(slow), days_ago(8))],
                 stays,
             ),
+            // For what is in that one, perhaps: this one asks for itself, and nothing runs for it.
             (
-                "slow there, and the host refuses it",
+                "slow there, and the host refuses it there without a run",
                 vec![
                     (&main, tsc, RanHere(slow), now),
                     (&old, tsc, HostRefused, now),
+                ],
+                there,
+            ),
+            (
+                "slow there, and the host refuses it in this one without a run",
+                vec![
+                    (&main, tsc, RanHere(slow), now),
+                    (&new, tsc, HostRefused, now),
                 ],
                 refused,
             ),
@@ -2936,10 +3200,10 @@ mod tests {
                 stays,
             ),
             (
-                "slow there, and the host refused it days ago",
+                "slow there, and the host refused it in this one days ago",
                 vec![
                     (&main, tsc, RanHere(slow), now),
-                    (&old, tsc, HostRefused, days_ago(2)),
+                    (&new, tsc, HostRefused, days_ago(2)),
                 ],
                 there,
             ),

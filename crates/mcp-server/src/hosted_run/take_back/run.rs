@@ -12,7 +12,7 @@ use mcp_client::check_routing;
 use super::super::{
     conclude, not_run, not_run_line, now_unix_ms, quoted_if_needed, remote_only_end, status_code,
     switched_off, try_remote, write_remote_receipt, write_stderr_line, RemoteRunReceipt,
-    RunOptions,
+    RunOptions, Tried,
 };
 use super::bound::{self, There};
 use super::line::{TestLine, NO_RUN};
@@ -60,7 +60,11 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
         }
         // The local queue wrappers the person named, as `run` reads them for the line it sends.
         let mut wrappers = check_routing::queue_wrappers_in_env();
-        let (remote, shown) = try_remote(
+        let Tried {
+            remote,
+            shown,
+            tool: asked,
+        } = try_remote(
             tool.as_deref(),
             &line.remote,
             &mut wrappers,
@@ -96,8 +100,11 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
             Verdict::AsRun(remote, shown) => {
                 drop(store);
                 return conclude(
-                    remote,
-                    shown,
+                    Tried {
+                        remote,
+                        shown,
+                        tool: asked,
+                    },
                     command.clone(),
                     cwd.clone(),
                     &wrappers,
@@ -294,7 +301,7 @@ fn how_to_start(
     }));
     if !bound::resolves_to(tree_at, root) {
         let (leads, reads) = match bound::what_is_at(tree_at) {
-            There::Link(Some(other)) => (
+            There::Link(other) => (
                 format!("leads to {}", other.display()),
                 "reads that folder's file, not this checkout's",
             ),
@@ -302,7 +309,12 @@ fn how_to_start(
                 "is a folder of its own".to_string(),
                 "reads what lies there, not this checkout's file",
             ),
-            There::Link(None) | There::Nothing => ("does not lead here".to_string(), "fails"),
+            There::Dangling | There::Nothing => ("does not lead here".to_string(), "fails"),
+            There::Unseen(Some(other), _) => (
+                format!("leads to {}, which this user cannot see", other.display()),
+                "fails",
+            ),
+            There::Unseen(None, _) => ("this user cannot see".to_string(), "fails"),
         };
         said.push(format!(
             "their tests look for this checkout at {}, which {leads}: one that reads a file \

@@ -1043,6 +1043,43 @@ async fn queue_api_taking(
     (url, sent)
 }
 
+/// [`queue_api`], with a second tool, `other`, that nobody asks who does not name it. Which tool was asked is kept.
+async fn api_of_two_tools(worker_url: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let tool = |name: &str, pattern: String| {
+        json!({"name": name, "description": "Remote checks", "input_schema": {"type": "object"},
+            "transport": {"kind": "stream"}, "attachments": ["checkout_snapshot"],
+            "command_hints": {"argument": "command", "patterns": [pattern]}})
+    };
+    let tools = [
+        tool("check", format!("^{CHECK}$")),
+        tool("other", "^other ".to_string()),
+    ];
+    let catalog = json!({"success": true, "data": {"tools": tools}});
+    let call = |name: &'static str| {
+        let (log, worker_url) = (asked.clone(), worker_url.clone());
+        post(move |Json(body): Json<Value>| async move {
+            log.lock().unwrap().push(name.to_string());
+            Json(json!({
+                "call": {"id": CALL_ID},
+                "stream": {
+                    "url": worker_url, "token": "one-call", "protocol": "frames/1",
+                    "request": {"id": CALL_ID, "repo_key": "test-repo",
+                        "command": body["arguments"]["command"], "timeout_s": 60, "wait_s": 5}
+                }
+            }))
+        })
+    };
+    let url = serve(
+        Router::new()
+            .route(CATALOG, get(move || async move { Json(catalog) }))
+            .route(CALL, call("check"))
+            .route("/api/v1/mcp/hosted-tools/other/call", call("other")),
+    )
+    .await;
+    (url, asked)
+}
+
 #[tokio::test]
 async fn a_queued_check_is_sent_without_its_wrapper_and_takes_no_slot_here_when_it_runs_there() {
     // Handed over by the hook, its tool named; and typed by hand, routed by `run`, with the
@@ -1881,6 +1918,15 @@ fn doubted(class: &str, code: &str) -> Vec<Act> {
     vec![accepted(), output("remote-output"), json_frame(result)]
 }
 
+/// What a scripted worker sends for a run that counts, and passes.
+fn counts() -> Vec<Act> {
+    vec![
+        accepted(),
+        output("remote-output"),
+        json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 40.0})),
+    ]
+}
+
 /// Change what is remembered of each check that ran.
 fn change_times(cli: &Cli, change: impl Fn(&mut Value)) {
     let path = cli.hints_dir().join("check-times.json");
@@ -1971,11 +2017,7 @@ async fn a_run_that_did_not_count_for_now_is_made_once_more() {
         let scripts = calls.chars().map(|call| match call {
             't' => doubted("host", "host_resources"),
             'n' => doubted("repo", "service_needed"),
-            _ => vec![
-                accepted(),
-                output("remote-output"),
-                json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 40.0})),
-            ],
+            _ => counts(),
         });
         let (worker_url, _) = scripted_worker(scripts.collect()).await;
         let (api, sent) = queue_api(worker_url).await;
@@ -2014,12 +2056,8 @@ async fn a_run_that_did_not_count_for_now_is_made_once_more() {
 /// Whoever names the tool has chosen the place: a command that is fast here goes there all the same.
 #[tokio::test]
 async fn a_command_that_names_its_tool_goes_there_though_it_is_fast_here() {
-    let counts = vec![
-        accepted(),
-        output("remote-output"),
-        json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 40.0})),
-    ];
-    let (worker_url, _) = scripted_worker(vec![doubted("host", "host_resources"), counts]).await;
+    let scripts = vec![doubted("host", "host_resources"), counts()];
+    let (worker_url, _) = scripted_worker(scripts).await;
     let (api, sent) = queue_api(worker_url).await;
     let cli = Cli::new(api);
     let timed = cli.run_command(&[], CHECK).output().await.unwrap();
@@ -2081,7 +2119,7 @@ async fn a_run_that_did_not_count_counts_for_the_repositorys_other_checkouts() {
     assert_local(&there);
     assert_eq!(
         stderr_lines(&there),
-        ["contextstream: running it here: in one of the repository's checkouts, the service refused this command within the last day, or its run there did not count"]
+        ["contextstream: running it here: in one of the repository's checkouts, its run on the service did not count within the last day"]
     );
     assert_eq!(sent.lock().unwrap().len(), 1);
     let elsewhere = run_in(&stranger).output().await.unwrap();
@@ -2116,19 +2154,152 @@ async fn a_run_that_did_not_count_counts_for_the_repositorys_other_checkouts() {
     assert!(!first.exists());
     assert_local(&run_in(&task("second-task")).output().await.unwrap());
     assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // Turned away without a run, it may be so for a file that one checkout alone has: the others ask for themselves.
+    let refused = json!({"type": "result", "ran": false, "exit": 75, "refused_class": "repo",
+        "refused_code": "dependency_not_locked", "refused": "the lock file is behind its manifest"});
+    let (worker_url, _) = scripted_worker(vec![vec![json_frame(refused)], counts()]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli_of_a_refusal = Cli::new(api);
+    let run_in = |folder: &std::path::Path| {
+        let mut run = cli_of_a_refusal.run_command(&[], CHECK);
+        run.current_dir(folder);
+        run
+    };
+    let (third, fourth) = (task("third-task"), task("fourth-task"));
+    let ran = run_in(&third).output().await.unwrap();
+    assert_local(&ran);
+    assert!(
+        String::from_utf8_lossy(&ran.stderr).contains(FOR_A_DAY),
+        "{ran:?}"
+    );
+    change_times(&cli_of_a_refusal, slow_here);
+    assert_local(&run_in(&third).output().await.unwrap());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    change_times(&cli_of_a_refusal, slow_here);
+    let ran = run_in(&fourth).output().await.unwrap();
+    assert_eq!(ran.stdout, b"remote-output", "{ran:?}");
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+/// The account's `check` cannot do the command, and another tool may. Whoever names that one asks it all the same, and
+/// what it says is its own word: a call that names no tool goes to `check` and to nobody else.
+#[tokio::test]
+async fn a_run_that_did_not_count_keeps_the_command_from_its_own_tool_alone() {
+    const CHECK_NAMED: &[&str] = &["--tool", "check"];
+    const OTHER: &[&str] = &["--tool", "other"];
+    const OTHER_THERE: &[&str] = &["--tool", "other", "--remote-only"];
+    let needs = || doubted("repo", "service_needed");
+    // Each call: its options, what is shown, the tool that is asked, and whether the command is to stay here for a day.
+    type Call = (
+        &'static [&'static str],
+        &'static str,
+        Option<&'static str>,
+        bool,
+    );
+    let first: Vec<Call> = vec![
+        (&[], SHOWN_BOTH, Some("check"), true),
+        (OTHER, "remote-output", Some("other"), false),
+        (&[], "local-output", None, false),
+        (CHECK_NAMED, "local-output", None, false),
+        (OTHER, SHOWN_BOTH, Some("other"), false),
+        (OTHER, SHOWN_BOTH, Some("other"), false),
+        (CHECK_NAMED, "local-output", None, false),
+    ];
+    let second: Vec<Call> = vec![
+        (OTHER, SHOWN_BOTH, Some("other"), false),
+        (&[], "remote-output", Some("check"), false),
+    ];
+    let third: Vec<Call> = vec![
+        (OTHER_THERE, "remote-output", Some("other"), false),
+        (&[], "remote-output", Some("check"), false),
+    ];
+    for (calls, scripts) in [
+        (first, vec![needs(), counts(), needs(), needs()]),
+        (second, vec![needs(), counts()]),
+        (third, vec![needs(), counts()]),
+    ] {
+        let (worker_url, _) = scripted_worker(scripts).await;
+        let (api, asked) = api_of_two_tools(worker_url).await;
+        let cli = Cli::new(api);
+        let mut expected = Vec::new();
+        for (at, (options, shown, tool, for_a_day)) in calls.into_iter().enumerate() {
+            // (The first call may leave nothing to go by.)
+            if cli.hints_dir().join("check-times.json").exists() {
+                change_times(&cli, slow_here);
+            }
+            let ran = cli.run_command(options, CHECK).output().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), shown, "{at}: {ran:?}");
+            expected.extend(tool.map(str::to_string));
+            assert_eq!(*asked.lock().unwrap(), expected, "{at}");
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(said.contains(FOR_A_DAY), for_a_day, "{at}: {said}");
+        }
+    }
+}
+
+/// A folder with a blank in its name, and one that only the shell can name: `run` said that the line stays here for a
+/// day, and sent it again each time, for it took `cd` for a program that is not here.
+#[tokio::test]
+async fn a_run_that_did_not_count_is_remembered_whatever_folder_the_line_changes_to() {
+    for folder in ["'my app'", "\"$PWD/my app\""] {
+        let needs = || doubted("repo", "service_needed");
+        let (worker_url, _) = scripted_worker(vec![needs(), needs()]).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        std::fs::create_dir(cli.repo.path().join("my app")).unwrap();
+        let line = format!("cd {folder} && {CHECK}");
+        let run = || cli.run_command(&["--tool", "check"], &line).output();
+        let first = run().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&first.stdout), SHOWN_BOTH, "{line}");
+        assert!(
+            String::from_utf8_lossy(&first.stderr).contains(FOR_A_DAY),
+            "{line}: {first:?}"
+        );
+        change_times(&cli, slow_here);
+        assert_local(&run().await.unwrap());
+        assert_eq!(sent.lock().unwrap().len(), 1, "{line}");
+        // Where the folder can be read, it is the check as typed in that folder.
+        if folder.starts_with('\'') {
+            let mut inside = cli.run_command(&[], CHECK);
+            inside.current_dir(cli.repo.path().join("my app"));
+            assert_local(&inside.output().await.unwrap());
+            assert_eq!(sent.lock().unwrap().len(), 1, "{line}");
+        }
+    }
+}
+
+/// What the service could not do keeps a command here only where this machine can run it: with a program missing, the
+/// next call would end with the shell's 127, which reads as a broken build.
+#[tokio::test]
+async fn a_command_that_lacks_a_program_here_is_never_kept_here() {
+    let refused = json!({"type": "result", "ran": false, "exit": 2,
+        "refused": "this gateway does not run that command"});
+    let line = "true && no-such-program-for-this-test";
+    for (first, status) in [
+        (doubted("repo", "service_needed"), 1),
+        (vec![json_frame(refused)], 78),
+    ] {
+        let (worker_url, _) = scripted_worker(vec![first, counts()]).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        let there = cli
+            .run_command(&["--tool", "check", "--remote-only"], line)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(there.status.code(), Some(status), "{there:?}");
+        let mut next = cli.run_command(&["--tool", "check"], line);
+        let next = next.output().await.unwrap();
+        assert_eq!(next.stdout, b"remote-output", "{next:?}");
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
 }
 
 /// The packages of a repository have the same words for tests of their own. The one that needs a service of this machine
 /// stays here, and the others are sent as before, whichever way the folder is named.
 #[tokio::test]
 async fn a_run_that_did_not_count_says_nothing_of_the_same_words_in_another_package() {
-    let counts = || {
-        vec![
-            accepted(),
-            output("remote-output"),
-            json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 40.0})),
-        ]
-    };
     let needs = doubted("repo", "service_needed");
     let (worker_url, _) = scripted_worker(vec![needs, counts(), counts()]).await;
     let (api, sent) = queue_api(worker_url).await;
@@ -2961,7 +3132,7 @@ mod tests_here {
     /// The two commands that link the path `tree_at` to the checkout, as an administrator would.
     fn link(checkout: &Checkout, tree_at: &Path) -> String {
         format!(
-            "mkdir -p {} && ln -s {} {}",
+            "(umask 022; mkdir -p {} && ln -sn {} {})",
             tree_at.parent().unwrap().display(),
             checkout.root().display(),
             tree_at.display()
@@ -3558,6 +3729,83 @@ mod tests_here {
             .await
             .unwrap();
         assert_eq!(output.status.code(), Some(3), "{output:?}");
+    }
+
+    /// A link that this user cannot see for an administrator's closed folders, and one that leads
+    /// into somebody's closed folder. The words had the first one made again, inside the checkout,
+    /// and the second one taken away from whoever uses it.
+    #[tokio::test]
+    async fn tests_here_says_no_command_for_a_path_that_this_user_cannot_see() {
+        for made_for_this_checkout in [true, false] {
+            let mut checkout = Checkout::new();
+            let tree_at = checkout.elsewhere();
+            let above = tree_at.parent().unwrap();
+            std::fs::create_dir_all(above).unwrap();
+            let theirs = above.parent().unwrap().join("closed/theirs");
+            std::fs::create_dir_all(&theirs).unwrap();
+            let (leads_to, closed) = match made_for_this_checkout {
+                true => (checkout.root(), above),
+                false => (theirs.clone(), theirs.parent().unwrap()),
+            };
+            std::os::unix::fs::symlink(&leads_to, &tree_at).unwrap();
+            let file = script("api", &tree_at, 3);
+            let (worker_url, _) = scripted_worker(vec![
+                vec![told(&tree_at)],
+                [
+                    vec![told(&tree_at)],
+                    sent(EXE, &file),
+                    vec![built(&tree_at, &[&file])],
+                ]
+                .concat(),
+            ])
+            .await;
+            let (api, _) = take_api(worker_url, true).await;
+            checkout.cli.url = api;
+            let mode = |mode: u32| {
+                std::fs::set_permissions(closed, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            mode(0o000);
+            let seen = std::fs::canonicalize(&tree_at).is_ok();
+            let mut said = Vec::new();
+            for line in [LINE, "cargo test --no-run -p api"] {
+                let run = checkout
+                    .run(line, &["--remote-only"])
+                    .env(REFUSE, "1")
+                    .output();
+                said.push((run.await.unwrap(), line));
+            }
+            mode(0o755);
+            if seen {
+                eprintln!("skipped: run as root, who may enter every folder");
+                return;
+            }
+            let [(refused, _), (built_only, _)] = &said[..] else {
+                unreachable!()
+            };
+            assert_eq!(refused.status.code(), Some(78), "{refused:?}");
+            assert_eq!(built_only.status.code(), Some(0), "{built_only:?}");
+            let (refused, built_only) = (stderr_lines(refused), stderr_lines(built_only));
+            let last = refused.last().unwrap();
+            let (at, to) = (tree_at.display(), theirs.display());
+            let (words, looks) = match made_for_this_checkout {
+                true => (
+                    format!("an administrator has to look at {at}, which this user cannot see (permission denied): it has to be a link to {}, and this user has to be let into the folders above it", checkout.root().display()),
+                    format!("look for this checkout at {at}, which this user cannot see: one that reads a file through env!(\"CARGO_MANIFEST_DIR\") fails"),
+                ),
+                false => (
+                    format!("an administrator has to look at {at}: it leads to {to} now, which this user cannot see (permission denied) and somebody may be using"),
+                    format!("look for this checkout at {at}, which leads to {to}, which this user cannot see: one that reads a file through env!(\"CARGO_MANIFEST_DIR\") fails"),
+                ),
+            };
+            assert!(last.ends_with(&words), "{last}");
+            for command in ["mkdir -p", "ln -s"] {
+                assert!(!last.contains(command), "{last}");
+            }
+            assert!(
+                built_only.iter().any(|line| line.ends_with(&looks)),
+                "{built_only:?}"
+            );
+        }
     }
 
     /// `--no-run` among cargo's words: the service builds the same line, the executables come back

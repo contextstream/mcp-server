@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::domains::coordination_queue::{format_queue, shown_messages};
+use crate::domains::coordination_queue::{format_queue, shown_notices};
 use crate::domains::display_title;
 use crate::domains::lookup::{self, Lookup, LookupAction, LookupCandidate, LookupContext};
 use crate::domains::row_text::{cut_line, day, Shares};
@@ -887,12 +887,12 @@ impl ToolHandler for CoordinationTool {
                     .await?;
                 // What is written to a session is read once that session asks
                 // for it: whoever wrote sees that, and it wakes nobody twice.
-                let messages = shown_messages(&result);
+                let shown = shown_notices(&result);
                 let are_read = match &session_id {
-                    Some(own) if !messages.is_empty() => self
+                    Some(own) if !shown.is_empty() => self
                         .client
                         .mark_coordination_deliveries(
-                            &messages,
+                            &shown,
                             "acked",
                             Some(workspace_id),
                             None,

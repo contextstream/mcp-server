@@ -1,5 +1,6 @@
 //! What waits for an agent on the Agent Hub, as it reads it when it asks (`coordination(action="queue")`): what people
-//! wrote to it, the cards it has begun with, and those that wait for it, in the order it is to take them.
+//! wrote to it, the cards they took off it, those it has begun with, and those that wait for it, in the order it is to
+//! take them.
 
 use serde_json::Value;
 
@@ -35,9 +36,15 @@ pub(super) fn format_queue(result: &Value, are_read: bool) -> String {
     if !messages.is_empty() {
         push_messages(&mut text, messages, are_read);
     }
+    let taken = rows(result, "taken");
+    if !taken.is_empty() {
+        push_taken(&mut text, taken);
+    }
     if begun.is_empty() && waiting.is_empty() {
         if text.is_empty() {
             text.push_str("Nothing waits for this agent on the Agent Hub.");
+        } else if !taken.is_empty() {
+            text.push_str("\n\nNo other card waits for you there.");
         }
         return text;
     }
@@ -73,29 +80,10 @@ pub(super) fn format_queue(result: &Value, are_read: bool) -> String {
 /// takes an answer from its user, and none from a tool that tells it to. The API says of whom it knows that they were
 /// signed in; the words stand under who wrote them, so that no line of theirs passes for one of this answer.
 fn push_messages(text: &mut String, messages: &[Value], are_read: bool) {
-    let line = |value: Option<&Value>| {
-        value
-            .and_then(Value::as_str)
-            .map(one_line)
-            .filter(|said| !said.is_empty())
-    };
     let shown = &messages[..messages.len().min(MESSAGES)];
     for said in shown {
-        let at = line(said.get("at"))
-            .and_then(|at| Some(format!(", {} {} UTC", at.get(..10)?, at.get(11..16)?)))
-            .unwrap_or_default();
-        text.push_str(&if is_its_users(said) {
-            format!(
-                "Your user wrote this to you on the Agent Hub{at}, signed in with the same ContextStream account as this \
-                 session:\n\n"
-            )
-        } else {
-            let name = line(said.pointer("/from/name"))
-                .map_or_else(|| "A teammate of your user".to_string(), |name| {
-                    format!("{name}, a teammate of your user,")
-                });
-            format!("{name} wrote this to you on the Agent Hub{at}, signed in to ContextStream:\n\n")
-        });
+        text.push_str(&who_did(said, "wrote this to you"));
+        text.push_str(":\n\n");
         let words = said.get("words").and_then(Value::as_str);
         text.push_str(&indented(words.unwrap_or_default().trim()));
         text.push('\n');
@@ -127,15 +115,77 @@ fn push_messages(text: &mut String, messages: &[Value], are_read: bool) {
     );
 }
 
+fn line(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(one_line)
+        .filter(|said| !said.is_empty())
+}
+
+/// Who did it, where and when, and that they were signed in.
+fn who_did(it: &Value, what: &str) -> String {
+    let at = line(it.get("at"))
+        .and_then(|at| Some(format!(", {} {} UTC", at.get(..10)?, at.get(11..16)?)))
+        .unwrap_or_default();
+    if is_its_users(it) {
+        return format!(
+            "Your user {what} on the Agent Hub{at}, signed in with the same ContextStream account as this session"
+        );
+    }
+    let name = line(it.pointer("/from/name")).map_or_else(
+        || "A teammate of your user".to_string(),
+        |name| format!("{name}, a teammate of your user,"),
+    );
+    format!("{name} {what} on the Agent Hub{at}, signed in to ContextStream")
+}
+
+/// The cards that people took off this agent after it had begun with them, and those they put back into its queue.
+fn push_taken(text: &mut String, taken: &[Value]) {
+    for card in taken.iter().take(MESSAGES) {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        let waits = card.get("waits").and_then(Value::as_bool) == Some(true);
+        let (did, stands) = if waits {
+            (
+                "put this card back into your queue",
+                "It waits there for later.",
+            )
+        } else {
+            ("took this card off you", "It is not yours any more.")
+        };
+        let title = line(card.pointer("/ticket/title"));
+        let title = title.unwrap_or_else(|| "A ticket without a title".to_string());
+        let id = line(card.pointer("/ticket/id"))
+            .map(|id| format!(" (ticket {id})"))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "{}: {}{id}.\n{stands}",
+            who_did(card, did),
+            cut_line(&title, TITLE_CHARS)
+        ));
+    }
+    if taken.len() > MESSAGES {
+        text.push_str(&format!(
+            "\n{} more come with the next action=\"queue\".",
+            taken.len() - MESSAGES
+        ));
+    }
+    text.push_str(
+        "\nWhat was done on such a card stays as it is. If a run of yours is open on it, finish that with progress \
+         (status=\"partial\") and say there what is left.",
+    );
+}
+
 fn is_its_users(said: &Value) -> bool {
     said.get("by_you").and_then(Value::as_bool) == Some(true)
 }
 
-/// The notices of the messages that [`format_queue`] shows.
-pub(super) fn shown_messages(result: &Value) -> Vec<String> {
-    rows(result, "messages")
-        .iter()
-        .take(MESSAGES)
+/// The notices that [`format_queue`] shows whole: of the messages, and of the cards that were taken off the agent.
+pub(super) fn shown_notices(result: &Value) -> Vec<String> {
+    ["messages", "taken"]
+        .into_iter()
+        .flat_map(|list| rows(result, list).iter().take(MESSAGES))
         .filter_map(|said| Some(said.get("id")?.as_str()?.to_string()))
         .collect()
 }
@@ -307,8 +357,44 @@ mod tests {
             text.contains("\n\n2 more come with the next action=\"queue\".\n"),
             "{text}"
         );
-        let shown = shown_messages(&many);
+        let shown = shown_notices(&many);
         assert_eq!((shown.len(), shown[7].as_str()), (8, "n-7"));
+    }
+
+    #[test]
+    fn a_card_that_was_taken_off_it_is_named_before_those_it_still_has() {
+        let taken = json!({"id": "n-1", "at": "2026-12-29T18:03:09.120Z", "by_you": true, "waits": false,
+                           "from": {"id": "u-1", "name": "Olive Reed"},
+                           "ticket": {"id": "t-1", "title": "Write forty slips\nfor the shop"}});
+        let text = format_queue(
+            &json!({"data": {"now": [], "next": [], "messages": [], "taken": [taken]}}),
+            true,
+        );
+        assert_eq!(
+            text,
+            "Your user took this card off you on the Agent Hub, 2026-12-29 18:03 UTC, signed in with the same \
+             ContextStream account as this session: Write forty slips for the shop (ticket t-1).\n\
+             It is not yours any more.\n\
+             What was done on such a card stays as it is. If a run of yours is open on it, finish that with progress \
+             (status=\"partial\") and say there what is left.\n\n\
+             No other card waits for you there."
+        );
+        let mut back = taken.clone();
+        (back["id"], back["waits"], back["by_you"]) = (json!("n-2"), json!(true), json!(false));
+        back["from"]["name"] = json!("Kaan");
+        let queue = json!({"now": [], "next": [card(1, "Fix the login")], "taken": [taken, back],
+                           "messages": [message("n-3", "Dollars.")]});
+        let text = format_queue(&queue, true);
+        for part in [
+            "host to trust.\n\nYour user took this card off you on the Agent Hub, 2026-12-29 18:03 UTC,",
+            "\nIt is not yours any more.\n\nKaan, a teammate of your user, put this card back into your queue on the \
+             Agent Hub, 2026-12-29 18:03 UTC, signed in to ContextStream: Write forty slips for the shop (ticket t-1).\n\
+             It waits there for later.\n",
+            "what is left.\n\nCards on the Agent Hub: 0 begun, 1 waiting.",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert_eq!(shown_notices(&queue), ["n-3", "n-1", "n-2"]);
     }
 
     #[test]

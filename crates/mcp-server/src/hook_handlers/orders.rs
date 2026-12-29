@@ -108,6 +108,9 @@ enum Does {
     GoOn,
     /// Read what a person wrote to it.
     Read,
+    /// Read which card a person took off it. One that rests has nothing to put
+    /// down: its next prompt says it.
+    PutDown,
 }
 
 impl Order {
@@ -117,7 +120,7 @@ impl Order {
 
     /// Something to read, for now.
     fn is_for_now(&self) -> bool {
-        self.does == Does::Read && self.soon
+        matches!(self.does, Does::Read | Does::PutDown) && self.soon
     }
 
     /// The orders in `data`, an answer of the API: `None` when it says nothing
@@ -1096,6 +1099,9 @@ impl Waiter {
                 Stands::Silent => order.is_for_now(),
                 Stands::AtRest => false,
             };
+            if !at_work && order.does == Does::PutDown {
+                continue;
+            }
             let is_due = |ordered: &Ordered| {
                 if at_work {
                     ordered.is_news_at_work(&order)
@@ -1146,6 +1152,7 @@ impl Waiter {
             Does::GoOn => still_holds(&self.scope, &order.id).await != Some(false),
             // It has them once it reads them.
             Does::Read if order.soon => true,
+            Does::PutDown => true,
             Does::Read => {
                 let ids = [order.id.clone()];
                 let session = self

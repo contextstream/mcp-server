@@ -114,6 +114,14 @@ impl Hub {
         }));
     }
 
+    /// Somebody takes a card off the agent.
+    fn takes_off(&self, id: &str) {
+        self.gives(json!({
+            "id": id, "do": "put_down", "at": "2026-01-01T12:00:00Z",
+            "say": say("put_down", id), "note": note("put_down"), "soon": true,
+        }));
+    }
+
     /// The agent asks its queue, and has what was written to it.
     fn is_read(&self, id: &str) {
         self.change(|orders| {
@@ -995,6 +1003,35 @@ fn whoever_does_not_wake_idle_agents_still_reaches_one_at_work() {
     assert!(asked[0].0.contains("listens_for=wake%2Cwords"), "{asked:?}");
     let last = &asked.last().expect("a line").0;
     assert!(last.contains("listens_for=words"), "{last}");
+}
+
+/// A card is taken off the agent: at work it is told at once, once. At rest it
+/// has nothing to put down, and is told with its next prompt.
+#[test]
+fn a_card_that_is_taken_off_an_agent_at_work_is_told_at_once_and_wakes_nobody() {
+    let session = Session::of_claude_code();
+    session.hub.change(|orders| orders.wakes = true);
+    session.prompt("Export the invoices.");
+    session.calls_init();
+    let waiter = session.waiter();
+    session.hub.takes_off(FIRST);
+    let told = waiter.ends_within(Duration::from_secs(15));
+    assert_eq!(told, (Some(2), say("put_down", FIRST)));
+    session.prompt("<task-notification>\nStop hook feedback\n</task-notification>");
+    session.hub.is_read(FIRST);
+
+    let mut waiter = session.waiter();
+    session.reply_ends(&[]);
+    session.hub.takes_off(SECOND);
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(!waiter.has_ended(), "it woke the agent");
+    // The same waiter still wakes it for what a person writes.
+    session.hub.writes(THIRD, "Use euros.", true);
+    let told = waiter.ends_within(Duration::from_secs(10));
+    assert_eq!(told, (Some(2), say("read", THIRD)));
+    session.hub.is_read(THIRD);
+    let added = session.prompt("Now the credit notes.");
+    assert!(added.starts_with(&say("put_down", SECOND)), "{added}");
 }
 
 /// Codex has no waiter, and neither has a Claude Code that nobody sits at.

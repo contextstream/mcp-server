@@ -773,15 +773,16 @@ out on this machine.
   is done, a message of another session, a prompt on a schedule. To know those on a schedule, the hooks keep a short
   digest of each on this machine. It is not sent.
 - **What you write to an agent:** once a session's agent has used ContextStream's tools, the mid-run request says so
-  (`reads_queue`). The answer then leaves out what people wrote to it and says only that there is something to read. The
-  agent reads the words themselves with the `coordination` tool (`action="queue"`), and the API marks them as read then,
-  not before. For an agent that has not used the tools the answer holds the words.
+  (`reads_queue`). The answer then leaves out what people wrote to it, and which card they took off it, and says only
+  that there is something to read. The agent reads that itself with the `coordination` tool (`action="queue"`), and the
+  API marks it as read then, not before. For an agent that has not used the tools the answer holds the words.
 - **The hook in the background (Claude Code 2.1.345 or newer in a terminal, not on Windows):** with each prompt one
   starts and holds a connection open while the reply runs (`GET /api/v1/coordination/orders/stream`, with the workspace
-  id, the session's ids and how long ago you last typed). When you write to the agent on the Agent Hub, it is told
-  between two steps that there is something to read, once for each message. The hook ends with the reply. Where you
-  turned on "Wake my idle agents" in ContextStream, it stays while the session rests, for twelve hours at most after a
-  prompt, and wakes the session when you press "Continue" or write to it. An agent's message neither wakes a session nor
+  id, the session's ids and how long ago you last typed). When you write to the agent on the Agent Hub, or take a card
+  off it that it has begun with, it is told between two steps that there is something to read, once for each. The hook
+  ends with the reply. Where you turned on "Wake my idle agents" in ContextStream, it stays while the session rests, for
+  twelve hours at most after a prompt, and wakes the session when you press "Continue" or write to it. A card that you
+  take off a session that rests wakes nobody. An agent's message neither wakes a session nor
   comes in this way. In `claude -p`, a session in the background and one that an editor or the SDK opened, the hook ends
   without asking.
 - **What Claude Code asks you (2.1.357 or newer, not on Windows):** while a question with choices, a plan to approve or a

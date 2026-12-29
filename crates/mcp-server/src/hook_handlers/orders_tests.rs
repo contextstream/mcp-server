@@ -204,6 +204,22 @@ fn an_agent_at_work_is_told_once_that_there_is_something_to_read() {
 }
 
 #[test]
+fn a_card_that_was_taken_off_an_agent_is_news_while_it_works() {
+    let mut taken = order(FIRST, "put_down");
+    taken["soon"] = json!(true);
+    let told = orders(&[taken]);
+    assert!(told[0].is_for_now() && !told[0].holds());
+    let mut entry = MidRunSessionState {
+        ordered: session(),
+        ..MidRunSessionState::default()
+    };
+    for _ in 0..2 {
+        polled(&mut entry, &told, NOON + MINUTE, false);
+        assert_eq!(entry.pending, ["put_down, please"]);
+    }
+}
+
+#[test]
 fn a_reply_that_is_over_is_told_nothing_by_a_poll() {
     let mut entry = MidRunSessionState {
         ordered: session(),

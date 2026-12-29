@@ -2261,16 +2261,22 @@ fn clears_context_gate(is_contextstream_call: bool, normalized_tool: &str) -> bo
     is_contextstream_call && normalized_tool == "context"
 }
 
-/// The automatic ContextAgent run a `[CONTEXTAGENTS]` hint named: the agents tool resolves
-/// its own workspace and project, so it never waits on init or context (and clears neither).
-fn is_automatic_agents_run(
+/// A call that waits on neither init nor context, and clears neither. The automatic ContextAgent run a
+/// `[CONTEXTAGENTS]` hint named: the agents tool resolves its own workspace and project. And what a session reads and
+/// confirms when it was woken for something a person wrote to it on the Agent Hub: what woke it names the workspace.
+fn passes_first_call_gates(
     is_contextstream_call: bool,
     normalized_tool: &str,
     tool_input: &Value,
 ) -> bool {
+    let action = tool_input.get("action").and_then(Value::as_str);
     is_contextstream_call
-        && normalized_tool == "agents"
-        && tool_input.get("automatic").and_then(Value::as_bool) == Some(true)
+        && match normalized_tool {
+            "agents" => tool_input.get("automatic").and_then(Value::as_bool) == Some(true),
+            "coordination" => matches!(action, Some("queue" | "ack")),
+            "progress" => matches!(action, Some("get" | "reply" | "decline")),
+            _ => false,
+        }
 }
 
 fn allowed_before_context_without_clearing(
@@ -3069,7 +3075,7 @@ pub async fn handle() -> Result<()> {
     let init_gate_applies = supports_hard_first_call_enforcement(&editor)
         && (is_mcp_tool || is_contextstream_call)
         && !clears_init_gate(is_contextstream_call, &normalized_contextstream_tool)
-        && !is_automatic_agents_run(
+        && !passes_first_call_gates(
             is_contextstream_call,
             &normalized_contextstream_tool,
             &tool_input,
@@ -3454,7 +3460,7 @@ pub async fn handle() -> Result<()> {
                     })),
                     ..Default::default()
                 });
-            } else if is_automatic_agents_run(
+            } else if passes_first_call_gates(
                 is_contextstream_call,
                 &normalized_contextstream_tool,
                 &tool_input,
@@ -3505,7 +3511,7 @@ pub async fn handle() -> Result<()> {
             } else if allowed_before_context_without_clearing(
                 is_contextstream_call,
                 &normalized_contextstream_tool,
-            ) || is_automatic_agents_run(
+            ) || passes_first_call_gates(
                 is_contextstream_call,
                 &normalized_contextstream_tool,
                 &tool_input,
@@ -5189,14 +5195,30 @@ mod tests {
     #[test]
     fn an_automatic_agents_run_passes_the_first_call_gates() {
         let automatic = serde_json::json!({"action": "run", "agent": "audit", "automatic": true});
-        assert!(is_automatic_agents_run(true, "agents", &automatic));
-        assert!(!is_automatic_agents_run(
+        assert!(passes_first_call_gates(true, "agents", &automatic));
+        assert!(!passes_first_call_gates(
             true,
             "agents",
             &serde_json::json!({"action": "run", "agent": "audit"})
         ));
-        assert!(!is_automatic_agents_run(true, "search", &automatic));
-        assert!(!is_automatic_agents_run(false, "agents", &automatic));
+        assert!(!passes_first_call_gates(true, "search", &automatic));
+        assert!(!passes_first_call_gates(false, "agents", &automatic));
+        for (tool, action, passes) in [
+            ("coordination", "queue", true),
+            ("coordination", "ack", true),
+            ("coordination", "send", false),
+            ("progress", "get", true),
+            ("progress", "reply", true),
+            ("progress", "report", false),
+            ("memory", "queue", false),
+        ] {
+            let input = serde_json::json!({"action": action, "automatic": true});
+            assert_eq!(
+                passes_first_call_gates(true, tool, &input),
+                passes,
+                "{tool} {action}"
+            );
+        }
         assert_eq!(
             normalize_contextstream_tool_name("mcp__contextstream__agents"),
             "agents"

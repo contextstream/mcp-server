@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::domains::coordination_queue::format_queue;
+use crate::domains::coordination_queue::{format_queue, shown_messages};
 use crate::domains::display_title;
 use crate::domains::lookup::{self, Lookup, LookupAction, LookupCandidate, LookupContext};
 use crate::domains::row_text::{cut_line, day, Shares};
@@ -885,7 +885,27 @@ impl ToolHandler for CoordinationTool {
                     .client
                     .coordination_queue(workspace_id, agent_id.as_deref(), session_id.as_deref())
                     .await?;
-                Ok(ToolResult::with_structured(format_queue(&result), result))
+                // What is written to a session is read once that session asks
+                // for it: whoever wrote sees that, and it wakes nobody twice.
+                let messages = shown_messages(&result);
+                let are_read = match &session_id {
+                    Some(own) if !messages.is_empty() => self
+                        .client
+                        .mark_coordination_deliveries(
+                            &messages,
+                            "acked",
+                            Some(workspace_id),
+                            None,
+                            Some(own),
+                        )
+                        .await
+                        .is_ok(),
+                    _ => false,
+                };
+                Ok(ToolResult::with_structured(
+                    format_queue(&result, are_read),
+                    result,
+                ))
             }
             "inbox" | "list" => {
                 let session_id = self.resolve_session_id(input.session_id.as_deref()).await;
@@ -1490,7 +1510,7 @@ impl ToolHandler for CoordinationTool {
         METADATA.get_or_init(|| ToolMetadata {
             name: "coordination".to_string(),
             title: "Cross-Device & Team Agent Coordination".to_string(),
-            description: "Talk to other live agents, across devices, projects and opted-in teammates: agents (who is there), set_title, send (direct, role, smart or broadcast), share (a durable item such as a changed API contract or a constraint), queue (the cards people gave you on the Agent Hub, in order), inbox, messages, get, reply, ack, dismiss, settings. When [COORDINATION] appears, read it before you go on, then ack or reply. Not a handoff of work (entity kind=handoff) and not a bundle (capsule). Transcripts stay with their owner."
+            description: "Talk to other live agents, across devices, projects and opted-in teammates: agents (who is there), set_title, send (direct, role, smart or broadcast), share (a durable item such as a changed API contract or a constraint), queue (what people wrote to you on the Agent Hub, and the cards they gave you, in order), inbox, messages, get, reply, ack, dismiss, settings. When [COORDINATION] appears, read it before you go on, then ack or reply. Not a handoff of work (entity kind=handoff) and not a bundle (capsule). Transcripts stay with their owner."
                 .to_string(),
             category: ToolCategory::Memory,
             annotations: ToolAnnotations::destructive(),
@@ -1936,6 +1956,38 @@ fn notice_sender(notice: &Value) -> Option<&str> {
     })
 }
 
+/// Who typed a notice, where that was a person who was signed in to
+/// ContextStream: the API marks this agent's copy itself, and a sender cannot.
+/// An agent takes an answer from its user, whose other agents write to it as
+/// well. It does not know its user's name, and takes whoever has one for
+/// somebody else.
+fn typed_by(notice: &Value) -> Option<String> {
+    let is_typed = notice.pointer("/metadata/by_person") == Some(&Value::Bool(true))
+        && matches!(
+            notice.pointer("/metadata/source").and_then(Value::as_str),
+            Some("message_v3" | "reply")
+        );
+    if !is_typed {
+        return None;
+    }
+    let writer = notice.pointer("/sender/user_id").and_then(Value::as_str);
+    let is_its_user =
+        writer.is_some() && writer == notice.get("to_user_id").and_then(Value::as_str);
+    let name = notice
+        .pointer("/sender/owner_name")
+        .and_then(Value::as_str)
+        .map(display_title::one_line)
+        .filter(|name| !name.is_empty());
+    let who = match name {
+        _ if is_its_user => "Your user".to_string(),
+        Some(name) => format!("{name}, a teammate of your user,"),
+        None => "A teammate of your user".to_string(),
+    };
+    Some(format!(
+        "{who} wrote to you on the Agent Hub, signed in to ContextStream: "
+    ))
+}
+
 /// One notice as its `[COORDINATION]` line: what it says, then the call that
 /// acknowledges it. `None` for an empty line of the API's.
 fn notice_line(notice: &Value, current_project_id: Option<Uuid>) -> Option<String> {
@@ -1982,7 +2034,10 @@ fn notice_line(notice: &Value, current_project_id: Option<Uuid>) -> Option<Strin
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let reason_owned: String;
-    let reason = if is_direct || sender.is_some() {
+    let reason = if let Some(who) = typed_by(notice) {
+        reason_owned = format!("{who}{raw_reason}");
+        reason_owned.as_str()
+    } else if is_direct || sender.is_some() {
         let mut prefix = String::new();
         if is_direct {
             prefix.push_str("[direct] ");
@@ -3047,6 +3102,30 @@ mod tests {
         assert!(!lines[2].contains("[other project]"));
         // Only the manual ack call is described; no line claims an ack happened.
         assert!(!text.to_ascii_lowercase().contains("acked"));
+    }
+
+    // An agent that has asked its person something goes on only when it knows
+    // that the answer is theirs: their other agents write to it as well.
+    #[test]
+    fn a_notice_that_a_person_typed_says_who_it_was() {
+        let mut notice = json!({
+            "id": "n1", "reason": "Dollars, please", "direct": true, "urgency": "info", "to_user_id": "u-1",
+            "sender": {"user_id": "u-1", "owner_name": "Olive Reed", "agent_title": null},
+            "metadata": {"by_person": true, "source": "message_v3"}
+        });
+        let line =
+            |notice: &Value| format_coordination_notices(&json!({"notices": [notice]}), None, 5);
+        assert!(line(&notice).starts_with(
+            "[COORDINATION] Your user wrote to you on the Agent Hub, signed in to ContextStream: Dollars, please (urgency=info) — ack via"
+        ));
+        notice["sender"]["user_id"] = json!("u-2");
+        assert!(line(&notice).starts_with(
+            "[COORDINATION] Olive Reed, a teammate of your user, wrote to you on the Agent Hub, signed in"
+        ));
+        for (typed, source) in [(false, "message_v3"), (true, "agent_feedback")] {
+            notice["metadata"] = json!({"by_person": typed, "source": source});
+            assert!(!line(&notice).contains("wrote to you"));
+        }
     }
 
     #[test]
@@ -4501,7 +4580,9 @@ mod coordination_v3_tests {
             .await
             .expect("its own cards");
         assert!(own.text().contains("\n1. Fix the login (ticket 55555555-"));
-        assert!(own.text().contains("Handed over by Kaan."));
+        assert!(own
+            .text()
+            .contains("Handed over by Kaan, a teammate of your user."));
         tool.execute(serde_json::json!({
             "action": "queue", "workspace_id": ws, "session_id": "session one", "agent_id": other
         }))
@@ -4514,6 +4595,7 @@ mod coordination_v3_tests {
             .into_iter()
             .map(|request| request.request_line)
             .collect();
+        // Nobody wrote to it, so there is nothing to confirm.
         let path = format!("GET /api/v1/tracking/queue?workspace_id={ws}");
         assert_eq!(
             asked,
@@ -4522,6 +4604,54 @@ mod coordination_v3_tests {
                 format!("{path}&agent_id={other} HTTP/1.1"),
             ]
         );
+    }
+
+    // Whoever wrote sees "Read" when the session has asked for it, and not when
+    // another agent looks into its queue.
+    #[tokio::test]
+    async fn a_session_that_asks_for_its_messages_has_read_them() {
+        let ws = TestFixtures::workspace_id();
+        let other = "44444444-4444-4444-8444-444444444444";
+        let (tool, _session, listener) = tool_with_session(&ws, None).await;
+        let seen = serve_v3(listener, |_, _| {
+            (
+                200,
+                serde_json::json!({"data": {"agent_id": "a", "now": [], "next": [], "messages": [{
+                    "id": "n-1", "words": "Dollars, please.", "at": "2026-12-29T12:13:37Z", "by_you": true,
+                    "from": {"id": "u-1", "name": "Olive Reed"}, "ticket": null
+                }]}}),
+            )
+        });
+        let own = tool
+            .execute(serde_json::json!({
+                "action": "queue", "workspace_id": ws, "session_id": "session one"
+            }))
+            .await
+            .expect("its own messages");
+        assert!(own.text().contains("\n  Dollars, please.\n"));
+        assert!(own.text().contains("shows them that you have read it"));
+        let others = tool
+            .execute(serde_json::json!({"action": "queue", "workspace_id": ws, "agent_id": other}))
+            .await
+            .expect("another agent's messages");
+        assert!(!others.text().contains("have read it"));
+
+        let seen = seen.await.unwrap();
+        let asked: Vec<&str> = seen
+            .iter()
+            .map(|request| request.request_line.split('?').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "GET /api/v1/tracking/queue",
+                "POST /api/v1/coordination/deliveries/mark HTTP/1.1",
+                "GET /api/v1/tracking/queue",
+            ]
+        );
+        assert_eq!(seen[1].body["notice_ids"], serde_json::json!(["n-1"]));
+        assert_eq!(seen[1].body["state"], "acked");
+        assert_eq!(seen[1].body["session_id"], "session one");
     }
 
     #[tokio::test]

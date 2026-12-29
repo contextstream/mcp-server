@@ -690,6 +690,32 @@ fn a_refusal_is_for_the_command_only_for_its_shape_or_its_tree() {
     }
 }
 
+/// A run that did not count would not count the next time either where its cause is what the command
+/// needs and the host lacks, or the network, which a run there never has. The host's own trouble passes.
+#[test]
+fn a_doubted_run_is_doubted_again_only_for_what_the_command_needs() {
+    for cause in [
+        json!({"refused_class": "repo", "refused_code": "service_needed", "detail": "the run needs a service at localhost:5432"}),
+        json!({"refused_class": "repo", "refused_code": "env_var_needed"}),
+        json!({"refused_class": "session", "refused_code": "node_api_unavailable"}),
+        json!({"refused_class": "transient", "refused_code": "network_failed", "stage": "after the run"}),
+    ] {
+        assert!(doubted_for_the_command(&cause), "{cause}");
+    }
+    for cause in [
+        json!({"refused_class": "host", "refused_code": "host_resources", "detail": "the host ran out of memory"}),
+        json!({"refused_class": "transient", "refused_code": "host_contended"}),
+        json!({"refused_class": "transient", "refused_code": "shared_tmp"}),
+        json!({"refused_class": 1, "refused_code": ["network_failed"]}),
+        json!({"detail": "repo"}),
+        json!({}),
+        json!("repo"),
+        Value::Null,
+    ] {
+        assert!(!doubted_for_the_command(&cause), "{cause}");
+    }
+}
+
 #[test]
 fn a_worker_reason_is_plain_and_bounded_in_unicode_characters() {
     let frame = json!({"ran": false, "exit": 75, "refused": format!(

@@ -222,6 +222,18 @@ within 20 seconds with 75, 78, 126 or 127 leaves no time: a wrapper turned the
 command away or its program wasn't found, so how long that took says nothing
 about the check.
 
+Some checks can't work remotely: the service doesn't take the command as it is
+written, or a test needs what only your machine has, such as a database on
+`localhost`, the network or a variable you have set. Such a check runs on your
+machine, and `run` remembers it for a day, so it isn't sent again each time.
+The line before the first local run says so:
+`contextstream: running it here instead (...); for the next day it runs here right away`.
+The repository's other checkouts go by it too, unless a remote run of the
+command counted in one of them within the last week. In a checkout where one
+did, the first run that doesn't count may have been a slip, and the command is
+sent once more. A busy machine or one that ran out of memory is no reason to
+stay: the next call asks again. So does `--remote-only`, whatever is remembered.
+
 A build that runs remotely leaves its files there. Its output and exit status
 come back, `dist/` doesn't, and the last line says so:
 `[ran remotely: 5.0 s; the files it built are there, not here: to have them

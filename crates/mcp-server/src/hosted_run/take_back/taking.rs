@@ -102,7 +102,8 @@ pub(super) enum Verdict {
     /// Cargo failed on the runner: its output was shown, its exit and last line are the command's,
     /// and nothing runs here.
     Failed(i32, String, Option<RemoteRunReceipt>),
-    /// It ends as `run` ends any call that came out so: a stop, no credits.
+    /// It ends as `run` ends any call that came out so: a stop, no credits, a failed build that
+    /// its host doubts.
     AsRun(Remote, bool),
 }
 
@@ -173,7 +174,10 @@ impl Taking {
     /// was shown before it did not run there.
     pub fn verdict(self, remote: Remote, shown: bool) -> Verdict {
         match remote {
-            Remote::Stopped | Remote::OutOfCredits => Verdict::AsRun(remote, shown),
+            Remote::Doubted(0, ..) => self.taken(),
+            Remote::Stopped | Remote::OutOfCredits | Remote::Doubted(..) => {
+                Verdict::AsRun(remote, shown)
+            }
             Remote::NotAsked(why) => Verdict::Here(why, shown),
             // A call that passes its deadline while the executables come back ends 75: the run
             // was over, and the call made again is only bytes.
@@ -1135,6 +1139,12 @@ mod tests {
                 false
             ),
             Verdict::Failed(101, "[ran remotely: 3.0 s]".to_string(), None)
+        );
+        // One that the runner doubts, with `--remote-only`: the same, as `run` ends it.
+        let doubted = || Remote::Doubted(101, "[ran remotely: 3.0 s]".into(), None);
+        assert_eq!(
+            taking(&dir).verdict(doubted(), true),
+            Verdict::AsRun(doubted(), true)
         );
         // A stop and no credits end as `run` ends them.
         assert_eq!(

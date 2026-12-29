@@ -211,10 +211,7 @@ fn here_as_typed(
         return super::remote_only_end(&super::not_run_line(&super::kept_off(&reason)));
     }
     super::conclude(
-        Remote::Here(Declined {
-            reason,
-            for_the_command: false,
-        }),
+        Remote::Here(Declined::for_now(reason)),
         shown,
         command.to_string(),
         cwd.to_path_buf(),

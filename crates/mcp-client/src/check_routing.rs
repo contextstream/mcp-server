@@ -16,8 +16,12 @@
 //! 3. the command is a formatter: here;
 //! 4. the host refused this command for a reason about the command itself
 //!    (the gateway does not take it as written, or its tree stood in the
-//!    way) in the last day: here. A busy machine, none to be had or the
-//!    host's own trouble is not remembered, and the next call asks again;
+//!    way) in the last day, or ran it and could not stand by the run, for a
+//!    reason that will still be there the next time: here. The same where
+//!    that was in another checkout of the repository, as long as no run there
+//!    has counted in any of them within a week. A busy machine, none to be
+//!    had or the host's own trouble is not remembered, and the next call asks
+//!    again;
 //! 5. this command was timed in both places: where it was faster;
 //! 6. timed here only: here when it took at most [`FAST_HERE`], else there;
 //! 7. timed there only: here when it was small there and the build cache
@@ -501,8 +505,11 @@ pub struct Evidence {
     /// wrapper in front of it, if it has one.
     pub installed: bool,
     pub formatter: bool,
-    /// The host refused this command, for a reason about the command itself, lately.
+    /// The host refused this command, for a reason about the command itself, lately, or did not
+    /// stand by its run of it ([`Outcome::RunDidNotCount`]).
     pub refused_lately: bool,
+    /// The same in another checkout of the repository ([`Store::refused_elsewhere`]).
+    pub refused_elsewhere: bool,
     /// The last run of this command here.
     pub here: Option<Duration>,
     /// The last hosted run of this command (never an answer from its cache).
@@ -548,7 +555,13 @@ impl Why {
             Why::NotInstalledHere => "its program is not installed here".to_string(),
             Why::Formatter => "it formats files, which is done here".to_string(),
             Why::HostRefusedIt => {
-                "the service refused this command within the last day".to_string()
+                let place = match evidence.refused_lately {
+                    true => "",
+                    false => "in another checkout of the repository, ",
+                };
+                format!(
+                    "{place}the service refused this command within the last day, or its run there did not count"
+                )
             }
             Why::FasterHere | Why::FasterThere => format!(
                 "its last run took {} here and {} on the service",
@@ -621,7 +634,7 @@ pub fn decide(evidence: &Evidence) -> Route {
     if evidence.formatter {
         return Route::Here(Why::Formatter);
     }
-    if evidence.refused_lately {
+    if evidence.refused_lately || evidence.refused_elsewhere {
         return Route::Here(Why::HostRefusedIt);
     }
     match (evidence.here, evidence.there) {
@@ -725,6 +738,11 @@ pub enum Outcome {
     /// call would be refused the same way. A refusal for now (a busy machine,
     /// none to be had, the host's own trouble) is not one.
     HostRefused,
+    /// The host ran it and does not stand by the run, since the command needs
+    /// something that the host does not have and will not have the next time:
+    /// a service on this machine, the network, a variable that is set here.
+    /// The host's own trouble (its memory, its disk) is not one.
+    RunDidNotCount,
 }
 
 impl Store {
@@ -737,10 +755,17 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Remember `outcome` for `command` in `checkout`.
-    pub fn record(&mut self, checkout: &str, command: &str, outcome: Outcome, now: SystemTime) {
+    /// Remember `outcome` for `command` in `checkout`. Whether the command now stays here for a
+    /// day, for the host refused it or its run there did not count.
+    pub fn record(
+        &mut self,
+        checkout: &str,
+        command: &str,
+        outcome: Outcome,
+        now: SystemTime,
+    ) -> bool {
         let Some(key) = command_key(command) else {
-            return;
+            return false;
         };
         let now = unix_secs(now);
         self.version = STORE_VERSION;
@@ -758,7 +783,16 @@ impl Store {
                 timing.refused_at = None;
             }
             Outcome::HostRefused => timing.refused_at = Some(now),
+            // A run there counted within the week, so this one may have been a slip (a test that
+            // reached for the network once): only that run is forgotten, and the command is sent
+            // once more. Another one that does not count finds nothing to forget.
+            Outcome::RunDidNotCount if fresh(timing.there_at, EVIDENCE_MAX_AGE, now) => {
+                timing.there_ms = None;
+                timing.there_at = None;
+            }
+            Outcome::RunDidNotCount => timing.refused_at = Some(now),
         }
+        let stays_here = fresh(timing.refused_at, REFUSAL_MAX_AGE, now);
         // Bounded: the entries touched longest ago go first.
         while commands.len() > MAX_COMMANDS_PER_CHECKOUT {
             let Some(oldest) = commands
@@ -783,6 +817,7 @@ impl Store {
             };
             self.checkouts.remove(&oldest);
         }
+        stays_here
     }
 
     /// What the store knows of `command` in `checkout`: its own times, its
@@ -833,10 +868,44 @@ impl Store {
         evidence.family_there = slowest_there.map(Duration::from_millis);
     }
 
+    /// Whether the other checkouts of the repository say that the host cannot do `command`: it
+    /// refused it, or its run there did not count, in one of them within the last day, and in
+    /// none of them has a run there counted within a week. What a check needs, its repository's
+    /// other checkouts need too, and agents work in many of them. Ask only for a checkout that
+    /// has no run there of its own.
+    pub fn refused_elsewhere(&self, checkout: &str, command: &str, now: SystemTime) -> bool {
+        let now = unix_secs(now);
+        let Some(key) = command_key(command) else {
+            return false;
+        };
+        let refused = |timing: &Timing| fresh(timing.refused_at, REFUSAL_MAX_AGE, now);
+        let others: Vec<(&str, &Timing)> = self
+            .checkouts
+            .iter()
+            .filter(|(other, _)| other.as_str() != checkout)
+            .filter_map(|(other, commands)| Some((other.as_str(), commands.get(&key)?)))
+            .collect();
+        // Git's files are read only where one of them was refused it.
+        if !others.iter().any(|(_, timing)| refused(timing)) {
+            return false;
+        }
+        let Some(repository) = repository_of(Path::new(checkout)) else {
+            return false;
+        };
+        let of_it: Vec<&Timing> = others
+            .into_iter()
+            .filter(|(other, _)| repository_of(Path::new(other)).as_ref() == Some(&repository))
+            .map(|(_, timing)| timing)
+            .collect();
+        of_it.iter().any(|timing| refused(timing))
+            && !of_it
+                .iter()
+                .any(|timing| fresh(timing.there_at, EVIDENCE_MAX_AGE, now))
+    }
+
     /// How long `command`, which `checkout` knows nothing of, took in the other checkouts of the
     /// same repository: the slowest recent run in any of them, here or on the hosted runner; of
-    /// a command of its family where none has run it. `None` where they know nothing either, and
-    /// where the host refused it in one of them lately: it would only be refused again.
+    /// a command of its family where none has run it. `None` where they know nothing either.
     pub fn elsewhere(
         &self,
         checkout: &str,
@@ -867,19 +936,14 @@ impl Store {
                 })
                 .filter_map(|(_, timing)| slowest(timing))
                 .max();
-            let its = commands.get(&own_key);
-            let refused = its.is_some_and(|it| fresh(it.refused_at, REFUSAL_MAX_AGE, now));
             // Git's files are read only for a checkout that knows something.
-            if of_familys.is_none() && !refused
+            if of_familys.is_none()
                 || other == checkout
                 || repository_of(Path::new(other)).as_ref() != Some(&repository)
             {
                 continue;
             }
-            if refused {
-                return None;
-            }
-            of_it = of_it.max(its.and_then(slowest));
+            of_it = of_it.max(commands.get(&own_key).and_then(slowest));
             of_family = of_family.max(of_familys);
         }
         of_it.or(of_family).map(Duration::from_millis)
@@ -939,19 +1003,23 @@ pub fn tells_how_long(exit: Option<i32>, took: Duration) -> bool {
 }
 
 /// Remember `outcome` for `command` run in `cwd`. Best effort: a store that
-/// cannot be written loses one timing, nothing else.
-pub fn remember(cwd: &Path, command: &str, outcome: Outcome) {
-    let Some(path) = store_path() else {
-        return;
-    };
-    remember_at(&path, cwd, command, outcome, SystemTime::now());
+/// cannot be written loses one timing, nothing else. Whether the command now
+/// stays here for a day ([`Store::record`]).
+pub fn remember(cwd: &Path, command: &str, outcome: Outcome) -> bool {
+    store_path().is_some_and(|path| remember_at(&path, cwd, command, outcome, SystemTime::now()))
 }
 
 /// [`remember`], with the store's path and the time given.
-pub fn remember_at(path: &Path, cwd: &Path, command: &str, outcome: Outcome, now: SystemTime) {
+pub fn remember_at(
+    path: &Path,
+    cwd: &Path,
+    command: &str,
+    outcome: Outcome,
+    now: SystemTime,
+) -> bool {
     let mut store = Store::read(path);
-    store.record(&checkout_key(cwd), command, outcome, now);
-    let _ = store.write(path);
+    let stays_here = store.record(&checkout_key(cwd), command, outcome, now);
+    store.write(path).is_ok() && stays_here
 }
 
 /// Where `command`, run in `cwd`, goes, from everything this machine knows;
@@ -1008,6 +1076,9 @@ pub fn evidence_with(
     };
     let checkout = checkout_key(cwd);
     store.fill(&mut evidence, &checkout, command, wrappers, now);
+    evidence.refused_elsewhere = !evidence.refused_lately
+        && evidence.there.is_none()
+        && store.refused_elsewhere(&checkout, command, now);
     let nothing_known = [
         evidence.here,
         evidence.there,
@@ -1269,7 +1340,7 @@ mod tests {
                     refused_lately: true,
                     ..installed()
                 },
-                "the service refused this command within the last day",
+                "the service refused this command within the last day, or its run there did not count",
             ),
             (
                 Evidence {
@@ -2026,11 +2097,111 @@ mod tests {
         assert!(!cleared.refused_lately);
     }
 
+    /// A run there that did not count was forgotten: the command was sent again at every call. It
+    /// stays here for a day now, unless a run there counted within the week. Then the first one that
+    /// does not is taken for a slip, and the second is not.
+    #[test]
+    fn a_run_there_that_does_not_count_keeps_the_command_here_unless_it_may_be_a_slip() {
+        use Outcome::{HostRefused, RanHere, RanHosted, RunDidNotCount};
+        const HOUR: u64 = 3600;
+        let start = SystemTime::now();
+        let at = |hours: u64| start + Duration::from_secs(hours * HOUR);
+        let took = Duration::from_secs(90);
+        let suite = "npm test";
+        let known = |store: &Store, hours: u64| {
+            let mut evidence = Evidence::default();
+            store.fill(&mut evidence, "/shop", suite, &[], at(hours));
+            (evidence.refused_lately, evidence.there)
+        };
+
+        // Never seen there before: at once, for a day, and once more each day.
+        let mut store = Store::default();
+        assert!(store.record("/shop", suite, RunDidNotCount, at(0)));
+        store.record("/shop", suite, RanHere(took), at(0));
+        assert_eq!(known(&store, 24), (true, None));
+        assert_eq!(known(&store, 25), (false, None));
+        assert!(store.record("/shop", suite, RunDidNotCount, at(25)));
+        assert_eq!(known(&store, 26), (true, None));
+        // Another command, and another checkout, know nothing of it.
+        let mut other = Evidence::default();
+        store.fill(&mut other, "/shop", "npm run lint", &[], at(26));
+        store.fill(&mut other, "/elsewhere", suite, &[], at(26));
+        assert_eq!(other, Evidence::default());
+
+        // A run there counts again: it is as if nothing had been.
+        assert!(!store.record("/shop", suite, RanHosted(took), at(27)));
+        assert_eq!(known(&store, 28), (false, Some(took)));
+        // The first that does not is forgotten with the time before it, the second is remembered,
+        // whatever ran here in between.
+        assert!(!store.record("/shop", suite, RunDidNotCount, at(30)));
+        assert_eq!(known(&store, 31), (false, None));
+        store.record("/shop", suite, RanHere(took), at(31));
+        assert!(store.record("/shop", suite, RunDidNotCount, at(32)));
+        assert_eq!(known(&store, 33), (true, None));
+
+        // One that counted between two of them starts it anew.
+        store.record("/shop", suite, RanHosted(took), at(34));
+        assert!(!store.record("/shop", suite, RunDidNotCount, at(35)));
+        store.record("/shop", suite, RanHosted(took), at(36));
+        assert!(!store.record("/shop", suite, RunDidNotCount, at(37)));
+
+        // What counted more than a week ago is no reason to try again.
+        let mut store = Store::default();
+        store.record("/shop", suite, RanHosted(took), at(0));
+        assert!(store.record("/shop", suite, RunDidNotCount, at(7 * 24 + 1)));
+        // A refusal is no run: it is remembered at once as before.
+        let mut store = Store::default();
+        store.record("/shop", suite, RanHosted(took), at(0));
+        assert!(store.record("/shop", suite, HostRefused, at(1)));
+        assert_eq!(known(&store, 2), (true, Some(took)));
+        // A line too long to name is not remembered, and nobody says that it is.
+        let long = "x".repeat(MAX_COMMAND_LEN + 1);
+        assert!(!store.record("/shop", &long, RunDidNotCount, at(1)));
+    }
+
+    /// Whoever remembers says whether it did: a store that cannot be written keeps nothing here.
+    #[test]
+    fn what_could_not_be_written_is_not_said_to_be_remembered() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let now = SystemTime::now();
+        let kept = |path: &Path| {
+            remember_at(path, &repo, "npm test", Outcome::RunDidNotCount, now)
+                && Store::read(path).checkouts[&checkout_key(&repo)]["npm test"].refused_at
+                    == Some(unix_secs(now))
+        };
+        assert!(kept(&temp.path().join("state").join(STORE_FILE)));
+        // A file stands where the store's folder would be.
+        std::fs::write(temp.path().join("taken"), "").unwrap();
+        assert!(!kept(&temp.path().join("taken").join(STORE_FILE)));
+    }
+
+    /// `run -v` says which checkout it was that the service could do nothing for.
+    #[test]
+    fn a_command_that_stays_here_for_it_says_where_the_service_could_not_do_it() {
+        let own = Evidence {
+            refused_lately: true,
+            ..installed()
+        };
+        let others = Evidence {
+            refused_elsewhere: true,
+            ..installed()
+        };
+        for (evidence, words) in [
+            (own, "the service refused this command within the last day, or its run there did not count"),
+            (others, "in another checkout of the repository, the service refused this command within the last day, or its run there did not count"),
+        ] {
+            assert_eq!(decide(&evidence), Route::Here(Why::HostRefusedIt));
+            assert_eq!(Why::HostRefusedIt.words(&evidence), words);
+        }
+    }
+
     /// A new worktree has its packages at once and knows nothing of its checks. What the
     /// repository's other checkouts know of one says where it is better run.
     #[test]
     fn a_checkout_that_knows_nothing_of_a_check_asks_the_others_of_its_repository() {
-        use Outcome::{HostRefused, RanHere, RanHosted};
+        use Outcome::{HostRefused, RanHere, RanHosted, RunDidNotCount};
         use Route::{Here, Hosted};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -2082,6 +2253,7 @@ mod tests {
         let (fast, slow) = (Duration::from_secs(9), Duration::from_secs(45));
         let there = Hosted(Why::SlowElsewhere);
         let stays = Here(Why::CacheWarm);
+        let refused = Here(Why::HostRefusedIt);
         type Known<'a> = Vec<(&'a Path, &'a str, Outcome, SystemTime)>;
         let cases: Vec<(&str, Known, Route)> = vec![
             ("nobody knows it", vec![], stays),
@@ -2155,6 +2327,66 @@ mod tests {
                     (&main, tsc, RanHere(slow), now),
                     (&old, tsc, HostRefused, now),
                 ],
+                refused,
+            ),
+            (
+                "slow there, and its run on the host did not count",
+                vec![
+                    (&main, tsc, RanHere(slow), now),
+                    (&old, tsc, RunDidNotCount, now),
+                ],
+                refused,
+            ),
+            (
+                "slow in this one too",
+                vec![
+                    (&new, tsc, RanHere(slow), now),
+                    (&old, tsc, RunDidNotCount, now),
+                ],
+                refused,
+            ),
+            (
+                "it did not count in one, and in a third one it did",
+                vec![
+                    (&main, tsc, RanHosted(slow), days_ago(6)),
+                    (&old, tsc, RunDidNotCount, now),
+                ],
+                there,
+            ),
+            (
+                "it did not count in one, and in a third one it did long ago",
+                vec![
+                    (&main, tsc, RanHosted(slow), days_ago(8)),
+                    (&old, tsc, RunDidNotCount, now),
+                ],
+                refused,
+            ),
+            (
+                "it did not count in one, and in this one it did",
+                vec![
+                    (&new, tsc, RanHosted(slow), now),
+                    (&old, tsc, RunDidNotCount, now),
+                ],
+                Hosted(Why::SlowHere),
+            ),
+            (
+                "it did not count there days ago",
+                vec![(&old, tsc, RunDidNotCount, days_ago(2))],
+                stays,
+            ),
+            (
+                "it did not count in another repository",
+                vec![(&stranger, tsc, RunDidNotCount, now)],
+                stays,
+            ),
+            (
+                "it did not count in a checkout that is gone",
+                vec![(&gone, tsc, RunDidNotCount, now)],
+                stays,
+            ),
+            (
+                "another check did not count there",
+                vec![(&old, "npx tsc --build", RunDidNotCount, now)],
                 stays,
             ),
             (
@@ -2182,10 +2414,15 @@ mod tests {
         // Folders of no repository are not each other's.
         let slow_in_gone = [(gone.as_path(), tsc, RanHere(slow), now)];
         assert_eq!(decide(&evidence_in(&loose, &slow_in_gone)), stays);
-        // With no packages here it goes there whatever the others say: they are not asked.
+        // With no packages here it goes there whatever the others say of its time: they are not asked.
         let cold = evidence_in(&main, &[(&old, tsc, RanHere(fast), now)]);
         assert_eq!(cold.elsewhere, None);
         assert_eq!(decide(&cold), Hosted(Why::NothingKnown));
+        // Only that the host cannot do it counts then, and not between folders of no repository.
+        let not_done = evidence_in(&main, &[(&old, tsc, RunDidNotCount, now)]);
+        assert_eq!(decide(&not_done), refused);
+        let not_done_in_gone = [(gone.as_path(), tsc, RunDidNotCount, now)];
+        assert_eq!(decide(&evidence_in(&loose, &not_done_in_gone)), stays);
         // Nor are they where this one has a time of its own.
         let own = evidence_in(
             &new,

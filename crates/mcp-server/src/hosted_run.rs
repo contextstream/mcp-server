@@ -89,8 +89,9 @@ pub struct RemoteRunReceipt {
     /// Whether the hosted run had already printed output when it was dropped.
     #[serde(default)]
     pub hosted_output_shown: bool,
-    /// Set with `ran_here_because` when the refusal was about the command
-    /// itself, so for the next day it runs here without asking the service.
+    /// Set with `ran_here_because` when the reason is about the command itself
+    /// and was remembered: for the next day it runs here without asking the
+    /// service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept_here: bool,
     /// Set when the command ran nowhere: the service did not run it and a
@@ -124,12 +125,14 @@ pub struct RunOptions {
 struct Declined {
     /// In words for the person.
     reason: String,
-    /// The refusal was about the command itself (the gateway does not take it
-    /// as written, or its tree stood in the way): the next call would be
-    /// refused the same way, so for a day it is not sent again. A busy
-    /// machine, none to be had, the host's own trouble or a broken stream is
-    /// for now only, and the next call asks again.
-    for_the_command: bool,
+    /// What it says of the next call. A refusal about the command itself (the
+    /// gateway does not take it as written, or its tree stood in the way)
+    /// would be given again, and a run that did not count because the command
+    /// needs what the host lacks would end the same way: the command then
+    /// stays here for a day ([`check_routing::Store::record`]). `None` for a
+    /// busy machine, none to be had, the host's own trouble or a broken
+    /// stream: those are for now only, and the next call asks again.
+    next: Option<Outcome>,
 }
 
 impl Declined {
@@ -137,7 +140,7 @@ impl Declined {
     fn for_now(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            for_the_command: false,
+            next: None,
         }
     }
 
@@ -155,8 +158,29 @@ impl Declined {
     fn of_frame(reason: String, frame: &Value) -> Self {
         Self {
             reason,
-            for_the_command: frames::refused_for_the_command(frame),
+            next: frames::refused_for_the_command(frame).then_some(Outcome::HostRefused),
         }
+    }
+
+    /// The reason given for a run that the service made and does not stand by.
+    fn of_a_doubt(reason: String, frame: &Value) -> Self {
+        let lasts = frame
+            .get("environment")
+            .is_some_and(frames::doubted_for_the_command);
+        Self {
+            reason,
+            next: lasts.then_some(Outcome::RunDidNotCount),
+        }
+    }
+
+    /// Keep for the next routing decision (the hook's too) what this says of the next call.
+    /// Whether the command now stays here for a day. It does not where every check is sent
+    /// whatever is known of it.
+    fn remember(&self, command: &str, cwd: &Path) -> bool {
+        let stays_here = self
+            .next
+            .is_some_and(|outcome| check_routing::remember(cwd, command, outcome));
+        stays_here && !check_routing::forced_in_env() && !check_routing::forced_in_command(command)
     }
 }
 
@@ -166,6 +190,10 @@ enum Remote {
     /// The service ran it: its exit status, the line said after its output, and metadata for the receipt (`None`
     /// where the run leaves neither a receipt nor a time).
     Ran(i32, String, Option<RemoteRunReceipt>),
+    /// With `--remote-only`: the service ran it and does not stand by the run, which is the command's end all the same
+    /// ([`outcome_there`]). Its exit status, the line said after its output, and what it says of the next call
+    /// ([`Declined::next`]).
+    Doubted(i32, String, Option<Outcome>),
     /// The service was not asked to run it: why, in words for the person. It runs here as it
     /// would without ContextStream.
     NotAsked(String),
@@ -333,9 +361,7 @@ fn conclude(
         if let Some(line) = without_result(&remote, hosted_output_shown) {
             // A refusal about the command itself is remembered as always.
             if let Remote::Here(declined) = &remote {
-                if let Some(outcome) = refusal_to_remember(declined.for_the_command) {
-                    check_routing::remember(&cwd, &command, outcome);
-                }
+                declined.remember(&command, &cwd);
             }
             return remote_only_end(&line);
         }
@@ -357,6 +383,15 @@ fn conclude(
                     write_remote_receipt(&receipt);
                 }
             }
+            write_stderr_line(&with_what_stays_there(said, there, options));
+            status
+        }
+        Remote::Doubted(status, said, next) => {
+            if let Some(outcome) = next {
+                check_routing::remember(&cwd, &command, outcome);
+            }
+            let sent = check_routing::without_queue_wrapper(&command, wrappers);
+            let there = typed_builds::stays_there(&sent, &cwd, status == 0);
             write_stderr_line(&with_what_stays_there(said, there, options));
             status
         }
@@ -389,13 +424,9 @@ fn conclude(
                 let why = declined_and_not_here(&declined.reason, &program);
                 return not_run(&command, &cwd, why, hosted_output_shown);
             }
+            let stays_here = declined.remember(&command, &cwd);
             let reason = declined.reason;
-            write_stderr_line(&format!(
-                "contextstream: running it here instead ({reason})"
-            ));
-            if let Some(outcome) = refusal_to_remember(declined.for_the_command) {
-                check_routing::remember(&cwd, &command, outcome);
-            }
+            write_stderr_line(&instead_line(&reason, stays_here));
             let ran = Instant::now();
             let status = run_here_timed(&command, &cwd);
             write_remote_receipt(&ran_here_receipt(
@@ -405,19 +436,21 @@ fn conclude(
                 ran.elapsed(),
                 &reason,
                 hosted_output_shown,
-                declined.for_the_command,
+                stays_here,
             ));
             status
         }
     }
 }
 
-/// What a refusal leaves for the next routing decision. Only one about the
-/// command itself is remembered: for a day the command is not sent again.
-/// After a busy machine, none to be had, the host's own trouble or a broken
-/// stream, nothing is kept, and the next call (the hook's too) asks again.
-fn refusal_to_remember(for_the_command: bool) -> Option<Outcome> {
-    for_the_command.then_some(Outcome::HostRefused)
+/// The line before a command that the service did not run, or whose run there does not count, runs
+/// here: why, and that it now `stays_here` for a day. The calls of that day say nothing any more.
+fn instead_line(reason: &str, stays_here: bool) -> String {
+    let next = match stays_here {
+        true => "; for the next day it runs here right away",
+        false => "",
+    };
+    format!("contextstream: running it here instead ({reason}){next}")
 }
 
 /// The last line of `--remote-only` where the service gave no result of the command's own; `None`
@@ -427,7 +460,7 @@ fn refusal_to_remember(for_the_command: bool) -> Option<Outcome> {
 fn without_result(remote: &Remote, shown: bool) -> Option<String> {
     let no_result = |why: &str| format!("contextstream: no result: {}", kept_off(why));
     Some(match remote {
-        Remote::Ran(..) | Remote::Stopped => return None,
+        Remote::Ran(..) | Remote::Doubted(..) | Remote::Stopped => return None,
         Remote::NotAsked(why) => not_run_line(&kept_off(why)),
         Remote::OutOfCredits => not_run_line(&kept_off(&format!("{CREDIT_MESSAGE} {ADD_CREDITS}"))),
         Remote::Here(declined) if shown => no_result(&declined.reason),
@@ -1254,7 +1287,7 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
     match result {
         Ok(frame) if says_it_ran(&frame) => match (host_fault(&frame), exit_status(&frame)) {
             // The output shown is not the verdict: the command runs here, after a last line that says why.
-            (Some(said), _) => Remote::Here(Declined::for_now(said)),
+            (Some(said), _) => Remote::Here(Declined::of_a_doubt(said, &frame)),
             (None, Some(exit)) => ran(exit, &frame),
             // As where the stream was cut before the result.
             (None, None) if wrote => Remote::Broken(NO_EXIT.to_string()),
@@ -1293,8 +1326,11 @@ fn outcome_there(result: Result<Value, NoResult>, wrote: bool) -> Remote {
                 (Some(0), Some(cause)) if unset_in_this_session(cause) => ran(0, &frame),
                 (Some(exit), Some(cause)) => {
                     let line = doubted_line(exit, &frame, cause);
-                    // No receipt: how long a run took that its host doubts is no time of the command.
-                    Remote::Ran(exit, with_diagnostics(exit, &frame, line), None)
+                    // How long a run took that its host doubts is no time of the command. What it says of the next
+                    // call is said to the calls without the flag alone, so it is what one of those would have been told.
+                    let next =
+                        host_fault(&frame).and_then(|said| Declined::of_a_doubt(said, &frame).next);
+                    Remote::Doubted(exit, with_diagnostics(exit, &frame, line), next)
                 }
                 (Some(exit), None) => ran(exit, &frame),
                 (None, cause) => Remote::Broken(match cause.and_then(cause_in_words) {
@@ -2396,7 +2432,7 @@ mod tests {
         match outcome(Ok(frame), true) {
             Remote::Here(Declined {
                 reason: said,
-                for_the_command: false,
+                next: None,
             }) => {
                 assert!(
                     said.starts_with("the host's fault, not your change"),
@@ -2671,7 +2707,7 @@ mod tests {
             // How long such a run took is not kept, as where it runs here again.
             assert_eq!(
                 outcome_there(Ok(pass), true),
-                Remote::Ran(
+                Remote::Doubted(
                     0,
                     format!("[ran remotely: 3.2 s; it passed, but may have skipped what the host lacks: {detail}]"),
                     None
@@ -2680,7 +2716,7 @@ mod tests {
             // A failure has its own exit.
             assert_eq!(
                 outcome_there(Ok(frame(101, code, detail)), true),
-                Remote::Ran(
+                Remote::Doubted(
                     101,
                     format!("[ran remotely: 3.2 s; exit 101 may be the host's fault, not your change's: {detail}]"),
                     None
@@ -2703,7 +2739,7 @@ mod tests {
                     Ok(json!({"ran": true, "exit": exit, "environment": {}})),
                     true
                 ),
-                Remote::Ran(exit, line.to_string(), None)
+                Remote::Doubted(exit, line.to_string(), None)
             );
         }
         // The host is not told which variables this session has: one that is not set here either is no doubt.
@@ -2716,7 +2752,7 @@ mod tests {
         let missing = "no-such-program-here is not on the host";
         assert_eq!(
             outcome_there(Ok(frame(0, "command_missing", missing)), true),
-            Remote::Ran(
+            Remote::Doubted(
                 0,
                 format!("[ran remotely: 3.2 s; it passed, but may have skipped what the host lacks: {missing}]"),
                 None
@@ -2930,7 +2966,7 @@ mod tests {
             outcome(Ok(frame), false),
             Remote::Here(Declined {
                 reason: reason.to_string(),
-                for_the_command: true,
+                next: Some(Outcome::HostRefused),
             })
         );
         // With no words of its own, the generic line, still about the command.
@@ -2938,15 +2974,17 @@ mod tests {
             outcome(Ok(json!({"ran": false, "exit": 2})), false),
             Remote::Here(Declined {
                 reason: "the service declined to run it".to_string(),
-                for_the_command: true,
+                next: Some(Outcome::HostRefused),
             })
         );
     }
 
     /// A busy workspace pinned the command to this machine for a day. Only a refusal about the command itself (exit
-    /// 2, or class `repo`) is remembered; the next call asks the service again after any other, the hook's too.
+    /// 2, or class `repo`) is remembered; the next call asks the service again after any other, the hook's too. A run
+    /// that the host does not stand by is remembered for the same reasons and for a call of the network: it was made
+    /// again at every call, to be dropped again.
     #[test]
-    fn only_a_refusal_about_the_command_keeps_it_here_for_a_day() {
+    fn only_what_is_about_the_command_keeps_it_here_for_a_day() {
         use mcp_client::check_routing::{decide, evidence_with, Route, Store, Why};
         let lasting = [
             json!({"ran": false, "exit": 2, "refused": "this gateway does not run that command"}),
@@ -2966,17 +3004,53 @@ mod tests {
         };
         for frame in &lasting {
             for wrote in [false, true] {
-                assert!(declined(frame, wrote).for_the_command, "{frame} {wrote}");
+                assert_eq!(
+                    declined(frame, wrote).next,
+                    Some(Outcome::HostRefused),
+                    "{frame} {wrote}"
+                );
             }
         }
         for frame in &passing {
             for wrote in [false, true] {
-                assert!(!declined(frame, wrote).for_the_command, "{frame} {wrote}");
+                assert_eq!(declined(frame, wrote).next, None, "{frame} {wrote}");
             }
         }
-        // Nor the host's own fault, a broken stream or a call that was not taken.
-        let fault = json!({"ran": true, "exit": 1, "environment": {"refused_code": "host_oom"}});
-        assert!(!declined(&fault, true).for_the_command);
+        // A run that did not count, whether it passed or failed and whether or not its output was shown.
+        let doubted = |exit: i32, class: &str, code: &str| {
+            json!({"ran": true, "exit": exit, "environment": {"refused_class": class, "refused_code": code,
+                "detail": "the run needs a service at localhost:5432", "stage": "after the run"}})
+        };
+        let doubts = [
+            doubted(1, "repo", "service_needed"),
+            doubted(0, "repo", "git_metadata_needed"),
+            doubted(1, "session", "node_api_unavailable"),
+            doubted(101, "transient", "network_failed"),
+        ];
+        let troubles = [
+            doubted(1, "host", "host_resources"),
+            doubted(1, "transient", "host_contended"),
+            json!({"ran": true, "exit": 1, "environment": {"refused_code": "host_oom"}}),
+        ];
+        for wrote in [false, true] {
+            for frame in &doubts {
+                let declined = declined(frame, wrote);
+                assert_eq!(
+                    declined.next,
+                    Some(Outcome::RunDidNotCount),
+                    "{frame} {wrote}"
+                );
+                assert!(
+                    declined.reason.starts_with("the host's fault"),
+                    "{declined:?}"
+                );
+            }
+            // The host's own fault is for now only.
+            for frame in &troubles {
+                assert_eq!(declined(frame, wrote).next, None, "{frame} {wrote}");
+            }
+        }
+        // Nor a broken stream or a call that was not taken.
         let cut = NoResult {
             reason: "the connection ended before a result".to_string(),
             ended: None,
@@ -2999,8 +3073,8 @@ mod tests {
         let route_after = |frame: &Value| {
             let mut store = Store::default();
             let checkout = check_routing::checkout_key(folder.path());
-            if let Some(remembered) = refusal_to_remember(declined(frame, false).for_the_command) {
-                store.record(&checkout, command, remembered, now);
+            if let Some(remembered) = declined(frame, false).next {
+                assert!(store.record(&checkout, command, remembered, now), "{frame}");
             }
             decide(&evidence_with(
                 &store,
@@ -3014,16 +3088,64 @@ mod tests {
                 now,
             ))
         };
-        for frame in &lasting {
+        for frame in lasting.iter().chain(&doubts) {
             assert_eq!(
                 route_after(frame),
                 Route::Here(Why::HostRefusedIt),
                 "{frame}"
             );
         }
-        for frame in &passing {
+        for frame in passing.iter().chain(&troubles) {
             assert!(route_after(frame).is_hosted(), "{frame}");
         }
+    }
+
+    /// With `--remote-only` a doubted run is the command's end, and the next call without it is told what it would have
+    /// been told by its own: nothing where that one would have let the run stand, for the program that the host
+    /// lacks is not here either.
+    #[test]
+    fn a_doubted_run_that_is_the_end_says_the_same_of_the_next_call() {
+        let next = |exit: i32, class: &str, code: &str, detail: &str| {
+            let frame = json!({"ran": true, "exit": exit, "seconds": 3.2, "environment": {
+                "refused_class": class, "refused_code": code, "detail": detail}});
+            let without = match outcome(Ok(frame.clone()), true) {
+                Remote::Here(declined) => declined.next,
+                Remote::Ran(..) => None,
+                other => panic!("{other:?}"),
+            };
+            match outcome_there(Ok(frame), true) {
+                Remote::Doubted(ended, _, next) => {
+                    assert_eq!((ended, next), (exit, without), "{class} {code}");
+                    next
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let kept = Some(Outcome::RunDidNotCount);
+        let service = "the run needs a service at localhost:5432";
+        assert_eq!(next(1, "repo", "service_needed", service), kept);
+        assert_eq!(next(0, "repo", "git_metadata_needed", ""), kept);
+        assert_eq!(next(1, "transient", "network_failed", ""), kept);
+        assert_eq!(next(1, "host", "host_resources", ""), None);
+        for (name, expected) in [("sh", kept), ("no-such-program-here", None)] {
+            let detail = format!("{name} is not on the host");
+            // On Windows the host's word is taken for any name.
+            let expected = if cfg!(windows) { kept } else { expected };
+            assert_eq!(next(1, "repo", "command_missing", &detail), expected);
+        }
+    }
+
+    /// The line says that the next calls go another way only where they do.
+    #[test]
+    fn the_line_before_a_run_here_says_the_next_day_when_the_command_stays() {
+        assert_eq!(
+            instead_line("no machine could be had", false),
+            "contextstream: running it here instead (no machine could be had)"
+        );
+        assert_eq!(
+            instead_line("the run needs a service at localhost:5432", true),
+            "contextstream: running it here instead (the run needs a service at localhost:5432); for the next day it runs here right away"
+        );
     }
 
     /// The receipt and the hook's words for a command that ran nowhere: not a build or test result.

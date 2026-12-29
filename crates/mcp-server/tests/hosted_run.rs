@@ -1869,6 +1869,234 @@ async fn a_pass_stands_unless_the_variable_it_names_is_set_here() {
     }
 }
 
+/// What a scripted worker sends for a run that its host does not stand by, for a reason of `class` and `code`.
+fn doubted(class: &str, code: &str) -> Vec<Act> {
+    let environment = json!({"refused_class": class, "refused_code": code, "stage": "after the run",
+        "detail": "the run needs a service at localhost:5432"});
+    let result = json!({"type": "result", "ran": true, "exit": 1, "seconds": 40.0, "environment": environment});
+    vec![accepted(), output("remote-output"), json_frame(result)]
+}
+
+/// Change what is remembered of each check that ran.
+fn change_times(cli: &Cli, change: impl Fn(&mut Value)) {
+    let path = cli.hints_dir().join("check-times.json");
+    let mut times: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for checkout in times["checkouts"].as_object_mut().unwrap().values_mut() {
+        checkout
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .for_each(&change);
+    }
+    std::fs::write(&path, times.to_string()).unwrap();
+}
+
+/// [`CHECK`] is over in a moment, so it would stay here for that alone. As if it had taken minutes.
+fn slow_here(times: &mut Value) {
+    if times["here_ms"].is_u64() {
+        times["here_ms"] = json!(200_000);
+    }
+}
+
+const SHOWN_BOTH: &str = "remote-outputlocal-output";
+const HERE_INSTEAD: &str = "contextstream: running it here instead (the host's fault, not your change: the run needs a service at localhost:5432)";
+const FOR_A_DAY: &str = "; for the next day it runs here right away";
+
+/// A run there that its host does not stand by was made again at every call, to be dropped again: a suite that needs a
+/// service of this machine ran twice each time. Its command runs here right away for a day, and then it is asked again.
+#[tokio::test]
+async fn a_run_that_did_not_count_is_not_made_again_for_a_day() {
+    for (class, code) in [
+        ("repo", "service_needed"),
+        ("session", "session_path"),
+        ("transient", "network_failed"),
+    ] {
+        let (worker_url, _) =
+            scripted_worker(vec![doubted(class, code), doubted(class, code)]).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        let path = std::env::var_os("PATH").unwrap();
+        let first = cli.run_command(&[], CHECK).output().await.unwrap();
+        assert_eq!(first.status.code(), Some(7), "{code}: {first:?}");
+        assert_eq!(String::from_utf8_lossy(&first.stdout), SHOWN_BOTH, "{code}");
+        assert!(
+            stderr_lines(&first).contains(&format!("{HERE_INSTEAD}{FOR_A_DAY}")),
+            "{code}: {first:?}"
+        );
+        // What the hook after the command tells the agent.
+        let receipt = std::fs::read(cli.cache_file("remote-run-receipt-")).unwrap();
+        let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["kept_here"], true, "{code}: {receipt}");
+
+        // It takes minutes here, and still nothing is sent, by `run` or by the hook, and nothing said of it.
+        change_times(&cli, slow_here);
+        let second = cli.run_command(&[], CHECK).output().await.unwrap();
+        assert_local(&second);
+        assert_eq!(stderr_lines(&second), [""; 0], "{code}");
+        change_times(&cli, slow_here);
+        assert_eq!(handed_over(&cli, &path, None, CHECK).await, None, "{code}");
+        assert_eq!(sent.lock().unwrap().len(), 1, "{code}");
+
+        // A day later.
+        change_times(&cli, |times| {
+            let refused_at = times["refused_at"].as_u64().unwrap();
+            times["refused_at"] = json!(refused_at - 25 * 3600);
+        });
+        assert!(
+            handed_over(&cli, &path, None, CHECK).await.is_some(),
+            "{code}"
+        );
+        let third = cli.run_command(&[], CHECK).output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&third.stdout), SHOWN_BOTH, "{code}");
+        assert_eq!(sent.lock().unwrap().len(), 2, "{code}");
+    }
+}
+
+/// The host's own trouble is over the next time, and a command whose runs there count may have made a slip: both are
+/// sent once more. The second run in a row that does not count is no slip.
+#[tokio::test]
+async fn a_run_that_did_not_count_for_now_is_made_once_more() {
+    // A letter for each call: a run that counts, the host's own trouble, a run that needs what the host lacks. Whether
+    // the command stays here after the last one; it never does before.
+    for (calls, kept) in [
+        ("tt", false),
+        ("cnn", true),
+        ("cncn", false),
+        ("cntn", true),
+    ] {
+        let scripts = calls.chars().map(|call| match call {
+            't' => doubted("host", "host_resources"),
+            'n' => doubted("repo", "service_needed"),
+            _ => vec![
+                accepted(),
+                output("remote-output"),
+                json_frame(json!({"type": "result", "ran": true, "exit": 0, "seconds": 40.0})),
+            ],
+        });
+        let (worker_url, _) = scripted_worker(scripts.collect()).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        for (at, call) in calls.chars().enumerate() {
+            let ran = cli.run_command(&[], CHECK).output().await.unwrap();
+            assert_eq!(sent.lock().unwrap().len(), at + 1, "{calls}: {ran:?}");
+            let shown = if call == 'c' {
+                "remote-output"
+            } else {
+                SHOWN_BOTH
+            };
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), shown, "{calls}, {at}");
+            let said = stderr_lines(&ran).join("\n");
+            let last = at + 1 == calls.len();
+            assert_eq!(
+                said.contains(FOR_A_DAY),
+                last && kept,
+                "{calls}, {at}: {said}"
+            );
+            change_times(&cli, slow_here);
+        }
+        let path = std::env::var_os("PATH").unwrap();
+        let handed = handed_over(&cli, &path, None, CHECK).await;
+        assert_eq!(handed.is_none(), kept, "{calls}: {handed:?}");
+    }
+}
+
+/// An agent works in a new worktree for each task. What the service could not do for the command in one checkout of the
+/// repository, it cannot do in the others; `-v` says where that was. Another repository knows nothing of it.
+#[tokio::test]
+async fn a_run_that_did_not_count_counts_for_the_repositorys_other_checkouts() {
+    let needs = || doubted("repo", "service_needed");
+    let (worker_url, _) = scripted_worker(vec![needs(), needs()]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    let git = |folder: &std::path::Path, args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=test", "-c", "user.email=test@example.test"])
+            .args(args)
+            .current_dir(folder)
+            .env("HOME", cli.home.path());
+        assert!(git.status().unwrap().success(), "{args:?}");
+    };
+    let others = tempfile::tempdir().unwrap();
+    let (worktree, stranger) = (
+        others.path().join("worktree"),
+        others.path().join("stranger"),
+    );
+    git(
+        cli.repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    std::fs::create_dir(&stranger).unwrap();
+    git(&stranger, &["init", "-q"]);
+    git(
+        &stranger,
+        &["commit", "--allow-empty", "--no-gpg-sign", "-qm", "initial"],
+    );
+
+    let run_in = |folder: &std::path::Path| {
+        let mut run = cli.run_command(&["-v"], CHECK);
+        run.current_dir(folder);
+        run
+    };
+    let first = run_in(cli.repo.path()).output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&first.stdout), SHOWN_BOTH);
+    let there = run_in(&worktree).output().await.unwrap();
+    assert_local(&there);
+    assert_eq!(
+        stderr_lines(&there),
+        ["contextstream: running it here: in another checkout of the repository, the service refused this command within the last day, or its run there did not count"]
+    );
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    let elsewhere = run_in(&stranger).output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&elsewhere.stdout), SHOWN_BOTH);
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+/// `--remote-only` asks whatever is known, and what it learns counts for the next call without it. Where every check is
+/// sent whatever is known of it, nobody says that the next one is not.
+#[tokio::test]
+async fn a_run_that_did_not_count_changes_nothing_for_whoever_wants_it_there() {
+    let needs = || doubted("repo", "service_needed");
+    let (worker_url, _) = scripted_worker(vec![needs(), needs()]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    for call in 1..=2 {
+        let there = cli
+            .run_command(&["--remote-only"], CHECK)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(there.status.code(), Some(1), "{there:?}");
+        assert_eq!(there.stdout, b"remote-output");
+        assert_eq!(sent.lock().unwrap().len(), call);
+    }
+    assert_local(&cli.run_command(&[], CHECK).output().await.unwrap());
+    assert_eq!(sent.lock().unwrap().len(), 2);
+
+    let (worker_url, _) = scripted_worker(vec![needs(), needs()]).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    for call in 1..=2 {
+        let ran = cli
+            .run_command(&[], CHECK)
+            .env(command_hints::ENV_SWITCH, "always")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), SHOWN_BOTH);
+        assert!(
+            stderr_lines(&ran).contains(&HERE_INSTEAD.to_string()),
+            "{ran:?}"
+        );
+        assert_eq!(sent.lock().unwrap().len(), call);
+    }
+}
+
 /// The words typed after `run --` reach the command as they were typed.
 #[tokio::test]
 async fn several_words_are_one_command_with_its_words() {

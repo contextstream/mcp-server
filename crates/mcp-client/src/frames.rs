@@ -213,6 +213,20 @@ pub fn refused_for_the_command(frame: &Value) -> bool {
             || frame.get("refused_class").and_then(Value::as_str) == Some("repo"))
 }
 
+/// Whether a run that its host does not stand by would end the same way the next time: `cause` (the
+/// result's `environment`) is about what the command needs and the host does not have (class `repo`
+/// or `session`), or the run itself called the network, which a run there never has. The host's own
+/// trouble (class `host`: its memory, its disk) and any other cause is for now only.
+pub fn doubted_for_the_command(cause: &Value) -> bool {
+    let says = |key: &str, words: &[&str]| {
+        cause
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|said| words.contains(&said))
+    };
+    says("refused_class", &["repo", "session"]) || says("refused_code", &["network_failed"])
+}
+
 /// Bounded, single-line text from the service for a tool result or terminal.
 pub fn display_text(value: &str) -> Option<String> {
     display_line(value, 300)

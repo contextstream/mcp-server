@@ -13,8 +13,7 @@
 //!
 //! 1. the person forced the hosted runner: there;
 //! 2. the command's program is not installed here: there;
-//! 3. the command is a formatter: here;
-//! 4. the host refused this command for a reason about the command itself
+//! 3. the host refused this command for a reason about the command itself
 //!    (the gateway does not take it as written, or its tree stood in the
 //!    way) in the last day, or ran it and could not stand by the run, for a
 //!    reason that will still be there the next time: here. The same where such
@@ -22,6 +21,7 @@
 //!    ([`Store::refused_elsewhere`]) and no run there of this one's own has
 //!    counted within a week. A busy machine, none to be had or the host's own
 //!    trouble is not remembered, and the next call asks again;
+//! 4. the command is a formatter: here;
 //! 5. this command was timed in both places: where it was faster;
 //! 6. timed here only: here when it took at most [`FAST_HERE`], else there;
 //! 7. timed there only: here when it was small there and the build cache
@@ -56,6 +56,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkouts::repository_of;
 use crate::command_hints::ENV_SWITCH;
+use crate::line_programs::{missing_program_in, names_a_program};
 
 /// A check that took at most this long here stays here: the hosted runner's
 /// own start (sending the changed files, the round trip) costs a second or
@@ -362,14 +363,21 @@ fn behind_queue_wrapper<'a>(line: &'a str, wrappers: &[String]) -> &'a str {
 }
 
 /// The words of a line's check after its leading `NAME=value` assignments,
-/// and after a `timeout <duration>` put in front of it: the check is what
-/// `timeout` runs.
+/// and after a `time` or a `timeout <duration>` put in front of it: the check
+/// is what they run.
 fn words(command: &str) -> Vec<&str> {
     let mut words: Vec<&str> = check_of(command)
         .1
         .split_whitespace()
         .skip_while(|word| is_assignment(word))
         .collect();
+    if words.first() == Some(&"time") {
+        words = words
+            .into_iter()
+            .skip(1)
+            .skip_while(|word| *word == "-p" || is_assignment(word))
+            .collect();
+    }
     if words.first().map(|word| program_name(word)) == Some("timeout") {
         let mut at = 1;
         while at < words.len() && words[at].starts_with('-') {
@@ -399,12 +407,14 @@ fn program_name(program: &str) -> &str {
 
 /// The command's family: its program and, where it has one, its subcommand
 /// (`go test`, `cargo clippy`, `npm test`, `pytest`). Commands of one family
-/// use the same toolchain and the same cache.
+/// use the same toolchain and the same cache. None behind a word of the
+/// shell's own (`export`, a `cd` that only the shell can read): what stands
+/// there is some check or other.
 pub fn family(command: &str) -> Option<String> {
     let words = words(command);
-    let program = program_name(words.first()?);
-    // Behind a `cd` that only the shell can read stands some check or other.
-    if program.is_empty() || program == CD {
+    let first = words.first().filter(|word| names_a_program(word))?;
+    let program = program_name(first);
+    if program.is_empty() {
         return None;
     }
     let subcommand = words
@@ -664,11 +674,12 @@ pub fn decide(evidence: &Evidence) -> Route {
     if !evidence.installed {
         return Route::Hosted(Why::NotInstalledHere);
     }
-    if evidence.formatter {
-        return Route::Here(Why::Formatter);
-    }
+    // Before what is always here: a tool that is named is asked all the same, but for this.
     if evidence.refused_lately || evidence.refused_elsewhere {
         return Route::Here(Why::HostRefusedIt);
+    }
+    if evidence.formatter {
+        return Route::Here(Why::Formatter);
     }
     match (evidence.here, evidence.there) {
         (Some(here), Some(there)) if here <= there => return Route::Here(Why::FasterHere),
@@ -1187,6 +1198,32 @@ pub fn route(command: &str, wrappers: &[String], cwd: &Path) -> Route {
     decide(&evidence(command, wrappers, cwd))
 }
 
+/// Whether the next call of `command` in `cwd` runs here because the service could not do it: what
+/// `run` then says of that call. It is asked as that call will ask it, for more than a refusal
+/// decides: every check may be sent whatever is known, or a program of the line is not here.
+pub fn stays_here(command: &str, cwd: &Path) -> bool {
+    route(command, &queue_wrappers_in_env(), cwd) == Route::Here(Why::HostRefusedIt)
+}
+
+/// The folder where a line's check runs: `cwd`, or the one that the line changes to first. `None`
+/// for one that only the shell can name (`$HERE`, `~someone`, `*-app`).
+fn runs_in(command: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let Some(folder) = check_of(command).0 else {
+        return Some(cwd.to_path_buf());
+    };
+    let below_home = folder
+        .strip_prefix("~/")
+        .or_else(|| (folder == "~").then_some(""));
+    if let Some(below) = below_home {
+        return home.map(|home| home.join(below));
+    }
+    let read_by_the_shell = ['$', '`', '*', '?', '[', '{'];
+    let unread = folder.starts_with('~')
+        || folder.contains(read_by_the_shell)
+        || !cfg!(windows) && folder.contains('\\');
+    (!unread).then(|| cwd.join(folder))
+}
+
 /// Everything this machine knows about `command`, run in `cwd` (see [`route`]).
 pub fn evidence(command: &str, wrappers: &[String], cwd: &Path) -> Evidence {
     let store = store_path()
@@ -1219,19 +1256,30 @@ pub fn evidence_with(
     now: SystemTime,
 ) -> Evidence {
     // A line that changes folder first runs its check there.
-    let folder = check_of(command).0.map(|folder| cwd.join(folder));
-    let run_in = folder.as_deref().unwrap_or(cwd);
-    let here = |program: &str| installed_in(program, run_in, path_var);
+    let known = runs_in(command, cwd, home);
+    let run_in = known
+        .clone()
+        .unwrap_or_else(|| cwd.join(check_of(command).0.unwrap_or_default()));
+    let here = |program: &str| match program.strip_prefix("~/") {
+        Some(below) => home.is_none_or(|home| home.join(below).is_file()),
+        // What is in a folder that only the shell can name is not known.
+        None if known.is_none() && program.contains('/') && !program.starts_with('/') => true,
+        None => installed_in(program, &run_in, path_var),
+    };
     // The check is what a local queue wrapper in front of it runs.
     let check = behind_queue_wrapper(command, wrappers);
     let mut evidence = Evidence {
         forced: forced || forced_in_command(command),
-        // The line as typed runs its queue wrapper first. Nothing says that the program behind a
-        // `cd` that only the shell can read is not here.
-        installed: program(check).is_some_and(|program| program == CD || here(program))
-            && queue_wrapper(command, wrappers).is_none_or(here),
+        // The line as typed runs its queue wrapper first.
+        installed: queue_wrapper(command, wrappers).is_none_or(here)
+            && match program(check).filter(|word| names_a_program(word)) {
+                Some(program) => here(program),
+                // Behind the shell's own word (`export`, `set`), or one that only the shell can
+                // read, stand the programs that the line runs.
+                None => missing_program_in(command, wrappers, path_var).is_none(),
+            },
         formatter: is_formatter(check),
-        warm_cache: warm_cache(check, run_in, home, env, now),
+        warm_cache: warm_cache(check, &run_in, home, env, now),
         ..Evidence::default()
     };
     let (checkout, line) = check_key(cwd, command);
@@ -2930,6 +2978,124 @@ mod tests {
         assert!(kept.contains(r#""refused_by":"check""#), "{kept}");
     }
 
+    /// `run` says that a line stays here for a day unless a program of it is not here. The next
+    /// decision reads the line the same way: it took the shell's own word at its beginning, or the
+    /// home folder's `~`, for something that is not here, and the line was sent again each time.
+    #[test]
+    fn a_line_is_kept_here_unless_a_program_of_it_is_not_here() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let (repo, home, bin) = (top.join("repo"), top.join("home"), top.join("bin"));
+        for folder in [
+            &repo.join(".git"),
+            &repo.join("api"),
+            &home.join("app"),
+            &bin,
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for program in [
+            bin.join("present"),
+            bin.join("queue-slot"),
+            bin.join("a tool"),
+            home.join("app/suite"),
+            repo.join("api/unit"),
+        ] {
+            std::fs::write(program, "").unwrap();
+        }
+        let path_var = std::env::join_paths([&bin]).unwrap();
+        let slots = vec!["queue-slot".to_string()];
+        let now = SystemTime::now();
+        let route = |store: &Store, line: &str| {
+            decide(&evidence_with(
+                store,
+                line,
+                &slots,
+                &repo,
+                Some(&path_var),
+                Some(&home),
+                |_| None,
+                false,
+                now,
+            ))
+        };
+        let check = |line: &str, is_here: bool| {
+            let mut store = Store::default();
+            let (checkout, key) = check_key(&repo, line);
+            store.record(&checkout, &key, Outcome::HostRefused, now);
+            let kept = Route::Here(Why::HostRefusedIt);
+            let wanted = match is_here {
+                true => kept,
+                false => Route::Hosted(Why::NotInstalledHere),
+            };
+            assert_eq!(route(&store, line), wanted, "{line}");
+        };
+        // What stands before the check, or about it.
+        for (line, read) in [
+            ("RUN", true),
+            ("export X=1 && RUN", true),
+            ("export X=1; RUN 2>&1 | present", true),
+            ("set -e; RUN", true),
+            (". ./env && RUN", true),
+            ("source ./env; RUN", true),
+            ("X=1 && RUN", true),
+            ("X=1; Y=2 RUN", true),
+            ("ulimit -n 4096 && queue-slot RUN", true),
+            ("cd \"$X/my app\" && RUN", true),
+            ("cd ~/app && RUN", true),
+            ("cd ~ && RUN", true),
+            ("cd $X && RUN", true),
+            ("time RUN", true),
+            ("time -p X=1 RUN", true),
+            ("time timeout 60 RUN", true),
+            ("queue-slot RUN", true),
+            // Beyond a simple reading: nothing says that it cannot run here.
+            ("(cd api && RUN)", false),
+            ("if true; then RUN; fi", false),
+            ("! RUN", false),
+            ("$TOOL && RUN", false),
+        ] {
+            check(&line.replace("RUN", "present all"), true);
+            check(&line.replace("RUN", "absent all"), !read);
+        }
+        // A program named by its place.
+        for (line, is_here) in [
+            ("cd ~/app && ./suite", true),
+            ("cd ~/app && ./other", false),
+            ("cd ~ && app/suite", true),
+            ("cd ~ && app/other", false),
+            ("~/app/suite --all", true),
+            ("~/app/other --all", false),
+            ("~someone/app/suite --all", true),
+            ("a\\ tool --all", true),
+            ("no\\ tool --all", false),
+            ("cd api && ./unit", true),
+            ("cd api && ./suite", false),
+            ("./unit", false),
+            ("cd $X && ./unit", true),
+            ("cd ~someone/app && ./suite", true),
+            ("cd $X && /no/such/program", false),
+            ("'present' all", true),
+            ("'absent' all", false),
+            ("\"$TOOL\" all", true),
+        ] {
+            check(line, is_here);
+        }
+        // What stands behind the shell's own word is some check or other, and no family.
+        for line in [
+            "export X=1 && present all",
+            "set -e; present all",
+            ". ./env && present all",
+            "X=1 && present all",
+            "$TOOL all",
+        ] {
+            assert_eq!(family(line), None, "{line}");
+        }
+        for line in ["time cargo test", "time -p FOO=1 cargo test -p api"] {
+            assert_eq!(family(line).as_deref(), Some("cargo test"), "{line}");
+        }
+    }
+
     /// A line whose `cd` only the shell can read was sent whatever was known of it: its program
     /// was taken for `cd`, which no folder holds. It goes by what is known of the whole line.
     #[test]
@@ -2939,7 +3105,9 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("queue-slot"), "").unwrap();
+        for program in ["queue-slot", "npm"] {
+            std::fs::write(bin.join(program), "").unwrap();
+        }
         let path_var = std::env::join_paths([&bin]).unwrap();
         let slots = vec!["queue-slot".to_string()];
         let now = SystemTime::now();
@@ -2981,7 +3149,7 @@ mod tests {
             Route::Hosted(Why::NothingKnown)
         );
         // Where the folder is read, so is the program: this machine has none of that name.
-        let quoted = "cd 'my app' && npm test";
+        let quoted = "cd 'my app' && cargo test";
         let refused = after(&[(quoted, Outcome::RunDidNotCount)]);
         assert_eq!(
             route(&refused, quoted),

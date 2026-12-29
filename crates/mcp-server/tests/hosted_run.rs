@@ -2269,17 +2269,77 @@ async fn a_run_that_did_not_count_is_remembered_whatever_folder_the_line_changes
     }
 }
 
+/// What `run` says of the next call is what that call does, however the line begins. It said that a line stays here for a
+/// day, and sent it again each time, where the line began with a word of the shell's own (`export`, `set`, `.`).
+#[tokio::test]
+async fn what_run_says_of_the_next_call_is_what_it_does() {
+    use std::os::unix::fs::PermissionsExt;
+    for (line, stays_here) in [
+        ("RUN", true),
+        ("export X=1 && RUN", true),
+        ("set -e; RUN", true),
+        (". ./env && RUN", true),
+        ("X=1; RUN", true),
+        ("time RUN", true),
+        ("(RUN)", true),
+        ("cd ~/app && ./suite", true),
+        ("cd $HOME/app && ./suite", true),
+        // A formatter always runs here, but its tool is asked where it is named.
+        ("prettier --check .", true),
+        // It cannot run here, or not to its end.
+        ("./suite", false),
+        ("RUN && no-such-program-for-this-test", false),
+    ] {
+        let line = line.replace("RUN", CHECK);
+        let needs = || doubted("repo", "service_needed");
+        let (worker_url, _) = scripted_worker(vec![needs(), needs()]).await;
+        let (api, sent) = queue_api(worker_url).await;
+        let cli = Cli::new(api);
+        let (app, bin) = (cli.home.path().join("app"), cli.home.path().join("bin"));
+        for (folder, program) in [(&app, "suite"), (&bin, "prettier")] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join(program), format!("#!/bin/sh\n{CHECK}\n")).unwrap();
+            let may_run = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(folder.join(program), may_run).unwrap();
+        }
+        std::fs::write(cli.repo.path().join("env"), "").unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&path)));
+        let run = || {
+            let mut run = cli.run_command(&["--tool", "check"], &line);
+            run.env("PATH", path.as_ref().unwrap()).output()
+        };
+        let first = run().await.unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1, "{line}: {first:?}");
+        let said = String::from_utf8_lossy(&first.stderr).contains(FOR_A_DAY);
+        assert_eq!(said, stays_here, "{line}: {first:?}");
+        if cli.hints_dir().join("check-times.json").exists() {
+            change_times(&cli, slow_here);
+        }
+        let next = run().await.unwrap();
+        let calls = if said { 1 } else { 2 };
+        assert_eq!(sent.lock().unwrap().len(), calls, "{line}: {next:?}");
+        if said {
+            assert_local(&next);
+        }
+    }
+}
+
 /// What the service could not do keeps a command here only where this machine can run it: with a program missing, the
 /// next call would end with the shell's 127, which reads as a broken build.
 #[tokio::test]
 async fn a_command_that_lacks_a_program_here_is_never_kept_here() {
     let refused = json!({"type": "result", "ran": false, "exit": 2,
         "refused": "this gateway does not run that command"});
-    let line = "true && no-such-program-for-this-test";
-    for (first, status) in [
-        (doubted("repo", "service_needed"), 1),
-        (vec![json_frame(refused)], 78),
-    ] {
+    // The one that is missing may stand behind another that is here.
+    let first_missing = "true && no-such-program-for-this-test";
+    let later_missing = "sh -c true && no-such-program-for-this-test";
+    for (first, status, line) in [first_missing, later_missing].iter().flat_map(|line| {
+        [
+            (doubted("repo", "service_needed"), 1, *line),
+            (vec![json_frame(refused.clone())], 78, *line),
+        ]
+    }) {
         let (worker_url, _) = scripted_worker(vec![first, counts()]).await;
         let (api, sent) = queue_api(worker_url).await;
         let cli = Cli::new(api);

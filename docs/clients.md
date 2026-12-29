@@ -237,8 +237,9 @@ only one of them has. One run that doesn't count says less when others did
 within the last week: `run` may then send the command once more first, and a
 checkout that had such a run of its own isn't held back by the others. A busy
 machine or one that ran out of memory is no reason to stay: the next call asks
-again. So does `--remote-only`, whatever is remembered, and a tool that you name
-with `--tool` is asked unless it's the one that couldn't do it.
+again. So does `--remote-only`, whatever is remembered. If you name a tool with
+`--tool` that isn't the one `run` would choose for the command, that tool is
+asked each time too.
 
 A build that runs remotely leaves its files there. Its output and exit status
 come back, `dist/` doesn't, and the last line says so:

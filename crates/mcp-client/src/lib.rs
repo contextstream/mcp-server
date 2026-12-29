@@ -40,6 +40,7 @@ pub mod hosted_tools;
 pub mod http;
 pub mod ingest_guard;
 pub mod json;
+pub mod line_programs;
 pub mod parity;
 pub mod path_inside;
 pub mod plan_loops;

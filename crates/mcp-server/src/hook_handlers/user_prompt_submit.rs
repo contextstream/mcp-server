@@ -599,10 +599,17 @@ struct ApiConfig {
     orders: super::orders::Says,
 }
 
+/// What the API answers the prompt hook.
+struct Fetched {
+    context: String,
+    /// That a person wrote something to the agent (`super::orders`).
+    to_read: Option<String>,
+}
+
 /// The hook context as the prompt hook has it.
 enum HookContext {
     /// The API's: its notices count as delivered once it is printed.
-    Fetched(String),
+    Fetched(Fetched),
     /// The static reminder: no credentials, or the API failed or answered an
     /// error within its own time.
     Fallback,
@@ -910,13 +917,19 @@ pub async fn handle() -> Result<()> {
             )
             .await?
             {
-                Some(context) => HookContext::Fetched(context),
+                Some(fetched) => HookContext::Fetched(fetched),
                 None => HookContext::Fallback,
             }
         };
-        let (context, fetched) = match context {
-            HookContext::Fetched(context) => (context, true),
-            HookContext::Fallback => (fallback_reminder(), false),
+        let (context, to_read, fetched) = match context {
+            HookContext::Fetched(Fetched { context, to_read }) => (context, to_read, true),
+            HookContext::Fallback => (fallback_reminder(), None, false),
+        };
+        // That goes first, and with every prompt it is due with: a client may
+        // cut a long text at its end.
+        let with_words = |message: String| match &to_read {
+            Some(say) => format!("{say}\n\n{message}"),
+            None => message,
         };
         // The API's notices, lessons and preferences the person was shown
         // count as delivered (a mid-run poll does not show them again). An
@@ -945,10 +958,10 @@ pub async fn handle() -> Result<()> {
         // then (once the session's window is read) the text it still needs.
         if deadline.is_some() {
             let mut printed = String::new();
-            let message = composer.message(&context, |standing| {
+            let message = with_words(composer.message(&context, |standing| {
                 printed.clone_from(&standing);
                 standing
-            });
+            }));
             publish(&|| {
                 composer
                     .answer(
@@ -972,6 +985,7 @@ pub async fn handle() -> Result<()> {
             printed.clone_from(&shown);
             shown
         });
+        let message = with_words(message);
         let mut records: Vec<Record> = delivered(printed).into_iter().collect();
         if let Some(record) = standing_record {
             records.push(Arc::new(move || {
@@ -1512,7 +1526,7 @@ async fn fetch_hook_context(
     input: &Value,
     cwd: &str,
     working_dir: &str,
-) -> Option<String> {
+) -> Option<Fetched> {
     let url = format!("{}/api/v1/context/hook", config.api_url);
     let client = super::client_name(input);
     let body = hook_context_body(config, editor, client, cwd, working_dir);
@@ -1540,7 +1554,9 @@ async fn fetch_hook_context(
             super::save_choice::answered(&input, said.as_ref(), &saving);
         }));
     }
+    let mut to_read = None;
     if let Some(orders) = super::orders::Order::all_in(payload) {
+        to_read = super::orders::to_read(input, working_dir, &orders);
         let (input, working_dir) = (input.clone(), working_dir.to_string());
         answer::after_the_answer(Arc::new(move || {
             super::orders::answered(&input, &working_dir, &orders, asked);
@@ -1556,7 +1572,7 @@ async fn fetch_hook_context(
             context.push_str(&notice);
         }
     }
-    Some(context)
+    Some(Fetched { context, to_read })
 }
 
 // ============================================================================

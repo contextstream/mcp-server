@@ -347,6 +347,20 @@ pub(super) fn take_unshown(entry: &mut MidRunSessionState, id: &str) -> bool {
     still_waits || !was_fetched
 }
 
+/// The agent's next tool call says `say`.
+pub(super) fn says_next(entry: &mut MidRunSessionState, say: &str) {
+    if !entry.pending.iter().any(|notice| notice == say) {
+        entry.pending.push(say.to_owned());
+    }
+}
+
+/// The agent is told `say` in another way now, whatever waits for its next tool
+/// call.
+pub(super) fn drop_said(entry: &mut MidRunSessionState, say: &str) {
+    entry.pending.retain(|notice| notice != say);
+    entry.lent.retain(|lent| lent.notice != say);
+}
+
 /// The agent was shown the notices `ids`, and the API could not be told: the
 /// next poll tells it.
 pub(super) fn confirm_later(entry: &mut MidRunSessionState, ids: &[String]) {
@@ -3421,15 +3435,17 @@ pub async fn run_background_poll() -> anyhow::Result<()> {
             .and_then(super::orders::Carries::from_word)
             .filter(|_| resolved.host_session_id.is_some());
         if let Some(body) = body.as_object_mut() {
-            prior.ordered.says(carries, asked).add_to(body);
+            let has_tools = resolved.coordination_session_id.is_some();
+            prior.ordered.says(carries, has_tools, asked).add_to(body);
         }
         if let Some(polled) = fetch_poll_context(&config, &body).await {
+            let is_asking = super::asks::stands_open(key);
             let _ = update_session_entry(key, |entry| {
                 if let Some(cursor) = polled.next_cursor {
                     entry.last_cursor = Some(cursor);
                 }
                 if let Some(orders) = &polled.orders {
-                    super::orders::polled(entry, orders, asked);
+                    super::orders::polled(entry, orders, asked, is_asking);
                 }
                 if entry.host_session_id.is_none() {
                     entry.host_session_id = resolved.host_session_id.clone();
@@ -3698,6 +3714,9 @@ pub async fn poll_active_sessions_for_watch() {
                 state.last_cursor.as_deref(),
             );
             body["catch_up"] = Value::Bool(true);
+            if super::orders::reads_queue(&state) {
+                body["reads_queue"] = Value::Bool(true);
+            }
             if let Some(polled) = fetch_poll_context(&resolved.config, &body).await {
                 let _ = write_session_entry(Writer::Watcher, &key, None, |entry| {
                     entry.last_catch_up_unix_ms = now_unix_ms();

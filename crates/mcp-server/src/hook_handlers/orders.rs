@@ -1,5 +1,5 @@
-//! What a person orders their agent to do on the Agent Hub, carried out here:
-//! a stop, a pause, and what wakes an agent that rests.
+//! What a person does for their agent on the Agent Hub, carried out here: a
+//! stop, a pause, what they write to it, and what wakes one that rests.
 //!
 //! **An order is a state, not an event.** The API answers a question of the
 //! session's own hooks (the prompt hook's, and the background poll's every
@@ -24,14 +24,23 @@
 //! the client gives itself does not ([`is_typed`]): a background task's end,
 //! another session's message, a prompt on a schedule.
 //!
-//! **Waking** ([`wait`]): Claude Code lets a hook that runs in the background
-//! wake a session that rests. Such a hook starts with each prompt, one stays
-//! per session, and it holds one line to the API open. Where the person did not
-//! choose that their idle agents may be woken, the API says so at once and it
-//! ends: so the choice counts from the next prompt on. It waits only beside a
-//! session that somebody sits at in a terminal ([`is_attended`]). While a
-//! question of the session stands open on the hub (`super::asks`), it holds
-//! back: what its person writes then is the answer.
+//! **No hook says what a person wrote.** An agent takes what a hook prints for
+//! nobody's words, and may well leave them be. The hooks say that there is
+//! something to read (`read`), and the words come from ContextStream's own
+//! tool, which is signed in (`coordination`, action `queue`). An agent at work
+//! is told once, by the waiter between two steps or with its next tool call
+//! ([`polled`]), whichever comes first. What it did not read by the end of its
+//! reply it is told once more, by the waiter if it may be woken, and else with
+//! the next prompt ([`to_read`]).
+//!
+//! **The waiter** ([`wait`]): Claude Code lets a hook that runs in the
+//! background speak to a session, and wake one that rests. Such a hook starts
+//! with each prompt, one stays per session, and it holds one line to the API
+//! open. Where the person did not choose that their idle agents may be woken,
+//! it ends with the reply. It waits only beside a session that somebody sits at
+//! in a terminal ([`is_attended`]). While a question of the session stands open
+//! on the hub (`super::asks`), it holds back: what its person writes then is
+//! the answer.
 //!
 //! `CONTEXTSTREAM_MID_RUN_NOTICES=0` turns all of it off, and
 //! `CONTEXTSTREAM_WAKE_IDLE=false` the waking alone.
@@ -67,8 +76,8 @@ const ASK_TIMEOUT: Duration = Duration::from_millis(1_500);
 const PROMPT_WAIT: Duration = Duration::from_millis(500);
 /// Prompts on a schedule remembered per session.
 const MAX_SCHEDULED: usize = 32;
-/// Ids remembered of what a session was woken for.
-const MAX_WOKEN_FOR: usize = 64;
+/// Ids remembered of what a session was told of.
+const MAX_TOLD_OF: usize = 64;
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -85,6 +94,10 @@ pub(crate) struct Order {
     /// For the person who sits where the agent runs.
     #[serde(default)]
     note: String,
+    /// Something to read that an agent at work is told of as well. An older API
+    /// does not say so: its own answers hold the words.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    soon: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +113,11 @@ enum Does {
 impl Order {
     fn holds(&self) -> bool {
         matches!(self.does, Does::Stop | Does::Pause)
+    }
+
+    /// Something to read, for now.
+    fn is_for_now(&self) -> bool {
+        self.does == Does::Read && self.soon
     }
 
     /// The orders in `data`, an answer of the API: `None` when it says nothing
@@ -171,6 +189,9 @@ pub(crate) struct Ordered {
     /// What it was woken for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     woken_for: Vec<String>,
+    /// What it was told of while it worked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    told_at_work: Vec<String>,
 }
 
 impl Ordered {
@@ -195,7 +216,17 @@ impl Ordered {
 
     /// The agent gets what `id` says, and no waiter says it again.
     pub(super) fn woke_for(&mut self, id: &str) {
-        notices::push_bounded(&mut self.woken_for, id.to_owned(), MAX_WOKEN_FOR);
+        notices::push_bounded(&mut self.woken_for, id.to_owned(), MAX_TOLD_OF);
+    }
+
+    /// Whether an agent at work is still to be told of `order`.
+    fn is_news_at_work(&self, order: &Order) -> bool {
+        let was_told = |ids: &[String]| ids.contains(&order.id);
+        order.is_for_now() && !was_told(&self.told_at_work) && !was_told(&self.woken_for)
+    }
+
+    fn tells_at_work(&mut self, id: &str) {
+        notices::push_bounded(&mut self.told_at_work, id.to_owned(), MAX_TOLD_OF);
     }
 
     /// What holds the session at `now`.
@@ -269,13 +300,22 @@ impl Ordered {
         self.holds.retain(|held| held.order.id != id);
     }
 
-    /// What the hooks tell the API with a question.
-    pub(crate) fn says(&self, carries: Option<Carries>, now: u64) -> Says {
+    /// What the hooks tell the API with a question. `has_tools`: the agent has
+    /// called ContextStream's own.
+    pub(crate) fn says(&self, carries: Option<Carries>, has_tools: bool, now: u64) -> Says {
         Says {
             carries: carries.filter(|_| self.prompted_ms > 0),
             typed_ago_ms: (self.typed_ms > 0).then(|| now.saturating_sub(self.typed_ms)),
+            reads_queue: has_tools,
         }
     }
+}
+
+/// Whether the agent of a session reads with ContextStream's own tool what
+/// people wrote to it. It has called such a tool, and its client is one that
+/// this was tried with: only of those the prompts are kept ([`Carries::of`]).
+pub(crate) fn reads_queue(entry: &MidRunSessionState) -> bool {
+    entry.ordered.prompted_ms > 0 && entry.api_session_id.is_some()
 }
 
 /// How a tool call of a session that is held is refused.
@@ -339,6 +379,8 @@ fn is_claude_code(ai_agent: &str) -> bool {
 pub(crate) struct Says {
     carries: Option<Carries>,
     typed_ago_ms: Option<u64>,
+    /// The API leaves out what people wrote, and says that it is there to read.
+    reads_queue: bool,
 }
 
 impl Says {
@@ -349,6 +391,9 @@ impl Says {
         body.insert("carries".into(), json!([carries.word()]));
         if let Some(ago) = self.typed_ago_ms {
             body.insert("typed_ago_ms".into(), json!(ago));
+        }
+        if self.reads_queue {
+            body.insert("reads_queue".into(), json!(true));
         }
     }
 }
@@ -417,33 +462,95 @@ pub(crate) fn prompt_submitted(input: &Value, cwd: &str, wait: Option<Duration>)
     let written = notices::update_session_entry_within(&key, wait, |entry| {
         let typed = is_typed(prompt, &entry.ordered.scheduled);
         entry.ordered.prompted(typed, now);
-        entry.ordered.says(Some(carries), now)
+        let has_tools = reads_queue(entry);
+        entry.ordered.says(Some(carries), has_tools, now)
     });
     // Another process held the state too long. The API hears of the prompt all
     // the same.
     written.unwrap_or_else(|| Says {
         carries: Some(carries),
         typed_ago_ms: is_typed(prompt, &[]).then_some(0),
+        reads_queue: false,
     })
 }
 
-/// What the API answered the prompt hook, which asked at `asked`.
+/// What a prompt's hook says of `orders`, the API's answer to it: that there is
+/// something to read. One that the person typed brings all that the agent has
+/// not read, however often it was told. One that the client gives the session
+/// brings what no hook said before: it may be the waiter's own word.
+pub(crate) fn to_read(input: &Value, cwd: &str, orders: &[Order]) -> Option<String> {
+    Carries::of(input)?;
+    let ordered = ordered_of(&key_of(input, cwd)?).unwrap_or_default();
+    let typed = is_typed(text_of(input, "prompt"), &ordered.scheduled);
+    let is_due = |order: &&Order| order.is_for_now() && (typed || ordered.is_news_at_work(order));
+    let mut say = String::new();
+    for order in orders.iter().filter(is_due) {
+        says_too(&mut say, order);
+    }
+    (!say.is_empty()).then_some(say)
+}
+
+/// Adds what `order` says, where it finds room. Several messages of one person
+/// are read at once, and told of in the same words.
+fn says_too(say: &mut String, order: &Order) -> bool {
+    if say.contains(&order.say) {
+        return true;
+    }
+    if say.is_empty() {
+        say.push_str(&order.say);
+    } else if say.len() + order.say.len() > MAX_SAID {
+        return false;
+    } else {
+        say.push_str("\n\n");
+        say.push_str(&order.say);
+    }
+    true
+}
+
+/// What the API answered the prompt hook, which asked at `asked`. The hook has
+/// said by now what there is [`to_read`].
 pub(crate) fn answered(input: &Value, cwd: &str, orders: &[Order], asked: u64) {
     let Some(key) = key_of(input, cwd) else {
         return;
     };
     // Mostly nothing holds it, and nothing did: nothing to write.
-    if ordered_of(&key).is_some_and(|ordered| ordered.knows(orders)) {
+    let is_known = |ordered: Ordered| {
+        ordered.knows(orders) && !orders.iter().any(|order| ordered.is_news_at_work(order))
+    };
+    if ordered_of(&key).is_some_and(is_known) {
         return;
     }
     let _ = notices::update_session_entry_within(&key, Some(RECORD_LOCK_WAIT), |entry| {
-        polled(entry, orders, asked);
+        entry.ordered.told(orders, asked, notices::now_unix_ms());
+        for order in orders.iter().filter(|order| order.is_for_now()) {
+            if entry.ordered.is_news_at_work(order) {
+                entry.ordered.tells_at_work(&order.id);
+            }
+            notices::drop_said(entry, &order.say);
+        }
     });
 }
 
-/// What the API answered the background poll, which asked at `asked`.
-pub(crate) fn polled(entry: &mut MidRunSessionState, orders: &[Order], asked: u64) {
+/// What the API answered the background poll, which asked at `asked`. The next
+/// tool call says that there is something to read, unless the reply is over by
+/// now. `is_asking`: a question of the session stands open on the hub, and what
+/// its person writes then is the answer.
+pub(crate) fn polled(
+    entry: &mut MidRunSessionState,
+    orders: &[Order],
+    asked: u64,
+    is_asking: bool,
+) {
     entry.ordered.told(orders, asked, notices::now_unix_ms());
+    if is_asking || entry.ordered.rests_ms > 0 {
+        return;
+    }
+    for order in orders {
+        if entry.ordered.is_news_at_work(order) {
+            entry.ordered.tells_at_work(&order.id);
+            notices::says_next(entry, &order.say);
+        }
+    }
 }
 
 // ============================================================================
@@ -578,11 +685,14 @@ pub(crate) fn session_over(input: &Value, cwd: &str) {
 }
 
 // ============================================================================
-// Waking
+// The waiter
 // ============================================================================
 
-/// What a waiter's line listens for.
-const WAKE: &str = "wake";
+/// What a waiter's line listens for: what wakes a session that rests, and what
+/// people write to one, also while it works.
+const WAKE_AND_WORDS: &str = "wake,words";
+/// The same, where waking is turned off on this machine.
+const WORDS: &str = "words";
 /// From this version on, Claude Code hands the agent what a background hook
 /// that ends with 2 says. One too old to know such hooks would run the waiter
 /// ahead of the prompt and hold it, so where the version is not known, or
@@ -607,10 +717,14 @@ const SEAT_WAIT: Duration = Duration::from_secs(40);
 const LOOKS_EVERY: Duration = Duration::from_secs(15);
 /// How often it looks whether the session rests, while it has something to say.
 const LOOKS_SOON: Duration = Duration::from_secs(1);
-/// Without a hook for this long the session counts as resting: an interrupted
-/// reply runs no stop hook. A wake in the middle of a long call waits in the
-/// client for the call's end.
+/// Without a hook for this long the session may rest: an interrupted reply
+/// runs no stop hook. A wake in the middle of a long call waits in the client
+/// for the call's end.
 const SILENT_MS: u64 = 90_000;
+/// With nobody to wake, a waiter leaves a session that was silent for this long.
+const LEAVES_AFTER_MS: u64 = 30 * 60 * 1000;
+/// So long after a prompt its own hook says what there is to read.
+const PROMPT_SAYS_MS: u64 = 5_000;
 /// The stop hook runs a moment before the reply is over.
 const JUST_OVER_MS: u64 = 500;
 /// The client cuts what a hook says at 10,000 characters.
@@ -658,23 +772,20 @@ pub(super) fn claude_code_since(since: (u32, u32, u32)) -> Option<u32> {
     (version >= since && notices::process_is_running(process)).then_some(process)
 }
 
-/// `hook wait-for-orders`: waits, beside the session, for something that wakes
-/// it. It ends with 2 and says on standard error what the agent is to read, or
-/// it ends without a word.
+/// `hook wait-for-orders`: waits, beside the session, for something that its
+/// agent is to read. It ends with 2 and says that on standard error, which
+/// wakes a session that rests, or it ends without a word.
 pub(crate) async fn wait() -> anyhow::Result<()> {
     let input = super::read_stdin_json()?;
-    if let Some(say) = something_to_wake_for(&input).await {
+    if let Some(say) = something_to_say(&input).await {
         eprintln!("{say}");
         std::process::exit(WAKES);
     }
     Ok(())
 }
 
-async fn something_to_wake_for(input: &Value) -> Option<String> {
-    if !wakes_idle_sessions() || Carries::of(input) != Some(Carries::Stop) {
-        return None;
-    }
-    if !is_attended() {
+async fn something_to_say(input: &Value) -> Option<String> {
+    if Carries::of(input) != Some(Carries::Stop) || !is_attended() {
         return None;
     }
     let client = claude_code_since(WAKES_SINCE)?;
@@ -690,6 +801,7 @@ async fn something_to_wake_for(input: &Value) -> Option<String> {
         key,
         client,
         seat,
+        may_wake: wakes_idle_sessions(),
         to_say: Vec::new(),
     };
     if !waiter.scope.config.is_configured() || waiter.scope.config.workspace_id.is_none() {
@@ -699,8 +811,8 @@ async fn something_to_wake_for(input: &Value) -> Option<String> {
     loop {
         let begun = Instant::now();
         match waiter.follow().await {
-            Followed::Wakes(say) => return Some(say),
-            Followed::NobodyToWake => return None,
+            Followed::Says(say) => return Some(say),
+            Followed::NothingToWaitFor => return None,
             Followed::Refused => {
                 let until = notices::now_unix_ms() + NO_LINE_FOR_MS;
                 waiter.update(|entry| entry.ordered.no_line_until_ms = until);
@@ -775,11 +887,12 @@ impl Seat {
 
 /// How a line ended.
 enum Followed {
-    /// The session rests, and this is what it is to read.
-    Wakes(String),
-    /// The person did not choose waking, the session or its client is gone, a
-    /// younger waiter came, or this one sat for as long as it may.
-    NobodyToWake,
+    /// This is what the agent is to read.
+    Says(String),
+    /// The reply is over and the person did not choose waking, the session or
+    /// its client is gone, a younger waiter came, or this one sat for as long
+    /// as it may.
+    NothingToWaitFor,
     /// The API has no such line, or none for this person.
     Refused,
     /// To be opened again.
@@ -854,14 +967,21 @@ struct Waiter {
     key: String,
     client: u32,
     seat: Seat,
-    /// What came for the agent and was not said yet.
+    /// Whether the session is woken when it rests: what the API said last.
+    may_wake: bool,
+    /// What came for the agent and was not read yet.
     to_say: Vec<Order>,
 }
 
 impl Waiter {
     /// Holds a line to the API open and does what comes on it.
     async fn follow(&mut self) -> Followed {
-        let mut line = match open_line(&self.scope, &self.key, WAKE).await {
+        let listens_for = if wakes_idle_sessions() {
+            WAKE_AND_WORDS
+        } else {
+            WORDS
+        };
+        let mut line = match open_line(&self.scope, &self.key, listens_for).await {
             Ok(line) => line,
             Err(NoLine::Refused) => return Followed::Refused,
             Err(NoLine::Lost) => return Followed::Lost,
@@ -890,10 +1010,10 @@ impl Waiter {
                 () = tokio::time::sleep(soon) => {}
             }
             if self.is_done() {
-                return Followed::NobodyToWake;
+                return Followed::NothingToWaitFor;
             }
-            if let Some(say) = self.wakes().await {
-                return Followed::Wakes(say);
+            if let Some(say) = self.says().await {
+                return Followed::Says(say);
             }
             if heard.elapsed() > LINE_IS_DEAD_AFTER {
                 return Followed::Lost;
@@ -917,8 +1037,11 @@ impl Waiter {
             let asked = now.saturating_sub(2_000);
             self.update(|entry| entry.ordered.told(&orders, asked, now));
         }
-        if said.get("wakes").and_then(Value::as_bool) != Some(true) {
-            return Some(Followed::NobodyToWake);
+        let is = |word: &str| said.get(word).and_then(Value::as_bool) == Some(true);
+        self.may_wake = is("wakes");
+        // An older API knows of waking alone, and ends the line here.
+        if !self.may_wake && !is("words") {
+            return Some(Followed::NothingToWaitFor);
         }
         self.to_say = orders
             .into_iter()
@@ -934,49 +1057,86 @@ impl Waiter {
             return true;
         }
         // Without its state the session is one that nobody knows.
-        ordered_of(&self.key).is_none_or(|ordered| {
-            ordered.ended_ms >= self.seat.since_ms || ordered.next_waiter_ms > self.seat.since_ms
-        })
+        let Some(entry) = notices::read_session_entry_fast(&self.key) else {
+            return true;
+        };
+        let (ordered, since) = (&entry.ordered, self.seat.since_ms);
+        if ordered.ended_ms >= since || ordered.next_waiter_ms > since {
+            return true;
+        }
+        // A rest from before is the last reply's: this one's prompt hook has
+        // not been heard yet.
+        let is_over = ordered.rests_ms > since;
+        !self.may_wake && (is_over || silent_for(&entry, notices::now_unix_ms()) >= LEAVES_AFTER_MS)
     }
 
-    /// What the session is to read, once it rests. Each thing is said once,
-    /// whether a waiter says it or a tool hook.
-    async fn wakes(&mut self) -> Option<String> {
+    /// What the agent is to read now. One that rests is told of everything, if
+    /// it may be woken, and one at work of what people wrote to it. Each thing
+    /// is said once at work and once more at rest, and at work the hooks of its
+    /// tool calls and prompts say it too.
+    async fn says(&mut self) -> Option<String> {
         if self.to_say.is_empty() || asks::stands_open(&self.key) {
             return None;
         }
         let entry = notices::read_session_entry_fast(&self.key)?;
-        if !rests(&entry, notices::now_unix_ms()) {
+        let now = notices::now_unix_ms();
+        let stands = Stands::of(&entry, now);
+        if stands != Stands::AtWork && !self.may_wake {
+            return None;
+        }
+        if now.saturating_sub(entry.ordered.prompted_ms) < PROMPT_SAYS_MS {
             return None;
         }
         let mut say = String::new();
+        let mut woken = false;
         for order in std::mem::take(&mut self.to_say) {
+            let at_work = match stands {
+                Stands::AtWork => true,
+                // It may be in a long call.
+                Stands::Silent => order.is_for_now(),
+                Stands::AtRest => false,
+            };
+            let is_due = |ordered: &Ordered| {
+                if at_work {
+                    ordered.is_news_at_work(&order)
+                } else {
+                    !ordered.woken_for.contains(&order.id)
+                }
+            };
             // What finds no room is said the next time: the API was not told
             // that the agent has it.
-            if !say.is_empty() && say.len() + order.say.len() > MAX_SAID {
-                break;
+            let has_room = say.is_empty() || say.len() + order.say.len() <= MAX_SAID;
+            if !has_room || !is_due(&entry.ordered) {
+                if !entry.ordered.woken_for.contains(&order.id) {
+                    self.to_say.push(order);
+                }
+                continue;
             }
             let is_news = self.update(|entry| {
-                let is_news = !entry.ordered.woken_for.contains(&order.id)
-                    && (order.does != Does::Read || notices::take_unshown(entry, &order.id));
-                entry.ordered.woke_for(&order.id);
+                let is_news = is_due(&entry.ordered)
+                    && (order.does != Does::Read
+                        || order.soon
+                        || notices::take_unshown(entry, &order.id));
+                if at_work {
+                    entry.ordered.tells_at_work(&order.id);
+                } else {
+                    entry.ordered.woke_for(&order.id);
+                }
+                notices::drop_said(entry, &order.say);
                 is_news
             });
             if is_news == Some(true) && self.is_wanted(&order).await {
-                if !say.is_empty() {
-                    say.push_str("\n\n");
-                }
-                say.push_str(&order.say);
+                says_too(&mut say, &order);
+                woken |= !at_work;
             }
         }
-        if say.is_empty() {
-            return None;
+        if woken {
+            self.update(|entry| {
+                entry.ordered.holds.clear();
+                entry.ordered.rests_ms = 0;
+            });
         }
-        self.update(|entry| {
-            entry.ordered.holds.clear();
-            entry.ordered.rests_ms = 0;
-        });
-        Some(say)
+        (!say.is_empty()).then_some(say)
     }
 
     /// Tells the API that the agent gets `order` now, and hears whether it
@@ -984,6 +1144,8 @@ impl Waiter {
     async fn is_wanted(&self, order: &Order) -> bool {
         match order.does {
             Does::GoOn => still_holds(&self.scope, &order.id).await != Some(false),
+            // It has them once it reads them.
+            Does::Read if order.soon => true,
             Does::Read => {
                 let ids = [order.id.clone()];
                 let session = self
@@ -1005,16 +1167,33 @@ impl Waiter {
     }
 }
 
-/// Whether the session's agent rests: its reply is over, or none of its hooks
-/// was heard for a while.
-fn rests(entry: &MidRunSessionState, now: u64) -> bool {
-    let Ordered {
-        rests_ms,
-        prompted_ms,
-        ..
-    } = entry.ordered;
-    let is_over = rests_ms > 0 && now.saturating_sub(rests_ms) >= JUST_OVER_MS;
-    is_over || now.saturating_sub(entry.last_hook_unix_ms.max(prompted_ms)) >= SILENT_MS
+/// How the session's agent stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    AtWork,
+    /// None of its hooks was heard for a while. It is in a long call, or its
+    /// reply was interrupted.
+    Silent,
+    /// Its reply is over.
+    AtRest,
+}
+
+impl Stands {
+    fn of(entry: &MidRunSessionState, now: u64) -> Self {
+        let rests_ms = entry.ordered.rests_ms;
+        if rests_ms > 0 && now.saturating_sub(rests_ms) >= JUST_OVER_MS {
+            Self::AtRest
+        } else if silent_for(entry, now) >= SILENT_MS {
+            Self::Silent
+        } else {
+            Self::AtWork
+        }
+    }
+}
+
+/// How long none of the session's hooks was heard.
+fn silent_for(entry: &MidRunSessionState, now: u64) -> u64 {
+    now.saturating_sub(entry.last_hook_unix_ms.max(entry.ordered.prompted_ms))
 }
 
 /// Takes the whole events out of what was `read` so far: what each says.

@@ -142,7 +142,8 @@ fn nothing_is_written_while_nothing_changed() {
 fn a_session_says_what_it_carries_out_once_its_prompts_were_heard() {
     let says = |ordered: &Ordered, now: u64| {
         let mut body = Map::new();
-        ordered.says(Some(Carries::Stop), now).add_to(&mut body);
+        let says = ordered.says(Some(Carries::Stop), false, now);
+        says.add_to(&mut body);
         Value::Object(body)
     };
     // It could not be told that its person typed, so nothing may hold it.
@@ -155,9 +156,76 @@ fn a_session_says_what_it_carries_out_once_its_prompts_were_heard() {
         says(&ordered, NOON + 2_500),
         json!({"carries": ["stop"], "typed_ago_ms": 2_500})
     );
+    // Its agent has ContextStream's tools: the hooks need not hold the words.
     let mut body = Map::new();
-    ordered.says(None, NOON).add_to(&mut body);
+    let has_tools = ordered.says(Some(Carries::Refuse), true, NOON);
+    has_tools.add_to(&mut body);
+    assert_eq!(body["reads_queue"], json!(true));
+
+    let mut body = Map::new();
+    ordered.says(None, true, NOON).add_to(&mut body);
     assert!(body.is_empty(), "another client says nothing");
+}
+
+/// Something to read that is for now, as the API says it.
+fn for_now(id: &str) -> Value {
+    let mut order = order(id, "read");
+    order["soon"] = json!(true);
+    order
+}
+
+#[test]
+fn an_agent_at_work_is_told_once_that_there_is_something_to_read() {
+    let mut entry = MidRunSessionState {
+        ordered: session(),
+        ..MidRunSessionState::default()
+    };
+    // A card waits until it rests, and so does what an older API gave its own way.
+    let told = orders(&[
+        for_now(FIRST),
+        order(SECOND, "read"),
+        order(SECOND, "go_on"),
+    ]);
+    polled(&mut entry, &told, NOON + MINUTE, true);
+    assert!(entry.pending.is_empty(), "it is the answer to a question");
+    for _ in 0..2 {
+        polled(&mut entry, &told, NOON + MINUTE, false);
+        assert_eq!(entry.pending, ["read, please"]);
+    }
+    // Another message in the same words is read together with the first.
+    let more = orders(&[for_now(FIRST), for_now(SECOND)]);
+    polled(&mut entry, &more, NOON + MINUTE, false);
+    assert_eq!(entry.pending, ["read, please"]);
+
+    // Its next call said it, and no other says it again.
+    entry.pending.clear();
+    polled(&mut entry, &more, NOON + 2 * MINUTE, false);
+    assert!(entry.pending.is_empty());
+}
+
+#[test]
+fn a_reply_that_is_over_is_told_nothing_by_a_poll() {
+    let mut entry = MidRunSessionState {
+        ordered: session(),
+        ..MidRunSessionState::default()
+    };
+    entry.ordered.rests_ms = NOON + MINUTE;
+    polled(&mut entry, &orders(&[for_now(FIRST)]), NOON + MINUTE, false);
+    assert!(entry.pending.is_empty());
+    assert!(entry.ordered.is_news_at_work(&orders(&[for_now(FIRST)])[0]));
+}
+
+#[test]
+fn the_same_words_are_said_once_and_no_more_than_the_client_takes() {
+    let mut say = String::new();
+    let mut read = orders(&[for_now(FIRST), for_now(SECOND)]);
+    for order in &read {
+        assert!(says_too(&mut say, order));
+    }
+    assert_eq!(say, "read, please");
+    read[1].say = "x".repeat(MAX_SAID);
+    assert!(!says_too(&mut say, &read[1]), "it finds no room");
+    assert_eq!(say, "read, please");
 }
 
 #[test]
@@ -247,16 +315,20 @@ fn a_session_rests_when_its_reply_is_over_or_nothing_is_heard_of_it() {
         ..MidRunSessionState::default()
     };
     entry.ordered.prompted(true, NOON);
-    assert!(!rests(&entry, NOON + 30_000), "its reply runs");
-    assert!(rests(&entry, NOON + SILENT_MS), "it was interrupted");
+    let at = |entry: &MidRunSessionState, now: u64| Stands::of(entry, now);
+    assert_eq!(at(&entry, NOON + 30_000), Stands::AtWork);
+    // It may be in a long call, or its reply was interrupted.
+    assert_eq!(at(&entry, NOON + SILENT_MS), Stands::Silent);
 
     entry.ordered.rests_ms = NOON + 30_000;
-    assert!(!rests(&entry, NOON + 30_000), "its stop hook still runs");
-    assert!(rests(&entry, NOON + 30_000 + JUST_OVER_MS));
+    // Its stop hook still runs.
+    assert_eq!(at(&entry, NOON + 30_000), Stands::AtWork);
+    let over = NOON + 30_000 + JUST_OVER_MS;
+    assert_eq!(at(&entry, over), Stands::AtRest);
 
     entry.last_hook_unix_ms = NOON + 2 * SILENT_MS;
     entry.ordered.prompted(true, NOON + 2 * SILENT_MS);
-    assert!(!rests(&entry, NOON + 2 * SILENT_MS + 1), "a new reply");
+    assert_eq!(at(&entry, NOON + 2 * SILENT_MS + 1), Stands::AtWork);
 }
 
 #[test]
@@ -277,5 +349,6 @@ fn a_session_without_orders_keeps_nothing_in_its_state() {
 fn a_waiter_leaves_before_its_client_ends_it() {
     const { assert!(SITS_FOR_MS < WAIT_LIMIT_S * 1000) };
     const { assert!(GIVES_WAY_AFTER_MS < SITS_FOR_MS) };
+    const { assert!(SILENT_MS < LEAVES_AFTER_MS) };
     assert!(SEAT_WAIT > LOOKS_EVERY * 2);
 }

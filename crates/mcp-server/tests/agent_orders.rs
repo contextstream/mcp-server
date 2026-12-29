@@ -49,6 +49,8 @@ struct Orders {
     open: Vec<Given>,
     /// Whether the person's idle agents may be woken.
     wakes: bool,
+    /// The API is from before agents at work were told what people write.
+    is_older: bool,
     /// What a poll brings besides.
     context: String,
     /// The status of every answer about an order.
@@ -90,15 +92,15 @@ impl Hub {
     }
 
     fn orders(&self, id: &str, does: &str) {
-        self.change(|orders| {
-            orders.open.push(Given {
-                order: json!({
-                    "id": id, "do": does, "at": "2026-01-01T12:00:00Z",
-                    "say": say(does, id), "note": note(does),
-                }),
-                at: Instant::now(),
-            });
-        });
+        self.gives(json!({
+            "id": id, "do": does, "at": "2026-01-01T12:00:00Z",
+            "say": say(does, id), "note": note(does),
+        }));
+    }
+
+    fn gives(&self, order: Value) {
+        let at = Instant::now();
+        self.change(|orders| orders.open.push(Given { order, at }));
     }
 
     /// Somebody writes to the agent.
@@ -106,7 +108,18 @@ impl Hub {
         let message =
             json!({"id": id, "words": words, "by_you": by_you, "at": "2026-01-01T12:00:00Z"});
         self.change(|orders| orders.messages.push(message));
-        self.orders(id, "read");
+        self.gives(json!({
+            "id": id, "do": "read", "at": "2026-01-01T12:00:00Z",
+            "say": say("read", id), "note": note("read"), "soon": true,
+        }));
+    }
+
+    /// The agent asks its queue, and has what was written to it.
+    fn is_read(&self, id: &str) {
+        self.change(|orders| {
+            orders.messages.retain(|message| message["id"] != id);
+            orders.open.retain(|given| given.order["id"] != id);
+        });
     }
 
     /// The last check-in of the session: how it stands, and what it waits for.
@@ -186,9 +199,7 @@ impl Hub {
             return answer(&mut stream, status, &json!({"success": false}));
         }
         let data = match call.as_str() {
-            "GET /coordination/orders/stream" => {
-                return self.follow(stream, query.contains("listens_for=answer"))
-            }
+            "GET /coordination/orders/stream" => return self.follow(stream, query),
             "GET /tracking/queue" => {
                 let orders = self.orders.0.lock().expect("orders");
                 json!({"messages": orders.messages})
@@ -233,7 +244,14 @@ impl Hub {
                     !holds || typed.is_none_or(|typed| typed < given.at)
                 });
             }
-            let open: Vec<&Value> = orders.open.iter().map(|given| &given.order).collect();
+            // What people wrote stands in the answer itself, for a client that
+            // does not say that its agent reads it with a tool.
+            let open: Vec<&Value> = orders
+                .open
+                .iter()
+                .map(|given| &given.order)
+                .filter(|order| order["soon"] != true || body["reads_queue"] == true)
+                .collect();
             data["orders"] = json!(open);
         });
         data
@@ -252,9 +270,12 @@ impl Hub {
     }
 
     /// The line of what waits beside a session: what is open, at once and with
-    /// every change. One that `takes_answers` stays open whether or not its
-    /// person's idle agents may be woken.
-    fn follow(&self, mut stream: TcpStream, takes_answers: bool) -> Option<()> {
+    /// every change. One for an answer, or for what people write, stays open
+    /// whether or not its person's idle agents may be woken.
+    fn follow(&self, mut stream: TcpStream, query: &str) -> Option<()> {
+        let is_older = self.orders.0.lock().expect("orders").is_older;
+        let hears_words = query.contains("words") && !is_older;
+        let stays = query.contains("listens_for=answer") || hears_words;
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
@@ -264,7 +285,8 @@ impl Hub {
         let mut orders = self.orders.0.lock().expect("orders");
         loop {
             let open: Vec<&Value> = orders.open.iter().map(|given| &given.order).collect();
-            let now = json!({"orders": open, "wakes": orders.wakes});
+            let wakes = orders.wakes && query.contains("wake");
+            let now = json!({"orders": open, "wakes": wakes, "words": hears_words});
             let says = if told.as_ref() == Some(&now) {
                 ": orders.v1\n\n".to_string()
             } else {
@@ -272,7 +294,7 @@ impl Hub {
             };
             stream.write_all(says.as_bytes()).ok()?;
             told = Some(now);
-            if !orders.wakes && !takes_answers {
+            if !wakes && !stays {
                 return Some(());
             }
             let wait = Duration::from_secs(1);
@@ -479,9 +501,43 @@ impl Session {
         serde_json::from_slice(&stdout).unwrap_or(Value::Null)
     }
 
-    fn prompt(&self, words: &str) {
+    /// What the hook of a prompt adds to it.
+    fn prompt(&self, words: &str) -> String {
         let input = self.input("UserPromptSubmit", json!({ "prompt": words }));
-        self.hook("user-prompt-submit", &input);
+        let answer = self.hook("user-prompt-submit", &input);
+        let added = &answer["hookSpecificOutput"]["additionalContext"];
+        added.as_str().unwrap_or_default().to_string()
+    }
+
+    /// The agent calls `init`, and has ContextStream's tools from there on.
+    fn calls_init(&self) {
+        let answer = json!({"success": true, "session_id": "01900000-0000-7000-8000-00000000000b",
+            "workspace_id": WORKSPACE_ID, "project_id": PROJECT_ID,
+            "resolved_scope": {"workspace_id": WORKSPACE_ID, "project_id": PROJECT_ID}});
+        let input = self.input(
+            "PostToolUse",
+            json!({"tool_name": "mcp__contextstream__init", "tool_input": {"folder_path": self.repo},
+                "tool_response": [{"type": "text", "text": answer.to_string()}]}),
+        );
+        let asked = || self.hub.asked("POST /context/hook").len();
+        let before = asked();
+        self.hook("post-tool-use", &input);
+        // The API is told of its name at once, in the background.
+        wait_until("its name", || asked() > before);
+        std::thread::sleep(Duration::from_millis(700));
+    }
+
+    /// What the next tool calls add, until one of them holds `words`.
+    fn is_told_soon(&self, words: &str) -> String {
+        let started = Instant::now();
+        loop {
+            let answer = self.call(json!({})).to_string();
+            if answer.contains(words) {
+                return answer;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{answer}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn log(&self) -> PathBuf {
@@ -866,11 +922,118 @@ fn fetched(sessions: &std::path::Path, id: &str) -> bool {
         .any(|state| state.contains(id))
 }
 
+/// The words come from the tool, and the hooks say only that they are there:
+/// between two steps, and once more when the reply is over.
+#[test]
+fn an_agent_at_work_is_told_what_people_write_and_once_more_when_it_rests() {
+    let session = Session::of_claude_code();
+    session.hub.change(|orders| orders.wakes = true);
+    session.prompt("Export the invoices.");
+    session.calls_init();
+    let waiter = session.waiter();
+    session.hub.writes(FIRST, "Use euros.", true);
+    let told = waiter.ends_within(Duration::from_secs(15));
+    assert_eq!(told, (Some(2), say("read", FIRST)));
+
+    // The client gives that to the agent, and starts the next waiter with it.
+    let added = session.prompt("<task-notification>\nStop hook feedback\n</task-notification>");
+    assert!(!added.contains(&say("read", FIRST)), "{added}");
+    let mut waiter = session.waiter();
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(!waiter.has_ended(), "said a second time at work");
+    let call = session.call(json!({})).to_string();
+    assert!(!call.contains(&say("read", FIRST)), "{call}");
+
+    // It went on without reading it.
+    session.reply_ends(&[]);
+    let told = waiter.ends_within(Duration::from_secs(10));
+    assert_eq!(told, (Some(2), say("read", FIRST)));
+    session.prompt("<task-notification>\nStop hook feedback\n</task-notification>");
+    let mut waiter = session.waiter();
+    session.reply_ends(&[]);
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(!waiter.has_ended(), "said a second time at rest");
+    // Its person is there, and what it still has not read goes with their prompt.
+    let added = session.prompt("Now the credit notes.");
+    assert!(added.starts_with(&say("read", FIRST)), "{added}");
+    session.hub.is_read(FIRST);
+    let added = session.prompt("And send them.");
+    assert!(!added.contains(&say("read", FIRST)), "{added}");
+
+    // No hook held the words, and none said that the agent has them.
+    let marked = session.hub.asked("POST /coordination/deliveries/mark");
+    assert!(marked.is_empty(), "{marked:#?}");
+}
+
+#[test]
+fn whoever_does_not_wake_idle_agents_still_reaches_one_at_work() {
+    let mut session = Session::of_claude_code();
+    for turned_off_here in [false, true] {
+        if turned_off_here {
+            session.env = vec![("CONTEXTSTREAM_WAKE_IDLE", "false")];
+        }
+        session.hub.change(|orders| orders.wakes = turned_off_here);
+        let id = if turned_off_here { SECOND } else { FIRST };
+        session.prompt("Export the invoices.");
+        if !turned_off_here {
+            session.calls_init();
+        }
+        let waiter = session.waiter();
+        session.hub.writes(id, "Use euros.", true);
+        let told = waiter.ends_within(Duration::from_secs(15));
+        assert_eq!(told, (Some(2), say("read", id)));
+
+        // At rest nothing wakes it, and nobody waits beside it.
+        let waiter = session.waiter();
+        std::thread::sleep(Duration::from_secs(2));
+        session.reply_ends(&[]);
+        let ended = waiter.ends_within(Duration::from_secs(20));
+        assert_eq!(ended, (Some(0), String::new()));
+        session.hub.is_read(id);
+    }
+    let asked = session.hub.asked("GET /coordination/orders/stream");
+    assert!(asked[0].0.contains("listens_for=wake%2Cwords"), "{asked:?}");
+    let last = &asked.last().expect("a line").0;
+    assert!(last.contains("listens_for=words"), "{last}");
+}
+
+/// Codex has no waiter, and neither has a Claude Code that nobody sits at.
+#[test]
+fn a_tool_call_says_that_there_is_something_to_read() {
+    for session in [Session::of_claude_code(), Session::of_codex()] {
+        session.prompt("Export the invoices.");
+        session.calls_init();
+        session.hub.writes(FIRST, "Use euros.", true);
+        let answer = session.is_told_soon(&say("read", FIRST));
+        assert!(!answer.contains("Use euros."), "{answer}");
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_secs(2));
+            let answer = session.call(json!({})).to_string();
+            assert!(!answer.contains(&say("read", FIRST)), "twice: {answer}");
+        }
+        let polls = session.hub.asked("POST /context/hook");
+        let last = &polls.last().expect("a poll").1;
+        assert_eq!(last["reads_queue"], json!(true), "{last:#}");
+    }
+
+    // Without the tools it could not read them: the answer holds the words.
+    let session = Session::of_claude_code();
+    session.prompt("Export the invoices.");
+    wait_until("the poll", || {
+        session.call(json!({}));
+        session.hub.asked("POST /context/hook").len() > 1
+    });
+    for (_, body) in session.hub.asked("POST /context/hook") {
+        assert!(body.get("reads_queue").is_none(), "{body:#}");
+    }
+}
+
 #[test]
 fn where_nothing_may_wake_it_the_waiter_ends() {
-    // The person did not choose it. They are asked with every prompt, so that
-    // the choice counts from the next one on.
+    // The person did not choose it, and the API knows of nothing else. It is
+    // asked with every prompt, so that the choice counts from the next one on.
     let session = Session::of_claude_code();
+    session.hub.change(|orders| orders.is_older = true);
     for prompts in 1..=2 {
         session.prompt("Export the invoices.");
         let ended = session.waiter().ends_within(Duration::from_secs(10));
@@ -895,16 +1058,11 @@ fn where_nothing_may_wake_it_the_waiter_ends() {
     }
     assert_eq!(session.hub.lines(), 3);
 
-    // An older client would hold the prompt for as long as the hook runs, and
-    // whoever turned waking off here has no line at all.
+    // An older client would hold the prompt for as long as the hook runs.
     let mut session = Session::of_claude_code();
     session.hub.change(|orders| orders.wakes = true);
     session.prompt("Export the invoices.");
     session.ai_agent = "claude-code_2-1-344_harness";
-    let ended = session.waiter().ends_within(Duration::from_secs(10));
-    assert_eq!(ended, (Some(0), String::new()));
-    session.ai_agent = ITS_HOOKS;
-    session.env = vec![("CONTEXTSTREAM_WAKE_IDLE", "false")];
     let ended = session.waiter().ends_within(Duration::from_secs(10));
     assert_eq!(ended, (Some(0), String::new()));
     assert_eq!(session.hub.lines(), 0);

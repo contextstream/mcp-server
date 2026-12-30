@@ -26,9 +26,23 @@ const FAILURE_BURST_MS: u64 = 10_000;
 /// A class a session has not failed with for this long counts from one again.
 const FAILURE_IDLE_RESET_MS: u64 = 30 * 60 * 1000;
 
+// Previously installed Cursor hooks also pass every completed shell
+// command here. Their output alone is never evidence of a failure.
+fn shell_completion(input: &Value) -> bool {
+    input["hook_event_name"] == "afterShellExecution"
+        || (input["command"].is_string()
+            && input.get("output").is_some()
+            && input.get("tool_name").is_none()
+            && input.get("toolName").is_none())
+}
+
 /// Handle the PostToolUseFailure hook.
 pub async fn handle() -> Result<()> {
     let input = read_stdin_json()?;
+    if shell_completion(&input) {
+        write_stdout_json(&HookOutput::empty())?;
+        return Ok(());
+    }
     // A check that failed took its time too (`check_timing`).
     super::check_timing::settle(&input);
     super::run_progress::tool_failed(&input);
@@ -478,6 +492,21 @@ pub(super) fn never_got_there(command: &str, said: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_completions_are_never_failures() {
+        use serde_json::json;
+        assert!(shell_completion(
+            &json!({"hook_event_name":"afterShellExecution"})
+        ));
+        assert!(shell_completion(
+            &json!({"command":"echo error", "output":"error", "duration":50})
+        ));
+        assert!(!shell_completion(
+            &json!({"hook_event_name":"PostToolUseFailure",
+            "tool_name":"Bash","tool_input":{"command":"false"},"error":"exit code 1"})
+        ));
+    }
 
     #[test]
     fn what_was_to_run_in_a_folder_that_is_not_there_did_not_run() {

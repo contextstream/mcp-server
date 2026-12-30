@@ -2103,13 +2103,6 @@ const CURSOR_HOOK_SPECS: &[JsonHookSpec] = &[
         matcher: Some("*"),
         show_output: None,
     },
-    JsonHookSpec {
-        event: "afterShellExecution",
-        hook_name: "post-tool-use-failure",
-        timeout: 10,
-        matcher: Some("*"),
-        show_output: None,
-    },
     // Observe finished shell commands to tag a local git commit with the agent
     // session (the Cursor counterpart of Claude Code's Bash `PostToolUse` entry).
     JsonHookSpec {
@@ -5811,16 +5804,13 @@ mod customized_settings_tests {
 
     #[test]
     fn cursor_and_claude_observe_shell_commands_to_tag_git_commits_with_the_session() {
-        // Cursor: finished shell commands reach the git observer, beside the
-        // failure hook that already listens to the same event.
-        for hook_name in ["git-bash-observed", "post-tool-use-failure"] {
-            assert!(
-                CURSOR_HOOK_SPECS
-                    .iter()
-                    .any(|spec| spec.event == "afterShellExecution" && spec.hook_name == hook_name),
-                "Cursor afterShellExecution must run {hook_name}"
-            );
-        }
+        // Cursor reports every command here, without a success flag.
+        let observers: Vec<_> = CURSOR_HOOK_SPECS
+            .iter()
+            .filter(|spec| spec.event == "afterShellExecution")
+            .map(|spec| spec.hook_name)
+            .collect();
+        assert_eq!(observers, ["git-bash-observed"]);
         // Claude Code: the Bash PostToolUse entry.
         assert!(CLAUDE_HOOK_SPECS.iter().any(|spec| {
             spec.event == ClaudeHookEvent::PostToolUse

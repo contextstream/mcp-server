@@ -2269,6 +2269,30 @@ async fn a_run_that_did_not_count_is_remembered_whatever_folder_the_line_changes
     }
 }
 
+/// Folders whose names differ in one character that a line cannot hold as it is: what a run in one of them came to kept
+/// the others' checks here for a day.
+#[tokio::test]
+async fn what_a_run_in_one_folder_came_to_is_not_its_neighbours() {
+    let folders = ["app ui", "app&ui", "app?ui", "app%20ui"];
+    let needs = folders.map(|_| doubted("repo", "service_needed"));
+    let (worker_url, _) = scripted_worker(needs.to_vec()).await;
+    let (api, sent) = queue_api(worker_url).await;
+    let cli = Cli::new(api);
+    for (before, folder) in folders.iter().enumerate() {
+        std::fs::create_dir(cli.repo.path().join(folder)).unwrap();
+        let line = format!("cd '{folder}' && {CHECK}");
+        let first = cli.run_command(&["--tool", "check"], &line).output();
+        let first = first.await.unwrap();
+        assert_eq!(sent.lock().unwrap().len(), before + 1, "{line}: {first:?}");
+        change_times(&cli, slow_here);
+        // The same check typed in the folder itself is known there, and there alone.
+        let mut inside = cli.run_command(&["--tool", "check"], CHECK);
+        inside.current_dir(cli.repo.path().join(folder));
+        assert_local(&inside.output().await.unwrap());
+        assert_eq!(sent.lock().unwrap().len(), before + 1, "{line}");
+    }
+}
+
 /// What `run` says of the next call is what that call does, however the line begins. It said that a line stays here for a
 /// day, and sent it again each time, where the line began with a word of the shell's own (`export`, `set`, `.`).
 #[tokio::test]

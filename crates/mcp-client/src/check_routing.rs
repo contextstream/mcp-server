@@ -206,6 +206,12 @@ const CD: &str = "cd";
 /// in quotes is read without them, with the blanks in it. Another one with blanks is the shell's
 /// alone to read (a substitution, an escape): the line then has no folder here.
 fn folder_of(line: &str) -> (Option<&str>, &str) {
+    let (folder, rest) = folder_as_typed(line);
+    (folder.map(|(folder, _)| folder), rest)
+}
+
+/// What [`folder_of`] reads, and whether the folder stands in quotes there.
+fn folder_as_typed(line: &str) -> (Option<(&str, bool)>, &str) {
     let line = line.trim();
     let after = line
         .strip_prefix(CD)
@@ -220,7 +226,7 @@ fn folder_of(line: &str) -> (Option<&str>, &str) {
             .and_then(|(folder, rest)| Some((folder, rest.trim_start().strip_prefix("&&")?)));
         match quoted {
             Some((folder, rest)) if !folder.contains(read) => {
-                return (Some(folder), rest.trim_start());
+                return (Some((folder, true)), rest.trim_start());
             }
             _ => {}
         }
@@ -229,7 +235,7 @@ fn folder_of(line: &str) -> (Option<&str>, &str) {
         Some((folder, rest))
             if !folder.trim().is_empty() && !folder.trim().contains(char::is_whitespace) =>
         {
-            (Some(folder.trim()), rest.trim_start())
+            (Some((folder.trim(), false)), rest.trim_start())
         }
         _ => (None, line),
     }
@@ -812,48 +818,85 @@ pub fn command_key(command: &str) -> Option<String> {
     (!key.is_empty() && key.len() <= MAX_COMMAND_LEN).then_some(key)
 }
 
-/// A checkout as the store names it.
-pub fn checkout_key(cwd: &Path) -> String {
+/// A folder's name, or a path, as one word of a line, as [`folder_of`] reads one. No two have the
+/// same word: what would end or change the word, `%` itself and what is no text are written as `%`
+/// and the byte.
+fn one_word(name: &std::ffi::OsStr) -> String {
+    let mut word = String::new();
+    for chunk in name.as_encoded_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch.is_whitespace() || matches!(ch, '&' | '%' | '\'' | '"') {
+                for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                    word.push_str(&format!("%{byte:02X}"));
+                }
+            } else {
+                word.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            word.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    word
+}
+
+/// A path as the store names it: as it is. One that is no text is named by its bytes, behind a
+/// character that no path holds, so its name is no other's.
+fn path_key(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.to_string(),
+        None => format!("\0{}", one_word(path.as_os_str())),
+    }
+}
+
+/// The folder of the repository that `cwd` is in, so a command run from a subfolder and one run
+/// from the root are timed as the same checkout's; outside of any, the folder itself.
+fn checkout_of(cwd: &Path) -> PathBuf {
     let folder = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    // The folder of the repository, so a command run from a subfolder and one
-    // run from the root are timed as the same checkout's.
     folder
         .ancestors()
         .find(|ancestor| ancestor.join(".git").exists())
         .unwrap_or(folder.as_path())
-        .to_string_lossy()
-        .into_owned()
+        .to_path_buf()
+}
+
+/// A checkout as the store names it.
+pub fn checkout_key(cwd: &Path) -> String {
+    path_key(&checkout_of(cwd))
 }
 
 /// The repository of a checkout as the store names it: the one git folder that all its worktrees
 /// share, which stays when one of them is removed.
 fn repository_key(checkout: &str) -> Option<String> {
-    repository_of(Path::new(checkout)).map(|folder| folder.to_string_lossy().into_owned())
+    repository_of(Path::new(checkout)).map(|folder| path_key(&folder))
 }
 
 /// A check as the store names it: the checkout it runs in, and its line as it would be typed at
 /// the top of that one. The packages of a repository have the same words for checks of their own:
-/// `npm test` in `packages/db` is `cd packages/db && npm test`.
+/// `npm test` in `packages/db` is `cd packages/db && npm test`. A folder that only the shell can
+/// name goes by the word typed for it, behind `%%`, which no name has here: `$id` is not the folder
+/// that is really called so.
 pub fn check_key(cwd: &Path, command: &str) -> (String, String) {
-    let (folder, line) = folder_of(command);
-    let run_in = folder.map_or_else(|| cwd.to_path_buf(), |folder| cwd.join(folder));
-    let checkout = checkout_key(&run_in);
+    let (folder, line) = folder_as_typed(command);
+    let (run_in, typed) = match folder {
+        Some((word, false)) if read_by_the_shell(word) => (cwd.to_path_buf(), Some(word)),
+        Some((folder, _)) => (cwd.join(folder), None),
+        None => (cwd.to_path_buf(), None),
+    };
+    let checkout = checkout_of(&run_in);
     let run_in = run_in.canonicalize().unwrap_or(run_in);
-    // A folder is one word here, as `folder_of` reads it.
     let below: Vec<String> = run_in
         .strip_prefix(&checkout)
         .unwrap_or(Path::new(""))
         .iter()
-        .map(|part| {
-            part.to_string_lossy()
-                .replace(|ch: char| ch.is_whitespace() || ch == '&', "?")
-        })
+        .map(one_word)
+        .chain(typed.map(|word| format!("%%{word}")))
         .collect();
     let line = match below.is_empty() {
         true => line.to_string(),
         false => format!("cd {} && {line}", below.join("/")),
     };
-    (checkout, line)
+    (path_key(&checkout), line)
 }
 
 /// What happened to a command, to remember.
@@ -1205,6 +1248,16 @@ pub fn stays_here(command: &str, cwd: &Path) -> bool {
     route(command, &queue_wrappers_in_env(), cwd) == Route::Here(Why::HostRefusedIt)
 }
 
+/// Whether only the shell can say which folder a word names that stands without quotes.
+fn read_by_the_shell(word: &str) -> bool {
+    let made_something_else_of = [
+        '$', '`', '*', '?', '[', '{', '\'', '"', '&', ';', '|', '<', '>', '(', ')',
+    ];
+    word.starts_with(['~', '-'])
+        || word.contains(made_something_else_of)
+        || !cfg!(windows) && word.contains('\\')
+}
+
 /// The folder where a line's check runs: `cwd`, or the one that the line changes to first. `None`
 /// for one that only the shell can name (`$HERE`, `~someone`, `*-app`).
 fn runs_in(command: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
@@ -1217,11 +1270,7 @@ fn runs_in(command: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(below) = below_home {
         return home.map(|home| home.join(below));
     }
-    let read_by_the_shell = ['$', '`', '*', '?', '[', '{'];
-    let unread = folder.starts_with('~')
-        || folder.contains(read_by_the_shell)
-        || !cfg!(windows) && folder.contains('\\');
-    (!unread).then(|| cwd.join(folder))
+    (!read_by_the_shell(folder)).then(|| cwd.join(folder))
 }
 
 /// Everything this machine knows about `command`, run in `cwd` (see [`route`]).
@@ -2604,7 +2653,7 @@ mod tests {
             (
                 "packages/my app & more",
                 "npm test",
-                "cd packages/my?app???more && npm test",
+                "cd packages/my%20app%20%26%20more && npm test",
             ),
             // A folder that is not there, and one that only the shell can name.
             (
@@ -2615,12 +2664,12 @@ mod tests {
             (
                 "packages",
                 "cd $HERE && npm test",
-                "cd packages/$HERE && npm test",
+                "cd packages/%%$HERE && npm test",
             ),
             (
                 "packages",
                 "cd 'a b' && npm test",
-                "cd packages/a?b && npm test",
+                "cd packages/a%20b && npm test",
             ),
             (
                 "",
@@ -2640,7 +2689,7 @@ mod tests {
             );
         }
         assert_eq!(
-            family("cd packages/my?app???more && npm test").as_deref(),
+            family("cd packages/my%20app%20%26%20more && npm test").as_deref(),
             Some("npm test")
         );
         // One that changes to another checkout is that one's; outside of any, the folder's.
@@ -2710,6 +2759,166 @@ mod tests {
                 "{folder}"
             );
         }
+    }
+
+    /// Folders whose names differ only in a blank, a `&` or a `?` had one name, and so one memory:
+    /// what one of them learned kept the others' checks here, and their times were mixed.
+    #[test]
+    fn no_two_folders_have_one_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        repositories(&root);
+        let main = root.join("main");
+        // Those four first. Then the escapes themselves, and what else would end or change the word.
+        let names = [
+            "app ui",
+            "app&ui",
+            "app?ui",
+            "app%20ui",
+            "app%26ui",
+            "app%2520ui",
+            "app%ui",
+            "app%",
+            "app  ui",
+            "app\tui",
+            "app\nui",
+            "app\u{a0}ui",
+            "app\u{fffd}ui",
+            "app&&ui",
+            "app && ui",
+            "app'ui",
+            "'app ui'",
+            "app\"ui",
+            "app_ui",
+            "app",
+        ];
+        let mut seen = std::collections::BTreeMap::new();
+        for name in names {
+            let folder = main.join(name);
+            // Not every system takes each of these names; what they are called is the same.
+            let there = std::fs::create_dir(&folder).is_ok();
+            assert!(there || !cfg!(unix), "{name:?}");
+            let (checkout, named) = check_key(&folder, "npm test");
+            assert_eq!(checkout, checkout_key(&main), "{name:?}");
+            for quote in ['\'', '"'] {
+                if !name.contains(quote) {
+                    let typed = format!("cd {quote}{name}{quote} && npm test");
+                    assert_eq!(check_key(&main, &typed).1, named, "{typed:?}");
+                }
+            }
+            // It is one word, and stays as it is when the store trims the line.
+            let word = folder_of(&named).0.unwrap();
+            assert!(!word.contains(char::is_whitespace), "{named:?}");
+            assert_eq!(named, format!("cd {word} && npm test"));
+            assert_eq!(command_key(&named).as_ref(), Some(&named), "{name:?}");
+            assert_eq!(family(&named).as_deref(), Some("npm test"), "{name:?}");
+            if let Some(other) = seen.insert(named.clone(), name.to_string()) {
+                panic!("{name:?} and {other:?} are both {named:?}");
+            }
+        }
+        // Without quotes the shell makes something else of such a word, so it is not the folder of
+        // that name. What is typed for it is the same check the next time.
+        for word in [
+            "$id",
+            "[id]",
+            "app?ui",
+            "*",
+            "{a,b}",
+            "~",
+            "-",
+            "app&ui",
+            "app;ui",
+            "app|ui",
+            "app>ui",
+            "`app`",
+            "(app)",
+            "'app'x",
+            "\"app\"/ui",
+            "%%$id",
+            // Between two folders on Windows, where it is none of the shell's.
+            #[cfg(not(windows))]
+            "app\\ui",
+        ] {
+            let typed = format!("cd {word} && npm test");
+            let (checkout, named) = check_key(&main, &typed);
+            assert_eq!(checkout, checkout_key(&main), "{typed:?}");
+            assert_eq!(check_key(&main, &format!(" {typed} ")).1, named);
+            assert_eq!(family(&named).as_deref(), Some("npm test"), "{typed:?}");
+            let named_so = check_key(&main.join(word), "npm test").1;
+            assert_ne!(named, named_so, "{typed:?}");
+            for (named, name) in [(named, typed), (named_so, format!("{word}, the folder"))] {
+                let other = seen.insert(named.clone(), name.clone());
+                assert!(
+                    other.is_none_or(|other| name == format!("{other}, the folder")),
+                    "{name:?} has the name of another: {named:?}"
+                );
+            }
+        }
+
+        // What one of the four learned is not known of the other three.
+        let now = SystemTime::now();
+        for (at, learned) in names[..4].iter().enumerate() {
+            let path = root.join(format!("{at}-{STORE_FILE}"));
+            for outcome in [Outcome::RanHere(FAST_HERE * 4), Outcome::RunDidNotCount] {
+                remember_at(&path, &main.join(learned), "npm test", outcome, now);
+            }
+            for asked in &names[..4] {
+                let evidence = evidence_with(
+                    &Store::read(&path),
+                    "npm test",
+                    &[],
+                    &main.join(asked),
+                    None,
+                    None,
+                    |_| None,
+                    false,
+                    now,
+                );
+                assert_eq!(
+                    (evidence.refused_lately, evidence.here.is_some()),
+                    (learned == asked, learned == asked),
+                    "{asked:?} after {learned:?}"
+                );
+            }
+        }
+    }
+
+    /// Names that are no text: two of them had one name as well, and in a checkout whose own path
+    /// is none, a check had no folder. (Other systems take no such names.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_two_folders_have_one_name_where_a_name_is_no_text() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let names: [&[u8]; 6] = [
+            b"a\xff",
+            b"a\xfe",
+            b"a%FF",
+            "a\u{fffd}".as_bytes(),
+            b"a",
+            b"%00a%FF",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for checkout in names {
+            let checkout = root.join(OsStr::from_bytes(checkout));
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            for folder in names {
+                let folder = checkout.join(OsStr::from_bytes(folder));
+                std::fs::create_dir_all(&folder).unwrap();
+                let key = check_key(&folder, "npm test");
+                assert_eq!(key.0, checkout_key(&checkout));
+                assert!(folder_of(&key.1).0.is_some(), "{key:?}");
+                assert!(seen.insert(key.clone()), "{key:?} is another's");
+            }
+            assert!(seen.insert(check_key(&checkout, "npm test")));
+        }
+        // Text stays as it is: the file is shared with other versions.
+        assert_eq!(
+            checkout_key(&root.join("a%FF")),
+            format!("{}/a%FF", root.display())
+        );
     }
 
     /// Agents make a worktree for each task and remove it afterwards. What was learned in it went

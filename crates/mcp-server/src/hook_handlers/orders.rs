@@ -639,7 +639,7 @@ async fn still_holds(scope: &ResolvedHookScope, id: &str) -> Option<bool> {
         // The workspace has no orders any more, and nobody could lift one.
         return Some(false);
     }
-    if !response.status().is_success() {
+    if !mcp_client::http::taken(&response) {
         return None;
     }
     let answer: Value = response.json().await.ok()?;
@@ -692,8 +692,10 @@ pub(crate) fn session_over(input: &Value, cwd: &str) {
 // ============================================================================
 
 /// What a waiter's line listens for: what wakes a session that rests, and what
-/// people write to one, also while it works.
-const WAKE_AND_WORDS: &str = "wake,words";
+/// people write to one, also while it works. `could_wake`: it stays beside a
+/// session that rests also where the person has not turned waking on, so that
+/// the hub can offer it there, and the session begins at once.
+const WAKE_AND_WORDS: &str = "wake,could_wake,words";
 /// The same, where waking is turned off on this machine.
 const WORDS: &str = "words";
 /// From this version on, Claude Code hands the agent what a background hook
@@ -724,7 +726,8 @@ const LOOKS_SOON: Duration = Duration::from_secs(1);
 /// runs no stop hook. A wake in the middle of a long call waits in the client
 /// for the call's end.
 const SILENT_MS: u64 = 90_000;
-/// With nobody to wake, a waiter leaves a session that was silent for this long.
+/// Where waking is turned off on this machine, a waiter leaves a session that
+/// was silent for this long.
 const LEAVES_AFTER_MS: u64 = 30 * 60 * 1000;
 /// So long after a prompt its own hook says what there is to read.
 const PROMPT_SAYS_MS: u64 = 5_000;
@@ -804,7 +807,8 @@ async fn something_to_say(input: &Value) -> Option<String> {
         key,
         client,
         seat,
-        may_wake: wakes_idle_sessions(),
+        stays: wakes_idle_sessions(),
+        may_wake: false,
         to_say: Vec::new(),
     };
     if !waiter.scope.config.is_configured() || waiter.scope.config.workspace_id.is_none() {
@@ -892,9 +896,9 @@ impl Seat {
 enum Followed {
     /// This is what the agent is to read.
     Says(String),
-    /// The reply is over and the person did not choose waking, the session or
-    /// its client is gone, a younger waiter came, or this one sat for as long
-    /// as it may.
+    /// The reply is over and waking is turned off on this machine, the session
+    /// or its client is gone, a younger waiter came, or this one sat for as
+    /// long as it may.
     NothingToWaitFor,
     /// The API has no such line, or none for this person.
     Refused,
@@ -945,7 +949,7 @@ pub(super) async fn open_line(
         .header("Accept-Encoding", "identity")
         .send();
     match tokio::time::timeout(CONNECT_TIMEOUT, answer).await {
-        Ok(Ok(line)) if line.status().is_success() => Ok(line),
+        Ok(Ok(line)) if mcp_client::http::taken(&line) => Ok(line),
         Ok(Ok(line)) if matches!(line.status().as_u16(), 400..=407 | 410 | 501) => {
             Err(NoLine::Refused)
         }
@@ -970,6 +974,9 @@ struct Waiter {
     key: String,
     client: u32,
     seat: Seat,
+    /// It stays when the session rests: waking is not turned off on this
+    /// machine.
+    stays: bool,
     /// Whether the session is woken when it rests: what the API said last.
     may_wake: bool,
     /// What came for the agent and was not read yet.
@@ -979,11 +986,7 @@ struct Waiter {
 impl Waiter {
     /// Holds a line to the API open and does what comes on it.
     async fn follow(&mut self) -> Followed {
-        let listens_for = if wakes_idle_sessions() {
-            WAKE_AND_WORDS
-        } else {
-            WORDS
-        };
+        let listens_for = if self.stays { WAKE_AND_WORDS } else { WORDS };
         let mut line = match open_line(&self.scope, &self.key, listens_for).await {
             Ok(line) => line,
             Err(NoLine::Refused) => return Followed::Refused,
@@ -992,10 +995,10 @@ impl Waiter {
         let mut read = Vec::new();
         let mut heard = Instant::now();
         loop {
-            let soon = if self.to_say.is_empty() {
-                LOOKS_EVERY
-            } else {
+            let soon = if self.has_something_to_say() {
                 LOOKS_SOON
+            } else {
+                LOOKS_EVERY
             };
             tokio::select! {
                 chunk = line.chunk() => match chunk {
@@ -1070,7 +1073,27 @@ impl Waiter {
         // A rest from before is the last reply's: this one's prompt hook has
         // not been heard yet.
         let is_over = ordered.rests_ms > since;
-        !self.may_wake && (is_over || silent_for(&entry, notices::now_unix_ms()) >= LEAVES_AFTER_MS)
+        !self.stays && (is_over || silent_for(&entry, notices::now_unix_ms()) >= LEAVES_AFTER_MS)
+    }
+
+    /// Whether it may say something within seconds. What people wrote to a
+    /// session at rest lies there for hours where nobody may wake it.
+    fn has_something_to_say(&self) -> bool {
+        !self.to_say.is_empty() && (self.may_wake || self.is_at_work())
+    }
+
+    /// Whether `entry`'s agent begins with what it is told now though nobody
+    /// may wake it: its reply is over, if only for a moment.
+    fn would_wake(&self, entry: &MidRunSessionState, stands: Stands) -> bool {
+        !self.may_wake && (stands != Stands::AtWork || entry.ordered.rests_ms > 0)
+    }
+
+    fn is_at_work(&self) -> bool {
+        let entry = notices::read_session_entry_fast(&self.key);
+        entry.is_some_and(|entry| {
+            let stands = Stands::of(&entry, notices::now_unix_ms());
+            stands == Stands::AtWork && !self.would_wake(&entry, stands)
+        })
     }
 
     /// What the agent is to read now. One that rests is told of everything, if
@@ -1084,7 +1107,7 @@ impl Waiter {
         let entry = notices::read_session_entry_fast(&self.key)?;
         let now = notices::now_unix_ms();
         let stands = Stands::of(&entry, now);
-        if stands != Stands::AtWork && !self.may_wake {
+        if self.would_wake(&entry, stands) {
             return None;
         }
         if now.saturating_sub(entry.ordered.prompted_ms) < PROMPT_SAYS_MS {

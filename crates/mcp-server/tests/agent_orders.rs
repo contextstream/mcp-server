@@ -353,6 +353,20 @@ impl Process {
         child.try_wait().expect("wait").is_some()
     }
 
+    /// Has it sit there for `long`.
+    fn sits_for(&mut self, long: Duration, why: &str) {
+        let until = Instant::now() + long;
+        while Instant::now() < until {
+            if self.has_ended() {
+                let ended = self.0.take().expect("child").wait_with_output();
+                let ended = ended.expect("output");
+                let said = String::from_utf8_lossy(&ended.stderr);
+                panic!("{why}, and it ended with {}: {said}", ended.status);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn output_within(mut self, limit: Duration) -> Output {
         let started = Instant::now();
         while !self.has_ended() {
@@ -1022,35 +1036,59 @@ fn an_agent_at_work_is_told_what_people_write_and_once_more_when_it_rests() {
 }
 
 #[test]
-fn whoever_does_not_wake_idle_agents_still_reaches_one_at_work() {
+fn where_waking_is_turned_off_an_agent_at_work_is_still_reached() {
     let mut session = Session::of_claude_code();
-    for turned_off_here in [false, true] {
-        if turned_off_here {
-            session.env = vec![("CONTEXTSTREAM_WAKE_IDLE", "false")];
-        }
-        session.hub.change(|orders| orders.wakes = turned_off_here);
-        let id = if turned_off_here { SECOND } else { FIRST };
-        session.prompt("Export the invoices.");
-        if !turned_off_here {
-            session.calls_init();
-        }
-        let waiter = session.waiter();
-        session.hub.writes(id, "Use euros.", true);
-        let told = waiter.ends_within(Duration::from_secs(15));
-        assert_eq!(told, (Some(2), say("read", id)));
+    session.env = vec![("CONTEXTSTREAM_WAKE_IDLE", "false")];
+    session.hub.change(|orders| orders.wakes = true);
+    session.prompt("Export the invoices.");
+    session.calls_init();
+    let waiter = session.waiter();
+    session.hub.writes(FIRST, "Use euros.", true);
+    let told = waiter.ends_within(Duration::from_secs(15));
+    assert_eq!(told, (Some(2), say("read", FIRST)));
 
-        // At rest nothing wakes it, and nobody waits beside it.
-        let waiter = session.waiter();
-        std::thread::sleep(Duration::from_secs(2));
-        session.reply_ends(&[]);
-        let ended = waiter.ends_within(Duration::from_secs(20));
-        assert_eq!(ended, (Some(0), String::new()));
-        session.hub.is_read(id);
+    // At rest nothing wakes it, and nobody waits beside it.
+    let waiter = session.waiter();
+    std::thread::sleep(Duration::from_secs(2));
+    session.reply_ends(&[]);
+    let ended = waiter.ends_within(Duration::from_secs(20));
+    assert_eq!(ended, (Some(0), String::new()));
+    for (asked, _) in session.hub.asked("GET /coordination/orders/stream") {
+        assert!(asked.contains("listens_for=words"), "{asked}");
     }
-    let asked = session.hub.asked("GET /coordination/orders/stream");
-    assert!(asked[0].0.contains("listens_for=wake%2Cwords"), "{asked:?}");
-    let last = &asked.last().expect("a line").0;
-    assert!(last.contains("listens_for=words"), "{last}");
+}
+
+/// Its person has not turned waking on. What they write reaches the agent at
+/// work, and at rest it wakes nobody. The waiter stays all the same: as soon as
+/// they turn it on, the session begins with what lies there for it.
+#[test]
+fn a_session_that_rests_begins_once_its_person_lets_it() {
+    let session = Session::of_claude_code();
+    session.prompt("Export the invoices.");
+    session.calls_init();
+    let waiter = session.waiter();
+    session.hub.writes(FIRST, "Use euros.", true);
+    let told = waiter.ends_within(Duration::from_secs(15));
+    assert_eq!(told, (Some(2), say("read", FIRST)));
+    session.hub.is_read(FIRST);
+
+    let mut waiter = session.waiter();
+    wait_until("its line", || session.hub.lines() == 2);
+    session.reply_ends(&[]);
+    session.hub.writes(SECOND, "And the credit notes.", true);
+    // It looks every 15 seconds whether it is still wanted.
+    waiter.sits_for(Duration::from_secs(18), "nobody may wake it");
+    session.hub.change(|orders| orders.wakes = true);
+    let told = waiter.ends_within(Duration::from_secs(15));
+    assert_eq!(told, (Some(2), say("read", SECOND)));
+    let (asked, _) = session
+        .hub
+        .asked("GET /coordination/orders/stream")
+        .remove(0);
+    assert!(
+        asked.contains("listens_for=wake%2Ccould_wake%2Cwords"),
+        "{asked}"
+    );
 }
 
 /// A card is taken off the agent: at work it is told at once, once. At rest it

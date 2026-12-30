@@ -777,13 +777,14 @@ out on this machine.
   that there is something to read. The agent reads that itself with the `coordination` tool (`action="queue"`), and the
   API marks it as read then, not before. For an agent that has not used the tools the answer holds the words.
 - **The hook in the background (Claude Code 2.1.345 or newer in a terminal, not on Windows):** with each prompt one
-  starts and holds a connection open while the reply runs (`GET /api/v1/coordination/orders/stream`, with the workspace
-  id, the session's ids and how long ago you last typed). When you write to the agent on the Agent Hub, or take a card
-  off it that it has begun with, it is told between two steps that there is something to read, once for each. The hook
-  ends with the reply. Where you turned on "Wake my idle agents" in ContextStream, it stays while the session rests, for
-  twelve hours at most after a prompt, and wakes the session when you press "Continue" or write to it. A card that you
-  take off a session that rests wakes nobody. An agent's message neither wakes a session nor
-  comes in this way. In `claude -p`, a session in the background and one that an editor or the SDK opened, the hook ends
+  starts and holds a connection open while the session is there, for twelve hours at most after a prompt
+  (`GET /api/v1/coordination/orders/stream`, with the workspace id, the session's ids and how long ago you last typed).
+  When you write to the agent on the Agent Hub, or take a card off it that it has begun with, it is told between two
+  steps that there is something to read, once for each. Where you turned on "Wake my idle agents" in ContextStream, the
+  hook wakes a session that rests when you press "Continue" or write to it. Where you have not, it wakes nobody and
+  waits for that alone, because the Agent Hub offers to turn it on where you write to such a session. With
+  `CONTEXTSTREAM_WAKE_IDLE=false` it ends with each reply. A card that you take off a session that rests wakes nobody. An
+  agent's message neither wakes a session nor comes in this way. In `claude -p`, a session in the background and one that an editor or the SDK opened, the hook ends
   without asking.
 - **What Claude Code asks you (2.1.357 or newer, not on Windows):** while a question with choices, a plan to approve or a
   permission stands open, the Agent Hub shows that to you alone (`POST /api/v1/coordination/check-in`, with the workspace

@@ -28,7 +28,7 @@ pub(super) async fn check_in(config: &ApiConfig, input: &Value, cwd: &str, says:
         .timeout(TIMEOUT)
         .send()
         .await;
-    answer.is_ok_and(|answer| answer.status().is_success())
+    answer.is_ok_and(|answer| mcp_client::http::taken(&answer))
 }
 
 /// What the hook `says`, and of whom. It names the client and the branch each

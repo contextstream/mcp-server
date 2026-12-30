@@ -214,7 +214,7 @@ impl Open {
             .send()
             .await
             .ok()?;
-        if !answer.status().is_success() {
+        if !mcp_client::http::taken(&answer) {
             return None;
         }
         let answer: Value = answer.json().await.ok()?;

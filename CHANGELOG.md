@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.231
+
+- **Cursor shell commands.** A completed command no longer creates a failure report just because its output contains an error message.
+- **Search tasks by title or content.** Use `memory_read(action="list_tasks", query="licence")` to find a task even if it would be outside the first page. The search ignores case. Page counts reflect the search and any project, status or date filters you set.
+- **Checks remember the right folder.** A run in `app ui` can no longer change how a later check in `app&ui` runs.
+- **Session hooks report the client and branch more reliably.** See [data handling](https://github.com/contextstream/mcp-server/blob/v1.0.231/docs/data-handling.md) for what the hooks send, which settings control them and what stays on your machine.
+- **A check that can't work remotely is no longer sent every time.** A test that needs a database on your machine, or the network, fails remotely for that reason alone. `run` noticed, ran it again on your machine and then forgot it, so each call of that test ran twice. It now keeps the command on your machine for a day, in the repository's other worktrees too, and the line before the local run says so. A command that also had good remote runs within the last week may get a second try first. When the remote machine itself was in trouble, for instance out of memory, the next call asks again as before.
+- **The same command in two packages of a repository is two checks.** `run` kept one time for `npm test` in the whole checkout, so a quick package kept a slow one's tests on your machine, and a slow one sent the quick ones away. It now keeps a time for each folder. The last run in a worktree also counts after you have removed that worktree, so the next one starts with it.
+- **`time cargo test` goes where `cargo test` goes.** `run` took `time` for the check's own program, so it looked neither at your build cache nor at how long such checks take on your machine.
+- **`run --tests-here` no longer builds tests that can't run on your machine.** A test program looks for your checkout at the path where it was built. Some machines don't let `run` put the checkout there, and the first run found that out only after the whole remote build. The service now says the path before it compiles, so `run` stops there and says how an administrator can have that path lead to your checkout. If it already leads to another one, you read to which.
+  - With `--no-run` among cargo's arguments the test programs come back all the same. None is run, and `run` prints the command that starts each one.
+- **`run --tests-here` keeps the test programs of several packages.** Testing another package in the same checkout removed those of the first from `target/take-back/`. The folder now keeps the ones your last runs used, up to 2 GB.
+
 ## 1.0.230
 
 - **A check runs on your machine when the files of another Git repository are in the checkout.** That is a submodule that is checked out, or a clone inside your project that Git does not ignore. Its files belong to the other repository and are not part of what is sent. You read which folder it was. Worktrees of the same repository, as agents make them, do not count. The editor's verification gates let such a checkout through, because it can have no receipt.

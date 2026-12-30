@@ -6002,6 +6002,24 @@ mod list_events_warm_cache_reader_tests {
                         .iter()
                         .find(|(key, _)| request.contains(&format!("x-api-key: {key}\r\n")));
                     let data = match member {
+                        Some((_, tasks)) if path.split('?').next() == Some("/api/v1/tasks") => {
+                            // Keep the unfiltered response in the original array shape.
+                            match (
+                                query_param(&path, "query"),
+                                query_param(&path, "include_total"),
+                            ) {
+                                (None, None) => json!([tasks[0]]),
+                                (Some(query), Some("true")) => {
+                                    let index = match query {
+                                        "licence%20%26%20billing" => 1,
+                                        "renewal" => 2,
+                                        _ => 0,
+                                    };
+                                    json!({"items": [tasks[index]], "total": 2, "offset": 0})
+                                }
+                                _ => json!([]),
+                            }
+                        }
                         Some((_, events)) if path.split('?').next() == Some(listing.as_str()) => {
                             let mut items: Vec<Value> = events
                                 .iter()
@@ -6170,6 +6188,138 @@ mod list_events_warm_cache_reader_tests {
         assert!(!from_warm_cache(&other));
         assert_eq!(store.hits.load(SeqCst), 1, "only A's own repeat was a hit");
         assert_eq!(store.lookups.load(SeqCst), 3);
+    }
+
+    // list_tasks still uses the federation provider. Use its actual scope and payload
+    // on both sides so that a missing filter would serve the first page twice.
+    use mcp_types::atlas_layer::{
+        AtlasFederationError, AtlasFederationProvider, AtlasFederationScope, AtlasProductLayer,
+        AtlasWarmCacheKind, CachedBundle, FederatedHit,
+    };
+
+    impl AtlasProductLayer for Layer {
+        fn federation(&self) -> Option<Arc<dyn AtlasFederationProvider>> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AtlasFederationProvider for SharedStore {
+        async fn warm_cache_lookup(
+            &self,
+            kind: AtlasWarmCacheKind,
+            scope: &AtlasFederationScope,
+        ) -> Result<Option<CachedBundle>, AtlasFederationError> {
+            assert_eq!(kind, AtlasWarmCacheKind::MemoryTasksHot);
+            self.lookups.fetch_add(1, SeqCst);
+            let row = self.rows.lock().unwrap().get(&task_key(scope)).cloned();
+            Ok(row.map(|payload| {
+                self.hits.fetch_add(1, SeqCst);
+                CachedBundle {
+                    kind,
+                    workspace_id: scope.workspace_id,
+                    scope_hash: scope.scope_hash.clone(),
+                    payload,
+                    warmed_at: chrono::Utc::now(),
+                    age_ms: Some(0),
+                }
+            }))
+        }
+
+        async fn warm_cache_put(
+            &self,
+            kind: AtlasWarmCacheKind,
+            scope: &AtlasFederationScope,
+            payload: Value,
+        ) -> Result<(), AtlasFederationError> {
+            assert_eq!(kind, AtlasWarmCacheKind::MemoryTasksHot);
+            self.rows.lock().unwrap().insert(task_key(scope), payload);
+            self.puts.fetch_add(1, SeqCst);
+            Ok(())
+        }
+
+        async fn federated_search(
+            &self,
+            _: &str,
+            _: &AtlasFederationScope,
+            _: usize,
+        ) -> Result<Vec<FederatedHit>, AtlasFederationError> {
+            unreachable!("a task list does not use federated search")
+        }
+    }
+
+    fn task_key(scope: &AtlasFederationScope) -> (String, Uuid, String, String) {
+        (
+            "workspace".into(),
+            scope.workspace_id,
+            "tasks".into(),
+            scope.scope_hash.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn task_words_reach_the_api_and_partition_warm_pages() {
+        let member = "list-tasks-query-member";
+        let url = api(vec![(
+            "list-tasks-query-member-key",
+            vec![
+                event(21, "First unfiltered task", "task", OPEN_PROJECT, false),
+                event(22, "Licence & billing", "task", OPEN_PROJECT, false),
+                event(23, "Renewal", "task", OPEN_PROJECT, false),
+            ],
+        )])
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let mut tool = gateway(url, &store);
+        tool.atlas_layer = Arc::new(Layer(store.clone()));
+        remember_for_test(
+            &format!("csuc:v2:k:{member}"),
+            WORKSPACE.parse().unwrap(),
+            None,
+            true,
+        );
+        let list = |words: &str| {
+            json!({
+                "action":"list_tasks", "workspace_id":WORKSPACE, "task_status":"pending",
+                "query": words, "limit": 1,
+            })
+        };
+        let first = call_as(&tool, member, list("  licence & billing  ")).await;
+        assert!(
+            shown(&first).contains("Licence & billing"),
+            "{}",
+            shown(&first)
+        );
+        assert!(shown(&first).contains("1–1 of 2"), "{}", shown(&first));
+        until_written(&store, 1).await;
+        let other = call_as(&tool, member, list("renewal")).await;
+        assert!(shown(&other).contains("Renewal"), "{}", shown(&other));
+        assert!(!shown(&other).contains("Licence & billing"));
+        until_written(&store, 2).await;
+        let again = call_as(&tool, member, list("licence & billing")).await;
+        assert!(
+            shown(&again).contains("Licence & billing"),
+            "{}",
+            shown(&again)
+        );
+        assert_eq!(store.hits.load(SeqCst), 1);
+        let all = call_as(&tool, member, list(" \t ")).await;
+        assert!(
+            shown(&all).contains("First unfiltered task"),
+            "{}",
+            shown(&all)
+        );
+        until_written(&store, 3).await;
+        let unfiltered = call_as(
+            &tool,
+            member,
+            json!({
+                "action":"list_tasks", "workspace_id":WORKSPACE, "task_status":"pending", "limit":1
+            }),
+        )
+        .await;
+        assert!(shown(&unfiltered).contains("First unfiltered task"));
+        assert_eq!(store.hits.load(SeqCst), 2);
     }
 
     #[tokio::test]

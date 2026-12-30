@@ -8234,15 +8234,14 @@ impl MemoryTool {
             }
             "list_tasks" => {
                 require_explicit_task_workspace(raw_workspace_id.as_deref())?;
-                // P1 #6 — MemoryTasksHot warm cache. 30 s TTL.
-                // Filter folds plan_id + status + limit so distinct
-                // queries don't collide on cache key.
+                // Use the same normalized filters for the request and its warm cache key.
                 let plan_id = input_plan_id;
                 let task_status_clone = input.task_status.clone();
                 let limit_clone = input.limit;
                 let offset_clone = input.offset;
-                // The date filters the schema advertises reach the API (#412).
-                let date_filters = mcp_client::TaskListFilters {
+                let task_filters = mcp_client::TaskListFilters {
+                    query: input.query.as_deref().map(str::trim)
+                        .filter(|q| !q.is_empty()).map(str::to_owned),
                     created_after: input.created_after.clone(),
                     created_before: input.created_before.clone(),
                     completed_after: input.completed_after.clone(),
@@ -8250,14 +8249,13 @@ impl MemoryTool {
                     due_after: input.due_after.clone(),
                     due_before: input.due_before.clone(),
                 };
-                let filter_str = format!(
-                    "plan={};status={};limit={};offset={};dates={:?}",
-                    plan_id.map(|p| p.to_string()).unwrap_or_default(),
-                    task_status_clone.as_deref().unwrap_or(""),
-                    limit_clone.unwrap_or(0),
-                    offset_clone.unwrap_or(0),
-                    date_filters
-                );
+                let filter_str = serde_json::to_string(&(
+                    plan_id,
+                    &task_status_clone,
+                    limit_clone,
+                    offset_clone,
+                    &task_filters,
+                )).map_err(Error::Serialization)?;
                 let user_scope_token =
                     super::atlas_warm_cache::current_user_scope_token();
                 let scope_hash = if let Some(ws) = workspace_id {
@@ -8290,7 +8288,7 @@ impl MemoryTool {
                                 plan_id,
                                 task_status_clone,
                                 limit_clone,
-                                &date_filters,
+                                &task_filters,
                             ),
                         )
                         .await

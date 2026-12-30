@@ -19741,7 +19741,7 @@ impl ContextStreamClient {
         .await
     }
 
-    /// List tasks with date filters (#412).
+    /// List tasks with optional text and date filters.
     pub async fn list_tasks_filtered(
         &self,
         workspace_id: Option<Uuid>,
@@ -19777,6 +19777,15 @@ impl ContextStreamClient {
         }
         if let Some(offset) = list_offset() {
             params.push(format!("offset={offset}"));
+        }
+        if let Some(text) = filters
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.push(format!("query={}", urlencoding::encode(text)));
+            params.push("include_total=true".to_string());
         }
         for (key, value) in [
             ("created_after", &filters.created_after),
@@ -27067,9 +27076,10 @@ impl CreateTaskParams {
     }
 }
 
-/// Date filters for listing tasks (#412): RFC 3339 times, sent as given.
-#[derive(Debug, Clone, Default)]
+/// Text and RFC 3339 date filters for a task list.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TaskListFilters {
+    pub query: Option<String>,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub completed_after: Option<String>,

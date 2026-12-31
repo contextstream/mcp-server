@@ -75,9 +75,17 @@ fn answer(path: &str, rows: &[Value]) -> Value {
                 || (param(path, "from").is_none_or(|from| at >= from.as_str())
                     && param(path, "to").is_none_or(|to| at <= to.as_str()));
             let status = param(path, "status").is_none_or(|status| row["status"] == status);
-            visible && within && status
+            // It compares what is stored.
+            let priority = param(path, "priority").is_none_or(|asked| row["priority"] == asked);
+            visible && within && status && priority
         })
         .cloned()
+        .map(|mut row| {
+            if row["priority"].is_null() {
+                row["priority"] = json!("medium");
+            }
+            row
+        })
         .collect();
     let size = number("per_page")
         .or(number("limit"))
@@ -85,11 +93,13 @@ fn answer(path: &str, rows: &[Value]) -> Value {
         .clamp(1, 100);
     let start = number("offset").unwrap_or_else(|| (number("page").unwrap_or(1) - 1) * size);
     let total = listed.len();
-    let page: Vec<Value> = listed.into_iter().skip(start).take(size).collect();
+    let mut page: Vec<Value> = listed.into_iter().skip(start).take(size).collect();
+    // A doc whose source the reader can't open is taken out of the cut page.
+    page.retain(|row| row["withheld"] != true);
     if route.ends_with("/tasks") && param(path, "include_total").is_none() {
         return json!(page);
     }
-    json!({"items": page, "total": total, "per_page": size})
+    json!({"items": page, "total": total, "per_page": size, "total_pages": total.div_ceil(size)})
 }
 
 /// A record as memory search gives it: its metadata says whose it is.
@@ -574,4 +584,116 @@ async fn a_kept_search_answers_only_the_same_audience() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_task_made_without_a_priority_is_listed_as_the_medium_one_it_is_shown_as() {
+    let mut rows: Vec<Value> = (0..12).map(|n| row(n, n % 3 == 0)).collect();
+    rows[1]["priority"] = json!("high");
+    rows[2]["priority"] = json!("medium");
+    rows[3]["priority"] = json!("low");
+    for (action, medium, every) in [("list_tasks", 10, 12), ("team_tasks", 7, 8)] {
+        for (asked, expected) in [
+            ("medium", medium),
+            (" Medium ", medium),
+            ("High", 1),
+            ("all", every),
+            ("", every),
+        ] {
+            let (tool, _) = tool(rows.clone()).await;
+            let ask = json!({"priority": asked, "limit": 50});
+            let result = tool.execute(call(action, ask)).await.expect("a list");
+            let got = titles(&result);
+            assert_eq!(got.len(), expected, "{action} {asked:?}: {got:?}");
+        }
+    }
+    // With the caller's own ones alone, and page by page.
+    let (tool, _) = tool(rows).await;
+    let ask = json!({"priority": "medium", "is_personal": true, "limit": 2});
+    let first = tool.execute(call("list_tasks", ask.clone())).await.unwrap();
+    assert_eq!(titles(&first), ["Private 0000", "Private 0006"]);
+    let mut ask = ask;
+    ask["offset"] = json!(2);
+    let second = tool.execute(call("list_tasks", ask)).await.unwrap();
+    assert_eq!(titles(&second), ["Private 0009"]);
+}
+
+#[tokio::test]
+async fn a_priority_no_item_can_have_is_refused() {
+    for (action, name) in [
+        ("list_tasks", "priority"),
+        ("team_tasks", "priority"),
+        ("list_todos", "todo_priority"),
+        ("team_todos", "todo_priority"),
+    ] {
+        for unknown in ["P1", "high,urgent"] {
+            let (tool, asked) = tool(vec![row(1, false)]).await;
+            let refused = tool.execute(call(action, json!({ name: unknown })));
+            let refused = refused.await.expect_err("no such priority").to_string();
+            assert!(
+                refused.contains("low, medium, high, urgent"),
+                "{action}: {refused}"
+            );
+            assert!(asked.lock().unwrap().is_empty());
+        }
+    }
+    let (tool, _) = tool(vec![row(1, false)]).await;
+    let account = tool.execute(call("team_todos", json!({"scope": "account"})));
+    assert!(account.await.is_err());
+}
+
+#[tokio::test]
+async fn a_doc_withheld_from_a_page_does_not_end_the_list() {
+    let mut rows: Vec<Value> = (0..300).map(|n| row(n, false)).collect();
+    // One in the first page, and a whole page of them.
+    rows[7]["withheld"] = json!(true);
+    (100..200).for_each(|n| rows[n]["withheld"] = json!(true));
+    let wanted: Vec<String> = (0..300)
+        .filter(|n| *n != 7 && !(100..200).contains(n))
+        .map(|n| format!("Team {n:04}"))
+        .collect();
+    let (tool, _) = tool(rows).await;
+    for (action, own) in [
+        ("list_docs", json!({"is_personal": false})),
+        ("team_docs", json!({})),
+    ] {
+        let mut got = Vec::new();
+        for offset in [0, 100] {
+            // A team list merges at most a hundred rows of a workspace.
+            if action == "team_docs" && offset > 0 {
+                break;
+            }
+            let mut ask = call(action, own.clone());
+            (ask["limit"], ask["offset"]) = (json!(100), json!(offset));
+            let page = tool.execute(ask).await.expect("a page");
+            assert_eq!(
+                titles(&page).len(),
+                if offset == 0 { 100 } else { 99 },
+                "{action}"
+            );
+            got.extend(titles(&page));
+        }
+        got.sort();
+        assert!(
+            got.iter().all(|title| wanted.contains(title)),
+            "{action}: {got:?}"
+        );
+        if action == "list_docs" {
+            assert_eq!(got, wanted);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_doc_search_that_was_cut_short_says_so() {
+    let (tool, _) = tool((0..1_500).map(|n| row(n, true)).collect()).await;
+    let ask = json!({"query": "zebra", "is_personal": false});
+    let listed = tool.execute(call("list_docs", ask.clone())).await.unwrap();
+    let answer = listed.structured_content.as_ref().unwrap();
+    assert_eq!(answer["looked_through"], 1_000, "{answer}");
+    let listed = text(&listed);
+    assert!(listed.contains("Only the first 1,000 docs"), "{listed}");
+    let (found, answer) = searched(&tool, ask).await;
+    assert_eq!(answer["docs_looked_through"], 1_000, "{answer}");
+    assert!(found.contains("Only the first 1,000 docs"), "{found}");
 }

@@ -19455,6 +19455,9 @@ impl ContextStreamClient {
             path = format!("{}?{}", path, params.join("&"));
         }
         let mut result: serde_json::Value = self.get(&path).await?;
+        if filter.is_personal == Some(false) {
+            drop_private_rows(&mut result);
+        }
         if let Some(requested) = event_type.as_deref() {
             filter_memory_events_by_type(&mut result, requested, limit);
         } else if filter.is_empty() && list_offset().unwrap_or(0) <= 0 {
@@ -19492,24 +19495,30 @@ impl ContextStreamClient {
         params.extend(filter.event_params());
         let rows = KeptRows {
             path: format!("/memory/events/workspace/{ws_id}?{}", params.join("&")),
-            paging: page_by_row,
+            paging: Paging::ByRow,
             offset,
             limit: limit.filter(|limit| *limit > 0).unwrap_or(80),
             spread: 4,
         };
-        self.kept_rows(rows, captured_as(event_type)).await
+        let captured = captured_as(event_type);
+        let team_only = filter.is_personal == Some(false);
+        let keep =
+            |event: &serde_json::Value| captured(event) && !(team_only && row_is_personal(event));
+        self.kept_rows(rows, keep).await
     }
 
     /// The page of a list that holds the rows `keep` keeps, for a filter the
     /// list's API does not have. One small page often holds them; otherwise
     /// the largest pages are read one after the other until they are found,
-    /// the list ends, or [`FILTERED_ROWS_READ`] rows were looked through (the
-    /// answer then says so in `looked_through`).
+    /// the list ends, or [`FILTERED_ROWS_READ`] rows were looked through. When
+    /// it stops for that, for [`FILTERED_ROWS_TIME`] or for an error, the
+    /// answer says how far it came in `looked_through`.
     async fn kept_rows(
         &self,
         list: KeptRows,
         keep: impl Fn(&serde_json::Value) -> bool + Send,
     ) -> Result<serde_json::Value> {
+        let started = tokio::time::Instant::now();
         let count = |given: i64| usize::try_from(given).unwrap_or(0);
         let offset = count(list.offset.unwrap_or(0));
         let limit = count(list.limit).clamp(1, LARGEST_PAGE);
@@ -19527,13 +19536,17 @@ impl ContextStreamClient {
                 (page_rows, read) = (LARGEST_PAGE, 0);
             }
             let separator = if list.path.ends_with('?') { "" } else { "&" };
-            let paging = (list.paging)(page_rows, read);
-            let asked = format!("{}{separator}{paging}", list.path);
-            let mut page = match self.get::<serde_json::Value>(&asked).await {
-                Ok(page) => page,
+            let paging = list.paging.params(page_rows, read);
+            let path = format!("{}{separator}{paging}", list.path);
+            let asked = self.get::<serde_json::Value>(&path);
+            let mut page = if answer.is_object() {
                 // What was found so far is an answer, and not a whole one.
-                Err(_) if answer.is_object() => break,
-                Err(err) => return Err(err),
+                match tokio::time::timeout_at(started + FILTERED_ROWS_TIME, asked).await {
+                    Ok(Ok(page)) => page,
+                    _ => break,
+                }
+            } else {
+                asked.await?
             };
             let mut rows = 0;
             for row in event_rows_mut(&mut page).into_iter().flatten() {
@@ -19547,7 +19560,7 @@ impl ContextStreamClient {
                     found.push(row.take());
                 }
             }
-            ended = rows < page_rows;
+            ended = list.paging.ends_with(&page, rows, page_rows, read);
             // What the API says beside the rows, it says on the first page.
             if read == 0 {
                 answer = match page {
@@ -19555,7 +19568,7 @@ impl ContextStreamClient {
                     _ => serde_json::json!({}),
                 };
             }
-            read += rows;
+            read += page_rows;
             looked_through = looked_through.max(read);
         }
 
@@ -19744,7 +19757,7 @@ impl ContextStreamClient {
         if !filter.is_empty() {
             let rows = KeptRows {
                 path: format!("{path}?{}", params.join("&")),
-                paging: |rows, before| format!("limit={rows}&page={}", before / rows + 1),
+                paging: Paging::ByPage("limit"),
                 offset: list_offset(),
                 limit: limit.unwrap_or(20),
                 spread: 2,
@@ -19938,7 +19951,15 @@ impl ContextStreamClient {
         // The API lists the caller's own private tasks with the team's, also
         // when it is asked for is_personal=false.
         let team_only = filters.is_personal == Some(false);
-        if !team_only {
+        // A task made without a priority is stored without one and shown as
+        // medium. The API compares what is stored, so asked for the medium ones
+        // it leaves these out: they are picked here by what is shown.
+        let priority = (filters.priority.as_deref())
+            .map(|priority| priority.trim().to_ascii_lowercase())
+            .filter(|priority| !priority.is_empty());
+        let medium_only = priority.as_deref() == Some("medium");
+        let picked_here = filters.picked_by_the_client();
+        if !picked_here {
             if let Some(l) = limit {
                 params.push(format!("limit={}", l));
             }
@@ -19953,12 +19974,12 @@ impl ContextStreamClient {
             .filter(|s| !s.is_empty())
         {
             params.push(format!("query={}", urlencoding::encode(text)));
-            if !team_only {
+            if !picked_here {
                 params.push("include_total=true".to_string());
             }
         }
         for (key, value) in [
-            ("priority", &filters.priority),
+            ("priority", &priority.filter(|_| !medium_only)),
             ("created_after", &filters.created_after),
             ("created_before", &filters.created_before),
             ("completed_after", &filters.completed_after),
@@ -19973,15 +19994,21 @@ impl ContextStreamClient {
         if !params.is_empty() {
             path = format!("{}?{}", path, params.join("&"));
         }
-        if team_only {
+        if picked_here {
             let rows = KeptRows {
                 path,
-                paging: page_by_row,
+                paging: Paging::ByRow,
                 offset: list_offset(),
                 limit: limit.unwrap_or(50),
                 spread: 2,
             };
-            return self.kept_rows(rows, |task| !row_is_personal(task)).await;
+            let keep = |task: &serde_json::Value| {
+                let shown = task.get("priority").and_then(serde_json::Value::as_str);
+                !(team_only && row_is_personal(task))
+                    && (!medium_only
+                        || shown.is_none_or(|shown| shown.eq_ignore_ascii_case("medium")))
+            };
+            return self.kept_rows(rows, keep).await;
         }
         self.get(&path).await
     }
@@ -20047,6 +20074,11 @@ impl ContextStreamClient {
             scope_ids_with_defaults(params.workspace_id, params.project_id, &config);
         drop(config);
 
+        // The API goes by the scope where both are given.
+        let team_only = match params.scope.as_deref().map(str::trim) {
+            Some(scope) if !scope.is_empty() => scope.eq_ignore_ascii_case("team"),
+            _ => params.is_personal == Some(false),
+        };
         let mut path = "/todos".to_string();
         let mut query_params = vec![];
         if let Some(id) = ws_id {
@@ -20121,7 +20153,11 @@ impl ContextStreamClient {
         if !query_params.is_empty() {
             path = format!("{}?{}", path, query_params.join("&"));
         }
-        self.get(&path).await
+        let mut result = self.get(&path).await?;
+        if team_only {
+            drop_private_rows(&mut result);
+        }
+        Ok(result)
     }
 
     // =========================================================================
@@ -20187,7 +20223,7 @@ impl ContextStreamClient {
             // As for docs: the API lists the caller's own private ones too.
             let rows = KeptRows {
                 path: format!("{path}?{}", params.join("&")),
-                paging: page_by_number,
+                paging: Paging::ByPage("per_page"),
                 offset: list_offset(),
                 limit: limit.unwrap_or(30),
                 spread: 2,
@@ -20393,13 +20429,16 @@ impl ContextStreamClient {
             }
             let rows = KeptRows {
                 path,
-                paging: page_by_number,
+                paging: Paging::ByPage("per_page"),
                 offset: list_offset(),
                 limit: limit.unwrap_or(20),
                 spread: 2,
             };
             let result = self.kept_rows(rows, |doc| !row_is_personal(doc)).await?;
-            self.cache_response(cache_key, result.clone(), DOC_LOOKUP_CACHE_TTL);
+            // A part of the docs is not kept: the next call may read them all.
+            if result.get("looked_through").is_none() {
+                self.cache_response(cache_key, result.clone(), DOC_LOOKUP_CACHE_TTL);
+            }
             return Ok(result);
         }
         if let Some(page) = list_page(limit.unwrap_or(20)) {
@@ -27315,6 +27354,16 @@ pub struct TaskListFilters {
     pub due_before: Option<String>,
 }
 
+impl TaskListFilters {
+    /// Whether the client picks the tasks from the API's rows, for a filter
+    /// that the API lacks. Its answer can then be a part of them.
+    pub fn picked_by_the_client(&self) -> bool {
+        self.is_personal == Some(false)
+            || (self.priority.as_deref())
+                .is_some_and(|priority| priority.trim().eq_ignore_ascii_case("medium"))
+    }
+}
+
 /// Update task parameters.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateTaskParams {
@@ -29733,13 +29782,14 @@ const LARGEST_PAGE: usize = 100;
 
 /// How many rows a list looks through at most for a filter its API lacks.
 const FILTERED_ROWS_READ: usize = 1_000;
+/// When it asks for no further page. What it has found by then is its answer.
+const FILTERED_ROWS_TIME: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 
 /// A list whose rows are picked here ([`ContextStreamClient::kept_rows`]).
 struct KeptRows {
     /// The list's path with its other parameters.
     path: String,
-    /// How the list is asked for so many rows after so many others.
-    paging: fn(usize, usize) -> String,
+    paging: Paging,
     offset: Option<i64>,
     limit: i64,
     /// How many times the rows wanted the first page holds: more where fewer
@@ -29747,12 +29797,39 @@ struct KeptRows {
     spread: usize,
 }
 
-fn page_by_row(rows: usize, before: usize) -> String {
-    format!("limit={rows}&offset={before}")
+/// How a list is asked for so many rows after so many others.
+enum Paging {
+    ByRow,
+    /// By the page's number, its size in the parameter named here.
+    ByPage(&'static str),
 }
 
-fn page_by_number(rows: usize, before: usize) -> String {
-    format!("per_page={rows}&page={}", before / rows + 1)
+impl Paging {
+    fn params(&self, rows: usize, before: usize) -> String {
+        match self {
+            Self::ByRow => format!("limit={rows}&offset={before}"),
+            Self::ByPage(size) => format!("{size}={rows}&page={}", before / rows + 1),
+        }
+    }
+
+    /// Whether `page`, of `rows` rows, is the list's last. The docs' API takes
+    /// a doc whose source the reader can't open out of the page it has cut, so
+    /// a short page is not the last one where the list says how many there are.
+    fn ends_with(
+        &self,
+        page: &serde_json::Value,
+        rows: usize,
+        page_rows: usize,
+        before: usize,
+    ) -> bool {
+        match (
+            self,
+            page.get("total_pages").and_then(serde_json::Value::as_u64),
+        ) {
+            (Self::ByPage(_), Some(pages)) => (before / page_rows + 1) as u64 >= pages,
+            _ => rows < page_rows,
+        }
+    }
 }
 
 /// Which rows of a list a caller asks for: only their private ones or only the
@@ -29833,6 +29910,20 @@ fn hit_is_personal(hit: &serde_json::Value) -> Option<bool> {
 fn row_is_personal(row: &serde_json::Value) -> bool {
     row.get("is_personal").and_then(serde_json::Value::as_bool) == Some(true)
         || node_is_personal(row)
+}
+
+/// Takes the private rows out of a list of the team's. The API leaves them out
+/// of events and todos itself: no private one is shown should it once not.
+fn drop_private_rows(result: &mut serde_json::Value) {
+    let Some(rows) = event_rows_mut(result) else {
+        return;
+    };
+    let listed = rows.len();
+    rows.retain(|row| !row_is_personal(row));
+    let dropped = (listed - rows.len()) as u64;
+    if let Some(total) = result.get("total").and_then(serde_json::Value::as_u64) {
+        result["total"] = total.saturating_sub(dropped).into();
+    }
 }
 
 /// The rows of an answer that lists events, or another kind of record.
@@ -31264,6 +31355,102 @@ mod tests {
             let (key, value) = line.split_once(':')?;
             key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
         })
+    }
+
+    #[tokio::test]
+    async fn a_private_row_is_left_out_of_a_team_list_though_the_api_gives_it() {
+        let rows = serde_json::json!({"data": {"total": 2, "items": [
+            {"id": "a", "event_type": "decision", "is_personal": true},
+            {"id": "b", "event_type": "decision", "is_personal": false},
+        ]}})
+        .to_string();
+        let (client, server) = client_with_http_sequence(vec![("200 OK", rows); 4]).await;
+        let workspace = Some(Uuid::new_v4());
+        let team = RowFilter {
+            is_personal: Some(false),
+            ..RowFilter::default()
+        };
+        let todos = |scope: Option<&str>, is_personal| ListTodosParams {
+            workspace_id: workspace,
+            scope: scope.map(str::to_string),
+            is_personal,
+            ..ListTodosParams::default()
+        };
+        let answers = [
+            client
+                .list_memory_events_filtered(workspace, None, None, None, &team)
+                .await,
+            client
+                .list_typed_memory_events(workspace, None, "decision", None, None, &team)
+                .await,
+            client.list_todos(todos(Some("team"), None)).await,
+            client.list_todos(todos(None, Some(false))).await,
+        ];
+        for answer in answers {
+            let answer = answer.expect("a list");
+            assert_eq!(answer["total"], 1, "{answer}");
+            assert_eq!(answer["items"].as_array().unwrap().len(), 1);
+            assert_eq!(answer["items"][0]["id"], "b");
+        }
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn a_list_picked_here_answers_with_what_it_has_when_time_or_the_api_fails() {
+        let page = |n: usize| {
+            let rows: Vec<_> = (0..n)
+                .map(|n| serde_json::json!({"id": format!("{n}"), "is_personal": n > 0}))
+                .collect();
+            serde_json::json!({"data": {"items": rows, "total_pages": 9}}).to_string()
+        };
+        let docs = |client: ContextStreamClient| async move {
+            client
+                .list_doc_summaries(
+                    Some(Uuid::new_v4()),
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    Some(50),
+                )
+                .await
+        };
+        // The API refuses the second page.
+        let (client, server) = client_with_http_sequence(vec![
+            ("200 OK", page(100)),
+            ("400 Bad Request", "{}".to_string()),
+        ])
+        .await;
+        let refused = docs(client).await.expect("the first page");
+        server.await.expect("server");
+        // It never answers for the second page.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.api_url = format!("http://{}", listener.local_addr().unwrap());
+        config.api_key = Some("test-key".to_string());
+        let body = page(100);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 8192]).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+            let answer = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            drop(socket);
+            let _held = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let late = docs(ContextStreamClient::new(config))
+            .await
+            .expect("the first page");
+        server.abort();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        for answer in [refused, late] {
+            assert_eq!(answer["items"].as_array().unwrap().len(), 1, "{answer}");
+            assert_eq!(answer["looked_through"], 100, "{answer}");
+            assert!(answer.get("total").is_none(), "{answer}");
+        }
     }
 
     #[test]

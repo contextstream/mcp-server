@@ -3839,7 +3839,24 @@ async fn search_docs_by_title(
         limit,
         DocBodies::LeftOut,
     ));
-    docs.await.map(|(docs, _)| docs)
+    docs.await.map(|found| found.docs)
+}
+
+/// The docs a search found.
+struct FoundDocs {
+    docs: Vec<Value>,
+    /// The `linked_workspaces` its query read reported.
+    linked_reports: Vec<Value>,
+    /// How many docs were looked through, when that was not all of them.
+    looked_through: Option<u64>,
+}
+
+/// What a doc search says when it was cut short.
+fn docs_read_in_part(read: u64) -> String {
+    format!(
+        "Only the first {} docs were looked through for these, so there may be more.",
+        group_digits(read as usize)
+    )
 }
 
 /// Whether the docs a title search returns carry their bodies.
@@ -3852,7 +3869,7 @@ enum DocBodies {
     LeftOut,
 }
 
-/// [`search_docs_by_title`], with the `linked_workspaces` its query read reported.
+/// [`search_docs_by_title`], with what it says of its reading.
 #[allow(clippy::too_many_arguments)]
 async fn search_docs_by_title_reporting(
     client: &ContextStreamClient,
@@ -3863,7 +3880,7 @@ async fn search_docs_by_title_reporting(
     query: &str,
     limit: Option<i64>,
     bodies: DocBodies,
-) -> Result<(Vec<Value>, Vec<Value>)> {
+) -> Result<FoundDocs> {
     let fetch_limit = limit.unwrap_or(50).clamp(5, 100);
     let return_limit = usize::try_from(limit.unwrap_or(10))
         .unwrap_or(1)
@@ -3913,6 +3930,8 @@ async fn search_docs_by_title_reporting(
         }
     };
     let linked_reports = super::linked_workspaces::linked_workspaces(&server_docs);
+    let read_in_part = |answer: &Value| answer.get("looked_through").and_then(Value::as_u64);
+    let mut looked_through = read_in_part(&server_docs);
     let mut docs = extract_collection_array(&server_docs)
         .cloned()
         .unwrap_or_default();
@@ -3930,6 +3949,7 @@ async fn search_docs_by_title_reporting(
             Some(newest) => newest?,
             None => newest_docs().await?,
         };
+        looked_through = looked_through.or(read_in_part(&newest));
         let listed = extract_collection_array(&newest)
             .cloned()
             .unwrap_or_default();
@@ -3960,7 +3980,11 @@ async fn search_docs_by_title_reporting(
     let mut ranked = rank_docs_for_query(dedupe_docs(docs), query, return_limit);
     keep_unscored_docs(&mut ranked, server_matches, DOC_SERVER_BODY, return_limit);
     keep_unscored_docs(&mut ranked, near_titles, DOC_NEAR_TITLE, return_limit);
-    Ok((ranked, linked_reports))
+    Ok(FoundDocs {
+        docs: ranked,
+        linked_reports,
+        looked_through,
+    })
 }
 
 /// How a doc the server matched by its body is marked (`match_source`).
@@ -4641,9 +4665,9 @@ impl ToolHandler for MemorySearchTool {
                 .map_err(|_| Error::Timeout(docs_timeout.as_secs()))?
             }
         );
-        let (docs, doc_reports) = match docs {
-            Ok((docs, reports)) => (Ok(docs), reports),
-            Err(error) => (Err(error), Vec::new()),
+        let (docs, doc_reports, docs_looked_through) = match docs {
+            Ok(found) => (Ok(found.docs), found.linked_reports, found.looked_through),
+            Err(error) => (Err(error), Vec::new(), None),
         };
         let (response, docs, memory_transport_degraded, docs_degraded) = match (response, docs) {
             (Ok(response), Ok(docs)) => (response, docs, false, false),
@@ -4776,6 +4800,10 @@ impl ToolHandler for MemorySearchTool {
             ),
             _ => text,
         };
+        let text = match docs_looked_through {
+            Some(read) => format!("{text}\n\n{}", docs_read_in_part(read)),
+            None => text,
+        };
         // What the answer shows from each linked workspace, its docs included.
         let mut shown: Vec<&Value> = hybrid_results.iter().collect();
         if let Some(detail) = resolved_doc
@@ -4811,13 +4839,15 @@ impl ToolHandler for MemorySearchTool {
             "resolved_doc": resolved_doc,
             "memory_results": memory_results,
             "looked_through": looked_through,
+            "docs_looked_through": docs_looked_through,
             "degraded": degraded,
             "degraded_sources": degraded_sources,
             "memory_degraded_reason": api_memory_degraded_reason
                 .or(memory_transport_degraded.then_some("memory_search_unavailable")),
         });
 
-        if !degraded {
+        // A part of the matches is not kept: the next search may read them all.
+        if !degraded && looked_through.is_none() && docs_looked_through.is_none() {
             if let Some(cache_key) = cache_key {
                 put_memory_search_cache(
                     caller_cache_identity.as_deref(),
@@ -6292,7 +6322,7 @@ fn require_explicit_task_workspace(raw_workspace_id: Option<&str>) -> Result<()>
 }
 
 /// Valid todo priorities.
-const VALID_TODO_PRIORITIES: &[&str] = &["low", "medium", "high", "urgent"];
+pub(super) const VALID_TODO_PRIORITIES: &[&str] = &["low", "medium", "high", "urgent"];
 
 /// Valid diagram types.
 const VALID_DIAGRAM_TYPES: &[&str] = &[
@@ -6724,7 +6754,13 @@ impl MemoryTool {
             let workspaces = self.client.list_workspaces(None, Some(100)).await?;
             workspaces_total = workspaces.len();
             let mut last_error = None;
+            let started = std::time::Instant::now();
             for ws in workspaces.iter().take(10) {
+                // Each is asked in turn, and one may take several pages.
+                if started.elapsed() > TEAM_LIST_TIME {
+                    not_read.push(ws.name.clone());
+                    continue;
+                }
                 let result = match fetcher(self.client.clone(), ws.id).await {
                     Ok(result) => result,
                     Err(error) => {
@@ -6784,6 +6820,8 @@ impl MemoryTool {
 /// The furthest a team list reaches: each workspace is asked for one page, and
 /// the API gives at most this many rows in it.
 const TEAM_LIST_MAX: i64 = 100;
+/// When a team list asks no further workspace. It names those it left out.
+const TEAM_LIST_TIME: Duration = Duration::from_secs(30);
 /// Rows a team list shows when an offset is given without a limit.
 const TEAM_PAGE: i64 = 20;
 
@@ -8341,10 +8379,13 @@ impl MemoryTool {
                 };
                 let client = self.client.clone();
                 let user_scope_for_fetch = user_scope_token.clone();
+                // An answer that may be a part of the tasks is not kept.
+                let cached_workspace =
+                    workspace_id.filter(|_| !task_filters.picked_by_the_client());
                 let fetch_result = super::atlas_warm_cache::fetch_or_cache(
                     &self.atlas_layer,
                     mcp_types::atlas_layer::AtlasWarmCacheKind::MemoryTasksHot,
-                    workspace_id,
+                    cached_workspace,
                     user_scope_for_fetch.as_deref(),
                     project_id,
                     scope_hash,
@@ -9304,33 +9345,35 @@ impl MemoryTool {
                 if let Some(query) = input.query.as_deref() {
                     let trimmed = query.trim();
                     if !trimmed.is_empty() {
-                        let matches = search_docs_by_title(
-                            &self.client,
-                            workspace_id,
-                            project_id,
-                            input.doc_type.as_deref(),
-                            lookup_is_personal,
-                            trimmed,
-                            input.limit,
-                        )
-                        .await?;
-                        if matches.is_empty() {
-                            let text = format!(
+                        // Boxed as in `search_docs_by_title`.
+                        let FoundDocs { docs: matches, looked_through, .. } =
+                            Box::pin(search_docs_by_title_reporting(
+                                &self.client,
+                                workspace_id,
+                                project_id,
+                                input.doc_type.as_deref(),
+                                lookup_is_personal,
+                                trimmed,
+                                input.limit,
+                                DocBodies::LeftOut,
+                            ))
+                            .await?;
+                        let mut text = if matches.is_empty() {
+                            format!(
                                 "No docs found matching \"{}\". Use list_docs without query to browse all.",
                                 trimmed
-                            );
-                            let structured = serde_json::json!({
-                                "query": trimmed,
-                                "matches": []
-                            });
-                            return Ok(ToolResult::with_structured(text, structured));
-                        }
-
-                        let text = format_doc_matches(trimmed, &matches);
+                            )
+                        } else {
+                            format_doc_matches(trimmed, &matches)
+                        };
                         let mut structured = serde_json::json!({
                             "query": trimmed,
                             "matches": matches
                         });
+                        if let Some(read) = looked_through {
+                            text = format!("{text}\n{}", docs_read_in_part(read));
+                            structured["looked_through"] = read.into();
+                        }
                         if let Some(matches) = structured["matches"].as_array_mut() {
                             matches.iter_mut().for_each(slim_listed_doc);
                         }

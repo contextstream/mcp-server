@@ -125,6 +125,7 @@ pub(super) fn check(action: &str, input: &mut MemoryInput) -> Result<()> {
     match action {
         "list_todos" | "team_todos" => {
             take_status(action, "todo_status", TODO_STATUSES, input)?;
+            take_priority(action, "todo_priority", &mut input.todo_priority)?;
         }
         "list_tasks" | "team_tasks" => {
             take_status(
@@ -133,6 +134,7 @@ pub(super) fn check(action: &str, input: &mut MemoryInput) -> Result<()> {
                 super::memory::VALID_TASK_STATUSES,
                 input,
             )?;
+            take_priority(action, "priority", &mut input.priority)?;
         }
         _ => {}
     }
@@ -261,6 +263,24 @@ fn take_status(
     Ok(())
 }
 
+/// The API compares a task's priority letter by letter, so "High" and "P1"
+/// found nothing, and drops one it does not know from a list of todos.
+fn take_priority(action: &str, name: &str, given: &mut Option<String>) -> Result<()> {
+    let accepted = super::memory::VALID_TODO_PRIORITIES;
+    let priority = (given.as_deref())
+        .map(|priority| priority.trim().to_ascii_lowercase())
+        .filter(|priority| !priority.is_empty() && priority != "all");
+    if let Some(unknown) = (priority.as_deref()).filter(|value| !accepted.contains(value)) {
+        return Err(Error::Validation(format!(
+            "{action} has no {name} \"{}\", so nothing was listed. Pass one of: {}.",
+            one_line(unknown),
+            accepted.join(", ")
+        )));
+    }
+    *given = priority;
+    Ok(())
+}
+
 /// The API goes by a todo list's `scope` and drops `is_personal` beside it.
 fn check_todo_scope(action: &str, input: &mut MemoryInput) -> Result<()> {
     let scope = (input.scope.as_deref())
@@ -273,6 +293,8 @@ fn check_todo_scope(action: &str, input: &mut MemoryInput) -> Result<()> {
     let of_scope = match scope.as_deref() {
         Some("personal") => Some(true),
         Some("team") => Some(false),
+        // Of the caller's own account: no team's.
+        Some("account") if action == "team_todos" => Some(true),
         _ => None,
     };
     if let (Some(stated), Some(of_scope)) = (stated, of_scope) {

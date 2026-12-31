@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.232
+
+- **Lists and memory search keep private and team items apart.** With `is_personal=false`, lists of docs, diagrams and tasks could still show your own private items, and lists of events and nodes and `memory(action="search")` ignored the filter. Each now gives only what was asked for, and says so when it stopped before it had looked through everything. A memory search with `is_personal` reads up to 3 pages of matches, and each page is paid as a search.
+- **A list no longer ignores a filter it can't apply.** Filters by type, status, priority, date, words, scope or plan are applied, or the call gets an error that names the filter and lists the ones that work. The same goes for a status, a priority or a doc or diagram type that does not exist. `sort`, `session_id` and `client_name` are still ignored by lists that have no use for them. Events and nodes can be listed by date, and `status="completed"` works for todos and tasks.
+- **Tasks can be listed by priority.** `priority="medium"` includes tasks made without one, which are shown as medium.
+- **`team_tasks` lists the tasks of every project in the workspace,** not only those of your default project.
+
 ## 1.0.231
 
 - **Cursor shell commands.** A completed command no longer creates a failure report just because its output contains an error message.

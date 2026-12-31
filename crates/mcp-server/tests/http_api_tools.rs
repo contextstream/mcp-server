@@ -14,7 +14,7 @@ use mcp_types::{config::Toolset, Config, MCP_PROTOCOL_2026_07_28};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -132,7 +132,8 @@ struct Server {
     state: HttpState,
     api: Shared,
     key: String,
-    listener: tokio::task::JoinHandle<()>,
+    /// The address of an API that is down.
+    _taken: Option<TcpSocket>,
 }
 
 impl Server {
@@ -140,6 +141,27 @@ impl Server {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Self::of(address, None);
+        let stand_in = Router::new()
+            .fallback(answer)
+            .with_state(server.api.clone());
+        tokio::spawn(async move { axum::serve(listener, stand_in).await.unwrap() });
+        server
+    }
+
+    /// Its API refuses every connection. The address stays taken: a listener
+    /// closed for it left the port to the API of another test, which then got
+    /// this server's requests and counted them.
+    fn down() -> Self {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        Self::of(socket.local_addr().unwrap(), Some(socket))
+    }
+
+    fn of(address: std::net::SocketAddr, taken: Option<TcpSocket>) -> Self {
         let api = Arc::new(Mutex::new(Api {
             requests: vec![],
             list: catalog(),
@@ -150,11 +172,8 @@ impl Server {
             call_status: StatusCode::OK,
             delay: Duration::ZERO,
         }));
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let stand_in = Router::new().fallback(answer).with_state(api.clone());
-        let listener = tokio::spawn(async move { axum::serve(listener, stand_in).await.unwrap() });
         let config = Config {
-            api_url: url,
+            api_url: format!("http://{address}"),
             api_key: Some("unused".into()),
             is_http_transport: true,
             allow_header_auth: true,
@@ -177,7 +196,7 @@ impl Server {
             metrics_handle: None,
         };
         Self {
-            listener,
+            _taken: taken,
             app: create_router(state.clone()),
             state,
             api,
@@ -601,9 +620,7 @@ async fn an_unknown_name_asks_once_and_keeps_the_error_on_failure() {
         UNKNOWN
     );
     s.counts(0, 0, 0);
-    let down = Server::new().await;
-    down.listener.abort();
-    tokio::task::yield_now().await;
+    let down = Server::down();
     let reply = down.rpc(&down.key, "tools/call", call()).await;
     assert_eq!(reply["error"]["message"], UNKNOWN);
     assert!(down.list(&down.key).await == down.list("").await);

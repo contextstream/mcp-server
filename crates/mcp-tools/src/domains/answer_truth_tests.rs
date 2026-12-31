@@ -178,6 +178,14 @@ async fn memory_refuses_an_id_that_is_not_one_and_a_filter_it_does_not_have() {
             json!({"action": "list_nodes", "tags": ["x"]}),
             "does not filter by tags",
         ),
+        (
+            json!({"action": "team_docs", "tags": ["x"]}),
+            "team_docs does not filter by tags",
+        ),
+        (
+            json!({"action": "team_tasks", "tags": ["x"]}),
+            "team_tasks does not filter by tags",
+        ),
     ] {
         let mut call = call;
         if call.get("workspace_id").is_none() {

@@ -19556,6 +19556,7 @@ impl ContextStreamClient {
         let mut known = std::collections::HashSet::new();
         let (mut read, mut looked_through) = (0, 0);
         let mut ended = false;
+        let mut goes_on = false;
         while !ended && found.len() < wanted && read < FILTERED_ROWS_READ {
             if answer.is_object() && page_rows < LARGEST_PAGE {
                 // From the start: the rows of the small page are known.
@@ -19587,6 +19588,8 @@ impl ContextStreamClient {
                 }
             }
             ended = list.paging.ends_with(&page, rows, page_rows, read);
+            goes_on = (page.get("total_pages").and_then(serde_json::Value::as_u64))
+                .is_some_and(|pages| pages > (read / page_rows + 1) as u64);
             // What the API says beside the rows, it says on the first page.
             if read == 0 {
                 answer = match page {
@@ -19596,6 +19599,19 @@ impl ContextStreamClient {
             }
             read += page_rows;
             looked_through = looked_through.max(read);
+        }
+        if !ended && !goes_on && found.len() < wanted && read >= FILTERED_ROWS_READ {
+            // Nothing said that the list goes on, and it may hold just the rows
+            // that were read: one row further says so. Without an answer there
+            // may be more.
+            let separator = if list.path.ends_with('?') { "" } else { "&" };
+            let path = format!("{}{separator}{}", list.path, list.paging.params(1, read));
+            let asked = self.get::<serde_json::Value>(&path);
+            if let Ok(Ok(mut next)) = tokio::time::timeout_at(deadline, asked).await {
+                ended = event_rows_mut(&mut next)
+                    .map(|rows| rows.len())
+                    .is_some_and(|rows| list.paging.ends_with(&next, rows, 1, read));
+            }
         }
 
         let more = found.len() > offset.saturating_add(limit);

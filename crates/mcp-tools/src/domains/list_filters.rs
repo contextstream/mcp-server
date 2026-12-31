@@ -289,7 +289,8 @@ fn take_priority(action: &str, name: &str, given: &mut Option<String>) -> Result
     Ok(())
 }
 
-/// Other names the API knows a doc type by.
+/// Other names the API knows a doc type by. "on-call" and "on call" are taken
+/// for `on_call`, as in the names of the schema.
 const DOC_TYPE_NAMES: &[&str] = &[
     "retrospective",
     "releasenotes",
@@ -314,9 +315,13 @@ fn take_type(
     let asked = (given.take())
         .map(|kind| kind.trim().to_ascii_lowercase())
         .filter(|kind| !kind.is_empty() && kind != "all");
-    *given = match asked {
-        Some(kind) if name == "doc_type" && DOC_TYPE_NAMES.contains(&kind.as_str()) => Some(kind),
-        asked => {
+    let other_name = (asked.as_deref())
+        .filter(|_| name == "doc_type")
+        .map(|kind| kind.replace(['-', ' '], "_"))
+        .filter(|kind| DOC_TYPE_NAMES.contains(&kind.as_str()));
+    *given = match (other_name, asked) {
+        (Some(kind), _) => Some(kind),
+        (None, asked) => {
             crate::input_shape::enum_argument(name, asked.map(|kind| one_line(&kind)), accepted)
                 .map_err(|said| Error::Validation(format!("{action} listed nothing: {said}")))?
         }

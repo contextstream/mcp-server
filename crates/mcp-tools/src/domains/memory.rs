@@ -7009,7 +7009,7 @@ impl MemoryTool {
         let normalized_action = input.action.to_ascii_lowercase();
         // No list filters by tag. Dropped, the filter read as "all of these
         // have the tag" (`search_pages` refuses its own the same way, #458).
-        if normalized_action.starts_with("list_")
+        if (normalized_action.starts_with("list_") || normalized_action.starts_with("team_"))
             && input.tags.as_ref().is_some_and(|tags| !tags.is_empty())
         {
             return Err(Error::Validation(format!(

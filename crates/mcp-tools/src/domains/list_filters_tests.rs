@@ -327,10 +327,43 @@ async fn a_list_that_was_not_read_to_its_end_says_so() {
         let ask = call(action, json!({"is_personal": false}));
         let shown = text(&tool.execute(ask).await.expect("a list"));
         assert!(shown.contains("were looked through"), "{action}: {shown}");
-        // At most the small page, and ten of the largest.
+        // At most the small page and ten of the largest. The tasks come
+        // without a count, so one row more is asked for.
         let asked = asked.lock().unwrap().len();
-        assert!((10..=11).contains(&asked), "{action}: {asked}");
+        let most = if action == "list_tasks" { 12 } else { 11 };
+        assert!((10..=most).contains(&asked), "{action}: {asked}");
     }
+}
+
+/// Ten full pages looked like a part of a longer list, whatever came after.
+#[tokio::test]
+async fn a_list_of_just_the_rows_looked_through_is_whole() {
+    for action in ["list_docs", "team_docs", "list_nodes", "list_tasks"] {
+        let make = if action == "list_nodes" { node } else { row };
+        for (rows, whole) in [(999, true), (1_000, true), (1_001, false)] {
+            let (tool, _) = tool((0..rows).map(|n| make(n, n > 0)).collect()).await;
+            let ask = call(action, json!({"is_personal": false}));
+            let listed = tool.execute(ask).await.expect("a list");
+            assert_eq!(titles(&listed), ["Team 0000"], "{action} {rows}");
+            let said = text(&listed);
+            assert_eq!(
+                !said.contains("may be more"),
+                whole,
+                "{action} {rows}: {said}"
+            );
+        }
+    }
+}
+
+/// The API may have taken the one row further out of its page.
+#[tokio::test]
+async fn a_withheld_doc_after_the_rows_looked_through_does_not_end_the_list() {
+    let mut rows: Vec<Value> = (0..1_005).map(|n| row(n, true)).collect();
+    rows[1_000]["withheld"] = json!(true);
+    let (tool, _) = tool(rows).await;
+    let ask = call("list_docs", json!({"is_personal": false}));
+    let said = text(&tool.execute(ask).await.expect("a list"));
+    assert!(said.contains("may be more"), "{said}");
 }
 
 #[tokio::test]
@@ -637,6 +670,19 @@ async fn a_doc_or_diagram_type_that_does_not_exist_is_refused() {
                 assert_eq!(path.contains("type="), sent, "{action} {given}: {path}");
             }
         }
+    }
+    for given in ["on-call", "On Call", "on_call", "oncall"] {
+        let listed = tool.execute(call("list_docs", json!({"doc_type": given})));
+        listed.await.expect("a list");
+        let paths = std::mem::take(&mut *asked.lock().unwrap());
+        // The API knows it by these two.
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.contains("=on_call") || path.contains("=oncall")),
+            "{given}: {paths:?}"
+        );
+        assert!(!paths.is_empty(), "{given}");
     }
     // A name of a doc type is none of a diagram.
     let refused = tool.execute(call("list_diagrams", json!({"diagram_type": "story"})));

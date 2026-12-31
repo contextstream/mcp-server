@@ -93,6 +93,7 @@ pub use client::{
     replacement_title,
     unsupported_entity_kind_reason,
     with_list_offset,
+    with_list_time,
     // Workspace params
     CallPathParams,
     CapsuleAckParams,

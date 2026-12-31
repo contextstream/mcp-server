@@ -136,6 +136,14 @@ pub(super) fn check(action: &str, input: &mut MemoryInput) -> Result<()> {
             )?;
             take_priority(action, "priority", &mut input.priority)?;
         }
+        "list_docs" | "team_docs" => {
+            let types = super::memory::VALID_DOC_TYPES;
+            take_type(action, "doc_type", types, &mut input.doc_type)?;
+        }
+        "list_diagrams" | "team_diagrams" => {
+            let types = super::memory::VALID_DIAGRAM_TYPES;
+            take_type(action, "diagram_type", types, &mut input.diagram_type)?;
+        }
         _ => {}
     }
     let dropped: Vec<&str> = given(input)
@@ -278,6 +286,41 @@ fn take_priority(action: &str, name: &str, given: &mut Option<String>) -> Result
         )));
     }
     *given = priority;
+    Ok(())
+}
+
+/// Other names the API knows a doc type by.
+const DOC_TYPE_NAMES: &[&str] = &[
+    "retrospective",
+    "releasenotes",
+    "userstory",
+    "story",
+    "designspec",
+    "oncall",
+    "on_call",
+    "qanda",
+    "qna",
+    "q&a",
+    "styleguide",
+];
+
+/// The API drops a doc or diagram type it does not know and lists every type.
+fn take_type(
+    action: &str,
+    name: &str,
+    accepted: &[&str],
+    given: &mut Option<String>,
+) -> Result<()> {
+    let asked = (given.take())
+        .map(|kind| kind.trim().to_ascii_lowercase())
+        .filter(|kind| !kind.is_empty() && kind != "all");
+    *given = match asked {
+        Some(kind) if name == "doc_type" && DOC_TYPE_NAMES.contains(&kind.as_str()) => Some(kind),
+        asked => {
+            crate::input_shape::enum_argument(name, asked.map(|kind| one_line(&kind)), accepted)
+                .map_err(|said| Error::Validation(format!("{action} listed nothing: {said}")))?
+        }
+    };
     Ok(())
 }
 

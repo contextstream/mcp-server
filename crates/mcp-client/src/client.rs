@@ -1207,6 +1207,13 @@ tokio::task_local! {
     /// Where a memory list starts (#411): set by the tool around one list
     /// call, and sent to each list endpoint in the form it reads.
     static LIST_OFFSET: i64;
+    static LIST_TIME: Duration;
+}
+
+/// Runs `future` with lists that read no further page after `time`. The caller
+/// waits no longer than a little more, and gets what they had found by then.
+pub async fn with_list_time<F: std::future::Future>(time: Duration, future: F) -> F::Output {
+    LIST_TIME.scope(time, future).await
 }
 
 /// Runs `future` with memory list calls starting at `offset` (#411). A
@@ -19208,7 +19215,7 @@ impl ContextStreamClient {
     /// picked here from up to [`MARKED_HITS_PAGES`] pages of the best. Its
     /// `shared_only` leaves out more, what the team keeps in a restricted
     /// project. When there may be more, `looked_through` says how many hits
-    /// were read.
+    /// were read, and `unmarked` how many of them did not say whose they are.
     async fn search_memory_of(
         &self,
         params: MemorySearchParams,
@@ -19221,7 +19228,7 @@ impl ContextStreamClient {
         let mut answer = serde_json::Value::Null;
         let mut hits: Vec<serde_json::Value> = Vec::new();
         let mut known = std::collections::HashSet::new();
-        let (mut read, mut next, mut more) = (0, None, true);
+        let (mut read, mut unmarked, mut next, mut more) = (0_usize, 0_usize, None, true);
         for _ in 0..MARKED_HITS_PAGES {
             let asked = self.search_memory_page(MemorySearchParams {
                 limit: Some(LARGEST_PAGE as i64),
@@ -19237,10 +19244,14 @@ impl ContextStreamClient {
                     _ => break,
                 }
             };
+            let mut marked = false;
             for hit in memory_hits_mut(&mut page).into_iter().flatten() {
                 read += 1;
                 // A hit that does not say whose it is is shown as neither.
-                if hit_is_personal(hit) != Some(personal) {
+                let whose = hit_is_personal(hit);
+                marked |= whose.is_some();
+                unmarked += usize::from(whose.is_none());
+                if whose != Some(personal) {
                     continue;
                 }
                 let id = hit.get("id").and_then(serde_json::Value::as_str);
@@ -19254,7 +19265,8 @@ impl ContextStreamClient {
             if answer.is_null() {
                 answer = page;
             }
-            if next.is_none() || hits.len() >= wanted {
+            // Where no hit says it, another page is a search paid for nothing.
+            if next.is_none() || hits.len() >= wanted || !marked {
                 break;
             }
         }
@@ -19281,25 +19293,37 @@ impl ContextStreamClient {
             if more && found < wanted {
                 answer.insert("looked_through".to_string(), read.into());
             }
+            if unmarked > 0 {
+                answer.insert("unmarked".to_string(), unmarked.into());
+            }
         }
         Ok(answer)
     }
 
     async fn search_memory_page(&self, params: MemorySearchParams) -> Result<serde_json::Value> {
+        let picked_by_mark = params.is_personal.is_some();
         let config = self.config.read().await;
         let body = params.with_defaults(&config);
         drop(config);
         let cache_key = current_answer_cache_identity()
             .map(|caller| Self::memory_search_cache_key(&caller, &body));
-        if let Some(cached) = self.cached_response(cache_key.as_ref()) {
-            return Ok(cached);
+        // Hits that do not say whose they are may say it when asked again.
+        let answers = |page: &mut serde_json::Value| {
+            !picked_by_mark
+                || (memory_hits_mut(page).into_iter().flatten())
+                    .all(|hit| hit_is_personal(hit).is_some())
+        };
+        if let Some(mut cached) = self.cached_response(cache_key.as_ref()) {
+            if answers(&mut cached) {
+                return Ok(cached);
+            }
         }
 
         // `reqwest::RequestBuilder::timeout` is per attempt. Wrap the complete
         // request future as well so the exceptional one-time 403 session
         // refresh replay cannot turn a six-second interactive contract into
         // two independent six-second waits.
-        let result: serde_json::Value = tokio::time::timeout(
+        let mut result: serde_json::Value = tokio::time::timeout(
             MEMORY_SEARCH_REQUEST_TIMEOUT,
             self.request(
                 "POST",
@@ -19314,7 +19338,7 @@ impl ContextStreamClient {
         )
         .await
         .map_err(|_| Error::Timeout(MEMORY_SEARCH_REQUEST_TIMEOUT.as_secs()))??;
-        if !Self::memory_search_response_is_degraded(&result) {
+        if !Self::memory_search_response_is_degraded(&result) && answers(&mut result) {
             self.cache_response(cache_key, result.clone(), MEMORY_SEARCH_CACHE_TTL);
         }
         Ok(result)
@@ -19511,14 +19535,16 @@ impl ContextStreamClient {
     /// list's API does not have. One small page often holds them; otherwise
     /// the largest pages are read one after the other until they are found,
     /// the list ends, or [`FILTERED_ROWS_READ`] rows were looked through. When
-    /// it stops for that, for [`FILTERED_ROWS_TIME`] or for an error, the
+    /// it stops for that, for its time ([`FILTERED_ROWS_TIME`], or the one of
+    /// [`with_list_time`]) or for an error, the
     /// answer says how far it came in `looked_through`.
     async fn kept_rows(
         &self,
         list: KeptRows,
         keep: impl Fn(&serde_json::Value) -> bool + Send,
     ) -> Result<serde_json::Value> {
-        let started = tokio::time::Instant::now();
+        let time = LIST_TIME.try_with(|time| *time);
+        let deadline = tokio::time::Instant::now() + time.unwrap_or(FILTERED_ROWS_TIME);
         let count = |given: i64| usize::try_from(given).unwrap_or(0);
         let offset = count(list.offset.unwrap_or(0));
         let limit = count(list.limit).clamp(1, LARGEST_PAGE);
@@ -19541,7 +19567,7 @@ impl ContextStreamClient {
             let asked = self.get::<serde_json::Value>(&path);
             let mut page = if answer.is_object() {
                 // What was found so far is an answer, and not a whole one.
-                match tokio::time::timeout_at(started + FILTERED_ROWS_TIME, asked).await {
+                match tokio::time::timeout_at(deadline, asked).await {
                     Ok(Ok(page)) => page,
                     _ => break,
                 }
@@ -19931,7 +19957,7 @@ impl ContextStreamClient {
                     .to_string(),
             )
         })?;
-        let proj_id = project_id.or(config.default_project_id);
+        let proj_id = project_id_with_default(workspace_id, project_id, &config);
         drop(config);
 
         let mut path = "/tasks".to_string();
@@ -29815,6 +29841,7 @@ impl Paging {
     /// Whether `page`, of `rows` rows, is the list's last. The docs' API takes
     /// a doc whose source the reader can't open out of the page it has cut, so
     /// a short page is not the last one where the list says how many there are.
+    /// A full one never is, whatever it says.
     fn ends_with(
         &self,
         page: &serde_json::Value,
@@ -29826,7 +29853,9 @@ impl Paging {
             self,
             page.get("total_pages").and_then(serde_json::Value::as_u64),
         ) {
-            (Self::ByPage(_), Some(pages)) => (before / page_rows + 1) as u64 >= pages,
+            (Self::ByPage(_), Some(pages)) => {
+                rows < page_rows && (before / page_rows + 1) as u64 >= pages
+            }
             _ => rows < page_rows,
         }
     }
@@ -29899,10 +29928,16 @@ fn memory_hits_mut(answer: &mut serde_json::Value) -> Option<&mut Vec<serde_json
 }
 
 /// What a hit says of whose it is: beside its other metadata, or on the row.
+/// When the API could not read that in time, it calls every hit private and
+/// names no workspace: such a hit says nothing.
 fn hit_is_personal(hit: &serde_json::Value) -> Option<bool> {
-    (hit.pointer("/metadata/is_personal"))
-        .or_else(|| hit.get("is_personal"))
-        .and_then(serde_json::Value::as_bool)
+    let said = |name: &str| {
+        (hit.get("metadata").and_then(|metadata| metadata.get(name))).or_else(|| hit.get(name))
+    };
+    said("workspace_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|workspace| !workspace.is_empty())?;
+    said("is_personal").and_then(serde_json::Value::as_bool)
 }
 
 /// Whether a listed doc, diagram, task or node is private to one person. A node
@@ -31451,6 +31486,53 @@ mod tests {
             assert_eq!(answer["looked_through"], 100, "{answer}");
             assert!(answer.get("total").is_none(), "{answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_tasks_of_a_named_workspace_are_not_narrowed_to_the_default_project() {
+        let answers = vec![("200 OK", serde_json::json!({"data": []}).to_string()); 2];
+        let (client, server) = client_with_http_sequence(answers).await;
+        let (home, project, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        client.set_defaults(Some(home), Some(project)).await;
+        for workspace in [Some(other), None] {
+            let tasks = client.list_tasks(workspace, None, None, None, None);
+            tasks.await.expect("a list");
+        }
+        let asked = server.await.expect("server");
+        assert!(asked[0].contains(&other.to_string()), "{}", asked[0]);
+        assert!(!asked[0].contains("project_id"), "{}", asked[0]);
+        assert!(asked[1].contains(&project.to_string()), "{}", asked[1]);
+    }
+
+    #[test]
+    fn a_full_page_is_never_the_last_one_of_a_list() {
+        let pages = Paging::ByPage("per_page");
+        for (total_pages, rows, last) in [
+            (serde_json::json!(0), 100, false),
+            (serde_json::json!(1), 100, false),
+            (serde_json::json!(1), 99, true),
+            (serde_json::json!(2), 99, false),
+            (serde_json::Value::Null, 99, true),
+        ] {
+            let page = serde_json::json!({ "total_pages": total_pages });
+            assert_eq!(pages.ends_with(&page, rows, 100, 0), last, "{page} {rows}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_reads_no_further_page_after_the_time_its_caller_gives() {
+        let rows: Vec<_> = (0..100)
+            .map(|n| serde_json::json!({"id": format!("{n}"), "is_personal": n > 0}))
+            .collect();
+        let page = serde_json::json!({"data": {"items": rows, "total_pages": 9}}).to_string();
+        // It answers once: with no time left nothing more is asked for.
+        let (client, server) = client_with_http_sequence(vec![("200 OK", page)]).await;
+        let workspace = Some(Uuid::new_v4());
+        let docs = client.list_doc_summaries(workspace, None, None, Some(false), None, Some(50));
+        let answer = with_list_time(Duration::ZERO, docs).await.expect("a page");
+        server.await.expect("server");
+        assert_eq!(answer["items"].as_array().unwrap().len(), 1, "{answer}");
+        assert_eq!(answer["looked_through"], 100, "{answer}");
     }
 
     #[test]

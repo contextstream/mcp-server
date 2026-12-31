@@ -2855,10 +2855,11 @@ mod validation_tests {
             assert!(message.contains(expected), "{args}: {message}");
         }
 
-        // A spelling of an advertised value passes the check; filters are not checked.
+        // A spelling of an advertised value passes the check; the event type of a list is not
+        // checked, as stored events can carry older ones.
         for args in [
             json!({"action": "create_doc", "title": "t", "content": "x", "doc_type": "Release-Notes"}),
-            json!({"action": "list_docs", "doc_type": "older_type"}),
+            json!({"action": "list_docs", "doc_type": "Release-Notes"}),
             json!({"action": "list_events", "event_type": "older_type"}),
         ] {
             if let Err(error) = tool.execute(args.clone()).await {

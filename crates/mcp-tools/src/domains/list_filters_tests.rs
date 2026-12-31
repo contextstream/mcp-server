@@ -107,6 +107,12 @@ fn hit(row: &Value) -> Value {
     let mut metadata = json!({"title": row["title"]});
     if let Some(personal) = row.get("is_personal") {
         metadata["is_personal"] = personal.clone();
+        metadata["workspace_id"] = json!(WORKSPACE);
+    }
+    // As the API marks a hit when it could not read in time whose it is.
+    if row["owner_unread"] == true {
+        metadata["is_personal"] = json!(true);
+        metadata["workspace_id"] = Value::Null;
     }
     json!({"id": row["id"], "result_type": "KnowledgeNode", "score": 0.9, "metadata": metadata})
 }
@@ -560,9 +566,81 @@ async fn a_match_that_does_not_say_whose_it_is_is_shown_as_neither() {
     let (tool, _) = tool(vec![unmarked]).await;
     for (stated, shown) in [(json!(true), 0), (json!(false), 0), (Value::Null, 1)] {
         let ask = json!({"query": "zebra", "is_personal": stated});
-        let (_, answer) = searched(&tool, ask).await;
+        let (text, answer) = searched(&tool, ask).await;
         assert_eq!(answer["memory_results"].as_array().unwrap().len(), shown);
+        assert_eq!(text.contains("Left out: 1 match "), shown == 0, "{text}");
     }
+}
+
+/// When the API can't read in time whose the hits are, it calls each private and
+/// names no workspace. That is no answer to whose they are.
+#[tokio::test]
+async fn matches_whose_owner_the_api_could_not_read_are_counted_and_not_kept() {
+    let unread = |n: usize| {
+        let mut row = row(n, false);
+        row["owner_unread"] = json!(true);
+        row
+    };
+    let searches = |asked: &Arc<Mutex<Vec<String>>>| {
+        let asked = asked.lock().unwrap();
+        asked.iter().filter(|asked| asked.starts_with('{')).count()
+    };
+    let member = "csuc:v2:k:unread-owner-member".to_string();
+    mcp_client::run_with_caller_cache_identity(member, || async {
+        let (none_read, asked) = tool((0..250).map(unread).collect()).await;
+        for (before, stated) in [(0, true), (1, false), (2, true)] {
+            assert_eq!(searches(&asked), before);
+            let ask = json!({"query": "zebra unread", "is_personal": stated});
+            let (text, answer) = searched(&none_read, ask).await;
+            assert_eq!(answer["memory_results"], json!([]), "{stated}");
+            assert_eq!(answer["unmarked"], 100);
+            assert!(text.contains("Left out: 100 matches"), "{text}");
+            assert!(!text.contains("[MEMORY_CACHED]"), "{text}");
+        }
+        // The others are shown, and those left out are told.
+        let mixed = (0..9).map(|n| if n < 3 { unread(n) } else { row(n, n < 5) });
+        let (some_read, _) = tool(mixed.collect()).await;
+        for (stated, shown) in [(true, 2), (false, 4)] {
+            let ask = json!({"query": "zebra mixed", "is_personal": stated});
+            let (text, answer) = searched(&some_read, ask).await;
+            assert_eq!(answer["memory_results"].as_array().unwrap().len(), shown);
+            assert!(text.contains("Left out: 3 matches"), "{text}");
+        }
+    })
+    .await;
+}
+
+/// The API drops a type it does not know and lists all of them.
+#[tokio::test]
+async fn a_doc_or_diagram_type_that_does_not_exist_is_refused() {
+    let (tool, asked) = tool(vec![row(1, false)]).await;
+    for (action, name, known) in [
+        ("list_docs", "doc_type", "Release-Notes"),
+        ("team_docs", "doc_type", "retrospective"),
+        ("list_diagrams", "diagram_type", "ER"),
+        ("team_diagrams", "diagram_type", "mindmap"),
+    ] {
+        let refused = tool.execute(call(action, json!({name: "older_type"})));
+        let refused = refused.await.expect_err("refused").to_string();
+        assert!(refused.contains(action), "{refused}");
+        assert!(
+            refused.contains(&format!("{name} \"older_type\"")),
+            "{refused}"
+        );
+        assert!(asked.lock().unwrap().is_empty(), "{action}");
+        for (given, sent) in [(known, true), ("all", false)] {
+            let listed = tool.execute(call(action, json!({name: given}))).await;
+            listed.expect("a list");
+            let paths = std::mem::take(&mut *asked.lock().unwrap());
+            assert!(!paths.is_empty());
+            for path in paths {
+                assert_eq!(path.contains("type="), sent, "{action} {given}: {path}");
+            }
+        }
+    }
+    // A name of a doc type is none of a diagram.
+    let refused = tool.execute(call("list_diagrams", json!({"diagram_type": "story"})));
+    assert!(refused.await.is_err());
 }
 
 #[tokio::test]
@@ -696,4 +774,13 @@ async fn a_doc_search_that_was_cut_short_says_so() {
     let (found, answer) = searched(&tool, ask).await;
     assert_eq!(answer["docs_looked_through"], 1_000, "{answer}");
     assert!(found.contains("Only the first 1,000 docs"), "{found}");
+}
+
+#[tokio::test]
+async fn an_offset_past_the_rows_looked_through_is_not_called_the_end() {
+    let (tool, _) = tool((0..1_100).map(|n| row(n, n > 0)).collect()).await;
+    let ask = call("list_docs", json!({"is_personal": false, "offset": 5}));
+    let said = text(&tool.execute(ask).await.expect("a list"));
+    assert!(said.contains("may be more"), "{said}");
+    assert!(!said.contains("ends before"), "{said}");
 }

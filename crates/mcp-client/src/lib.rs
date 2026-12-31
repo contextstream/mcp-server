@@ -64,6 +64,7 @@ pub mod wait_deadline;
 
 pub use cache::{Cache, CacheKey};
 pub use client::resolve_capsule_share_token_str;
+pub use client::RowFilter;
 pub use client::SessionRefreshHook;
 pub use client::TaskListFilters;
 pub use client::GRAPH_USAGES_MAX_LIMIT;

@@ -1760,6 +1760,13 @@ fn format_team_page(
             page.unwrap_or_default()
         );
     }
+    let in_part = number("workspaces_read_in_part");
+    if in_part > 0 {
+        text = format!(
+            "{}\nIn {in_part} of the workspaces only the first rows were looked through, so there may be more {kind}.",
+            text.trim_end()
+        );
+    }
     let (total, asked) = (
         number("workspaces_total"),
         number("workspaces_searched") + not_read.len() as u64,
@@ -1803,6 +1810,25 @@ fn format_collection_page(
         format_collection(entity_name, result),
         paging_footer(entity_name, result, offset, limit)
     )
+}
+
+/// [`format_collection_page`] of a list whose rows are picked by a filter its
+/// API lacks: it says so when not all rows were looked through for them.
+fn format_filtered_page(
+    entity_name: &str,
+    result: &Value,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> String {
+    let text = format_collection_page(entity_name, result, offset, limit);
+    match result.get("looked_through").and_then(Value::as_u64) {
+        Some(read) => format!(
+            "{}\nOnly the first {} {entity_name} of the list were looked through for these, so there may be more.",
+            text.trim_end(),
+            group_digits(read as usize)
+        ),
+        None => text,
+    }
 }
 
 /// The most characters of a doc's body a listing shows.
@@ -6215,7 +6241,7 @@ fn reserved_plan_event_error() -> Error {
 }
 
 /// Valid task statuses.
-const VALID_TASK_STATUSES: &[&str] = &[
+pub(super) const VALID_TASK_STATUSES: &[&str] = &[
     "pending",
     "in_progress",
     "completed",
@@ -6652,9 +6678,12 @@ impl MemoryTool {
         let mut workspaces_total = 1;
         let mut not_read: Vec<String> = Vec::new();
         let mut most_rows = 0;
+        let mut read_in_part = 0;
+        let in_part = |result: &Value| usize::from(result.get("looked_through").is_some());
 
         if let Some(ws_id) = explicit_workspace_id {
             let result = fetcher(self.client.clone(), ws_id).await?;
+            read_in_part = in_part(&result);
             if let Some(arr) = extract_collection_array(&result) {
                 most_rows = arr.len();
                 all_items.extend(arr.iter().cloned());
@@ -6677,6 +6706,7 @@ impl MemoryTool {
                         continue;
                     }
                 };
+                read_in_part += in_part(&result);
                 most_rows = most_rows.max(extract_collection_array(&result).map_or(0, Vec::len));
                 for item in extract_collection_array(&result).into_iter().flatten() {
                     let mut item = item.clone();
@@ -6719,6 +6749,7 @@ impl MemoryTool {
             "workspaces_total": workspaces_total,
             "workspaces_not_read": not_read,
             "most_rows_of_a_workspace": most_rows,
+            "workspaces_read_in_part": read_in_part,
         }))
     }
 }
@@ -6897,6 +6928,7 @@ impl MemoryTool {
                 "{normalized_action} does not filter by tags. Leave tags out, or look for the words with memory(action=\"search\", query=\"...\")."
             )));
         }
+        super::list_filters::check(&normalized_action, &mut input)?;
         let explicit_workspace_id = input
             .workspace_id
             .as_ref()
@@ -7224,6 +7256,7 @@ impl MemoryTool {
                 if let Some(problem) = list_nodes_status_problem(input.status.as_deref()) {
                     return Err(Error::Validation(problem));
                 }
+                let row_filter = super::list_filters::rows(&input, explicit_is_personal)?;
                 // P0 #5 — PreferencesHot warm cache, scoped to
                 // node_type=preference or =constraint (the every-turn
                 // [PREFERENCE] injection sources). Other node_types
@@ -7237,7 +7270,9 @@ impl MemoryTool {
                 let preferences_cache_eligible = matches!(
                     node_type_normalised.as_deref(),
                     Some("preference") | Some("constraint")
-                ) && input.offset.unwrap_or(0) <= 0;
+                ) && input.offset.unwrap_or(0) <= 0
+                    // Its key names no filter.
+                    && row_filter.is_empty();
                 let user_scope_token = super::atlas_warm_cache::current_user_scope_token();
                 let cached_nodes = if preferences_cache_eligible {
                     if let (Some(ws), Some(nt)) = (workspace_id, node_type_normalised.as_deref()) {
@@ -7271,11 +7306,12 @@ impl MemoryTool {
                 } else {
                     let r = mcp_client::with_list_offset(
                         input.offset,
-                        self.client.list_memory_nodes(
+                        self.client.list_memory_nodes_filtered(
                             workspace_id,
                             project_id,
                             input.node_type.clone(),
                             input.limit,
+                            &row_filter,
                         ),
                     )
                     .await?;
@@ -7305,7 +7341,7 @@ impl MemoryTool {
                     }
                     r
                 };
-                let text = format_collection_page("memory nodes", &result, input.offset, input.limit);
+                let text = format_filtered_page("memory nodes", &result, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, result))
             }
             "supersede_node" => {
@@ -7761,7 +7797,9 @@ impl MemoryTool {
                 // without one. Kept under the workspace's key alone, it
                 // was every member's answer for 30 s. A later page
                 // neither reads nor writes it (#411).
-                let first_page = input.offset.unwrap_or(0) <= 0;
+                // Nor does a filtered one: the key names no filter.
+                let row_filter = super::list_filters::rows(&input, explicit_is_personal)?;
+                let first_page = input.offset.unwrap_or(0) <= 0 && row_filter.is_empty();
                 let warm_scope = workspace_id.filter(|_| first_page).map(|ws| {
                     mcp_types::atlas_layer::AtlasFederationScope {
                         workspace_id: ws,
@@ -7815,17 +7853,19 @@ impl MemoryTool {
                                     event_type,
                                     input.limit,
                                     input.offset,
+                                    &row_filter,
                                 )
                                 .await
                         }
                         None => {
                             mcp_client::with_list_offset(
                                 input.offset,
-                                self.client.list_memory_events(
+                                self.client.list_memory_events_filtered(
                                     workspace_id,
                                     project_id,
                                     None,
                                     input.limit,
+                                    &row_filter,
                                 ),
                             )
                             .await
@@ -8242,6 +8282,8 @@ impl MemoryTool {
                 let task_filters = mcp_client::TaskListFilters {
                     query: input.query.as_deref().map(str::trim)
                         .filter(|q| !q.is_empty()).map(str::to_owned),
+                    priority: input.priority.clone(),
+                    is_personal: explicit_is_personal,
                     created_after: input.created_after.clone(),
                     created_before: input.created_before.clone(),
                     completed_after: input.completed_after.clone(),
@@ -8306,7 +8348,7 @@ impl MemoryTool {
                     }
                     Err(err) => return Err(err),
                 };
-                let text = format_collection_page("tasks", &result, input.offset, input.limit);
+                let text = format_filtered_page("tasks", &result, input.offset, input.limit);
                 Ok(ToolResult::with_structured(text, result))
             }
             "reorder_tasks" => {
@@ -8632,9 +8674,8 @@ impl MemoryTool {
             }
             "list_todos" => {
                 // P1 #6 — MemoryTodosHot warm cache. 30 s TTL.
-                // Filter folds the most-distinguishing inputs
-                // (status, priority, is_personal, scope, query) so
-                // different filter shapes don't collide.
+                // The key holds every parameter: without the dates, one
+                // span of time was answered with another's todos.
                 let params = ListTodosParams {
                     workspace_id,
                     project_id,
@@ -8660,16 +8701,7 @@ impl MemoryTool {
                         .filter(|offset| *offset > 0)
                         .map(|offset| offset / input.limit.unwrap_or(20).clamp(1, 100) + 1),
                 };
-                let filter_str = format!(
-                    "status={};priority={};personal={};scope={};query={};limit={};page={}",
-                    params.status.as_deref().unwrap_or(""),
-                    params.priority.as_deref().unwrap_or(""),
-                    params.is_personal.map(|b| b.to_string()).unwrap_or_default(),
-                    params.scope.as_deref().unwrap_or(""),
-                    params.query.as_deref().unwrap_or(""),
-                    params.limit.unwrap_or(0),
-                    params.page.unwrap_or(0)
-                );
+                let filter_str = serde_json::to_string(&params).map_err(Error::Serialization)?;
                 let user_scope_token =
                     super::atlas_warm_cache::current_user_scope_token();
                 let scope_hash = if let Some(ws) = workspace_id {
@@ -8921,7 +8953,7 @@ impl MemoryTool {
                 .await?;
                 let text = format!(
                     "{}\n{}\nExamples: memory(action=\"create_diagram\", diagram_type=\"sequence\", title=\"Auth handoff\", content=\"...\") | memory(action=\"create_diagram\", diagram_type=\"er\", title=\"Billing schema\", content=\"...\")",
-                    format_collection_page("diagrams", &result, input.offset, input.limit),
+                    format_filtered_page("diagrams", &result, input.offset, input.limit),
                     diagram_types_help_suffix()
                 );
                 Ok(ToolResult::with_structured(text, result))
@@ -9301,7 +9333,7 @@ impl MemoryTool {
                     }
                     Err(err) => return Err(err),
                 };
-                let text = format_collection_page("docs", &result, input.offset, input.limit);
+                let text = format_filtered_page("docs", &result, input.offset, input.limit);
                 slim_listed_docs(&mut result);
                 Ok(ToolResult::with_structured(text, result))
             }
@@ -9799,9 +9831,27 @@ impl MemoryTool {
                     .fetch_team_entity("team_tasks", explicit_workspace_id, |client, ws_id| {
                         let status = input.task_status.clone();
                         let limit = team_fetch_limit(input.offset, input.limit);
+                        let filters = mcp_client::TaskListFilters {
+                            query: input.query.clone(),
+                            priority: input.priority.clone(),
+                            is_personal: Some(false),
+                            created_after: input.created_after.clone(),
+                            created_before: input.created_before.clone(),
+                            completed_after: input.completed_after.clone(),
+                            completed_before: input.completed_before.clone(),
+                            due_after: input.due_after.clone(),
+                            due_before: input.due_before.clone(),
+                        };
                         Box::pin(async move {
                             client
-                                .list_tasks(Some(ws_id), None, None, status, limit)
+                                .list_tasks_filtered(
+                                    Some(ws_id),
+                                    None,
+                                    input_plan_id,
+                                    status,
+                                    limit,
+                                    &filters,
+                                )
                                 .await
                         })
                     })
@@ -9860,9 +9910,10 @@ impl MemoryTool {
                 let mut items = self
                     .fetch_team_entity("team_diagrams", explicit_workspace_id, |client, ws_id| {
                         let limit = team_fetch_limit(input.offset, input.limit);
+                        let diagram_type = input.diagram_type.clone();
                         Box::pin(async move {
                             client
-                                .list_diagrams(Some(ws_id), None, Some(false), limit, None)
+                                .list_diagrams(Some(ws_id), None, Some(false), limit, diagram_type)
                                 .await
                         })
                     })

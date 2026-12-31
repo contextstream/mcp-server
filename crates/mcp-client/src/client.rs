@@ -19306,6 +19306,20 @@ impl ContextStreamClient {
         event_type: Option<String>,
         limit: Option<i64>,
     ) -> Result<serde_json::Value> {
+        let every_row = RowFilter::default();
+        self.list_memory_events_filtered(workspace_id, project_id, event_type, limit, &every_row)
+            .await
+    }
+
+    /// [`Self::list_memory_events`], only the events `filter` asks for.
+    pub async fn list_memory_events_filtered(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        event_type: Option<String>,
+        limit: Option<i64>,
+        filter: &RowFilter,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let (ws_id, proj_id) = scope_ids_with_defaults(workspace_id, project_id, &config);
         let ws_id = ws_id.ok_or_else(|| {
@@ -19341,13 +19355,14 @@ impl ContextStreamClient {
         if let Some(offset) = list_offset() {
             params.push(format!("offset={offset}"));
         }
+        params.extend(filter.event_params());
         if !params.is_empty() {
             path = format!("{}?{}", path, params.join("&"));
         }
         let mut result: serde_json::Value = self.get(&path).await?;
         if let Some(requested) = event_type.as_deref() {
             filter_memory_events_by_type(&mut result, requested, limit);
-        } else if list_offset().unwrap_or(0) <= 0 {
+        } else if filter.is_empty() && list_offset().unwrap_or(0) <= 0 {
             drop_lower_bound_total(&mut result);
         }
         Ok(result)
@@ -19355,11 +19370,8 @@ impl ContextStreamClient {
 
     /// A page of the events captured as `event_type`: `limit` of them (80 when
     /// none is named, at most 100) from the `offset`-th on. The API lists by
-    /// the type an event is stored under, which several captured types share.
-    /// One small page often holds these rows; otherwise the largest pages are
-    /// read one after the other until they are found, the list ends, or
-    /// [`TYPED_EVENTS_READ`] rows were looked through (the answer then says so
-    /// in `looked_through`).
+    /// the type an event is stored under, which several captured types share,
+    /// so the rows are picked here ([`Self::kept_rows`]).
     pub async fn list_typed_memory_events(
         &self,
         workspace_id: Option<Uuid>,
@@ -19367,6 +19379,7 @@ impl ContextStreamClient {
         event_type: &str,
         limit: Option<i64>,
         offset: Option<i64>,
+        filter: &RowFilter,
     ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let (ws_id, proj_id) = scope_ids_with_defaults(workspace_id, project_id, &config);
@@ -19375,53 +19388,80 @@ impl ContextStreamClient {
         })?;
         drop(config);
 
-        let count = |given: Option<i64>| given.and_then(|given| usize::try_from(given).ok());
-        let offset = count(offset).unwrap_or(0);
-        let limit = count(limit)
-            .filter(|limit| *limit > 0)
-            .unwrap_or(80)
-            .min(100);
-        let wanted = offset.saturating_add(limit).saturating_add(1);
-        let mut page_rows = wanted.saturating_mul(4).clamp(20, LARGEST_PAGE);
-        let mut path = format!("/memory/events/workspace/{ws_id}?");
+        let mut params = Vec::new();
         if let Some(id) = proj_id {
-            path.push_str(&format!("project_id={id}&"));
+            params.push(format!("project_id={id}"));
         }
         let stored_type = list_filter_api_type(event_type);
-        path.push_str(&format!("event_type={}", urlencoding::encode(&stored_type)));
+        params.push(format!("event_type={}", urlencoding::encode(&stored_type)));
+        params.extend(filter.event_params());
+        let rows = KeptRows {
+            path: format!("/memory/events/workspace/{ws_id}?{}", params.join("&")),
+            paging: page_by_row,
+            offset,
+            limit: limit.filter(|limit| *limit > 0).unwrap_or(80),
+            spread: 4,
+        };
+        self.kept_rows(rows, captured_as(event_type)).await
+    }
+
+    /// The page of a list that holds the rows `keep` keeps, for a filter the
+    /// list's API does not have. One small page often holds them; otherwise
+    /// the largest pages are read one after the other until they are found,
+    /// the list ends, or [`FILTERED_ROWS_READ`] rows were looked through (the
+    /// answer then says so in `looked_through`).
+    async fn kept_rows(
+        &self,
+        list: KeptRows,
+        keep: impl Fn(&serde_json::Value) -> bool + Send,
+    ) -> Result<serde_json::Value> {
+        let count = |given: i64| usize::try_from(given).unwrap_or(0);
+        let offset = count(list.offset.unwrap_or(0));
+        let limit = count(list.limit).clamp(1, LARGEST_PAGE);
+        let wanted = offset.saturating_add(limit).saturating_add(1);
+        let mut page_rows = wanted.saturating_mul(list.spread).clamp(20, LARGEST_PAGE);
 
         let mut answer = serde_json::Value::Null;
         let mut found: Vec<serde_json::Value> = Vec::new();
         let mut known = std::collections::HashSet::new();
-        let mut read = 0;
+        let (mut read, mut looked_through) = (0, 0);
         let mut ended = false;
-        while !ended && found.len() < wanted && read < TYPED_EVENTS_READ {
+        while !ended && found.len() < wanted && read < FILTERED_ROWS_READ {
             if answer.is_object() && page_rows < LARGEST_PAGE {
                 // From the start: the rows of the small page are known.
                 (page_rows, read) = (LARGEST_PAGE, 0);
             }
-            let asked = format!("{path}&limit={page_rows}&offset={read}");
+            let separator = if list.path.ends_with('?') { "" } else { "&" };
+            let paging = (list.paging)(page_rows, read);
+            let asked = format!("{}{separator}{paging}", list.path);
             let mut page = match self.get::<serde_json::Value>(&asked).await {
                 Ok(page) => page,
                 // What was found so far is an answer, and not a whole one.
                 Err(_) if answer.is_object() => break,
                 Err(err) => return Err(err),
             };
-            let rows = event_rows_mut(&mut page).map_or(0, |rows| rows.len());
-            ended = rows < page_rows;
-            filter_memory_events_by_type(&mut page, event_type, None);
+            let mut rows = 0;
             for row in event_rows_mut(&mut page).into_iter().flatten() {
-                // An event saved meanwhile moves the rows on by one.
+                rows += 1;
+                if !keep(row) {
+                    continue;
+                }
+                // A row saved meanwhile moves the others on by one.
                 let id = row.get("id").and_then(serde_json::Value::as_str);
                 if id.is_none_or(|id| known.insert(id.to_string())) {
                     found.push(row.take());
                 }
             }
-            answer = match page {
-                page @ serde_json::Value::Object(_) => page,
-                _ => serde_json::json!({}),
-            };
+            ended = rows < page_rows;
+            // What the API says beside the rows, it says on the first page.
+            if read == 0 {
+                answer = match page {
+                    page @ serde_json::Value::Object(_) => page,
+                    _ => serde_json::json!({}),
+                };
+            }
             read += rows;
+            looked_through = looked_through.max(read);
         }
 
         let more = found.len() > offset.saturating_add(limit);
@@ -19433,7 +19473,7 @@ impl ContextStreamClient {
             None => answer["items"] = rows.into(),
         }
         if let Some(answer) = answer.as_object_mut() {
-            // They count the stored type.
+            // They count the rows that were left out too.
             for raw in ["total", "total_pages", "page", "has_more"] {
                 answer.remove(raw);
             }
@@ -19444,7 +19484,7 @@ impl ContextStreamClient {
             if ended {
                 answer.insert("total".to_string(), total.into());
             } else if !more {
-                answer.insert("looked_through".to_string(), read.into());
+                answer.insert("looked_through".to_string(), looked_through.into());
             }
         }
         Ok(answer)
@@ -19573,6 +19613,21 @@ impl ContextStreamClient {
         node_type: Option<String>,
         limit: Option<i64>,
     ) -> Result<serde_json::Value> {
+        let every_row = RowFilter::default();
+        self.list_memory_nodes_filtered(workspace_id, project_id, node_type, limit, &every_row)
+            .await
+    }
+
+    /// [`Self::list_memory_nodes`], only the nodes `filter` asks for. The API
+    /// has no such filter for nodes, so they are picked here.
+    pub async fn list_memory_nodes_filtered(
+        &self,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        node_type: Option<String>,
+        limit: Option<i64>,
+        filter: &RowFilter,
+    ) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let ws_id = workspace_id
             .or(config.default_workspace_id)
@@ -19590,6 +19645,16 @@ impl ContextStreamClient {
         }
         if let Some(t) = node_type {
             params.push(format!("node_type={}", t));
+        }
+        if !filter.is_empty() {
+            let rows = KeptRows {
+                path: format!("{path}?{}", params.join("&")),
+                paging: |rows, before| format!("limit={rows}&page={}", before / rows + 1),
+                offset: list_offset(),
+                limit: limit.unwrap_or(20),
+                spread: 2,
+            };
+            return self.kept_rows(rows, |node| filter.keeps(node)).await;
         }
         if let Some(l) = limit {
             params.push(format!("limit={}", l));
@@ -19772,11 +19837,19 @@ impl ContextStreamClient {
         if let Some(s) = status {
             params.push(format!("status={}", s));
         }
-        if let Some(l) = limit {
-            params.push(format!("limit={}", l));
+        if let Some(personal) = filters.is_personal {
+            params.push(format!("is_personal={personal}"));
         }
-        if let Some(offset) = list_offset() {
-            params.push(format!("offset={offset}"));
+        // The API lists the caller's own private tasks with the team's, also
+        // when it is asked for is_personal=false.
+        let team_only = filters.is_personal == Some(false);
+        if !team_only {
+            if let Some(l) = limit {
+                params.push(format!("limit={}", l));
+            }
+            if let Some(offset) = list_offset() {
+                params.push(format!("offset={offset}"));
+            }
         }
         if let Some(text) = filters
             .query
@@ -19785,9 +19858,12 @@ impl ContextStreamClient {
             .filter(|s| !s.is_empty())
         {
             params.push(format!("query={}", urlencoding::encode(text)));
-            params.push("include_total=true".to_string());
+            if !team_only {
+                params.push("include_total=true".to_string());
+            }
         }
         for (key, value) in [
+            ("priority", &filters.priority),
             ("created_after", &filters.created_after),
             ("created_before", &filters.created_before),
             ("completed_after", &filters.completed_after),
@@ -19801,6 +19877,16 @@ impl ContextStreamClient {
         }
         if !params.is_empty() {
             path = format!("{}?{}", path, params.join("&"));
+        }
+        if team_only {
+            let rows = KeptRows {
+                path,
+                paging: page_by_row,
+                offset: list_offset(),
+                limit: limit.unwrap_or(50),
+                spread: 2,
+            };
+            return self.kept_rows(rows, |task| !row_is_personal(task)).await;
         }
         self.get(&path).await
     }
@@ -19999,6 +20085,22 @@ impl ContextStreamClient {
         if let Some(p) = is_personal {
             params.push(format!("is_personal={}", p));
         }
+        if let Some(ref dt) = diagram_type {
+            params.push(format!("diagram_type={}", dt));
+        }
+        if is_personal == Some(false) {
+            // As for docs: the API lists the caller's own private ones too.
+            let rows = KeptRows {
+                path: format!("{path}?{}", params.join("&")),
+                paging: page_by_number,
+                offset: list_offset(),
+                limit: limit.unwrap_or(30),
+                spread: 2,
+            };
+            return self
+                .kept_rows(rows, |diagram| !row_is_personal(diagram))
+                .await;
+        }
         // The API reads per_page; `limit` was ignored (#411).
         if let Some(l) = limit {
             params.push(format!("per_page={}", l.clamp(1, 100)));
@@ -20008,9 +20110,6 @@ impl ContextStreamClient {
                 params.push("per_page=30".to_string());
             }
             params.push(format!("page={page}"));
-        }
-        if let Some(ref dt) = diagram_type {
-            params.push(format!("diagram_type={}", dt));
         }
         if !params.is_empty() {
             path = format!("{}?{}", path, params.join("&"));
@@ -20179,15 +20278,35 @@ impl ContextStreamClient {
                     include_content,
                 )
             });
+        // For is_personal=false the API gives what it gives without it: the
+        // team's docs and the caller's own private ones. Those are dropped
+        // here. Its shared_only leaves out more, the team docs of a
+        // restricted project.
+        let team_only = is_personal == Some(false);
         let mut path = Self::build_docs_path(
             ws_id,
             proj_id,
             doc_type,
             is_personal,
             query,
-            limit,
+            limit.filter(|_| !team_only),
             include_content,
         );
+        if team_only {
+            if let Some(cached) = self.cached_response(cache_key.as_ref()) {
+                return Ok(cached);
+            }
+            let rows = KeptRows {
+                path,
+                paging: page_by_number,
+                offset: list_offset(),
+                limit: limit.unwrap_or(20),
+                spread: 2,
+            };
+            let result = self.kept_rows(rows, |doc| !row_is_personal(doc)).await?;
+            self.cache_response(cache_key, result.clone(), DOC_LOOKUP_CACHE_TTL);
+            return Ok(result);
+        }
         if let Some(page) = list_page(limit.unwrap_or(20)) {
             let separator = if path.contains('?') { '&' } else { '?' };
             path.push(separator);
@@ -27076,10 +27195,13 @@ impl CreateTaskParams {
     }
 }
 
-/// Text and RFC 3339 date filters for a task list.
+/// Text, priority, visibility and RFC 3339 date filters for a task list.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TaskListFilters {
     pub query: Option<String>,
+    pub priority: Option<String>,
+    /// Only the caller's private tasks, or only the team's.
+    pub is_personal: Option<bool>,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub completed_after: Option<String>,
@@ -29504,10 +29626,92 @@ fn drop_lower_bound_total(result: &mut serde_json::Value) {
 /// The most rows the API gives in one page of a list.
 const LARGEST_PAGE: usize = 100;
 
-/// How many stored events a list of one captured type looks through at most.
-const TYPED_EVENTS_READ: usize = 1_000;
+/// How many rows a list looks through at most for a filter its API lacks.
+const FILTERED_ROWS_READ: usize = 1_000;
 
-/// The rows of an answer that lists events.
+/// A list whose rows are picked here ([`ContextStreamClient::kept_rows`]).
+struct KeptRows {
+    /// The list's path with its other parameters.
+    path: String,
+    /// How the list is asked for so many rows after so many others.
+    paging: fn(usize, usize) -> String,
+    offset: Option<i64>,
+    limit: i64,
+    /// How many times the rows wanted the first page holds: more where fewer
+    /// of the rows are expected to be kept.
+    spread: usize,
+}
+
+fn page_by_row(rows: usize, before: usize) -> String {
+    format!("limit={rows}&offset={before}")
+}
+
+fn page_by_number(rows: usize, before: usize) -> String {
+    format!("per_page={rows}&page={}", before / rows + 1)
+}
+
+/// Which rows of a list a caller asks for: only their private ones or only the
+/// team's, and those of a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowFilter {
+    pub is_personal: Option<bool>,
+    pub created_after: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_before: Option<chrono::DateTime<chrono::Utc>>,
+    pub updated_after: Option<chrono::DateTime<chrono::Utc>>,
+    pub updated_before: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl RowFilter {
+    /// Whether it asks for every row.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether a listed row is one of those asked for. A row that does not say
+    /// when it was made is in no span of time.
+    fn keeps(&self, row: &serde_json::Value) -> bool {
+        let within = |key: &str, after: &Option<_>, before: &Option<_>| {
+            if after.is_none() && before.is_none() {
+                return true;
+            }
+            let at = (row.get(key).and_then(serde_json::Value::as_str))
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.with_timezone(&chrono::Utc));
+            at.is_some_and(|at| {
+                after.is_none_or(|after| at >= after) && before.is_none_or(|before| at <= before)
+            })
+        };
+        self.is_personal
+            .is_none_or(|personal| personal == row_is_personal(row))
+            && within("created_at", &self.created_after, &self.created_before)
+            && within("updated_at", &self.updated_after, &self.updated_before)
+    }
+
+    /// The parameters of the events list, which filters by itself: by when an
+    /// event happened. It has none for when one was changed.
+    fn event_params(&self) -> Vec<String> {
+        let time = |at: chrono::DateTime<chrono::Utc>| {
+            at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        };
+        [
+            ("is_personal", self.is_personal.map(|own| own.to_string())),
+            ("from", self.created_after.map(time)),
+            ("to", self.created_before.map(time)),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some(format!("{key}={}", urlencoding::encode(&value?))))
+        .collect()
+    }
+}
+
+/// Whether a listed doc, diagram, task or node is private to one person. A node
+/// says it in its context.
+fn row_is_personal(row: &serde_json::Value) -> bool {
+    row.get("is_personal").and_then(serde_json::Value::as_bool) == Some(true)
+        || node_is_personal(row)
+}
+
+/// The rows of an answer that lists events, or another kind of record.
 fn event_rows_mut(result: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
     if result.is_array() {
         return result.as_array_mut();
@@ -29527,6 +29731,17 @@ pub fn filter_memory_events_by_type(
     requested: &str,
     limit: Option<i64>,
 ) {
+    let keep = captured_as(requested);
+    if let Some(events) = event_rows_mut(result) {
+        events.retain(|event| keep(event));
+        if let Some(limit) = limit.filter(|limit| *limit > 0) {
+            events.truncate(limit as usize);
+        }
+    }
+}
+
+/// Whether an event was captured as `requested`.
+fn captured_as(requested: &str) -> impl Fn(&serde_json::Value) -> bool {
     let normalize =
         |kind: &str| ContextStreamClient::normalize_session_capture_original_type(Some(kind));
     let wanted = normalize(requested);
@@ -29540,7 +29755,7 @@ pub fn filter_memory_events_by_type(
         requested_exact.as_str(),
         "note" | "general" | "uncategorized" | "memory"
     );
-    let keep = |event: &serde_json::Value| {
+    move |event: &serde_json::Value| {
         let original = event
             .get("metadata")
             .and_then(|metadata| metadata.get("original_type"))
@@ -29559,12 +29774,6 @@ pub fn filter_memory_events_by_type(
                 .is_some_and(|stored| {
                     normalize(stored) == wanted || stored.eq_ignore_ascii_case(&queried)
                 }),
-        }
-    };
-    if let Some(events) = event_rows_mut(result) {
-        events.retain(|event| keep(event));
-        if let Some(limit) = limit.filter(|limit| *limit > 0) {
-            events.truncate(limit as usize);
         }
     }
 }

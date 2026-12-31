@@ -6210,7 +6210,12 @@ mod list_events_warm_cache_reader_tests {
             kind: AtlasWarmCacheKind,
             scope: &AtlasFederationScope,
         ) -> Result<Option<CachedBundle>, AtlasFederationError> {
-            assert_eq!(kind, AtlasWarmCacheKind::MemoryTasksHot);
+            assert!(matches!(
+                kind,
+                AtlasWarmCacheKind::MemoryTasksHot
+                    | AtlasWarmCacheKind::MemoryTodosHot
+                    | AtlasWarmCacheKind::MemoryEventsHot
+            ));
             self.lookups.fetch_add(1, SeqCst);
             let row = self.rows.lock().unwrap().get(&task_key(scope)).cloned();
             Ok(row.map(|payload| {
@@ -6232,7 +6237,12 @@ mod list_events_warm_cache_reader_tests {
             scope: &AtlasFederationScope,
             payload: Value,
         ) -> Result<(), AtlasFederationError> {
-            assert_eq!(kind, AtlasWarmCacheKind::MemoryTasksHot);
+            assert!(matches!(
+                kind,
+                AtlasWarmCacheKind::MemoryTasksHot
+                    | AtlasWarmCacheKind::MemoryTodosHot
+                    | AtlasWarmCacheKind::MemoryEventsHot
+            ));
             self.rows.lock().unwrap().insert(task_key(scope), payload);
             self.puts.fetch_add(1, SeqCst);
             Ok(())
@@ -6320,6 +6330,43 @@ mod list_events_warm_cache_reader_tests {
         .await;
         assert!(shown(&unfiltered).contains("First unfiltered task"));
         assert_eq!(store.hits.load(SeqCst), 2);
+    }
+
+    // The todos' key left out the dates, and the events' key names no filter (ticket 39fc3063).
+    #[tokio::test]
+    async fn a_filter_keeps_a_list_apart_in_the_warm_cache() {
+        let member = "list-filters-member";
+        let url = api(vec![(
+            "list-filters-member-key",
+            vec![event(31, "An event", "note", OPEN_PROJECT, true)],
+        )])
+        .await;
+        let store = Arc::new(SharedStore::default());
+        let mut tool = gateway(url, &store);
+        tool.atlas_layer = Arc::new(Layer(store.clone()));
+        remember_for_test(
+            &format!("csuc:v2:k:{member}"),
+            WORKSPACE.parse().unwrap(),
+            None,
+            true,
+        );
+        let todos = |after: &str| json!({"action": "list_todos", "workspace_id": WORKSPACE, "due_after": after});
+        call_as(&tool, member, todos("2026-12-01T00:00:00Z")).await;
+        until_written(&store, 1).await;
+        call_as(&tool, member, todos("2026-12-30T00:00:00Z")).await;
+        until_written(&store, 2).await;
+        assert_eq!(store.hits.load(SeqCst), 0);
+        call_as(&tool, member, todos("2026-12-01T00:00:00Z")).await;
+        assert_eq!(store.hits.load(SeqCst), 1);
+
+        let lookups = store.lookups.load(SeqCst);
+        let mut events = json!({"action": "list_events", "workspace_id": WORKSPACE});
+        events["is_personal"] = json!(false);
+        call_as(&tool, member, events.clone()).await;
+        assert_eq!(store.lookups.load(SeqCst), lookups);
+        events.as_object_mut().unwrap().remove("is_personal");
+        call_as(&tool, member, events).await;
+        assert!(store.lookups.load(SeqCst) > lookups);
     }
 
     #[tokio::test]

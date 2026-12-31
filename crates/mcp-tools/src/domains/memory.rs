@@ -45,6 +45,7 @@ const MEMORY_SEARCH_CACHE_MAX_ENTRIES_PER_CALLER: usize = 8;
 const MEMORY_SEARCH_CACHE_MAX_ENTRY_BYTES: usize = 128 * 1024;
 const MEMORY_SEARCH_TOOL_TIMEOUT: Duration = Duration::from_secs(6);
 const MEMORY_SEARCH_DOCS_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MEMORY_SEARCH_TEAM_DOCS_TIMEOUT: Duration = Duration::from_secs(4);
 const MEMORY_SEARCH_DOC_DETAIL_TIMEOUT: Duration = Duration::from_millis(750);
 /// The most of a doc a memory search shows whose query names it.
 const NAMED_DOC_CHARS: i64 = 12_000;
@@ -4496,6 +4497,9 @@ pub struct MemorySearchInput {
     pub project_id: Option<String>,
     pub node_type: Option<String>,
     pub limit: Option<i64>,
+    /// Only the caller's private matches, or only the team's.
+    #[serde(default)]
+    pub is_personal: Option<bool>,
 }
 
 fn build_memory_search_input(
@@ -4513,6 +4517,7 @@ fn build_memory_search_input(
         project_id: project_id.or_else(|| scope_uuid_to_string(resolved_project_id)),
         node_type,
         limit,
+        is_personal: None,
     }
 }
 
@@ -4575,7 +4580,12 @@ impl ToolHandler for MemorySearchTool {
             &query,
             effective_node_type.as_deref(),
             limit,
-        );
+        )
+        // Three questions with three answers.
+        .map(|key| match input.is_personal {
+            Some(personal) => format!("{key}:is_personal={personal}"),
+            None => key,
+        });
         if let Some(cache_key) = cache_key.as_deref() {
             if let Some((cached_text, cached_structured)) = memory_search_cache().get(cache_key) {
                 tracing::debug!("memory search cache hit");
@@ -4594,7 +4604,14 @@ impl ToolHandler for MemorySearchTool {
             project_id,
             node_type: effective_node_type,
             limit,
+            is_personal: input.is_personal,
             ..Default::default()
+        };
+        // The docs' API gives the private ones with the team's, so it takes
+        // more than one page to find the team's.
+        let docs_timeout = match input.is_personal {
+            Some(false) => MEMORY_SEARCH_TEAM_DOCS_TIMEOUT,
+            _ => MEMORY_SEARCH_DOCS_TIMEOUT,
         };
 
         let tool_deadline = tokio::time::Instant::now() + MEMORY_SEARCH_TOOL_TIMEOUT;
@@ -4608,20 +4625,20 @@ impl ToolHandler for MemorySearchTool {
             },
             async {
                 tokio::time::timeout(
-                    MEMORY_SEARCH_DOCS_TIMEOUT,
+                    docs_timeout,
                     search_docs_by_title_reporting(
                         &docs_client,
                         workspace_id,
                         project_id,
                         None,
-                        None,
+                        input.is_personal,
                         &query,
                         limit,
                         DocBodies::OfMatches,
                     ),
                 )
                 .await
-                .map_err(|_| Error::Timeout(MEMORY_SEARCH_DOCS_TIMEOUT.as_secs()))?
+                .map_err(|_| Error::Timeout(docs_timeout.as_secs()))?
             }
         );
         let (docs, doc_reports) = match docs {
@@ -4750,6 +4767,15 @@ impl ToolHandler for MemorySearchTool {
         } else {
             format!("{}\n\n{text}", notices.join("\n"))
         };
+        let looked_through = response.get("looked_through").and_then(Value::as_u64);
+        let text = match (looked_through, input.is_personal) {
+            (Some(read), Some(personal)) => format!(
+                "{text}\n\nOnly the best {} matches were looked through for {} ones, so there may be more. More exact words bring others.",
+                group_digits(read as usize),
+                if personal { "your private" } else { "the team's" }
+            ),
+            _ => text,
+        };
         // What the answer shows from each linked workspace, its docs included.
         let mut shown: Vec<&Value> = hybrid_results.iter().collect();
         if let Some(detail) = resolved_doc
@@ -4784,6 +4810,7 @@ impl ToolHandler for MemorySearchTool {
             "doc_matches": docs,
             "resolved_doc": resolved_doc,
             "memory_results": memory_results,
+            "looked_through": looked_through,
             "degraded": degraded,
             "degraded_sources": degraded_sources,
             "memory_degraded_reason": api_memory_degraded_reason
@@ -6985,7 +7012,7 @@ impl MemoryTool {
                 let query = input
                     .query
                     .ok_or_else(|| Error::Validation("query is required for search".to_string()))?;
-                let search_input = build_memory_search_input(
+                let mut search_input = build_memory_search_input(
                     query,
                     input.workspace_id,
                     input.project_id,
@@ -6994,6 +7021,7 @@ impl MemoryTool {
                     input.node_type,
                     input.limit,
                 );
+                search_input.is_personal = explicit_is_personal;
                 let tool = MemorySearchTool::new(self.client.clone());
                 tool.execute(serde_json::to_value(&search_input).unwrap())
                     .await

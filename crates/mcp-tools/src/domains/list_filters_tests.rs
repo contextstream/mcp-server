@@ -92,6 +92,39 @@ fn answer(path: &str, rows: &[Value]) -> Value {
     json!({"items": page, "total": total, "per_page": size})
 }
 
+/// A record as memory search gives it: its metadata says whose it is.
+fn hit(row: &Value) -> Value {
+    let mut metadata = json!({"title": row["title"]});
+    if let Some(personal) = row.get("is_personal") {
+        metadata["is_personal"] = personal.clone();
+    }
+    json!({"id": row["id"], "result_type": "KnowledgeNode", "score": 0.9, "metadata": metadata})
+}
+
+/// The JSON a request carries, of which `raw` has been read.
+async fn body_of(socket: &mut tokio::net::TcpStream, mut raw: Vec<u8>) -> Value {
+    let head = raw.windows(4).position(|end| end == b"\r\n\r\n").unwrap() + 4;
+    let mut buffer = [0u8; 8192];
+    loop {
+        if let Ok(body) = serde_json::from_slice(&raw[head..]) {
+            return body;
+        }
+        match socket.read(&mut buffer).await {
+            Ok(read) if read > 0 => raw.extend_from_slice(&buffer[..read]),
+            _ => panic!("no whole body"),
+        }
+    }
+}
+
+async fn send(socket: &mut tokio::net::TcpStream, data: Value) {
+    let body = json!({"success": true, "data": data}).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+}
+
 /// The memory tool in a session on WORKSPACE, and the paths it asks an API that holds `rows`.
 async fn tool(rows: Vec<Value>) -> (MemoryTool, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -114,6 +147,17 @@ async fn tool(rows: Vec<Value>) -> (MemoryTool, Arc<Mutex<Vec<String>>>) {
                 }
                 let request = String::from_utf8_lossy(&raw).to_string();
                 let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                if path.ends_with("/memory/search") {
+                    let asked = body_of(&mut socket, raw).await;
+                    paths.lock().unwrap().push(asked.to_string());
+                    let from = asked["offset"].as_u64().unwrap_or(0) as usize;
+                    let size = asked["limit"].as_u64().unwrap_or(20) as usize;
+                    let page: Vec<Value> = rows.iter().skip(from).take(size).map(hit).collect();
+                    let next = (from + size < rows.len()).then_some(from + size);
+                    let data = json!({"results": page, "next_offset": next, "more_may_exist": next.is_some(),
+                                      "content_results": [{"title": "Private talk"}], "degraded": false});
+                    return send(&mut socket, data).await;
+                }
                 let lists = ["/docs", "/tasks", "/todos", "/diagrams"]
                     .iter()
                     .any(|end| {
@@ -128,12 +172,7 @@ async fn tool(rows: Vec<Value>) -> (MemoryTool, Arc<Mutex<Vec<String>>>) {
                 } else {
                     json!({})
                 };
-                let body = json!({"success": true, "data": data}).to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
+                send(&mut socket, data).await;
             });
         }
     });
@@ -438,4 +477,101 @@ fn other_actions_and_a_type_that_says_the_same_are_left_alone() {
         assert!(check(&action, &mut input).is_ok(), "{ask}");
         assert_eq!(input.status.as_deref(), ask["status"].as_str());
     }
+}
+
+/// What a search shows, its text and its structured answer.
+async fn searched(tool: &MemoryTool, more: Value) -> (String, Value) {
+    let result = tool.execute(call("search", more)).await.expect("a search");
+    let answer = result.structured_content.clone().expect("structured");
+    (text(&result), answer)
+}
+
+#[tokio::test]
+async fn a_memory_search_holds_only_the_private_or_only_the_team_matches_asked_for() {
+    // The docs' API answers with the same records, so both halves are held to it.
+    let (tool, asked) = tool((0..40).map(|n| row(n, n % 4 != 0)).collect()).await;
+    for (stated, shown, hidden) in [
+        (true, "Private 0", "Team 0"),
+        (false, "Team 0", "Private 0"),
+    ] {
+        let ask = json!({"query": "Team Private", "is_personal": stated, "limit": 5});
+        let (text, answer) = searched(&tool, ask).await;
+        for all in [&text, &answer.to_string()] {
+            assert!(all.contains(shown), "{stated}: {all}");
+            assert!(!all.contains(hidden), "{stated}: {all}");
+            assert!(!all.contains("Private talk"), "{all}");
+        }
+        assert_eq!(answer["results"].as_array().unwrap().len(), 5);
+        assert!(!text.contains("looked through"), "{text}");
+    }
+    let (_, answer) = searched(&tool, json!({"query": "Team Private", "limit": 25})).await;
+    let both = answer["memory_results"].to_string();
+    assert!(both.contains("Private 0") && both.contains("Team 0"));
+    // Not told to the API, which would drop it.
+    let searches: Vec<String> = (asked.lock().unwrap().iter())
+        .filter(|asked| asked.starts_with('{'))
+        .cloned()
+        .collect();
+    assert_eq!(searches.len(), 3, "{searches:?}");
+    assert!(searches.iter().all(|asked| !asked.contains("personal")));
+}
+
+#[tokio::test]
+async fn a_filtered_memory_search_reads_on_for_its_matches_and_says_where_it_stopped() {
+    let searches = |asked: &Arc<Mutex<Vec<String>>>| {
+        let asked = asked.lock().unwrap();
+        asked.iter().filter(|asked| asked.starts_with('{')).count()
+    };
+    let ask = json!({"query": "zebra", "is_personal": false, "limit": 5});
+    // The team's stand on the second page.
+    let (found, asked) = tool((0..500).map(|n| row(n, n < 150)).collect()).await;
+    let (text, answer) = searched(&found, ask.clone()).await;
+    assert_eq!(answer["memory_results"].as_array().unwrap().len(), 5);
+    assert!(!text.contains("looked through"), "{text}");
+    assert_eq!(searches(&asked), 2);
+    // They stand deeper than it reads.
+    let (deep, asked) = tool((0..500).map(|n| row(n, n < 400)).collect()).await;
+    let (text, answer) = searched(&deep, ask.clone()).await;
+    assert_eq!(answer["memory_results"], json!([]));
+    assert_eq!(answer["looked_through"], 300);
+    assert!(text.contains("Only the best 300 matches"), "{text}");
+    assert_eq!(searches(&asked), 3);
+    // There are none: nothing more to look for.
+    let (none, asked) = tool((0..40).map(|n| row(n, true)).collect()).await;
+    let (text, _) = searched(&none, ask).await;
+    assert!(!text.contains("looked through"), "{text}");
+    assert_eq!(searches(&asked), 1);
+}
+
+#[tokio::test]
+async fn a_match_that_does_not_say_whose_it_is_is_shown_as_neither() {
+    let mut unmarked = row(1, false);
+    unmarked.as_object_mut().unwrap().remove("is_personal");
+    let (tool, _) = tool(vec![unmarked]).await;
+    for (stated, shown) in [(json!(true), 0), (json!(false), 0), (Value::Null, 1)] {
+        let ask = json!({"query": "zebra", "is_personal": stated});
+        let (_, answer) = searched(&tool, ask).await;
+        assert_eq!(answer["memory_results"].as_array().unwrap().len(), shown);
+    }
+}
+
+#[tokio::test]
+async fn a_kept_search_answers_only_the_same_audience() {
+    let (tool, _) = tool((0..10).map(|n| row(n, n < 5)).collect()).await;
+    let member = "csuc:v2:k:search-audience-member".to_string();
+    mcp_client::run_with_caller_cache_identity(member, || async {
+        for (stated, own, team) in [
+            (Value::Null, true, true),
+            (json!(true), true, false),
+            (json!(false), false, true),
+            (json!(true), true, false),
+        ] {
+            let ask = json!({"query": "zebra audience", "is_personal": stated});
+            let (text, answer) = searched(&tool, ask).await;
+            let shown = format!("{text}{answer}");
+            assert_eq!(shown.contains("Private 0"), own, "{shown}");
+            assert_eq!(shown.contains("Team 0"), team, "{shown}");
+        }
+    })
+    .await;
 }

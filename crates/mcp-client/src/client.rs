@@ -2886,6 +2886,11 @@ const MEMORY_SEARCH_CACHE_TTL: Duration = Duration::from_secs(10);
 // Keep one bounded HTTP attempt and leave transport-level retry decisions to
 // callers that can prove the operation is safe to replay.
 const MEMORY_SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+/// How many pages of hits a memory search reads for the private or the team's
+/// ones: each is a search of its own to the API.
+const MARKED_HITS_PAGES: usize = 3;
+/// When it reads no further page, so that what it found is still in time.
+const MARKED_HITS_TIME: Duration = Duration::from_secs(5);
 /// How long `help_version` waits for the API's release metadata before it
 /// answers from what this build knows.
 const RELEASE_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
@@ -19189,8 +19194,98 @@ impl ContextStreamClient {
         self.get(&format!("/memory/nodes/{}", node_id)).await
     }
 
-    /// Search memory.
+    /// Search memory. With `is_personal`, only the caller's private hits or
+    /// only the team's.
     pub async fn search_memory(&self, params: MemorySearchParams) -> Result<serde_json::Value> {
+        match params.is_personal {
+            Some(personal) => Box::pin(self.search_memory_of(params, personal)).await,
+            None => self.search_memory_page(params).await,
+        }
+    }
+
+    /// The hits of a memory search that are private (`personal`) or the team's.
+    /// The API has no such filter, but each hit says which it is, so they are
+    /// picked here from up to [`MARKED_HITS_PAGES`] pages of the best. Its
+    /// `shared_only` leaves out more, what the team keeps in a restricted
+    /// project. When there may be more, `looked_through` says how many hits
+    /// were read.
+    async fn search_memory_of(
+        &self,
+        params: MemorySearchParams,
+        personal: bool,
+    ) -> Result<serde_json::Value> {
+        let started = tokio::time::Instant::now();
+        let wanted = (params.limit.and_then(|limit| usize::try_from(limit).ok()))
+            .unwrap_or(20)
+            .clamp(1, LARGEST_PAGE);
+        let mut answer = serde_json::Value::Null;
+        let mut hits: Vec<serde_json::Value> = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        let (mut read, mut next, mut more) = (0, None, true);
+        for _ in 0..MARKED_HITS_PAGES {
+            let asked = self.search_memory_page(MemorySearchParams {
+                limit: Some(LARGEST_PAGE as i64),
+                offset: next,
+                ..params.clone()
+            });
+            let mut page = if answer.is_null() {
+                asked.await?
+            } else {
+                // What was found so far is an answer, and not a whole one.
+                match tokio::time::timeout_at(started + MARKED_HITS_TIME, asked).await {
+                    Ok(Ok(page)) if !Self::memory_search_response_is_degraded(&page) => page,
+                    _ => break,
+                }
+            };
+            for hit in memory_hits_mut(&mut page).into_iter().flatten() {
+                read += 1;
+                // A hit that does not say whose it is is shown as neither.
+                if hit_is_personal(hit) != Some(personal) {
+                    continue;
+                }
+                let id = hit.get("id").and_then(serde_json::Value::as_str);
+                if id.is_none_or(|id| known.insert(id.to_string())) {
+                    hits.push(hit.take());
+                }
+            }
+            next = page.get("next_offset").and_then(serde_json::Value::as_i64);
+            more = next.is_some()
+                || page.get("more_may_exist").and_then(|more| more.as_bool()) == Some(true);
+            if answer.is_null() {
+                answer = page;
+            }
+            if next.is_none() || hits.len() >= wanted {
+                break;
+            }
+        }
+
+        let found = hits.len();
+        hits.truncate(wanted);
+        if !answer.is_object() {
+            answer = serde_json::json!({});
+        }
+        if let Some(answer) = answer.as_object_mut() {
+            // They hold or count what was left out.
+            for raw in [
+                "items",
+                "content_results",
+                "offset",
+                "next_offset",
+                "more_may_exist",
+                "more_may_exist_note",
+            ] {
+                answer.remove(raw);
+            }
+            answer.insert("total".to_string(), found.into());
+            answer.insert("results".to_string(), hits.into());
+            if more && found < wanted {
+                answer.insert("looked_through".to_string(), read.into());
+            }
+        }
+        Ok(answer)
+    }
+
+    async fn search_memory_page(&self, params: MemorySearchParams) -> Result<serde_json::Value> {
         let config = self.config.read().await;
         let body = params.with_defaults(&config);
         drop(config);
@@ -26893,6 +26988,13 @@ pub struct MemorySearchParams {
     pub event_types: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
+    /// Where the page starts among the hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+    /// Only the caller's private hits, or only the team's. The API has no such
+    /// filter: the hits are picked here.
+    #[serde(skip)]
+    pub is_personal: Option<bool>,
 }
 
 impl MemorySearchParams {
@@ -26952,6 +27054,8 @@ impl MemorySearchParams {
             node_types,
             event_types,
             limit,
+            offset,
+            is_personal: _,
         } = self;
         let (workspace_id, project_id) = scope_ids_with_defaults(workspace_id, project_id, config);
 
@@ -26975,6 +27079,7 @@ impl MemorySearchParams {
             "node_types": (!node_types.is_empty()).then_some(node_types),
             "event_types": (!inferred_event_types.is_empty()).then_some(inferred_event_types),
             "limit": limit,
+            "offset": offset,
         }))
     }
 }
@@ -29702,6 +29807,25 @@ impl RowFilter {
         .filter_map(|(key, value)| Some(format!("{key}={}", urlencoding::encode(&value?))))
         .collect()
     }
+}
+
+/// The hits of a memory search. A few old queries are answered with a list of
+/// events instead.
+fn memory_hits_mut(answer: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+    if answer
+        .get("results")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        return answer.get_mut("results")?.as_array_mut();
+    }
+    event_rows_mut(answer)
+}
+
+/// What a hit says of whose it is: beside its other metadata, or on the row.
+fn hit_is_personal(hit: &serde_json::Value) -> Option<bool> {
+    (hit.pointer("/metadata/is_personal"))
+        .or_else(|| hit.get("is_personal"))
+        .and_then(serde_json::Value::as_bool)
 }
 
 /// Whether a listed doc, diagram, task or node is private to one person. A node

@@ -740,6 +740,23 @@ async fn logs_and_call_reports_keep_only_labels() {
     use mcp_types::acceleration_layer::{
         AccelerationSignalError, AccelerationSignalEvent, McpAccelerationLayer, SignalProvider,
     };
+    // The log below is the whole process's. In this one it also held what the
+    // tests beside it log, an API's error text among it.
+    const CHILD: &str = "HTTP_LOG_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "logs_and_call_reports_keep_only_labels"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
     #[derive(Clone)]
     struct Reports(tokio::sync::mpsc::UnboundedSender<AccelerationSignalEvent>);
     #[async_trait::async_trait]
@@ -776,8 +793,8 @@ async fn logs_and_call_reports_keep_only_labels() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(log.reopen().unwrap())
         .finish();
-    // This integration test binary has one subscriber, including the tasks
-    // that report a completed call after the request has returned.
+    // One for the process: a task reports a completed call after the request
+    // has returned.
     tracing::subscriber::set_global_default(subscriber).unwrap();
     let ws = Uuid::new_v4().to_string();
     for (status, outcome) in [(StatusCode::OK, "ok"), (StatusCode::FORBIDDEN, "error")] {

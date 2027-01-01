@@ -281,16 +281,17 @@ command can end with 78 itself. The last line on stderr tells the two apart:
 - `[ran remotely: ...]`, or `[built remotely: ...; ran here: ...]` with
   `--tests-here` (`[built remotely: ...; not run (--no-run)]` where none was to
   run): the status is the command's own.
-- `contextstream: not run: ...`: no run is known to have printed anything or to
-  have finished. Remote checks are off, no account is set up, no hosted tool
-  takes the command, the account is out of credits, or the service declined the
-  command, ended it early or couldn't be reached. With `--tests-here` it can
-  also mean that the tests were built remotely and need a library that your
-  machine doesn't have.
+- `contextstream: not run: ...`: no output of a remote run was shown. Remote
+  checks are off, no account is set up, no hosted tool takes the command, the
+  account is out of credits, or the service declined the command, ended it early
+  or couldn't be reached. With `--tests-here` it can also mean that the tests
+  were built remotely and need a library that your machine doesn't have.
 - `contextstream: no result: ...`: the command ran remotely, or may have. The
   connection broke and the run couldn't be joined again, so its outcome isn't
   known. Or the service ended the run, or the remote machine could not vouch
-  for it, so the output you saw doesn't count. The line says which.
+  for it, so the output you saw doesn't count. With `--tests-here` it can also
+  mean that the tests were built remotely and didn't come back, or can't run on
+  your machine. The line says which.
 
 A check you have run before can go straight to the hosted runner on a session
 grant, without asking the API. `contextstream-mcp run` and the local MCP

@@ -2478,7 +2478,7 @@ fn the_remote_machine_is_blamed_only_for_what_it_said_itself() {
     };
     assert_eq!(
         text_of(&result),
-        ["check has no remote result: the remote machine had a fault of its own (git fetch failed: the store is not there). Run it yourself: npm test (from the folder web)"]
+        ["check has no remote result: the remote machine stopped on an error (git fetch failed: the store is not there). Run it yourself: npm test (from the folder web)"]
     );
 }
 

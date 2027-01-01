@@ -693,6 +693,23 @@ fn an_ending_that_says_where_the_command_runs_is_left_out() {
             "so much is open, so little is known",
             ", so it runs in the session",
         ),
+        (
+            "this tree's Cargo.lock takes crates from crates.example.test, which an install there does not reach",
+            ": it runs in the session",
+        ),
+        (
+            "python and python3 report different versions in the session",
+            ", so this check runs there",
+        ),
+        (
+            "the session has a server on port 3000 that the suite would reuse",
+            ", so it runs there",
+        ),
+        (
+            "no Gemfile.lock in the tree: the session's own bundle decides the gems",
+            ", so this runs in the session",
+        ),
+        ("the executable api-1 could not be sent", "; run it here"),
     ] {
         let whole = format!("{reason}{ending}");
         assert_eq!(decline_explanation(&whole), reason, "{whole}");
@@ -707,17 +724,49 @@ fn an_ending_that_says_where_the_command_runs_is_left_out() {
         "checks that began earlier need the account's remaining credits; add credits at https://example.test/billing",
         ", so it runs in the session",
         "; the session runs it itself",
+        ": it runs in the session",
         "it runs in the session",
+        "the tree's build needs its postinstall: a script of it runs in the session",
+        "the run reads a folder of this machine: what it needs runs there",
         "",
     ] {
         assert_eq!(decline_explanation(whole), whole);
     }
 }
 
-/// Exit 70 read "the service declined to run it", and not why: a machine's own fault is no refusal.
+/// The line of a run whose stream broke after output ends with why the run was not joined again. Nothing runs here then, so
+/// that reason does not say that the session runs it.
 #[test]
-fn a_fault_of_a_machine_is_said_as_one() {
-    let fault = "the remote machine had a fault of its own";
+fn a_run_that_is_not_joined_says_why_and_not_where_it_runs() {
+    let said = |frame: Value| not_joined_reason(b'J', &serde_json::to_vec(&frame).unwrap());
+    for (frame, why) in [
+        (
+            json!({"type": "result", "ran": false, "exit": 75, "refused": "the worker is full, so it runs in the session"}),
+            "the worker is full",
+        ),
+        (
+            json!({"type": "result", "ran": false, "exit": 75, "detail": "the tree changed"}),
+            "the tree changed",
+        ),
+        (
+            json!({"type": "result", "ran": false, "exit": 75}),
+            "the service no longer had it",
+        ),
+        (json!({"type": "info"}), "the service no longer had it"),
+    ] {
+        assert_eq!(said(frame.clone()), why, "{frame}");
+    }
+    assert_eq!(
+        not_joined_reason(b'O', b"output"),
+        "the service no longer had it"
+    );
+}
+
+/// Exit 70 read "the service declined to run it", and not why: an error there is no refusal. Whose fault it is stays open,
+/// as some of these are about what the machine was sent.
+#[test]
+fn a_machine_that_stopped_on_an_error_is_said_to_have_done_so() {
+    let fault = "the remote machine stopped on an error";
     let words = "git fetch failed: the store is not there";
     for (frame, said) in [
         (
@@ -734,7 +783,7 @@ fn a_fault_of_a_machine_is_said_as_one() {
         (json!({"ran": false, "exit": 2, "refused": words}), None),
         (json!({"ran": false}), None),
     ] {
-        assert_eq!(fault_there(&frame), said, "{frame}");
+        assert_eq!(error_there(&frame), said, "{frame}");
         assert!(said.is_none() || declined_reason(&frame).is_none());
         assert!(!refused_for_the_command(&frame));
     }

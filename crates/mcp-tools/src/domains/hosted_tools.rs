@@ -2631,8 +2631,8 @@ where
 /// did not run the command.
 fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
     if frame.get("ran").and_then(Value::as_bool) != Some(true) {
-        if let Some(fault) = frames::fault_there(frame) {
-            return Streamed::NotRun(without_remote_result(name, command, cwd, &fault));
+        if let Some(error) = frames::error_there(frame) {
+            return Streamed::NotRun(without_remote_result(name, command, cwd, &error));
         }
         let Some(reason) = frames::declined_reason(frame) else {
             return Streamed::NotRun(not_run(

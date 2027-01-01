@@ -442,9 +442,8 @@ async fn a_check_without_credits_says_so_plainly_wherever_it_is_read() {
     let few = format!(
         "the account has too few credits left to start a check; {credits} to run it remotely"
     );
-    let ended = format!(
-        "the remote run ended without a result, so its output above doesn't count: {needed}"
-    );
+    let ended =
+        format!("the remote run gave no result, so its output above doesn't count: {needed}");
     let path = std::env::var_os("PATH").unwrap();
     for (shown, code, reason, why) in [
         (true, "credits_held", &needed, &ended),
@@ -2044,7 +2043,7 @@ fn slow_here(times: &mut Value) {
 }
 
 const SHOWN_BOTH: &str = "remote-outputlocal-output";
-const HERE_INSTEAD: &str = "contextstream: running it here instead (the host's fault, not your change: the run needs a service at localhost:5432)";
+const HERE_INSTEAD: &str = "contextstream: running it here instead (the remote run's output above doesn't count: the host's fault, not your change: the run needs a service at localhost:5432)";
 const FOR_A_DAY: &str = "; for the next day it runs here right away";
 
 /// A run there that its host does not stand by was made again at every call, to be dropped again: a suite that needs a
@@ -2861,6 +2860,21 @@ async fn a_later_line_says_so_exactly_where_the_output_does_not_count() {
             no_outcome(json!({"exit": 70, "refused": "git fetch failed"})),
             RunsHere,
         ),
+        // The command ended there, and its machine says that the end may be its own doing: a failure, and a pass.
+        (
+            json_frame(
+                json!({"type": "result", "ran": true, "exit": 1, "environment":
+                {"refused_code": "host_oom", "refused_class": "host", "detail": "the host ran out of memory"}}),
+            ),
+            RunsHere,
+        ),
+        (
+            json_frame(
+                json!({"type": "result", "ran": true, "exit": 0, "environment":
+                {"refused_code": "git_metadata_needed", "refused_class": "repo", "detail": "the run reads git metadata"}}),
+            ),
+            RunsHere,
+        ),
         (Act::Cut, NobodyKnows),
         (
             json_frame(json!({"type": "result", "ran": true, "exit": null})),
@@ -2881,14 +2895,15 @@ async fn a_later_line_says_so_exactly_where_the_output_does_not_count() {
                 "remote-outputlocal-output",
             ),
             NobodyKnows => (
-                Some("the remote run ended without a result ("),
+                Some("the remote run ended without a result"),
                 1,
                 "remote-output",
             ),
         };
+        // The second is said of no other end: an exit 1 after it says nothing of the command.
         for words in [
             "output above doesn't count",
-            "the remote run ended without a result (",
+            "the remote run ended without a result",
         ] {
             let said = lines[1..]
                 .iter()
@@ -2911,14 +2926,23 @@ async fn a_run_that_was_dropped_has_no_result_where_its_program_is_not_installed
     let command = "no-such-program-here --version";
     let ended = json!({"type": "result", "ran": false, "exit": 75, "host": "gateway",
         "refused": "the call passed its deadline (600 s)"});
-    for (shown, last) in [
+    let doubted = json!({"type": "result", "ran": true, "exit": 1, "environment":
+        {"refused_code": "network_failed", "refused_class": "transient", "detail": "a network call failed on the host"}});
+    for (ended, shown, last) in [
         (
+            &ended,
             true,
-            "contextstream: no result: no-such-program-here is not installed on this machine, and the remote run ended without a result, so its output above doesn't count: the call passed its deadline (600 s)",
+            "contextstream: no result: no-such-program-here is not installed on this machine, and the remote run gave no result, so its output above doesn't count: the call passed its deadline (600 s)",
         ),
         (
+            &ended,
             false,
             "contextstream: not run: the service gave no result (the call passed its deadline (600 s)), and no-such-program-here is not installed on this machine",
+        ),
+        (
+            &doubted,
+            true,
+            "contextstream: no result: no-such-program-here is not installed on this machine, and the remote run's output above doesn't count: the host's fault, not your change: a network call failed on the host",
         ),
     ] {
         let acts = match shown {
@@ -3708,10 +3732,11 @@ mod tests_here {
         let output = checkout.run(LINE, &[]).output().await.unwrap();
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         assert_eq!(bodies.lock().unwrap().len(), 2);
+        // Not "ended without a result": that line says that nothing of the command is known, and here it goes on.
         assert!(
-            stderr_lines(&output)
-                .iter()
-                .any(|line| line.ends_with("; asking the service once more")),
+            stderr_lines(&output).iter().any(|line| line
+                .starts_with("contextstream: the remote run gave no result (the stream was cut ")
+                && line.ends_with("; asking the service once more")),
             "{output:?}"
         );
         assert_eq!(checkout.kept(), [EXE]);
@@ -4397,6 +4422,43 @@ mod tests_here {
         );
         assert!(checkout.cargo_calls().is_empty(), "{output:?}");
         assert_eq!(receipts(&checkout.cli), 0);
+
+        // The service ends the build after output, or keeps what was built: "no result", and nothing of it here. Without any
+        // output it is "not run", as without the other flag.
+        let ended = json!({"type": "result", "ran": false, "exit": 75, "host": "gateway",
+            "refused": "the call passed its deadline (600 s)"});
+        let kept = json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
+            "take": {"refused": "the executables are 5 GiB, over the 4 GiB one call may send"}});
+        for (shown, frame, why) in [
+            (
+                true,
+                &ended,
+                "the remote run gave no result, so its output above doesn't count: the call passed its deadline (600 s)",
+            ),
+            (
+                true,
+                &kept,
+                "the service did not send the test executables back: the executables are 5 GiB",
+            ),
+            (false, &ended, "the call passed its deadline (600 s)"),
+        ] {
+            let mut checkout = Checkout::new();
+            let mut acts = vec![json_frame(frame.clone())];
+            if shown {
+                acts.insert(0, super::output("   Compiling api v0.1.0\n"));
+            }
+            let (worker_url, _) = scripted_worker(vec![acts]).await;
+            let (api, _) = take_api(worker_url, true).await;
+            checkout.cli.url = api;
+            let output = checkout
+                .run(LINE, &["--remote-only"])
+                .output()
+                .await
+                .unwrap();
+            let what = if shown { "no result" } else { "not run" };
+            assert_no_result(&checkout.cli, &output, what, why);
+            assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+        }
 
         // An account that may not take them back: nothing runs, and it says so.
         let mut checkout = Checkout::new();

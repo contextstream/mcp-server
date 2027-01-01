@@ -218,16 +218,17 @@ fn words_of(frame: &Value) -> Option<String> {
     })
 }
 
-/// What is said of a run that a machine could not make for a fault of its own
-/// (exit 70: its store, or git there, failed): nobody declined the command.
-pub fn fault_there(frame: &Value) -> Option<String> {
+/// What is said where a machine stopped on an error before a result (exit 70:
+/// its store or git there failed, or what it was sent did not fit together).
+/// Nobody declined the command, and whose fault it is stays open.
+pub fn error_there(frame: &Value) -> Option<String> {
     if frame.get("ran").and_then(Value::as_bool) == Some(true)
         || frame.get("exit").and_then(Value::as_i64) != Some(70)
     {
         return None;
     }
-    let fault = "the remote machine had a fault of its own";
-    Some(words_of(frame).map_or(fault.to_string(), |words| format!("{fault} ({words})")))
+    let stopped = "the remote machine stopped on an error";
+    Some(words_of(frame).map_or(stopped.to_string(), |words| format!("{stopped} ({words})")))
 }
 
 /// Whether the service itself gave this result, and no machine: it turned the
@@ -296,19 +297,28 @@ fn display_line(value: &str, most: usize) -> Option<String> {
 }
 
 /// A reason without its last clause where that one only says that the command
-/// now runs in the session ("..., so this check runs in the session", "...;
-/// the session runs it itself"). The caller says where it runs, if it does:
-/// with `--remote-only` it runs nowhere.
+/// now runs in the session ("..., so this check runs in the session", "...,
+/// so it runs there", "...: it runs in the session", "...; the session runs it
+/// itself"). The caller says where it runs, if it does: with `--remote-only`,
+/// and where a stream broke after output, it runs nowhere.
 pub fn decline_explanation(reason: &str) -> &str {
-    [", so ", "; "]
+    let only_says_where = |joint: &str, last: &str| match joint {
+        // A reason's own words stand behind a colon too.
+        ": " => last == "it runs in the session",
+        _ => {
+            last.ends_with(" runs in the session")
+                || last.ends_with(" runs there")
+                || matches!(
+                    last,
+                    "the session runs it" | "the session runs it itself" | "run it here"
+                )
+        }
+    };
+    [", so ", "; ", ": "]
         .into_iter()
-        .filter_map(|joint| reason.rsplit_once(joint))
-        .filter(|(text, last)| {
-            !text.is_empty()
-                && (last.ends_with(" runs in the session")
-                    || matches!(*last, "the session runs it" | "the session runs it itself"))
-        })
-        .map(|(text, _)| text)
+        .filter_map(|joint| Some((joint, reason.rsplit_once(joint)?)))
+        .filter(|(joint, (text, last))| !text.is_empty() && only_says_where(joint, last))
+        .map(|(_, (text, _))| text)
         .max_by_key(|text| text.len())
         .unwrap_or(reason)
 }
@@ -1138,6 +1148,7 @@ fn not_joined_reason(kind: u8, payload: &[u8]) -> String {
                         .and_then(display_text)
                 })
         })
+        .map(|words| decline_explanation(&words).to_string())
         .unwrap_or_else(|| "the service no longer had it".to_string())
 }
 

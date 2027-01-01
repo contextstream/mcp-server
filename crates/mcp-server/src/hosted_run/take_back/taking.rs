@@ -218,7 +218,8 @@ impl<'a> Taking<'a> {
             Remote::Here(declined) if self.cut || self.began => Verdict::Again(declined.reason),
             Remote::Here(declined) => Verdict::Here(declined.reason, shown),
             Remote::Broken(how) => {
-                Verdict::Again(format!("the remote run ended without a result ({how})"))
+                // The line may run here after this: "ended without a result" is said where nothing does.
+                Verdict::Again(format!("the remote run gave no result ({how})"))
             }
             Remote::Ran(0, _, _) => self.taken(),
             Remote::Ran(status, said, receipt) => Verdict::Failed(status, said, receipt),

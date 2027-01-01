@@ -482,11 +482,11 @@ fn instead_line(reason: &str, stays_here: bool) -> String {
 }
 
 /// The last line of `--remote-only` where the service gave no result of the command's own; `None`
-/// for the command's own end there and for a signal. It says "not run" where no run is known to
-/// have printed anything or to have finished, and "no result" where one had begun: its output was
-/// shown (`shown`) and then dropped, or its stream ended before a result.
+/// for the command's own end there and for a signal. It says "not run" where no output of a run
+/// was shown, and "no result" where some was (`shown`) and was then dropped, or where the stream
+/// of a run ended before a result.
 fn without_result(remote: &Remote, shown: bool) -> Option<String> {
-    let no_result = |why: &str| format!("contextstream: no result: {}", kept_off(why));
+    let no_result = |why: &str| no_result_line(&kept_off(why));
     Some(match remote {
         Remote::Ran(..) | Remote::Doubted(..) | Remote::Stopped => return None,
         Remote::NotAsked(why) => not_run_line(&kept_off(why)),
@@ -520,6 +520,11 @@ fn not_run_line(why: &str) -> String {
     format!("contextstream: not run: {why}")
 }
 
+/// The last line of a command that ran remotely, or may have, and has no result, and `why`.
+fn no_result_line(why: &str) -> String {
+    format!("contextstream: no result: {why}")
+}
+
 /// Why a command that the service declined, or ended, does not run here either: `program`, which
 /// it needs, is not installed here.
 fn declined_and_not_here(reason: &str, program: &str) -> String {
@@ -535,7 +540,7 @@ fn dropped_and_not_here(reason: &str, program: &str) -> String {
 /// End a command whose run there was dropped and that cannot run here, saying `why`. As in
 /// [`not_run`] nothing is remembered.
 fn no_result(command: &str, cwd: &Path, why: String) -> i32 {
-    write_stderr_line(&format!("contextstream: no result: {why}"));
+    write_stderr_line(&no_result_line(&why));
     write_remote_receipt(&no_result_receipt(command, cwd, why));
     NOT_RUN_EXIT
 }
@@ -1212,18 +1217,20 @@ fn output_mark(delivery: Delivery, remote_only: bool) -> Option<&'static str> {
     })
 }
 
+/// What is said of a run whose output was shown and does not count; the reason follows.
+const DROPPED: &str = "the remote run's output above doesn't count";
+
 /// What is said of a run without a result whose output was already shown. Where the service itself says so, such as for an
 /// account that is low on credits or for a machine it can't reach any more, none came; a machine gives its word after
-/// the command's end too, and does not stand by what it printed.
+/// the command's end too, and does not stand by what it printed. "Ended without a result" is not said here: that is the
+/// line of a run whose stream broke ([`broken_line`]), after which an exit 1 says nothing of the command.
 fn output_dropped(frame: &Value) -> String {
     let reason = refusal_reason(frame);
     let reason = frames::decline_explanation(&reason);
     if frames::from_the_service_itself(frame) {
-        format!(
-            "the remote run ended without a result, so its output above doesn't count: {reason}"
-        )
+        format!("the remote run gave no result, so its output above doesn't count: {reason}")
     } else {
-        format!("the remote run's output above doesn't count: {reason}")
+        format!("{DROPPED}: {reason}")
     }
 }
 
@@ -1389,7 +1396,11 @@ const NO_EXIT: &str = "the service said that it ran, and not how it ended";
 fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
     match result {
         Ok(frame) if says_it_ran(&frame) => match (host_fault(&frame), exit_status(&frame)) {
-            // The output shown is not the verdict: the command runs here, after a last line that says why.
+            // The run there is not the verdict: the command runs here, after a line that says why, and that what was
+            // shown of that run does not count.
+            (Some(said), _) if wrote => {
+                Remote::Here(Declined::of_a_doubt(format!("{DROPPED}: {said}"), &frame))
+            }
             (Some(said), _) => Remote::Here(Declined::of_a_doubt(said, &frame)),
             (None, Some(exit)) => ran(exit, &frame),
             // As where the stream was cut before the result.
@@ -1401,7 +1412,7 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
         Ok(frame) => Remote::Here(Declined::of_frame(
             frames::declined_reason(&frame)
                 .map(|reason| frames::decline_explanation(&reason).to_string())
-                .or_else(|| frames::fault_there(&frame))
+                .or_else(|| frames::error_there(&frame))
                 .unwrap_or_else(|| "the service declined to run it".to_string()),
             &frame,
         )),
@@ -2130,7 +2141,9 @@ mod tests {
                 next: None,
             }) => {
                 assert!(
-                    said.starts_with("the host's fault, not your change"),
+                    said.starts_with(
+                        "the remote run's output above doesn't count: the host's fault, not your change: "
+                    ),
                     "{said}"
                 );
                 assert!(
@@ -2143,7 +2156,15 @@ mod tests {
         // with no detail, its code
         let frame = json!({"ran": true, "exit": 1, "environment": {"refused_code": "host_disk"}});
         assert_eq!(
-            outcome(Ok(frame), true),
+            outcome(Ok(frame.clone()), true),
+            Remote::Here(for_now(
+                "the remote run's output above doesn't count: the host's fault, not your change: host_disk"
+                    .to_string()
+            ))
+        );
+        // Where nothing was shown, there is nothing above to discount.
+        assert_eq!(
+            outcome(Ok(frame), false),
             Remote::Here(for_now(
                 "the host's fault, not your change: host_disk".to_string()
             ))
@@ -2372,7 +2393,8 @@ mod tests {
         assert_eq!(
             outcome(Ok(frame.clone()), true),
             Remote::Here(for_now(
-                "the host's fault, not your change: out of memory".to_string()
+                "the remote run's output above doesn't count: the host's fault, not your change: out of memory"
+                    .to_string()
             ))
         );
         assert_eq!(
@@ -2646,7 +2668,7 @@ mod tests {
         assert_eq!(
             outcome(Ok(frame), true),
             Remote::Here(for_now(
-                "the remote run ended without a result, so its output above doesn't count: the worker's connection failed"
+                "the remote run gave no result, so its output above doesn't count: the worker's connection failed"
                     .to_string()
             ))
         );
@@ -2679,14 +2701,14 @@ mod tests {
             outcome(Ok(json!({"ran": false, "exit": 2})), false),
             Remote::Here(for_now("the service declined to run it".to_string()))
         );
-        // A machine's own fault is no refusal.
+        // An error there is no refusal.
         assert_eq!(
             outcome(
                 Ok(json!({"ran": false, "exit": 70, "refused": "git fetch failed"})),
                 false
             ),
             Remote::Here(for_now(
-                "the remote machine had a fault of its own (git fetch failed)".to_string()
+                "the remote machine stopped on an error (git fetch failed)".to_string()
             ))
         );
     }
@@ -2755,10 +2777,11 @@ mod tests {
                     Some(Outcome::RunDidNotCount),
                     "{frame} {wrote}"
                 );
-                assert!(
-                    declined.reason.starts_with("the host's fault"),
-                    "{declined:?}"
-                );
+                let blamed = match wrote {
+                    true => "the remote run's output above doesn't count: the host's fault",
+                    false => "the host's fault",
+                };
+                assert!(declined.reason.starts_with(blamed), "{declined:?}");
             }
             // The host's own fault is for now only.
             for frame in &troubles {
@@ -2902,7 +2925,7 @@ mod tests {
         );
 
         // Output of a run there was shown and dropped: that run had begun, so nobody says "not run".
-        let why = "cargo is not installed on this machine, and the remote run ended without a result, so its output above doesn't count: the call passed its deadline (600 s)";
+        let why = "cargo is not installed on this machine, and the remote run gave no result, so its output above doesn't count: the call passed its deadline (600 s)";
         let reason = why.split_once(", and ").unwrap().1;
         let receipt = no_result_receipt(
             cmd,

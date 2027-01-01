@@ -202,7 +202,8 @@ pub fn helper_if_asked() -> Option<i32> {
 
 /// Run the command here as typed, as `run` runs a command the service declined: a line that says
 /// why, the same receipt, the same exit, with the local queue wrappers the person named read past
-/// as `run` reads them. With `--remote-only` it does not run, and ends as `run` ends it then. A
+/// as `run` reads them. With `--remote-only` it does not run, and ends as `run` ends it then:
+/// without a result where output of the run there was shown (`shown`), and not run otherwise. A
 /// take-back refusal is never about the command itself, so nothing is remembered for its routing.
 fn here_as_typed(
     command: &str,
@@ -212,7 +213,11 @@ fn here_as_typed(
     options: RunOptions,
 ) -> i32 {
     if options.remote_only {
-        return super::remote_only_end(&super::not_run_line(&super::kept_off(&reason)));
+        let why = super::kept_off(&reason);
+        return super::remote_only_end(&match shown {
+            true => super::no_result_line(&why),
+            false => super::not_run_line(&why),
+        });
     }
     super::conclude(
         Tried {

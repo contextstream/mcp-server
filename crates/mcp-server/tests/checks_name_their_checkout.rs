@@ -96,6 +96,7 @@ const DECLINED: &str = "npm run elsewhere";
 fn result_of(command: &str) -> Value {
     if command == DECLINED {
         return json!({"type": "result", "ran": false, "exit": 75, "refused_code": "node_version_mismatch",
+            "refused_class": "session", "host": "mc-0123456789ab",
             "refused": "the session runs Node 26 and this host runs Node 22, so it runs in the session"});
     }
     let (exit, text) = match command {
@@ -599,7 +600,7 @@ async fn an_agents_model_reads_the_output_and_a_program_gets_the_fields_too() {
                 DECLINED,
                 why,
                 json!({"ran": false, "reason": why, "checkout": side,
-                    "refused_code": "node_version_mismatch", "declined_reason":
+                    "refused_code": "node_version_mismatch", "refused_class": "session", "declined_reason":
                     "the session runs Node 26 and this host runs Node 22, so it runs in the session"}),
             ),
         ] {

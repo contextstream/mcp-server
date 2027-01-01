@@ -286,7 +286,8 @@ command can end with 78 itself. The last line on stderr tells the two apart:
   is out of credits, or the service declined the command or couldn't be reached.
 - `contextstream: no result: ...`: the command ran remotely, or may have. The
   connection broke and the run couldn't be joined again, so its outcome isn't
-  known, or the host doesn't stand by the output it sent.
+  known. Or the run was ended before it finished, or the remote machine could
+  not vouch for it, so the output you saw doesn't count. The line says which.
 
 A check you have run before can go straight to the hosted runner on a session
 grant, without asking the API. `contextstream-mcp run` and the local MCP

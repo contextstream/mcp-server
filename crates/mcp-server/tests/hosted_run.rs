@@ -394,7 +394,7 @@ async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothi
             vec![accepted(), output("remote-output"), json_frame(dropped)],
             "remote-output",
             "no result",
-            "the host did not stand by the output above: run_wrote_tree".to_string(),
+            "the remote run's output above doesn't count: run_wrote_tree".to_string(),
         ),
         (
             vec![accepted(), output("remote-output"), Act::Cut],
@@ -427,6 +427,101 @@ async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothi
             .iter()
             .any(|line| line.contains("it runs here"));
         assert!(!promised, "{ran:?}");
+    }
+}
+
+/// What a person and an agent read when an account is low on credits, word for word: of a run that the service ended
+/// before it was over, of one it did not start because others need the credits that are left, and of one that the rest is
+/// too little for. `check` of the MCP server has its own test (`the_remote_machine_is_blamed_only_for_what_it_said_itself`).
+#[tokio::test]
+async fn a_check_without_credits_says_so_plainly_wherever_it_is_read() {
+    let credits = "add credits at https://contextstream.io/account/billing";
+    let needed = format!(
+        "checks that began earlier need the account's remaining credits; {credits} or start it again when they are done"
+    );
+    let few = format!(
+        "the account has too few credits left to start a check; {credits} to run it remotely"
+    );
+    let ended = format!(
+        "the remote run was ended before it finished, so its output above doesn't count: {needed}"
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    for (shown, code, reason, why) in [
+        (true, "credits_held", &needed, &ended),
+        (false, "credits_held", &needed, &needed),
+        (false, "credits_ran_out", &few, &few),
+    ] {
+        // As the service sends it.
+        let refused = json!({"type": "result", "ran": false, "exit": 75, "refused": reason, "host": "gateway",
+            "refused_code": code, "refused_class": "host", "detail": reason});
+        let acts = || match shown {
+            true => vec![
+                accepted(),
+                output("remote-output"),
+                json_frame(refused.clone()),
+            ],
+            false => vec![json_frame(refused.clone())],
+        };
+
+        // `run`: the command runs here, and its own exit counts.
+        let (worker_url, _) = scripted_worker(vec![acts()]).await;
+        let (api, _) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let here = cli.run(&[]).output().await.unwrap();
+        assert_eq!(here.status.code(), Some(7), "{here:?}");
+        let (printed, mark) = match shown {
+            true => ("remote-outputlocal-output", Some(MARK.to_string())),
+            false => ("local-output", None),
+        };
+        assert_eq!(String::from_utf8_lossy(&here.stdout), printed);
+        let line = format!("contextstream: running it here instead ({why})");
+        assert_eq!(
+            stderr_lines(&here),
+            mark.into_iter().chain([line]).collect::<Vec<_>>()
+        );
+
+        // The hook after it: one line for the person, one for the agent.
+        let typed = format!(
+            "{} run --tool check -- {}",
+            command_hints::shell_quote(env!("CARGO_BIN_EXE_contextstream-mcp")),
+            command_hints::shell_quote(COMMAND)
+        );
+        let input = json!({
+            "hook_event_name": "PostToolUseFailure", "session_id": "low", "tool_use_id": "toolu_low",
+            "cwd": cli.repo.path(), "tool_name": "Bash", "tool_input": {"command": typed},
+            "error": format!("Exit code 7\n{printed}"),
+        });
+        let said = hook_answers(&cli, "post-tool-use-failure", &path, None, &input).await;
+        let said = said
+            .iter()
+            .find(|answer| answer.get("systemMessage").is_some());
+        let said = said.expect("the hook says what happened");
+        assert_eq!(
+            said["systemMessage"],
+            format!("MachineStream: not used ({why}); ran here (exit 7)")
+        );
+        let above = match shown {
+            true => " The output holds what the hosted run printed before it was dropped, then the run on this machine: only the later part counts.",
+            false => "",
+        };
+        assert_eq!(
+            said["hookSpecificOutput"]["additionalContext"],
+            format!("The hosted runner did not complete `{COMMAND}` ({why}), so it ran on this machine instead: exit 7.{above} Its result stands; do not run it again to check.")
+        );
+
+        // `run --remote-only`: nothing runs here.
+        let (worker_url, _) = scripted_worker(vec![acts()]).await;
+        let (api, _) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let there = cli.run(&["--remote-only"]).output().await.unwrap();
+        let (what, why) = match shown {
+            true => ("no result", why.to_string()),
+            false => ("not run", format!("the service gave no result ({why})")),
+        };
+        assert_no_result(&cli, &there, what, &why);
+        let last =
+            format!("contextstream: {what}: --remote-only keeps it off this machine, and {why}");
+        assert_eq!(stderr_lines(&there).last(), Some(&last));
     }
 }
 
@@ -2915,7 +3010,7 @@ async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before
 // ---- What the service says for the person is shown; what it says to this client is not --------
 
 /// The line before the first byte of a run's output.
-const MARK: &str = "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, it runs here)";
+const MARK: &str = "contextstream: running remotely on MachineStream (output as it prints; without a result it runs here)";
 
 /// An `info` frame that is only its text: the service's word for the person.
 fn info(text: &str) -> Act {

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **The `check` tool gives the real reason when a check wasn't run remotely.** It began every reason with "the remote machine can't match this one", also when no machine was to blame, for instance because an account was low on credits. It now says that only where the machine lacks something the check needs.
+- **`run` says plainly when a remote run was ended early.** "The host did not stand by the output above" is now "the remote run was ended before it finished, so its output above doesn't count", with the reason after it.
+
 ## 1.0.233
 
 - **The team lists say when they can't filter by tags.** `team_docs`, `team_tasks` and the other `team_` lists used to ignore `tags` and give you everything. Now you get an error that says so: leave `tags` out, or look for the words with `memory(action="search")`.

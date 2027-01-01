@@ -1340,7 +1340,7 @@ async fn a_declined_run_includes_the_workers_reason_in_text_and_structured_conte
     let reason = "the session runs Node 26 and this host runs Node 22 or 24 or 20, so it runs in the session";
     let (ws_url, _) = frames_service(vec![Step::Json(json!({
         "type": "result", "ran": false, "exit": 75, "refused": format!("\0{reason}\n"),
-        "refused_code": "node_version_mismatch", "host": "gateway"
+        "refused_code": "node_version_mismatch", "refused_class": "session", "host": "mc-0123456789ab"
     }))])
     .await;
     let mut answer = stream_answer(&ws_url, "frames/1");
@@ -1365,7 +1365,7 @@ async fn a_declined_run_includes_the_workers_reason_in_text_and_structured_conte
     );
     assert_eq!(
         beside_why(&result),
-        json!({"declined_reason": reason, "refused_code": "node_version_mismatch"})
+        json!({"declined_reason": reason, "refused_code": "node_version_mismatch", "refused_class": "session"})
     );
 }
 
@@ -2396,6 +2396,67 @@ fn interpret_gives_the_gateways_reason_for_a_command_it_does_not_run() {
         [format!("check was not run remotely: the service declined to run it ({reason}). Run it yourself: cargo test -- 'a b'")]
     );
     assert_eq!(beside_why(&result), json!({"declined_reason": reason}));
+}
+
+/// What an agent reads of a check that was not run remotely, word for word. "The remote machine can't match this one" stood
+/// before every reason, also where no machine was to blame.
+#[test]
+fn the_remote_machine_is_blamed_only_for_what_it_said_itself() {
+    let credits = "add credits at https://contextstream.io/account/billing";
+    let needed = format!(
+        "checks that began earlier need the account's remaining credits; {credits} or start it again when they are done"
+    );
+    let few = format!(
+        "the account has too few credits left to start a check; {credits} to run it remotely"
+    );
+    // (who gave the result, its exit, class and code), its reason, and what is said of it
+    for (host, exit, class, code, reason, said) in [
+        (Some("gateway"), 75, Some("host"), "credits_held", needed.as_str(), needed.as_str()),
+        (Some("gateway"), 75, Some("host"), "credits_ran_out", &few, &few),
+        (
+            Some("gateway"), 75, Some("host"), "deadline_exceeded",
+            "the call passed its deadline (600 s)",
+            "the call passed its deadline (600 s)",
+        ),
+        (
+            Some("gateway"), 2, Some("host"), "command_not_run",
+            "this gateway does not run that command",
+            "the service declined to run it (this gateway does not run that command)",
+        ),
+        (
+            Some("mc-0123456789ab"), 75, Some("session"), "node_version_mismatch",
+            "the session runs Node 26 and this host runs Node 22, so it runs in the session",
+            "the remote machine can't match this one (the session runs Node 26 and this host runs Node 22)",
+        ),
+        (
+            Some("mc-0123456789ab"), 75, Some("repo"), "service_needed",
+            "the run needs a service at localhost:5432, so it runs in the session",
+            "the remote machine can't match this one (the run needs a service at localhost:5432)",
+        ),
+        (
+            Some("mc-0123456789ab"), 75, Some("host"), "disk_low",
+            "under 12 GB free on the host, so it runs in the session",
+            "the remote machine gave no result (under 12 GB free on the host)",
+        ),
+        (
+            None, 75, None, "busy",
+            "the workspace is busy",
+            "the remote machine gave no result (the workspace is busy)",
+        ),
+    ] {
+        let mut frame = json!({"type": "result", "ran": false, "exit": exit, "refused": reason, "refused_code": code});
+        for (key, value) in [("host", host), ("refused_class", class)] {
+            if let Some(value) = value {
+                frame[key] = json!(value);
+            }
+        }
+        let Streamed::NotRun(result) = interpret("check", "npm test", "", &frame) else {
+            panic!("it did not run: {frame}");
+        };
+        let whole = format!("check was not run remotely: {said}. Run it yourself: npm test");
+        assert_eq!(text_of(&result), [whole], "{frame}");
+        assert_eq!(beside_why(&result)["declined_reason"], reason);
+    }
 }
 
 /// A result that says the command ran, and not how it ended, was reported as "exited with status 0": a pass nobody saw.

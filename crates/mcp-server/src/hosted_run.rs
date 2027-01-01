@@ -1181,11 +1181,22 @@ fn output_mark(delivery: Delivery, remote_only: bool) -> Option<&'static str> {
     (delivery == Delivery::Streamed).then_some(if remote_only {
         "contextstream: running remotely on MachineStream (output as it prints; without a result this ends with 78)"
     } else {
-        "contextstream: running remotely on MachineStream (output as it prints; if the host does not stand by it, it runs here)"
+        "contextstream: running remotely on MachineStream (output as it prints; without a result it runs here)"
     })
 }
 
-/// Why the service did not stand by the output it already sent.
+/// What is said of a run without a result whose output was already shown. Where the service itself ended it, such as for
+/// want of credits, it was not over; a machine's own word can come after the command's end too.
+fn output_dropped(frame: &Value) -> String {
+    let reason = refusal_reason(frame);
+    if frames::from_the_service_itself(frame) {
+        format!("the remote run was ended before it finished, so its output above doesn't count: {reason}")
+    } else {
+        format!("the remote run's output above doesn't count: {reason}")
+    }
+}
+
+/// Why a run has no result, in the service's words.
 fn refusal_reason(frame: &Value) -> String {
     frames::declined_reason(frame)
         .or_else(|| {
@@ -1355,13 +1366,7 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
             (None, None) => Remote::Here(Declined::for_now(NO_EXIT)),
         },
         // Refused after its output was shown (mcd's checks after the run): the output does not count; it runs here.
-        Ok(frame) if wrote => Remote::Here(Declined::of_frame(
-            format!(
-                "the host did not stand by the output above: {}",
-                refusal_reason(&frame)
-            ),
-            &frame,
-        )),
+        Ok(frame) if wrote => Remote::Here(Declined::of_frame(output_dropped(&frame), &frame)),
         Ok(frame) => Remote::Here(Declined::of_frame(
             frames::declined_reason(&frame)
                 .map(|reason| frames::decline_explanation(&reason).to_string())
@@ -2063,14 +2068,14 @@ mod tests {
     fn the_output_comes_as_it_prints_under_a_mark_that_says_so() {
         assert_eq!(DELIVERY, Delivery::Streamed);
         for (remote_only, then) in [
-            (false, "if the host does not stand by it, it runs here)"),
+            (false, "without a result it runs here)"),
             (true, "without a result this ends with 78)"),
         ] {
             let mark =
                 output_mark(DELIVERY, remote_only).expect("a streamed run's output is marked");
             assert!(mark.starts_with("contextstream: "), "{mark}");
             assert!(mark.contains("as it prints"), "{mark}");
-            // the last line is not always the verdict: after a run the host does not stand by, the command runs here
+            // the last line is not always the verdict: after a run without a result, the command runs here
             assert!(!mark.contains("the verdict is the last line"), "{mark}");
             assert!(mark.ends_with(then), "{mark}");
             assert_eq!(output_mark(Delivery::Buffered, remote_only), None);
@@ -2275,7 +2280,7 @@ mod tests {
         assert_eq!(
             outcome(Ok(json!({"ran": false})), true),
             Remote::Here(for_now(
-                "the host did not stand by the output above: the service did not finish it"
+                "the remote run's output above doesn't count: the service did not finish it"
                     .to_string()
             ))
         );
@@ -2587,7 +2592,7 @@ mod tests {
         assert_eq!(
             outcome(Ok(frame.clone()), true),
             Remote::Here(for_now(
-                "the host did not stand by the output above: command not found on the check host (exit 127); \
+                "the remote run's output above doesn't count: command not found on the check host (exit 127); \
                  the session runs it itself"
                     .to_string()
             ))
@@ -2597,7 +2602,7 @@ mod tests {
         assert_eq!(
             outcome(Ok(frame), true),
             Remote::Here(for_now(
-                "the host did not stand by the output above: run_wrote_tree".to_string()
+                "the remote run's output above doesn't count: run_wrote_tree".to_string()
             ))
         );
         // With nothing shown yet, give the reason on its own.
@@ -2871,11 +2876,11 @@ mod tests {
             ),
             (
                 Remote::Here(Declined::for_now(
-                    "the host did not stand by the output above: run_wrote_tree",
+                    "the remote run's output above doesn't count: run_wrote_tree",
                 )),
                 true,
                 "no result",
-                "the host did not stand by the output above: run_wrote_tree",
+                "the remote run's output above doesn't count: run_wrote_tree",
             ),
             (
                 Remote::Broken("the stream was cut".into()),

@@ -666,6 +666,24 @@ fn declined_reasons_use_the_gateways_explanation_for_exit_2() {
     );
 }
 
+/// A machine's result has the machine's name as its host.
+#[test]
+fn only_a_result_with_the_gateway_as_its_host_is_the_services_own() {
+    let from =
+        |host: Value| from_the_service_itself(&json!({"ran": false, "exit": 75, "host": host}));
+    assert!(from(json!("gateway")));
+    for host in [
+        json!("mc-0123456789ab"),
+        json!("my-gateway"),
+        json!(""),
+        json!(null),
+        json!(["gateway"]),
+    ] {
+        assert!(!from(host.clone()), "{host}");
+    }
+    assert!(!from_the_service_itself(&json!({"ran": false, "exit": 75})));
+}
+
 /// Only a refusal about the command itself is given again on the next call: exit 2, or class `repo`.
 #[test]
 fn a_refusal_is_for_the_command_only_for_its_shape_or_its_tree() {

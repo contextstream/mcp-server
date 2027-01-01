@@ -2634,11 +2634,19 @@ fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
             ));
         };
         let explanation = frames::decline_explanation(&reason);
-        // Exit 2 is the gateway refusing the command as written, not a machine that differs from this one.
+        let class = frame.get("refused_class").and_then(Value::as_str);
         let why = if frame.get("exit").and_then(Value::as_i64) == Some(2) {
+            // The gateway refuses the command as written.
             format!("the service declined to run it ({explanation})")
-        } else {
+        } else if frames::from_the_service_itself(frame) {
+            // No machine is to blame, such as for an account that is low on credits: the reason says it all.
+            explanation.to_string()
+        } else if matches!(class, Some("repo" | "session")) {
+            // The tree or the session needs what the machine does not have.
             format!("the remote machine can't match this one ({explanation})")
+        } else {
+            // The machine's own trouble: it is busy, or short of memory or disk.
+            format!("the remote machine gave no result ({explanation})")
         };
         let mut result = not_run(name, command, cwd, &why);
         if let Some(Value::Object(fields)) = &mut result.structured_content {

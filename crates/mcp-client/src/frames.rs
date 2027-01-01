@@ -213,6 +213,13 @@ pub fn declined_reason(frame: &Value) -> Option<String> {
     })
 }
 
+/// Whether the service itself gave this result, and no machine: it turned the
+/// call down, or ended the run before it was over. It then names `gateway` as
+/// its host, where a machine's result names the machine.
+pub fn from_the_service_itself(frame: &Value) -> bool {
+    frame.get("host").and_then(Value::as_str) == Some("gateway")
+}
+
 /// Whether a result that did not run was refused for the command itself, so
 /// that asking again soon gets the same answer: the gateway does not run the
 /// command as written (exit 2), or the refusal's class is `repo` (the tree or

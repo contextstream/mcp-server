@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.233
+
+- **The team lists say when they can't filter by tags.** `team_docs`, `team_tasks` and the other `team_` lists used to ignore `tags` and give you everything. Now you get an error that says so: leave `tags` out, or look for the words with `memory(action="search")`.
+- **A list of exactly 1,000 items is called complete.** A filtered list of that size used to say that there may be more.
+- **`doc_type="on-call"` works like `on_call`.**
+
 ## 1.0.232
 
 - **Lists and memory search keep private and team items apart.** With `is_personal=false`, lists of docs, diagrams and tasks could still show your own private items, and lists of events and nodes and `memory(action="search")` ignored the filter. Each now gives only what was asked for, and says so when it stopped before it had looked through everything. A memory search with `is_personal` reads up to 3 pages of matches, and each page is paid as a search.

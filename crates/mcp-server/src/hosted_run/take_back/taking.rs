@@ -246,6 +246,7 @@ impl<'a> Taking<'a> {
                 .as_str()
                 .and_then(frames::display_text)
                 .unwrap_or_else(|| "it gave no reason".to_string());
+            let why = frames::decline_explanation(&why);
             return Verdict::Here(
                 format!("the service did not send the test executables back: {why}"),
                 wrote,

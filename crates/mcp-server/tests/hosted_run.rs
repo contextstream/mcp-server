@@ -2937,7 +2937,12 @@ async fn a_run_that_was_dropped_has_no_result_where_its_program_is_not_installed
         (
             &ended,
             false,
-            "contextstream: not run: the service gave no result (the call passed its deadline (600 s)), and no-such-program-here is not installed on this machine",
+            "contextstream: not run: the service gave no usable result (the call passed its deadline (600 s)), and no-such-program-here is not installed on this machine",
+        ),
+        (
+            &doubted,
+            false,
+            "contextstream: not run: the service gave no usable result (the host's fault, not your change: a network call failed on the host), and no-such-program-here is not installed on this machine",
         ),
         (
             &doubted,
@@ -3467,6 +3472,15 @@ mod tests_here {
     /// `worker_url`; the account may take test executables back when `allowed`. The body of each
     /// call is kept.
     async fn take_api(worker_url: String, allowed: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
+        take_api_for(worker_url, allowed, usize::MAX).await
+    }
+
+    /// [`take_api`] for an account whose credits are used up after `credit_for` calls.
+    async fn take_api_for(
+        worker_url: String,
+        allowed: bool,
+        credit_for: usize,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let kept = bodies.clone();
         let catalog = json!({"tools": [{
@@ -3483,7 +3497,17 @@ mod tests_here {
                 .route(
                     CALL,
                     post(move |Json(body): Json<Value>| async move {
-                        kept.lock().unwrap().push(body.clone());
+                        let calls = {
+                            let mut kept = kept.lock().unwrap();
+                            kept.push(body.clone());
+                            kept.len()
+                        };
+                        if calls > credit_for {
+                            let error =
+                                json!({"code": "INSUFFICIENT_CREDITS", "message": "no credits"});
+                            let refusal = json!({"success": false, "error": error});
+                            return (StatusCode::PAYMENT_REQUIRED, Json(refusal));
+                        }
                         let mut stream = json!({
                             "url": worker_url, "token": "one-call", "protocol": "frames/1",
                             "request": {"id": CALL_ID, "repo_key": "test-repo",
@@ -3493,7 +3517,8 @@ mod tests_here {
                         if allowed {
                             stream["take"] = json!([KIND]);
                         }
-                        Json(json!({"call": {"id": CALL_ID}, "stream": stream}))
+                        let answer = json!({"call": {"id": CALL_ID}, "stream": stream});
+                        (StatusCode::OK, Json(answer))
                     }),
                 ),
         )
@@ -3768,7 +3793,8 @@ mod tests_here {
     async fn tests_here_runs_the_line_here_when_the_service_will_not_send_the_executables() {
         let mut checkout = Checkout::new();
         let tree_at = checkout.root();
-        let refused = "the executables are 5 GiB, over the 4 GiB one call may send";
+        // As a machine says it. Where it runs is said by this client.
+        let refused = "17 executables are over the worker's 16 to send back; run it here";
         let (worker_url, _) = scripted_worker(vec![vec![
             output("   Compiling api v0.1.0\n"),
             json_frame(
@@ -3785,9 +3811,55 @@ mod tests_here {
         assert!(
             stderr_lines(&output)
                 .iter()
-                .any(|line| line.contains(refused)),
+                .any(|line| line == "contextstream: running it here instead (the service did not send the test executables back: 17 executables are over the worker's 16 to send back)"),
             "{output:?}"
         );
+    }
+
+    /// A build there breaks off after output, and the service doesn't make it again: that output doesn't count. Who reads
+    /// only the last line or the receipt is told so too.
+    #[tokio::test]
+    async fn tests_here_counts_what_the_first_asking_showed_when_the_second_is_refused() {
+        let busy = "the repo-1 workspace is busy";
+        for (credit_for, options, why) in [
+            (2, &["--remote-only"][..], busy),
+            (
+                1,
+                &["--remote-only"][..],
+                "Your account is out of Context Credits for remote checks.",
+            ),
+            (2, &[][..], busy),
+        ] {
+            let mut checkout = Checkout::new();
+            let tree_at = checkout.root();
+            let file = script("api", &tree_at, 3);
+            let pieces = frames_of(EXE, &file, &sha256(&file), 16);
+            let (worker_url, _) = scripted_worker(vec![
+                [
+                    vec![super::output("   Compiling api v0.1.0\n")],
+                    pieces[..3].to_vec(),
+                    vec![Act::Cut],
+                ]
+                .concat(),
+                vec![json_frame(
+                    json!({"type": "result", "ran": false, "exit": 75, "refused": busy}),
+                )],
+            ])
+            .await;
+            let (api, bodies) = take_api_for(worker_url, true, credit_for).await;
+            checkout.cli.url = api;
+            let output = checkout.run(LINE, options).output().await.unwrap();
+            assert_eq!(bodies.lock().unwrap().len(), 2, "{output:?}");
+            if options.is_empty() {
+                assert_ran_as_typed(&checkout, &output);
+                let receipt = std::fs::read(checkout.cli.cache_file("remote-run-receipt-"));
+                let receipt: Value = serde_json::from_slice(&receipt.unwrap()).unwrap();
+                assert_eq!(receipt["hosted_output_shown"], true, "{receipt}");
+            } else {
+                assert_no_result(&checkout.cli, &output, "no result", why);
+                assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4428,7 +4500,7 @@ mod tests_here {
         let ended = json!({"type": "result", "ran": false, "exit": 75, "host": "gateway",
             "refused": "the call passed its deadline (600 s)"});
         let kept = json!({"type": "result", "ran": true, "exit": 0, "seconds": 2.5,
-            "take": {"refused": "the executables are 5 GiB, over the 4 GiB one call may send"}});
+            "take": {"refused": "17 executables are over the worker's 16 to send back; run it here"}});
         for (shown, frame, why) in [
             (
                 true,
@@ -4438,7 +4510,7 @@ mod tests_here {
             (
                 true,
                 &kept,
-                "the service did not send the test executables back: the executables are 5 GiB",
+                "the service did not send the test executables back: 17 executables are over the worker's 16 to send back",
             ),
             (false, &ended, "the call passed its deadline (600 s)"),
         ] {
@@ -4457,6 +4529,8 @@ mod tests_here {
                 .unwrap();
             let what = if shown { "no result" } else { "not run" };
             assert_no_result(&checkout.cli, &output, what, why);
+            let last = stderr_lines(&output).pop().unwrap_or_default();
+            assert!(!last.contains("run it here"), "{last}");
             assert!(checkout.cargo_calls().is_empty(), "{output:?}");
         }
 

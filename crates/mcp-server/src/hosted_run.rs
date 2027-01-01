@@ -487,10 +487,12 @@ fn instead_line(reason: &str, stays_here: bool) -> String {
 /// of a run ended before a result.
 fn without_result(remote: &Remote, shown: bool) -> Option<String> {
     let no_result = |why: &str| no_result_line(&kept_off(why));
+    let credits = || format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
     Some(match remote {
         Remote::Ran(..) | Remote::Doubted(..) | Remote::Stopped => return None,
         Remote::NotAsked(why) => not_run_line(&kept_off(why)),
-        Remote::OutOfCredits => not_run_line(&kept_off(&format!("{CREDIT_MESSAGE} {ADD_CREDITS}"))),
+        Remote::OutOfCredits if shown => no_result(&credits()),
+        Remote::OutOfCredits => not_run_line(&kept_off(&credits())),
         Remote::Here(declined) if shown => no_result(&declined.reason),
         Remote::Here(declined) => not_run_line(&kept_off(&format!(
             "the service gave no result ({})",
@@ -528,7 +530,7 @@ fn no_result_line(why: &str) -> String {
 /// Why a command that the service declined, or ended, does not run here either: `program`, which
 /// it needs, is not installed here.
 fn declined_and_not_here(reason: &str, program: &str) -> String {
-    format!("the service gave no result ({reason}), and {program} is not installed on this machine")
+    format!("the service gave no usable result ({reason}), and {program} is not installed on this machine")
 }
 
 /// The same where output of a run there was shown and dropped. The reason comes last, since it can
@@ -2891,7 +2893,7 @@ mod tests {
     fn a_command_that_ran_nowhere_is_said_to_be_no_result() {
         let tmp = tempfile::tempdir().unwrap();
         let cmd = "cargo check -p mcp-server";
-        let why = "the service gave no result (the repo-fddfdca1 workspace is busy), and cargo is not installed on this machine";
+        let why = "the service gave no usable result (the repo-fddfdca1 workspace is busy), and cargo is not installed on this machine";
         let receipt = not_run_receipt(
             cmd,
             Path::new("/work/mcp"),
@@ -2971,6 +2973,7 @@ mod tests {
                 "no hosted tool of this account takes the command",
             ),
             (Remote::OutOfCredits, false, "not run", credits.as_str()),
+            (Remote::OutOfCredits, true, "no result", credits.as_str()),
             (
                 Remote::Here(Declined::for_now("no machine could be had")),
                 false,

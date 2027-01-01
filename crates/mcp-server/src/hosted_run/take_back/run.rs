@@ -89,9 +89,10 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
                 drop(store);
                 return here(format!("{why}, the second time too"), true);
             }
+            // A run that is asked for once more had begun: what was shown of it doesn't count either.
             Verdict::Here(why, shown) => {
                 drop(store);
-                return here(why, shown);
+                return here(why, shown || asked_again);
             }
             Verdict::Failed(status, said, receipt) => {
                 drop(store);
@@ -102,7 +103,7 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
                 return conclude(
                     Tried {
                         remote,
-                        shown,
+                        shown: shown || asked_again,
                         tool: asked,
                     },
                     command.clone(),

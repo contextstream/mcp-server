@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
 const PROJECT: &str = "33333333-3333-4333-8333-333333333333";
@@ -102,56 +102,88 @@ impl Server {
     /// themselves.
     fn start(api: &str, local_files: bool) -> Self {
         for _ in 0..5 {
-            let temp = tempfile::tempdir().expect("temp");
-            let (home, own) = (temp.path().join("home"), temp.path().join(OWN));
-            std::fs::create_dir_all(&home).expect("home");
-            for folder in [".git", "crates", "web", ".contextstream"] {
-                std::fs::create_dir_all(own.join(folder)).expect("a checkout");
-            }
-            let link = json!({"workspace_id": WORKSPACE, "project_id": PROJECT});
-            std::fs::write(own.join(".contextstream/config.json"), link.to_string())
-                .expect("config");
             let free = TcpListener::bind("127.0.0.1:0").expect("bind");
             let port = free.local_addr().expect("address").port();
             drop(free);
-            let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
-            command
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("HOME", &home)
-                .env("USERPROFILE", &home)
-                .env("XDG_CONFIG_HOME", home.join(".config"))
-                .env("CONTEXTSTREAM_API_URL", api)
-                .env("CONTEXTSTREAM_TOOLSET", "complete")
-                .env("CONTEXTSTREAM_WATCH", "0")
-                .env("CONTEXTSTREAM_DISABLE_SELF_UPDATE", "1")
-                .env("CONTEXTSTREAM_NO_BROWSER", "1")
-                .env("MCP_HTTP_REQUIRE_AUTH", "true")
-                .env("CONTEXTSTREAM_ALLOW_HEADER_AUTH", "true")
-                .env("MCP_MAX_CONCURRENT_REQUESTS", "64")
-                .args(["http", "--host", "127.0.0.1", "-q", "--port"])
-                .arg(port.to_string())
-                .current_dir(&own)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if local_files {
-                command.env("CONTEXTSTREAM_HTTP_LOCAL_FILES", "allow");
-            }
-            let mut child = command.spawn().expect("run contextstream-mcp http");
-            // It ends when another process took the port.
-            while child.try_wait().expect("the server").is_none() {
-                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    return Self {
-                        port,
-                        child,
-                        _temp: temp,
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            if let Some(server) = Self::on(port, api, local_files) {
+                return server;
             }
         }
         panic!("the server did not start");
+    }
+
+    /// The same on `port`. `None` when it ended, as it does when another
+    /// process took the port.
+    fn on(port: u16, api: &str, local_files: bool) -> Option<Self> {
+        let temp = tempfile::tempdir().expect("temp");
+        let (home, own) = (temp.path().join("home"), temp.path().join(OWN));
+        std::fs::create_dir_all(&home).expect("home");
+        for folder in [".git", "crates", "web", ".contextstream"] {
+            std::fs::create_dir_all(own.join(folder)).expect("a checkout");
+        }
+        let link = json!({"workspace_id": WORKSPACE, "project_id": PROJECT});
+        std::fs::write(own.join(".contextstream/config.json"), link.to_string()).expect("config");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_contextstream-mcp"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CONTEXTSTREAM_API_URL", api)
+            // It tells this one to everybody: see `answers`.
+            .env("CONTEXTSTREAM_PUBLIC_WEB_ORIGIN", api)
+            .env("CONTEXTSTREAM_TOOLSET", "complete")
+            .env("CONTEXTSTREAM_WATCH", "0")
+            .env("CONTEXTSTREAM_DISABLE_SELF_UPDATE", "1")
+            .env("CONTEXTSTREAM_NO_BROWSER", "1")
+            .env("MCP_HTTP_REQUIRE_AUTH", "true")
+            .env("CONTEXTSTREAM_ALLOW_HEADER_AUTH", "true")
+            .env("MCP_MAX_CONCURRENT_REQUESTS", "64")
+            .args(["http", "--host", "127.0.0.1", "-q", "--port"])
+            .arg(port.to_string())
+            .current_dir(&own)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if local_files {
+            command.env("CONTEXTSTREAM_HTTP_LOCAL_FILES", "allow");
+        }
+        let child = command.spawn().expect("run contextstream-mcp http");
+        let mut server = Self {
+            port,
+            child,
+            _temp: temp,
+        };
+        let started = Instant::now();
+        while server.child.try_wait().expect("the server").is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the server does not answer"
+            );
+            if server.answers(api) {
+                return Some(server);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// Whether it is this server that answers at its port: one that names the
+    /// address of `api`, which no other does. A listener of another test that
+    /// got the port was taken for it, and was gone at the next request.
+    fn answers(&self, api: &str) -> bool {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", self.port)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let asked = write!(
+            stream,
+            "GET /.well-known/oauth-authorization-server HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            self.port
+        );
+        let mut answer = String::new();
+        asked.is_ok() && stream.read_to_string(&mut answer).is_ok() && answer.contains(api)
     }
 
     /// One request of the protocol in which each stands alone, so that no call
@@ -297,4 +329,14 @@ fn a_server_that_may_read_this_machine_goes_by_its_folder() {
     let server = Server::start(&url, true);
     let context = json!({"name": "context", "arguments": {"user_message": "prices"}});
     assert!(!told(&server, &requests, vec![context]).is_empty());
+}
+
+/// Another listener answers at the port: the server ends, and is not taken for
+/// one that runs.
+#[test]
+fn a_server_whose_port_is_taken_did_not_start() {
+    let (url, _) = api();
+    let (other, _) = api();
+    let port = other.rsplit(':').next().and_then(|port| port.parse().ok());
+    assert!(Server::on(port.expect("a port"), &url, false).is_none());
 }

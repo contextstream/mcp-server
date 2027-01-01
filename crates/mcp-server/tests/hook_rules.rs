@@ -102,6 +102,24 @@ impl Home {
             .count()
     }
 
+    /// Until the sender has noted that all entries of `session` were taken. It
+    /// holds the state's lock for that. On a busy machine it can hold it for
+    /// longer than the 50 ms a hook waits, and the hook leaves its entry out.
+    async fn all_sent(&self, session: &str) {
+        let state = self.dir_of(session).join("state.json");
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let state: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+                if state["sent_seq"] == state["seq"] {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("entries wait");
+    }
+
     async fn hook(&self, name: &str, switch: &str, key: &str, mut input: Value) {
         if input["session_id"].is_null() {
             input["session_id"] = json!(SESSION);
@@ -290,6 +308,7 @@ async fn an_entry_waits_no_longer_than_the_server_says_and_no_request_follows_so
         .await;
     arrived(1).await;
     let first = std::time::Instant::now();
+    home.all_sent(SESSION).await;
     for command in ["echo two", "echo three"] {
         home.hook("git-bash-observed", "on", "example-key", ran(command))
             .await;
@@ -298,6 +317,7 @@ async fn an_entry_waits_no_longer_than_the_server_says_and_no_request_follows_so
     arrived(2).await;
     assert!(first.elapsed() > Duration::from_secs(4));
     assert_eq!(sent(), [1, 2]);
+    home.all_sent(SESSION).await;
     // The server is away for a moment: the same process sends it again, at
     // the same pace, and nobody has to ask.
     home.refusals.store(1, Ordering::SeqCst);
@@ -364,7 +384,9 @@ impl Home {
         .await
     }
 
-    /// Turns of `session`, each with a command, until all they left is sent.
+    /// Turns of `session`, each with a command and until what it left is sent
+    /// ([`Self::all_sent`]). A turn whose end was left out looked like one of a
+    /// session that was never cleared.
     async fn turns(&self, session: &str, count: usize) {
         for _ in 0..count {
             for (name, mut input) in [
@@ -384,19 +406,8 @@ impl Home {
                 input["session_id"] = json!(session);
                 self.hook(name, "on", "example-key", input).await;
             }
+            self.all_sent(session).await;
         }
-        let state = self.dir_of(session).join("state.json");
-        timeout(Duration::from_secs(20), async {
-            loop {
-                let state: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
-                if state["sent_seq"] == state["seq"] {
-                    break;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("entries wait");
     }
 
     /// The number of each turn of `session` whose end the server was asked

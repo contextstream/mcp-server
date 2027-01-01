@@ -422,8 +422,7 @@ fn conclude(
         Remote::OutOfCredits => {
             if let Some(program) = missing_program(&command, wrappers) {
                 let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
-                let why = declined_and_not_here(&reason, &program);
-                return not_run(&command, &cwd, why);
+                return not_here(&command, &cwd, &reason, &program, hosted_output_shown);
             }
             write_stderr_line(&out_of_credits_line());
             run_here_timed(&command, &cwd)
@@ -445,12 +444,8 @@ fn conclude(
             // A program it needs that is not installed here would end it with
             // the shell's 127, which reads as a broken build: nothing runs.
             if let Some(program) = missing_program(&command, wrappers) {
-                if hosted_output_shown {
-                    let why = dropped_and_not_here(&declined.reason, &program);
-                    return no_result(&command, &cwd, why);
-                }
-                let why = declined_and_not_here(&declined.reason, &program);
-                return not_run(&command, &cwd, why);
+                let reason = &declined.reason;
+                return not_here(&command, &cwd, reason, &program, hosted_output_shown);
             }
             let stays_here = declined.remember(&command, &cwd, tool);
             let reason = declined.reason;
@@ -525,6 +520,15 @@ fn not_run_line(why: &str) -> String {
 /// The last line of a command that ran remotely, or may have, and has no result, and `why`.
 fn no_result_line(why: &str) -> String {
     format!("contextstream: no result: {why}")
+}
+
+/// End a command that the service gave no usable result of, for `reason`, and that cannot run here:
+/// `program` is not installed. Output of a run there that was `shown` doesn't count.
+fn not_here(command: &str, cwd: &Path, reason: &str, program: &str, shown: bool) -> i32 {
+    match shown {
+        true => no_result(command, cwd, dropped_and_not_here(reason, program)),
+        false => not_run(command, cwd, declined_and_not_here(reason, program)),
+    }
 }
 
 /// Why a command that the service declined, or ended, does not run here either: `program`, which

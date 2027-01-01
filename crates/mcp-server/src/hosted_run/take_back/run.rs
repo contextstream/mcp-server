@@ -53,6 +53,10 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
         can_run_at(at, &root, &store, &line).map_err(|why| cannot_run(&why, at, &root))
     };
     let mut asked_again = false;
+    // Whether the first asking left something that doesn't count: output on the screen. With
+    // `--remote-only`, after which nothing runs here, also a run there that showed none: it may
+    // have begun.
+    let mut before = false;
     loop {
         let mut taking = Taking::new(host.clone(), store.have(), store.held().to_path_buf());
         if !line.no_run {
@@ -73,6 +77,7 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
             Some(&mut taking),
         )
         .await;
+        let wrote = taking.wrote();
         // The folder is let go of before the line runs here: another run in this checkout need
         // not wait for that.
         match taking.verdict(remote, shown) {
@@ -84,15 +89,15 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
                     "contextstream: {why}; asking the service once more"
                 ));
                 asked_again = true;
+                before = wrote || options.remote_only;
             }
             Verdict::Again(why) => {
                 drop(store);
-                return here(format!("{why}, the second time too"), true);
+                return here(format!("{why}, the second time too"), wrote || before);
             }
-            // A run that is asked for once more had begun: what was shown of it doesn't count either.
             Verdict::Here(why, shown) => {
                 drop(store);
-                return here(why, shown || asked_again);
+                return here(why, shown || before);
             }
             Verdict::Failed(status, said, receipt) => {
                 drop(store);
@@ -103,7 +108,7 @@ pub(super) async fn tests_here(tool: Option<String>, command: String, options: R
                 return conclude(
                     Tried {
                         remote,
-                        shown: shown || asked_again,
+                        shown: shown || before,
                         tool: asked,
                     },
                     command.clone(),

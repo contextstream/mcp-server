@@ -3816,49 +3816,112 @@ mod tests_here {
         );
     }
 
-    /// A build there breaks off after output, and the service doesn't make it again: that output doesn't count. Who reads
-    /// only the last line or the receipt is told so too.
+    /// What a build there shows before its stream breaks.
+    const COMPILING: &str = "   Compiling api v0.1.0\n";
+    const NO_CREDITS: &str = "Your account is out of Context Credits for remote checks.";
+
+    /// A stream that breaks, after output or before any.
+    fn broken(shown: bool) -> Vec<Act> {
+        let mut acts = vec![Act::Cut];
+        if shown {
+            acts.insert(0, super::output(COMPILING));
+        }
+        acts
+    }
+
+    fn receipt_of(cli: &super::Cli) -> Value {
+        let receipt = std::fs::read(cli.cache_file("remote-run-receipt-"));
+        serde_json::from_slice(&receipt.unwrap()).unwrap()
+    }
+
+    /// A build there breaks off, and the second asking comes to nothing either. Output that was shown doesn't count: who reads
+    /// only the last line or the receipt is told so too. Where none was shown, the receipt speaks of none; with
+    /// `--remote-only` it is "no result" all the same, because the build may have begun.
     #[tokio::test]
     async fn tests_here_counts_what_the_first_asking_showed_when_the_second_is_refused() {
         let busy = "the repo-1 workspace is busy";
-        for (credit_for, options, why) in [
-            (2, &["--remote-only"][..], busy),
+        let refused = || {
+            vec![json_frame(
+                json!({"type": "result", "ran": false, "exit": 75, "refused": busy}),
+            )]
+        };
+        for (first, second, shown) in [
+            (true, Some(refused()), true),
+            (false, Some(refused()), false),
+            (true, Some(broken(false)), true),
+            (false, Some(broken(true)), true),
+            (false, Some(broken(false)), false),
+            // The account's credits are used up by then.
+            (true, None, true),
+            (false, None, false),
+        ] {
+            let why = match &second {
+                None => NO_CREDITS,
+                Some(acts) if matches!(acts.last(), Some(Act::Cut)) => {
+                    "the remote run gave no result (the stream was cut "
+                }
+                Some(_) => busy,
+            };
+            for options in [&["--remote-only"][..], &[][..]] {
+                let mut checkout = Checkout::new();
+                let credit_for = if second.is_some() { 2 } else { 1 };
+                let scripts = std::iter::once(broken(first)).chain(second.clone());
+                let (worker_url, _) = scripted_worker(scripts.collect()).await;
+                let (api, bodies) = take_api_for(worker_url, true, credit_for).await;
+                checkout.cli.url = api;
+                let output = checkout.run(LINE, options).output().await.unwrap();
+                assert_eq!(bodies.lock().unwrap().len(), 2, "{output:?}");
+                if !options.is_empty() {
+                    assert_no_result(&checkout.cli, &output, "no result", why);
+                    assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+                } else if second.is_some() {
+                    assert_ran_as_typed(&checkout, &output);
+                    let receipt = receipt_of(&checkout.cli);
+                    assert_eq!(receipt["hosted_output_shown"], shown, "{receipt}");
+                } else {
+                    // Without credits no receipt is left: the line before the run here says it.
+                    assert_eq!(output.status.code(), Some(CARGO_HERE), "{output:?}");
+                    assert_eq!(receipts(&checkout.cli), 0);
+                }
+            }
+        }
+    }
+
+    /// The same where the line can't run here either, because there is no cargo.
+    #[tokio::test]
+    async fn tests_here_without_cargo_says_whether_output_was_shown_before_the_credits_were_used_up(
+    ) {
+        for (shown, end) in [
             (
-                1,
-                &["--remote-only"][..],
-                "Your account is out of Context Credits for remote checks.",
+                true,
+                format!("no result: cargo is not installed on this machine, and {NO_CREDITS}"),
             ),
-            (2, &[][..], busy),
+            (
+                false,
+                format!("not run: the service gave no usable result ({NO_CREDITS}"),
+            ),
         ] {
             let mut checkout = Checkout::new();
-            let tree_at = checkout.root();
-            let file = script("api", &tree_at, 3);
-            let pieces = frames_of(EXE, &file, &sha256(&file), 16);
-            let (worker_url, _) = scripted_worker(vec![
-                [
-                    vec![super::output("   Compiling api v0.1.0\n")],
-                    pieces[..3].to_vec(),
-                    vec![Act::Cut],
-                ]
-                .concat(),
-                vec![json_frame(
-                    json!({"type": "result", "ran": false, "exit": 75, "refused": busy}),
-                )],
-            ])
-            .await;
-            let (api, bodies) = take_api_for(worker_url, true, credit_for).await;
+            let (worker_url, _) = scripted_worker(vec![broken(shown)]).await;
+            let (api, bodies) = take_api_for(worker_url, true, 1).await;
             checkout.cli.url = api;
-            let output = checkout.run(LINE, options).output().await.unwrap();
-            assert_eq!(bodies.lock().unwrap().len(), 2, "{output:?}");
-            if options.is_empty() {
-                assert_ran_as_typed(&checkout, &output);
-                let receipt = std::fs::read(checkout.cli.cache_file("remote-run-receipt-"));
-                let receipt: Value = serde_json::from_slice(&receipt.unwrap()).unwrap();
-                assert_eq!(receipt["hosted_output_shown"], true, "{receipt}");
-            } else {
-                assert_no_result(&checkout.cli, &output, "no result", why);
-                assert!(checkout.cargo_calls().is_empty(), "{output:?}");
+            // Git and a shell, and nothing else.
+            let few = tempfile::tempdir().unwrap();
+            for name in ["git", "sh"] {
+                let there = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                    .map(|folder| folder.join(name))
+                    .find(|path| path.is_file())
+                    .unwrap();
+                std::os::unix::fs::symlink(there, few.path().join(name)).unwrap();
             }
+            let mut run = checkout.run(LINE, &[]);
+            let output = run.env("PATH", few.path()).output().await.unwrap();
+            assert_eq!(output.status.code(), Some(75), "{output:?}");
+            assert_eq!(bodies.lock().unwrap().len(), 2, "{output:?}");
+            let last = stderr_lines(&output).pop().unwrap_or_default();
+            assert!(last.starts_with(&format!("contextstream: {end}")), "{last}");
+            let receipt = receipt_of(&checkout.cli);
+            assert_eq!(receipt["hosted_output_shown"], shown, "{receipt}");
         }
     }
 

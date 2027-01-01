@@ -198,6 +198,11 @@ impl<'a> Taking<'a> {
         self.for_nothing.is_none()
     }
 
+    /// Whether output of the call was shown.
+    pub fn wrote(&self) -> bool {
+        self.wrote
+    }
+
     /// What the call came to, `remote` being what `run` made of it and `shown` whether output
     /// was shown before it did not run there.
     pub fn verdict(self, remote: Remote, shown: bool) -> Verdict {

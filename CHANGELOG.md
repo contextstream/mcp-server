@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- **The `check` tool gives the real reason when a check wasn't run remotely.** It began every reason with "the remote machine can't match this one", also when no machine was to blame, for instance because an account was low on credits. It now says that only where the machine lacks something the check needs.
-- **`run` says plainly when a remote run was ended early.** "The host did not stand by the output above" is now "the remote run was ended before it finished, so its output above doesn't count", with the reason after it.
+- **The `check` tool gives the real reason when there is no remote result.** It began every reason with "the remote machine can't match this one", also when no machine was to blame, for instance because an account was low on credits. Now you read the service's own reason, and "the remote machine can't stand in for this one" only where the check needs your machine.
+- **A check that was ended early is no longer called "not run".** The `check` tool says "has no remote result". When `run` has already shown you output, it says "the remote run ended without a result, so its output above doesn't count", with the reason after it.
+- **The line before a remote run's output no longer promises a run on your machine.** It said "without a result it runs here", but when the connection breaks after output, nothing runs again. It now says that a later line tells you if the output doesn't count.
+- **A check isn't kept on your machine for a day because the service didn't take one call.** Only a reason that lies in the command or in your checkout does that.
 
 ## 1.0.233
 

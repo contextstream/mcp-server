@@ -205,6 +205,11 @@ pub fn declined_reason(frame: &Value) -> Option<String> {
     {
         return None;
     }
+    words_of(frame)
+}
+
+/// The words a result gives for having no outcome.
+fn words_of(frame: &Value) -> Option<String> {
     ["refused", "reason"].into_iter().find_map(|key| {
         frame
             .get(key)
@@ -213,22 +218,35 @@ pub fn declined_reason(frame: &Value) -> Option<String> {
     })
 }
 
+/// What is said of a run that a machine could not make for a fault of its own
+/// (exit 70: its store, or git there, failed): nobody declined the command.
+pub fn fault_there(frame: &Value) -> Option<String> {
+    if frame.get("ran").and_then(Value::as_bool) == Some(true)
+        || frame.get("exit").and_then(Value::as_i64) != Some(70)
+    {
+        return None;
+    }
+    let fault = "the remote machine had a fault of its own";
+    Some(words_of(frame).map_or(fault.to_string(), |words| format!("{fault} ({words})")))
+}
+
 /// Whether the service itself gave this result, and no machine: it turned the
-/// call down, or ended the run before it was over. It then names `gateway` as
-/// its host, where a machine's result names the machine.
+/// call down, ended the run, or could not reach the machine any more. It then
+/// names `gateway` as its host, where a machine's result names the machine.
 pub fn from_the_service_itself(frame: &Value) -> bool {
     frame.get("host").and_then(Value::as_str) == Some("gateway")
 }
 
 /// Whether a result that did not run was refused for the command itself, so
 /// that asking again soon gets the same answer: the gateway does not run the
-/// command as written (exit 2), or the refusal's class is `repo` (the tree or
-/// the command stood in the way). A busy machine, no machine to be had, the
-/// host's own trouble (class `host`) or any other refusal is for now only.
+/// command as written (`command_not_run`), or the refusal's class is `repo`
+/// (the tree or the command stood in the way). A busy machine, no machine to
+/// be had, the host's own trouble (class `host`), a call whose token or ticket
+/// was not taken (it has exit 2 too) or any other refusal is for now only.
 pub fn refused_for_the_command(frame: &Value) -> bool {
+    let says = |key: &str, word: &str| frame.get(key).and_then(Value::as_str) == Some(word);
     frame.get("ran").and_then(Value::as_bool) != Some(true)
-        && (frame.get("exit").and_then(Value::as_i64) == Some(2)
-            || frame.get("refused_class").and_then(Value::as_str) == Some("repo"))
+        && (says("refused_code", "command_not_run") || says("refused_class", "repo"))
 }
 
 /// Whether a run that its host does not stand by would end the same way the next time: `cause` (the
@@ -277,11 +295,21 @@ fn display_line(value: &str, most: usize) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Explain the decline where the caller already says the command runs locally.
+/// A reason without its last clause where that one only says that the command
+/// now runs in the session ("..., so this check runs in the session", "...;
+/// the session runs it itself"). The caller says where it runs, if it does:
+/// with `--remote-only` it runs nowhere.
 pub fn decline_explanation(reason: &str) -> &str {
-    reason
-        .strip_suffix(", so it runs in the session")
-        .filter(|text| !text.is_empty())
+    [", so ", "; "]
+        .into_iter()
+        .filter_map(|joint| reason.rsplit_once(joint))
+        .filter(|(text, last)| {
+            !text.is_empty()
+                && (last.ends_with(" runs in the session")
+                    || matches!(*last, "the session runs it" | "the session runs it itself"))
+        })
+        .map(|(text, _)| text)
+        .max_by_key(|text| text.len())
         .unwrap_or(reason)
 }
 

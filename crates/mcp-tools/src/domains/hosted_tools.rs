@@ -2616,7 +2616,13 @@ where
                 not_run => not_run,
             }
         }
-        Err(failure) => Streamed::NotRun(not_run(name, call.command, call.cwd, &failure.words())),
+        // Its stream ended, or never began: whether the run there did is not known.
+        Err(failure) => Streamed::NotRun(without_remote_result(
+            name,
+            call.command,
+            call.cwd,
+            &failure.words(),
+        )),
     };
     (streamed, unmade)
 }
@@ -2625,6 +2631,9 @@ where
 /// did not run the command.
 fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
     if frame.get("ran").and_then(Value::as_bool) != Some(true) {
+        if let Some(fault) = frames::fault_there(frame) {
+            return Streamed::NotRun(without_remote_result(name, command, cwd, &fault));
+        }
         let Some(reason) = frames::declined_reason(frame) else {
             return Streamed::NotRun(not_run(
                 name,
@@ -2635,20 +2644,24 @@ fn interpret(name: &str, command: &str, cwd: &str, frame: &Value) -> Streamed {
         };
         let explanation = frames::decline_explanation(&reason);
         let class = frame.get("refused_class").and_then(Value::as_str);
-        let why = if frame.get("exit").and_then(Value::as_i64) == Some(2) {
-            // The gateway refuses the command as written.
-            format!("the service declined to run it ({explanation})")
-        } else if frames::from_the_service_itself(frame) {
-            // No machine is to blame, such as for an account that is low on credits: the reason says it all.
-            explanation.to_string()
-        } else if matches!(class, Some("repo" | "session")) {
-            // The tree or the session needs what the machine does not have.
-            format!("the remote machine can't match this one ({explanation})")
+        let mut result = if frame.get("exit").and_then(Value::as_i64) == Some(2) {
+            // The command is not taken as written, or its call is not: nothing of it ran.
+            let why = format!("the service declined to run it ({explanation})");
+            not_run(name, command, cwd, &why)
         } else {
-            // The machine's own trouble: it is busy, or short of memory or disk.
-            format!("the remote machine gave no result ({explanation})")
+            // The run may have begun and been ended, which a result does not say: only that it has none.
+            let why = if frames::from_the_service_itself(frame) {
+                // No machine is to blame, such as for an account that is low on credits: the reason says it all.
+                explanation.to_string()
+            } else if matches!(class, Some("repo" | "session")) {
+                // The check needs this machine: its files, its tools, or the files that the run itself writes.
+                format!("the remote machine can't stand in for this one ({explanation})")
+            } else {
+                // The machine's own trouble, such as too little memory or disk, or a cause it does not class.
+                format!("the remote machine gave none ({explanation})")
+            };
+            without_remote_result(name, command, cwd, &why)
         };
-        let mut result = not_run(name, command, cwd, &why);
         if let Some(Value::Object(fields)) = &mut result.structured_content {
             fields.insert("declined_reason".into(), Value::String(reason));
             if frame.get("refused_code").is_some()
@@ -2778,13 +2791,33 @@ fn no_result(name: &str, command: &str, cwd: &str) -> ToolResult {
 
 /// The caller is told that the call was not run remotely and what to do instead.
 fn not_run(name: &str, command: &str, cwd: &str, reason: &str) -> ToolResult {
+    run_it_here(
+        &format!("{name} was not run remotely"),
+        command,
+        cwd,
+        reason,
+    )
+}
+
+/// The caller is told that the call has no result from there and what to do instead, where a run may have begun: one
+/// that the service ended for want of credits read "was not run remotely".
+fn without_remote_result(name: &str, command: &str, cwd: &str, reason: &str) -> ToolResult {
+    run_it_here(
+        &format!("{name} has no remote result"),
+        command,
+        cwd,
+        reason,
+    )
+}
+
+fn run_it_here(what: &str, command: &str, cwd: &str, reason: &str) -> ToolResult {
     let place = if cwd.is_empty() {
         String::new()
     } else {
         format!(" (from the folder {cwd})")
     };
     no_outcome(format!(
-        "{name} was not run remotely: {reason}. Run it yourself: {command}{place}"
+        "{what}: {reason}. Run it yourself: {command}{place}"
     ))
 }
 

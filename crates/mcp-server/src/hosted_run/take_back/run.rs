@@ -214,7 +214,7 @@ fn run_taken(
         return if options.remote_only {
             remote_only_end(&not_run_line(&why))
         } else {
-            not_run(command, cwd, why, true)
+            not_run(command, cwd, why)
         };
     }
     let bound_at = if runs.is_empty() || bound::resolves_to(&taken.tree_at, root) {

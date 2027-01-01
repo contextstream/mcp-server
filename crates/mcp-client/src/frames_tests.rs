@@ -648,6 +648,98 @@ fn declined_reasons_use_the_workers_explanation_for_exit_75() {
     }
 }
 
+/// Only ", so it runs in the session" was left out. A machine has more ways to say it, and with `--remote-only` the
+/// command runs nowhere.
+#[test]
+fn an_ending_that_says_where_the_command_runs_is_left_out() {
+    for (reason, ending) in [
+        (
+            "under 12 GB free on the host",
+            ", so it runs in the session",
+        ),
+        (
+            "bun.lock is from a newer bun",
+            ", so this runs in the session",
+        ),
+        (
+            "the worker did not take the call",
+            ", so the check runs in the session",
+        ),
+        (
+            "Node 20.11.1 is not there yet; it is being fetched",
+            ", so this check runs in the session",
+        ),
+        (
+            "those tests need a network of their own",
+            ", so this one runs in the session",
+        ),
+        (
+            "the browser suite has no browser there",
+            ", so the suite runs in the session",
+        ),
+        (
+            "devEngines.runtime is not understood",
+            ", so a Playwright suite runs in the session",
+        ),
+        (
+            "command not found on the check host (exit 127)",
+            "; the session runs it itself",
+        ),
+        (
+            "a command with a pipe reads differently in bash",
+            "; it runs in the session",
+        ),
+        (
+            "so much is open, so little is known",
+            ", so it runs in the session",
+        ),
+    ] {
+        let whole = format!("{reason}{ending}");
+        assert_eq!(decline_explanation(&whole), reason, "{whole}");
+        assert_eq!(decline_explanation(reason), reason);
+    }
+    // What is no such ending stays, and a reason is never left empty.
+    for whole in [
+        "the session runs Node 26 and this host runs Node 22",
+        "the session runs as root: needs passwordless sudo here",
+        "no Node 26 on the check host; the session runs its own",
+        "the run writes files, so its writes would stay in the session's own checkout",
+        "checks that began earlier need the account's remaining credits; add credits at https://example.test/billing",
+        ", so it runs in the session",
+        "; the session runs it itself",
+        "it runs in the session",
+        "",
+    ] {
+        assert_eq!(decline_explanation(whole), whole);
+    }
+}
+
+/// Exit 70 read "the service declined to run it", and not why: a machine's own fault is no refusal.
+#[test]
+fn a_fault_of_a_machine_is_said_as_one() {
+    let fault = "the remote machine had a fault of its own";
+    let words = "git fetch failed: the store is not there";
+    for (frame, said) in [
+        (
+            json!({"ran": false, "exit": 70, "refused": words}),
+            Some(format!("{fault} ({words})")),
+        ),
+        (
+            json!({"exit": 70, "reason": words}),
+            Some(format!("{fault} ({words})")),
+        ),
+        (json!({"ran": false, "exit": 70}), Some(fault.to_string())),
+        (json!({"ran": true, "exit": 70, "refused": words}), None),
+        (json!({"ran": false, "exit": 75, "refused": words}), None),
+        (json!({"ran": false, "exit": 2, "refused": words}), None),
+        (json!({"ran": false}), None),
+    ] {
+        assert_eq!(fault_there(&frame), said, "{frame}");
+        assert!(said.is_none() || declined_reason(&frame).is_none());
+        assert!(!refused_for_the_command(&frame));
+    }
+}
+
 /// The gateway's refusal of a command's shape (exit 2) said only "the service
 /// declined to run it": its own words are the reason, as for exit 75.
 #[test]
@@ -684,12 +776,13 @@ fn only_a_result_with_the_gateway_as_its_host_is_the_services_own() {
     assert!(!from_the_service_itself(&json!({"ran": false, "exit": 75})));
 }
 
-/// Only a refusal about the command itself is given again on the next call: exit 2, or class `repo`.
+/// Only a refusal about the command itself is given again on the next call: its shape (`command_not_run`), or class
+/// `repo`. Exit 2 alone kept a command on this machine for a day, also where only its call was not taken.
 #[test]
 fn a_refusal_is_for_the_command_only_for_its_shape_or_its_tree() {
     for frame in [
-        json!({"ran": false, "exit": 2, "refused": "this gateway does not run that command"}),
-        json!({"ran": false, "exit": 2}),
+        json!({"ran": false, "exit": 2, "refused": "this gateway does not run that command",
+            "refused_class": "host", "refused_code": "command_not_run"}),
         json!({"ran": false, "exit": 75, "refused_class": "repo", "refused_code": "run_wrote_tree"}),
         json!({"ran": false, "exit": 75, "refused_class": "repo", "refused_code": "command_missing"}),
     ] {
@@ -697,6 +790,10 @@ fn a_refusal_is_for_the_command_only_for_its_shape_or_its_tree() {
     }
     for frame in [
         json!({"ran": false, "exit": 75, "refused": "the repo-fddfdca1 workspace is busy"}),
+        json!({"ran": false, "exit": 2, "refused": "the call token is not valid",
+            "refused_class": "host", "refused_code": "gateway_refusal"}),
+        json!({"ran": false, "exit": 2, "refused": "the ticket is not current"}),
+        json!({"ran": false, "exit": 2}),
         json!({"ran": false, "exit": 75, "refused_class": "host", "refused_code": "host_disk"}),
         json!({"ran": false, "exit": 75, "refused_class": "session", "refused": "Node 26 here"}),
         json!({"ran": false, "exit": 75}),

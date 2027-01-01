@@ -575,7 +575,7 @@ async fn another_client_is_served_as_before_while_there_is_one_checkout() {
 /// `Server::call` looks for the fields, which only a program gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agents_model_reads_the_output_and_a_program_gets_the_fields_too() {
-    let why = "check was not run remotely: the remote machine can't match this one (the session runs Node 26 and this host runs Node 22). Run it yourself: npm run elsewhere";
+    let why = "check has no remote result: the remote machine can't stand in for this one (the session runs Node 26 and this host runs Node 22). Run it yourself: npm run elsewhere";
     for (client, stateless) in [
         ("claude-code", false),
         ("claude-code", true),

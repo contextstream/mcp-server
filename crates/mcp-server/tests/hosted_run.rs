@@ -425,14 +425,14 @@ async fn remote_only_ends_with_78_where_the_service_has_no_result_and_runs_nothi
         // What is said before the output does not promise a run here.
         let promised = stderr_lines(&ran)
             .iter()
-            .any(|line| line.contains("it runs here"));
+            .any(|line| line.contains("runs here"));
         assert!(!promised, "{ran:?}");
     }
 }
 
-/// What a person and an agent read when an account is low on credits, word for word: of a run that the service ended
-/// before it was over, of one it did not start because others need the credits that are left, and of one that the rest is
-/// too little for. `check` of the MCP server has its own test (`the_remote_machine_is_blamed_only_for_what_it_said_itself`).
+/// What a person and an agent read when an account is low on credits, word for word: of a run that the service ended, of
+/// one it did not start because others need the credits that are left, and of one that the rest is too little for. `check`
+/// of the MCP server has its own test (`the_remote_machine_is_blamed_only_for_what_it_said_itself`).
 #[tokio::test]
 async fn a_check_without_credits_says_so_plainly_wherever_it_is_read() {
     let credits = "add credits at https://contextstream.io/account/billing";
@@ -443,7 +443,7 @@ async fn a_check_without_credits_says_so_plainly_wherever_it_is_read() {
         "the account has too few credits left to start a check; {credits} to run it remotely"
     );
     let ended = format!(
-        "the remote run was ended before it finished, so its output above doesn't count: {needed}"
+        "the remote run ended without a result, so its output above doesn't count: {needed}"
     );
     let path = std::env::var_os("PATH").unwrap();
     for (shown, code, reason, why) in [
@@ -2448,8 +2448,9 @@ async fn what_run_says_of_the_next_call_is_what_it_does() {
 /// next call would end with the shell's 127, which reads as a broken build.
 #[tokio::test]
 async fn a_command_that_lacks_a_program_here_is_never_kept_here() {
-    let refused = json!({"type": "result", "ran": false, "exit": 2,
-        "refused": "this gateway does not run that command"});
+    let refused = json!({"type": "result", "ran": false, "exit": 2, "host": "gateway",
+        "refused": "this gateway does not run that command",
+        "refused_code": "command_not_run", "refused_class": "host"});
     // The one that is missing may stand behind another that is here.
     let first_missing = "true && no-such-program-for-this-test";
     let later_missing = "sh -c true && no-such-program-for-this-test";
@@ -2541,8 +2542,9 @@ async fn a_run_that_did_not_count_changes_nothing_for_whoever_wants_it_there() {
     }
 
     // A refusal about the command itself, without a run, says the same of the next call.
-    let refused = json!({"type": "result", "ran": false, "exit": 2,
-        "refused": "this gateway does not run that command"});
+    let refused = json!({"type": "result", "ran": false, "exit": 2, "host": "gateway",
+        "refused": "this gateway does not run that command",
+        "refused_code": "command_not_run", "refused_class": "host"});
     let (worker_url, _) = scripted_worker(vec![vec![json_frame(refused)]]).await;
     let (api, sent) = queue_api(worker_url).await;
     let cli = Cli::new(api);
@@ -2822,6 +2824,125 @@ async fn hosted_run_joins_a_run_whose_stream_was_cut_and_shows_its_output_once_i
     assert_eq!(opened[1].hello["have"], json!(holds));
 }
 
+/// The line before a run's output promises that a later one says so where it doesn't count. It promised a run here "without
+/// a result", and where the stream breaks after output nothing runs here.
+#[tokio::test]
+async fn a_later_line_says_so_exactly_where_the_output_does_not_count() {
+    enum Then {
+        Counts,
+        RunsHere,
+        NobodyKnows,
+    }
+    use Then::*;
+    let no_outcome = |more: Value| {
+        let mut frame = json!({"type": "result", "ran": false, "exit": 75});
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json_frame(frame)
+    };
+    for (end, then) in [
+        (
+            json_frame(json!({"type": "result", "ran": true, "exit": 3})),
+            Counts,
+        ),
+        (
+            no_outcome(json!({"refused_code": "run_wrote_tree"})),
+            RunsHere,
+        ),
+        (
+            no_outcome(
+                json!({"host": "gateway", "refused": "the call passed its deadline (600 s)"}),
+            ),
+            RunsHere,
+        ),
+        (
+            no_outcome(json!({"exit": 70, "refused": "git fetch failed"})),
+            RunsHere,
+        ),
+        (Act::Cut, NobodyKnows),
+        (
+            json_frame(json!({"type": "result", "ran": true, "exit": null})),
+            NobodyKnows,
+        ),
+    ] {
+        let (worker_url, _) =
+            scripted_worker(vec![vec![accepted(), output("remote-output"), end]]).await;
+        let (api, _) = calls_api(worker_url).await;
+        let ended = Cli::new(api).run(&[]).output().await.unwrap();
+        let lines = stderr_lines(&ended);
+        assert_eq!(lines[0], MARK);
+        let (later, status, printed) = match then {
+            Counts => (None, 3, "remote-output"),
+            RunsHere => (
+                Some("output above doesn't count"),
+                7,
+                "remote-outputlocal-output",
+            ),
+            NobodyKnows => (
+                Some("the remote run ended without a result ("),
+                1,
+                "remote-output",
+            ),
+        };
+        for words in [
+            "output above doesn't count",
+            "the remote run ended without a result (",
+        ] {
+            let said = lines[1..]
+                .iter()
+                .filter(|line| line.contains(words))
+                .count();
+            assert_eq!(
+                said,
+                usize::from(later == Some(words)),
+                "{words}: {lines:?}"
+            );
+        }
+        assert_eq!(ended.status.code(), Some(status), "{lines:?}");
+        assert_eq!(String::from_utf8_lossy(&ended.stdout), printed, "{lines:?}");
+    }
+}
+
+/// Output of a run there was shown and dropped, and the command can't run here: it read "not run", with the output above it.
+#[tokio::test]
+async fn a_run_that_was_dropped_has_no_result_where_its_program_is_not_installed() {
+    let command = "no-such-program-here --version";
+    let ended = json!({"type": "result", "ran": false, "exit": 75, "host": "gateway",
+        "refused": "the call passed its deadline (600 s)"});
+    for (shown, last) in [
+        (
+            true,
+            "contextstream: no result: no-such-program-here is not installed on this machine, and the remote run ended without a result, so its output above doesn't count: the call passed its deadline (600 s)",
+        ),
+        (
+            false,
+            "contextstream: not run: the service gave no result (the call passed its deadline (600 s)), and no-such-program-here is not installed on this machine",
+        ),
+    ] {
+        let acts = match shown {
+            true => vec![accepted(), output("remote-output"), json_frame(ended.clone())],
+            false => vec![accepted(), json_frame(ended.clone())],
+        };
+        let (worker_url, _) = scripted_worker(vec![acts]).await;
+        let (api, _) = calls_api(worker_url).await;
+        let cli = Cli::new(api);
+        let output = cli
+            .run_command(&["--tool", "check"], command)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(75), "{output:?}");
+        let lines = stderr_lines(&output);
+        assert_eq!(lines.last().map(String::as_str), Some(last));
+        let receipt: Value =
+            serde_json::from_slice(&std::fs::read(cli.cache_file("remote-run-receipt-")).unwrap())
+                .unwrap();
+        assert_eq!(receipt["hosted_output_shown"], shown, "{receipt}");
+    }
+}
+
 #[tokio::test]
 async fn hosted_run_says_why_a_run_ended_without_a_result() {
     // A worker that keeps runs, and no longer has this one when the call comes back: it
@@ -3010,7 +3131,7 @@ async fn a_signal_while_the_command_runs_here_ends_the_process_at_once_as_before
 // ---- What the service says for the person is shown; what it says to this client is not --------
 
 /// The line before the first byte of a run's output.
-const MARK: &str = "contextstream: running remotely on MachineStream (output as it prints; without a result it runs here)";
+const MARK: &str = "contextstream: running remotely on MachineStream (output as it prints; a later line says so if it doesn't count)";
 
 /// An `info` frame that is only its text: the service's word for the person.
 fn info(text: &str) -> Act {

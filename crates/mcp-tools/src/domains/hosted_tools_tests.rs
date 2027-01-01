@@ -1361,7 +1361,7 @@ async fn a_declined_run_includes_the_workers_reason_in_text_and_structured_conte
     assert!(result.is_error);
     assert_eq!(
         text_of(&result),
-        ["check was not run remotely: the remote machine can't match this one (the session runs Node 26 and this host runs Node 22 or 24 or 20). Run it yourself: npx tsc --noEmit"]
+        ["check has no remote result: the remote machine can't stand in for this one (the session runs Node 26 and this host runs Node 22 or 24 or 20). Run it yourself: npx tsc --noEmit"]
     );
     assert_eq!(
         beside_why(&result),
@@ -1400,6 +1400,11 @@ async fn a_service_that_cannot_be_reached_or_ends_early_is_handed_back_the_same_
         .expect("the call ends");
         assert!(result.is_error);
         let message = text_of(&result).join(" ");
+        // Nobody here knows whether the run there began: it isn't said to have been left out.
+        assert!(
+            message.starts_with("check has no remote result: "),
+            "{message}"
+        );
         assert!(message.contains(expect), "{message}");
         assert!(
             message.contains("Run it yourself: run the thing"),
@@ -2398,10 +2403,12 @@ fn interpret_gives_the_gateways_reason_for_a_command_it_does_not_run() {
     assert_eq!(beside_why(&result), json!({"declined_reason": reason}));
 }
 
-/// What an agent reads of a check that was not run remotely, word for word. "The remote machine can't match this one" stood
-/// before every reason, also where no machine was to blame.
+/// What an agent reads of a check without a remote result, word for word. "Was not run remotely: the remote machine can't
+/// match this one" stood before every reason, also where no machine was to blame and where the run had begun.
 #[test]
 fn the_remote_machine_is_blamed_only_for_what_it_said_itself() {
+    const NOT_RUN: &str = "was not run remotely";
+    const NO_RESULT: &str = "has no remote result";
     let credits = "add credits at https://contextstream.io/account/billing";
     let needed = format!(
         "checks that began earlier need the account's remaining credits; {credits} or start it again when they are done"
@@ -2410,38 +2417,44 @@ fn the_remote_machine_is_blamed_only_for_what_it_said_itself() {
         "the account has too few credits left to start a check; {credits} to run it remotely"
     );
     // (who gave the result, its exit, class and code), its reason, and what is said of it
-    for (host, exit, class, code, reason, said) in [
-        (Some("gateway"), 75, Some("host"), "credits_held", needed.as_str(), needed.as_str()),
-        (Some("gateway"), 75, Some("host"), "credits_ran_out", &few, &few),
+    for (host, exit, class, code, reason, what, said) in [
+        // Of a run that it ended the service says the same as of one that it did not start.
+        (Some("gateway"), 75, Some("host"), "credits_held", needed.as_str(), NO_RESULT, needed.as_str()),
+        (Some("gateway"), 75, Some("host"), "credits_ran_out", &few, NO_RESULT, &few),
         (
             Some("gateway"), 75, Some("host"), "deadline_exceeded",
             "the call passed its deadline (600 s)",
-            "the call passed its deadline (600 s)",
+            NO_RESULT, "the call passed its deadline (600 s)",
         ),
         (
             Some("gateway"), 2, Some("host"), "command_not_run",
             "this gateway does not run that command",
-            "the service declined to run it (this gateway does not run that command)",
+            NOT_RUN, "the service declined to run it (this gateway does not run that command)",
+        ),
+        (
+            Some("mc-0123456789ab"), 2, None, "",
+            "the ticket is not current",
+            NOT_RUN, "the service declined to run it (the ticket is not current)",
         ),
         (
             Some("mc-0123456789ab"), 75, Some("session"), "node_version_mismatch",
             "the session runs Node 26 and this host runs Node 22, so it runs in the session",
-            "the remote machine can't match this one (the session runs Node 26 and this host runs Node 22)",
+            NO_RESULT, "the remote machine can't stand in for this one (the session runs Node 26 and this host runs Node 22)",
         ),
         (
-            Some("mc-0123456789ab"), 75, Some("repo"), "service_needed",
-            "the run needs a service at localhost:5432, so it runs in the session",
-            "the remote machine can't match this one (the run needs a service at localhost:5432)",
+            Some("mc-0123456789ab"), 75, Some("repo"), "run_wrote_tree",
+            "the run changed 0 tracked and created 2 new files, which only the session's own run would keep",
+            NO_RESULT, "the remote machine can't stand in for this one (the run changed 0 tracked and created 2 new files, which only the session's own run would keep)",
         ),
         (
             Some("mc-0123456789ab"), 75, Some("host"), "disk_low",
-            "under 12 GB free on the host, so it runs in the session",
-            "the remote machine gave no result (under 12 GB free on the host)",
+            "under 12 GB free on the host, so this check runs in the session",
+            NO_RESULT, "the remote machine gave none (under 12 GB free on the host)",
         ),
         (
             None, 75, None, "busy",
             "the workspace is busy",
-            "the remote machine gave no result (the workspace is busy)",
+            NO_RESULT, "the remote machine gave none (the workspace is busy)",
         ),
     ] {
         let mut frame = json!({"type": "result", "ran": false, "exit": exit, "refused": reason, "refused_code": code});
@@ -2453,10 +2466,20 @@ fn the_remote_machine_is_blamed_only_for_what_it_said_itself() {
         let Streamed::NotRun(result) = interpret("check", "npm test", "", &frame) else {
             panic!("it did not run: {frame}");
         };
-        let whole = format!("check was not run remotely: {said}. Run it yourself: npm test");
+        let whole = format!("check {what}: {said}. Run it yourself: npm test");
         assert_eq!(text_of(&result), [whole], "{frame}");
         assert_eq!(beside_why(&result)["declined_reason"], reason);
     }
+    // A fault of the machine's own is no refusal.
+    let fault = json!({"type": "result", "ran": false, "exit": 70, "host": "mc-0123456789ab",
+        "refused": "git fetch failed: the store is not there"});
+    let Streamed::NotRun(result) = interpret("check", "npm test", "web", &fault) else {
+        panic!("it has no result: {fault}");
+    };
+    assert_eq!(
+        text_of(&result),
+        ["check has no remote result: the remote machine had a fault of its own (git fetch failed: the store is not there). Run it yourself: npm test (from the folder web)"]
+    );
 }
 
 /// A result that says the command ran, and not how it ended, was reported as "exited with status 0": a pass nobody saw.

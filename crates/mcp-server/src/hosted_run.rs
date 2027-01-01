@@ -95,8 +95,11 @@ pub struct RemoteRunReceipt {
     /// service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept_here: bool,
-    /// Set when the command ran nowhere: the service did not run it and a
-    /// program it needs is not installed here. Its exit is [`NOT_RUN_EXIT`].
+    /// Set when the command has no result and did not run here: the service
+    /// gave none and a program it needs is not installed here, or the tests
+    /// that were built there need a library that is not. Its exit is
+    /// [`NOT_RUN_EXIT`]. With `hosted_output_shown` a run there had begun and
+    /// was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_run_because: Option<String>,
     /// What a remote run made that is there and not here
@@ -420,7 +423,7 @@ fn conclude(
             if let Some(program) = missing_program(&command, wrappers) {
                 let reason = format!("{CREDIT_MESSAGE} {ADD_CREDITS}");
                 let why = declined_and_not_here(&reason, &program);
-                return not_run(&command, &cwd, why, false);
+                return not_run(&command, &cwd, why);
             }
             write_stderr_line(&out_of_credits_line());
             run_here_timed(&command, &cwd)
@@ -442,8 +445,12 @@ fn conclude(
             // A program it needs that is not installed here would end it with
             // the shell's 127, which reads as a broken build: nothing runs.
             if let Some(program) = missing_program(&command, wrappers) {
+                if hosted_output_shown {
+                    let why = dropped_and_not_here(&declined.reason, &program);
+                    return no_result(&command, &cwd, why);
+                }
                 let why = declined_and_not_here(&declined.reason, &program);
-                return not_run(&command, &cwd, why, hosted_output_shown);
+                return not_run(&command, &cwd, why);
             }
             let stays_here = declined.remember(&command, &cwd, tool);
             let reason = declined.reason;
@@ -475,9 +482,9 @@ fn instead_line(reason: &str, stays_here: bool) -> String {
 }
 
 /// The last line of `--remote-only` where the service gave no result of the command's own; `None`
-/// for the command's own end there and for a signal. It says "not run" where nothing is known to
-/// have run, and "no result" where a run had begun: its output was shown (`shown`) and then
-/// dropped, or its stream ended before a result.
+/// for the command's own end there and for a signal. It says "not run" where no run is known to
+/// have printed anything or to have finished, and "no result" where one had begun: its output was
+/// shown (`shown`) and then dropped, or its stream ended before a result.
 fn without_result(remote: &Remote, shown: bool) -> Option<String> {
     let no_result = |why: &str| format!("contextstream: no result: {}", kept_off(why));
     Some(match remote {
@@ -513,26 +520,44 @@ fn not_run_line(why: &str) -> String {
     format!("contextstream: not run: {why}")
 }
 
-/// Why a command the service declined does not run here either: `program`, which it needs, is
-/// not installed here.
+/// Why a command that the service declined, or ended, does not run here either: `program`, which
+/// it needs, is not installed here.
 fn declined_and_not_here(reason: &str, program: &str) -> String {
-    format!("the service declined it ({reason}), and {program} is not installed on this machine")
+    format!("the service gave no result ({reason}), and {program} is not installed on this machine")
 }
 
-/// End a command that ran nowhere, saying `why`. Nothing is remembered for its routing.
-fn not_run(command: &str, cwd: &Path, why: String, hosted_output_shown: bool) -> i32 {
-    write_stderr_line(&not_run_line(&why));
-    write_remote_receipt(&not_run_receipt(command, cwd, why, hosted_output_shown));
+/// The same where output of a run there was shown and dropped. The reason comes last, since it can
+/// end with what to do.
+fn dropped_and_not_here(reason: &str, program: &str) -> String {
+    format!("{program} is not installed on this machine, and {reason}")
+}
+
+/// End a command whose run there was dropped and that cannot run here, saying `why`. As in
+/// [`not_run`] nothing is remembered.
+fn no_result(command: &str, cwd: &Path, why: String) -> i32 {
+    write_stderr_line(&format!("contextstream: no result: {why}"));
+    write_remote_receipt(&no_result_receipt(command, cwd, why));
     NOT_RUN_EXIT
 }
 
-/// The receipt of a command that ran nowhere, and `why`.
-fn not_run_receipt(
-    command: &str,
-    cwd: &Path,
-    why: String,
-    hosted_output_shown: bool,
-) -> RemoteRunReceipt {
+/// The receipt of a command without a result whose output from there was shown, and `why`.
+fn no_result_receipt(command: &str, cwd: &Path, why: String) -> RemoteRunReceipt {
+    RemoteRunReceipt {
+        line: format!("[no result: {why}; exit {NOT_RUN_EXIT}]"),
+        hosted_output_shown: true,
+        ..not_run_receipt(command, cwd, why)
+    }
+}
+
+/// End a command that did not run, saying `why`. Nothing is remembered for its routing.
+fn not_run(command: &str, cwd: &Path, why: String) -> i32 {
+    write_stderr_line(&not_run_line(&why));
+    write_remote_receipt(&not_run_receipt(command, cwd, why));
+    NOT_RUN_EXIT
+}
+
+/// The receipt of a command that did not run, and `why`.
+fn not_run_receipt(command: &str, cwd: &Path, why: String) -> RemoteRunReceipt {
     RemoteRunReceipt {
         written_at_ms: now_unix_ms(),
         cwd: cwd.to_string_lossy().to_string(),
@@ -543,7 +568,7 @@ fn not_run_receipt(
         cached: false,
         line: format!("[not run: {why}; exit {NOT_RUN_EXIT}]"),
         ran_here_because: None,
-        hosted_output_shown,
+        hosted_output_shown: false,
         kept_here: false,
         not_run_because: Some(why),
         stays_there: None,
@@ -1175,22 +1200,28 @@ fn switched_off(command: &str) -> Option<String> {
 /// rejects the result, `outcome` explains the fallback after the streamed output.
 const DELIVERY: Delivery = Delivery::Streamed;
 
-/// The line said on stderr before the first byte of the run's output, when it is shown as it prints: also what
-/// follows output that is not the result, which is a run here or, with `--remote-only`, an end with 78.
+/// The line said on stderr before the first byte of the run's output, when it is shown as it prints: also that the output
+/// may turn out not to count, which a later line then says. It promises no run here. One follows where the run was dropped
+/// ([`output_dropped`]) and its programs are installed here, and none where its stream broke ([`broken_line`], exit 1).
+/// With `--remote-only` each of them ends with 78.
 fn output_mark(delivery: Delivery, remote_only: bool) -> Option<&'static str> {
     (delivery == Delivery::Streamed).then_some(if remote_only {
         "contextstream: running remotely on MachineStream (output as it prints; without a result this ends with 78)"
     } else {
-        "contextstream: running remotely on MachineStream (output as it prints; without a result it runs here)"
+        "contextstream: running remotely on MachineStream (output as it prints; a later line says so if it doesn't count)"
     })
 }
 
-/// What is said of a run without a result whose output was already shown. Where the service itself ended it, such as for
-/// want of credits, it was not over; a machine's own word can come after the command's end too.
+/// What is said of a run without a result whose output was already shown. Where the service itself says so, such as for an
+/// account that is low on credits or for a machine it can't reach any more, none came; a machine gives its word after
+/// the command's end too, and does not stand by what it printed.
 fn output_dropped(frame: &Value) -> String {
     let reason = refusal_reason(frame);
+    let reason = frames::decline_explanation(&reason);
     if frames::from_the_service_itself(frame) {
-        format!("the remote run was ended before it finished, so its output above doesn't count: {reason}")
+        format!(
+            "the remote run ended without a result, so its output above doesn't count: {reason}"
+        )
     } else {
         format!("the remote run's output above doesn't count: {reason}")
     }
@@ -1370,6 +1401,7 @@ fn outcome(result: Result<Value, NoResult>, wrote: bool) -> Remote {
         Ok(frame) => Remote::Here(Declined::of_frame(
             frames::declined_reason(&frame)
                 .map(|reason| frames::decline_explanation(&reason).to_string())
+                .or_else(|| frames::fault_there(&frame))
                 .unwrap_or_else(|| "the service declined to run it".to_string()),
             &frame,
         )),
@@ -1715,7 +1747,11 @@ fn take_shell_word(input: &str) -> Option<(String, &str)> {
 /// (shown outside collapsed Bash output).
 pub(crate) fn format_user_notice(receipt: &RemoteRunReceipt) -> String {
     if let Some(why) = receipt.not_run_because.as_deref() {
-        return format!("MachineStream: not run: {why} (exit {})", receipt.exit);
+        let what = match receipt.hosted_output_shown {
+            true => "no result",
+            false => "not run",
+        };
+        return format!("MachineStream: {what}: {why} (exit {})", receipt.exit);
     }
     if let Some(reason) = receipt.ran_here_because.as_deref() {
         return format!(
@@ -1832,12 +1868,12 @@ pub(crate) fn remote_run_hook_feedback_in(
             .filter_map(|receipt| {
                 if let Some(why) = receipt.not_run_because.as_deref() {
                     let shown = if receipt.hosted_output_shown {
-                        " The output holds what the hosted run printed before it was dropped: it does not count."
+                        ", nor is what the hosted run printed"
                     } else {
                         ""
                     };
                     return Some(format!(
-                        "`{}` was not run, neither by the hosted runner nor on this machine: {why}. Nothing ran, so its exit {} is not a build or test result.{shown}",
+                        "`{}` has no result: {why}. Its exit {} is not a build or test result{shown}.",
                         receipt.command, receipt.exit
                     ));
                 }
@@ -2068,14 +2104,14 @@ mod tests {
     fn the_output_comes_as_it_prints_under_a_mark_that_says_so() {
         assert_eq!(DELIVERY, Delivery::Streamed);
         for (remote_only, then) in [
-            (false, "without a result it runs here)"),
+            (false, "a later line says so if it doesn't count)"),
             (true, "without a result this ends with 78)"),
         ] {
             let mark =
                 output_mark(DELIVERY, remote_only).expect("a streamed run's output is marked");
             assert!(mark.starts_with("contextstream: "), "{mark}");
             assert!(mark.contains("as it prints"), "{mark}");
-            // the last line is not always the verdict: after a run without a result, the command runs here
+            // the last line is not always the verdict: after a run that doesn't count, the command may run here
             assert!(!mark.contains("the verdict is the last line"), "{mark}");
             assert!(mark.ends_with(then), "{mark}");
             assert_eq!(output_mark(Delivery::Buffered, remote_only), None);
@@ -2592,8 +2628,7 @@ mod tests {
         assert_eq!(
             outcome(Ok(frame.clone()), true),
             Remote::Here(for_now(
-                "the remote run's output above doesn't count: command not found on the check host (exit 127); \
-                 the session runs it itself"
+                "the remote run's output above doesn't count: command not found on the check host (exit 127)"
                     .to_string()
             ))
         );
@@ -2603,6 +2638,16 @@ mod tests {
             outcome(Ok(frame), true),
             Remote::Here(for_now(
                 "the remote run's output above doesn't count: run_wrote_tree".to_string()
+            ))
+        );
+        // The service itself gives none of a machine it can't reach any more: that run may have been over.
+        let frame = json!({"type": "result", "ran": false, "exit": 75, "host": "gateway",
+            "refused_code": "gateway_refusal", "refused": "the worker's connection failed"});
+        assert_eq!(
+            outcome(Ok(frame), true),
+            Remote::Here(for_now(
+                "the remote run ended without a result, so its output above doesn't count: the worker's connection failed"
+                    .to_string()
             ))
         );
         // With nothing shown yet, give the reason on its own.
@@ -2620,7 +2665,8 @@ mod tests {
     #[test]
     fn a_command_the_gateway_does_not_run_says_the_gateways_reason() {
         let reason = "this gateway does not run that command (a quoted argument it does not take)";
-        let frame = json!({"type": "result", "ran": false, "exit": 2, "refused": reason});
+        let frame = json!({"type": "result", "ran": false, "exit": 2, "refused": reason,
+            "refused_code": "command_not_run", "refused_class": "host", "host": "gateway"});
         assert_eq!(
             outcome(Ok(frame), false),
             Remote::Here(Declined {
@@ -2628,31 +2674,41 @@ mod tests {
                 next: Some(Outcome::HostRefused),
             })
         );
-        // With no words of its own, the generic line, still about the command.
+        // With no words of its own, the generic line, and nothing that is known of the command.
         assert_eq!(
             outcome(Ok(json!({"ran": false, "exit": 2})), false),
-            Remote::Here(Declined {
-                reason: "the service declined to run it".to_string(),
-                next: Some(Outcome::HostRefused),
-            })
+            Remote::Here(for_now("the service declined to run it".to_string()))
+        );
+        // A machine's own fault is no refusal.
+        assert_eq!(
+            outcome(
+                Ok(json!({"ran": false, "exit": 70, "refused": "git fetch failed"})),
+                false
+            ),
+            Remote::Here(for_now(
+                "the remote machine had a fault of its own (git fetch failed)".to_string()
+            ))
         );
     }
 
-    /// A busy workspace pinned the command to this machine for a day. Only a refusal about the command itself (exit
-    /// 2, or class `repo`) is remembered; the next call asks the service again after any other, the hook's too. A run
+    /// A busy workspace pinned the command to this machine for a day. Only a refusal about the command itself (its
+    /// shape, or class `repo`) is remembered; the next call asks the service again after any other, the hook's too. A run
     /// that the host does not stand by is remembered for the same reasons and for a call of the network: it was made
     /// again at every call, to be dropped again.
     #[test]
     fn only_what_is_about_the_command_keeps_it_here_for_a_day() {
         use mcp_client::check_routing::{decide, evidence_with, Route, Store, Why};
         let lasting = [
-            json!({"ran": false, "exit": 2, "refused": "this gateway does not run that command"}),
+            json!({"ran": false, "exit": 2, "refused": "this gateway does not run that command",
+                "refused_code": "command_not_run", "refused_class": "host"}),
             json!({"ran": false, "exit": 75, "refused_class": "repo", "refused_code": "run_wrote_tree",
                 "refused": "the run wrote to the tree"}),
         ];
         let passing = [
             json!({"ran": false, "exit": 75, "refused": "the repo-fddfdca1 workspace is busy"}),
             json!({"ran": false, "exit": 75, "refused": "no machine could be had"}),
+            json!({"ran": false, "exit": 2, "refused": "the call token is not valid",
+                "refused_code": "gateway_refusal", "refused_class": "host"}),
             json!({"ran": false, "exit": 75, "refused_class": "host", "refused_code": "host_disk",
                 "refused": "the host's disk is full"}),
             json!({"ran": false, "exit": 75, "refused_class": "session", "refused": "Node 26 here"}),
@@ -2812,12 +2868,11 @@ mod tests {
     fn a_command_that_ran_nowhere_is_said_to_be_no_result() {
         let tmp = tempfile::tempdir().unwrap();
         let cmd = "cargo check -p mcp-server";
-        let why = "the service declined it (the repo-fddfdca1 workspace is busy), and cargo is not installed on this machine";
+        let why = "the service gave no result (the repo-fddfdca1 workspace is busy), and cargo is not installed on this machine";
         let receipt = not_run_receipt(
             cmd,
             Path::new("/work/mcp"),
             declined_and_not_here("the repo-fddfdca1 workspace is busy", "cargo"),
-            false,
         );
         assert_eq!(receipt.exit, NOT_RUN_EXIT);
         assert_eq!(receipt.not_run_because.as_deref(), Some(why));
@@ -2841,10 +2896,35 @@ mod tests {
             user.contains("not run") && !user.contains("ran here"),
             "{user}"
         );
-        let agent = agent.expect("the agent is told");
-        assert!(agent.contains(why), "{agent}");
-        assert!(agent.contains("not a build or test result"), "{agent}");
-        assert!(!agent.contains("ran on this machine"), "{agent}");
+        assert_eq!(
+            agent.expect("the agent is told"),
+            format!("`{cmd}` has no result: {why}. Its exit 75 is not a build or test result.")
+        );
+
+        // Output of a run there was shown and dropped: that run had begun, so nobody says "not run".
+        let why = "cargo is not installed on this machine, and the remote run ended without a result, so its output above doesn't count: the call passed its deadline (600 s)";
+        let reason = why.split_once(", and ").unwrap().1;
+        let receipt = no_result_receipt(
+            cmd,
+            Path::new("/work/mcp"),
+            dropped_and_not_here(reason, "cargo"),
+        );
+        assert_eq!(receipt.exit, NOT_RUN_EXIT);
+        assert_eq!(receipt.line, format!("[no result: {why}; exit 75]"));
+        write_remote_receipt_in(tmp.path(), &receipt);
+        let (user, agent) = remote_run_hook_feedback_in(
+            &json!({"tool_response": {"stderr": ""}}),
+            &wrapped,
+            "/work/mcp",
+            Some(tmp.path()),
+            receipt.written_at_ms + 1_000,
+        )
+        .expect("the hook says what happened");
+        assert_eq!(user, format!("MachineStream: no result: {why} (exit 75)"));
+        assert_eq!(
+            agent.expect("the agent is told"),
+            format!("`{cmd}` has no result: {why}. Its exit 75 is not a build or test result, nor is what the hosted run printed.")
+        );
         // An older receipt, without the newer fields, is still read.
         let old: RemoteRunReceipt = serde_json::from_value(json!({
             "written_at_ms": 1, "cwd": "/w", "command": "c", "exit": 0, "seconds": null,

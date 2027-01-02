@@ -2,32 +2,46 @@
 //! tool's output or a picture can be one string of hundreds of megabytes.
 
 use std::io::{BufRead, ErrorKind, Seek, SeekFrom};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The most kept of one string, as it is written in the file. Of a message 16 KiB are sent.
 pub(super) const MAX_STRING_BYTES: usize = 256 * 1024;
+/// Ends a string that was cut. Unicode gives this character to no text.
+pub(super) const CUT: char = '\u{FDD0}';
+/// How a picture begins in the content of a message. Nothing of it is kept, so that the words of a
+/// prompt with many of them are.
+const PICTURE: &[u8] = br#""data":""#;
 /// A line longer than this with its strings cut, or with more values than that, is passed over.
 /// A small value takes many times its own length in memory once it is parsed. A value has two
 /// bytes at least with its comma, so no line as short as one kept string has too many.
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LINE_VALUES: usize = MAX_STRING_BYTES / 2;
-/// How much of the file's end is read once the time is up. The newest messages are there.
-pub(super) const END_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of the file's end is read once the time is up, and how much when the time for that is
+/// up too. The newest messages are there.
+const ENDS_BYTES: &[u64] = &[64 * 1024 * 1024, 4 * 1024 * 1024];
+/// How long each of them is read at most.
+const END_TIME: Duration = Duration::from_secs(1);
+/// Longer than any words [`Lines::line_holds`] is asked for.
+const OVERLAP_BYTES: usize = 64;
 
 pub(super) enum Line<'a> {
     Json(&'a [u8]),
     PassedOver,
-    /// The time was up: the next line is one of the file's last [`END_BYTES`].
+    /// Lines were left out here: the time was up, or the file could not be read on.
     Skipped,
 }
 
 pub(super) struct Lines<R> {
     file: R,
     line: Shortened,
+    /// Where the current line begins, and how far the file is read.
+    line_at: u64,
     at: u64,
     len: u64,
-    /// When to go to the file's end; `None` once that is decided.
-    read_until: Option<Instant>,
+    /// When to go on with the next of `ends`, or to stop where none is left.
+    read_until: Instant,
+    ends: &'static [u64],
+    is_over: bool,
 }
 
 impl<R: BufRead + Seek> Lines<R> {
@@ -35,29 +49,42 @@ impl<R: BufRead + Seek> Lines<R> {
         Self {
             file,
             line: Shortened::default(),
+            line_at: 0,
             at: 0,
             len,
-            read_until: Some(read_until),
+            read_until,
+            ends: ENDS_BYTES,
+            is_over: false,
         }
     }
 
-    /// The next line; `None` at the end of the file, and where it cannot be read on.
+    /// The next line; `None` at the end of the file, and after the last it could read.
     pub(super) fn next(&mut self) -> Option<Line<'_>> {
         self.line.clear();
+        self.line_at = self.at;
         let mut is_begun = false;
-        loop {
-            if self.read_until.is_some_and(|until| Instant::now() >= until) {
-                self.read_until = None;
-                let end = self.len.saturating_sub(END_BYTES);
+        while !self.is_over {
+            if Instant::now() >= self.read_until && self.at < self.len {
+                let Some((end, ends)) = self.ends.split_first() else {
+                    self.is_over = true;
+                    return Some(Line::Skipped);
+                };
+                self.ends = ends;
+                self.read_until = Instant::now() + END_TIME;
+                let end = self.len.saturating_sub(*end);
                 if self.at < end {
-                    self.at = self.file.seek(SeekFrom::Start(end)).ok()?;
+                    self.is_over = self.file.seek(SeekFrom::Start(end)).is_err();
+                    self.at = end;
                     return Some(Line::Skipped);
                 }
             }
             let bytes = match self.file.fill_buf() {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return None,
+                Err(_) => {
+                    self.is_over = true;
+                    return Some(Line::Skipped);
+                }
             };
             if bytes.is_empty() && !is_begun {
                 return None;
@@ -84,6 +111,37 @@ impl<R: BufRead + Seek> Lines<R> {
                 });
             }
         }
+        None
+    }
+
+    /// Whether the current line, with what was cut of it, holds what `is_found` looks for. It is
+    /// read once more for that. Yes where it cannot be read to its end.
+    pub(super) fn line_holds(&mut self, is_found: impl Fn(&str) -> bool) -> bool {
+        let end = self.at;
+        let mut at = self.line_at;
+        let mut part = Vec::new();
+        let mut is_held = self.file.seek(SeekFrom::Start(at)).is_err();
+        while !is_held && at < end {
+            let bytes = match self.file.fill_buf() {
+                Ok(bytes) if !bytes.is_empty() && Instant::now() < self.read_until => bytes,
+                _ => {
+                    is_held = true;
+                    break;
+                }
+            };
+            let used = bytes.len().min((end - at) as usize);
+            part.extend_from_slice(&bytes[..used]);
+            self.file.consume(used);
+            at += used as u64;
+            is_held = is_found(&String::from_utf8_lossy(&part));
+            part.drain(..part.len().saturating_sub(OVERLAP_BYTES));
+        }
+        if self.file.seek(SeekFrom::Start(end)).is_err() {
+            // The next line says that the rest is left out.
+            self.read_until = Instant::now();
+            self.ends = &[];
+        }
+        is_held
     }
 }
 
@@ -98,13 +156,15 @@ enum Place {
     Hex(u8),
 }
 
-/// A line of JSON with the ends of its long strings left out. It stays valid JSON.
+/// A line of JSON with the ends of its long strings left out, and [`CUT`] in their place. It stays
+/// valid JSON.
 #[derive(Default)]
 struct Shortened {
     bytes: Vec<u8>,
     place: Place,
-    /// How long the current string is so far, and whether the rest of it is left out.
+    /// How long the current string is so far and may become, and whether the rest is left out.
     string_len: usize,
+    max_string_len: usize,
     is_cut: bool,
     values: usize,
 }
@@ -134,6 +194,11 @@ impl Shortened {
                     if quote.is_some() {
                         self.place = Place::String;
                         self.string_len = 0;
+                        self.max_string_len = if self.bytes.ends_with(PICTURE) {
+                            0
+                        } else {
+                            MAX_STRING_BYTES
+                        };
                         self.is_cut = false;
                     }
                     bytes = &bytes[used..];
@@ -146,6 +211,10 @@ impl Shortened {
                     self.add_text(&bytes[..end]);
                     match bytes.get(end) {
                         Some(b'"') => {
+                            if self.is_cut {
+                                self.bytes
+                                    .extend_from_slice(CUT.encode_utf8(&mut [0; 4]).as_bytes());
+                            }
                             self.bytes.push(b'"');
                             self.place = Place::Outside;
                         }
@@ -179,7 +248,7 @@ impl Shortened {
         if self.is_cut {
             return;
         }
-        let room = MAX_STRING_BYTES.saturating_sub(self.string_len);
+        let room = self.max_string_len.saturating_sub(self.string_len);
         let cut = (room..text.len()).find(|at| text[*at] & 0b1100_0000 != 0b1000_0000);
         self.is_cut = cut.is_some();
         let text = &text[..cut.unwrap_or(text.len())];
@@ -193,7 +262,7 @@ impl Shortened {
             self.bytes.push(byte);
             self.string_len += 1;
             self.is_cut = matches!(next, Place::String)
-                && self.string_len >= MAX_STRING_BYTES
+                && self.string_len >= self.max_string_len
                 && !self.ends_in_half_a_pair();
         }
         self.place = next;
@@ -278,6 +347,7 @@ mod tests {
                 let line = format!(r#"{{"a":"{}{long}","b":"after"}}"#, "-".repeat(before));
                 let value = read(&line, 1000).remove(0).unwrap();
                 let kept = value["a"].as_str().unwrap().trim_start_matches('-');
+                let kept = kept.strip_suffix(CUT).expect("a mark where it was cut");
                 assert!(kept.len() > MAX_STRING_BYTES / 7, "{written}");
                 assert_eq!(kept.replace(character, ""), "", "{written}");
                 let as_written = kept.len() / character.len() * written.len() + before;
@@ -321,19 +391,105 @@ mod tests {
         assert!(matches!(lines.next(), Some(Line::Skipped)));
         let (mut count, mut last) = (0, Vec::new());
         while let Some(line) = lines.next() {
-            let Line::Json(bytes) = line else {
-                panic!("skipped again");
-            };
-            count += 1;
-            last = bytes.to_vec();
+            // A busy machine may skip once more.
+            if let Line::Json(bytes) = line {
+                count += 1;
+                last = bytes.to_vec();
+            }
         }
         assert_eq!(last, b"\"last\"");
-        assert!((60..70).contains(&count), "{count}");
+        assert!(count < 70, "{count}");
 
         // A file no longer than that end is read whole.
         let mut lines = Lines::new(Cursor::new(b"1\n2"), 3, Instant::now());
         assert!(matches!(lines.next(), Some(Line::Json(b"1"))));
         assert!(matches!(lines.next(), Some(Line::Json(b"2"))));
         assert!(lines.next().is_none());
+    }
+
+    /// A file that gives a piece at a time after `pause`, and an error from `broken_at` on.
+    struct Disk {
+        file: Cursor<Vec<u8>>,
+        pause: Duration,
+        broken_at: u64,
+    }
+
+    impl std::io::Read for Disk {
+        fn read(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.pause);
+            let left = self.broken_at.saturating_sub(self.file.position());
+            if left == 0 {
+                return Err(std::io::Error::other("the disk is broken"));
+            }
+            let most = piece.len().min(left as usize);
+            self.file.read(&mut piece[..most])
+        }
+    }
+
+    impl Seek for Disk {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_on_says_that_lines_are_missing() {
+        let text = b"1\n2\n3\n".to_vec();
+        let len = text.len() as u64;
+        let disk = Disk {
+            file: Cursor::new(text),
+            pause: Duration::ZERO,
+            broken_at: 4,
+        };
+        let mut lines = Lines::new(BufReader::new(disk), len, far());
+        assert!(matches!(lines.next(), Some(Line::Json(b"1"))));
+        assert!(matches!(lines.next(), Some(Line::Json(b"2"))));
+        assert!(matches!(lines.next(), Some(Line::Skipped)));
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn a_slow_disk_gives_the_newest_lines_or_none_but_never_holds_the_hook_up() {
+        for (pause_ms, is_last_read) in [(40, true), (400, false)] {
+            let mut text = format!("{}\n", json!("x".repeat(1024 * 1024))).repeat(70);
+            text.push_str("\"last\"\n");
+            let len = text.len() as u64;
+            let disk = Disk {
+                file: Cursor::new(text.into_bytes()),
+                pause: Duration::from_millis(pause_ms),
+                broken_at: u64::MAX,
+            };
+            let file = BufReader::with_capacity(1024 * 1024, disk);
+            let mut lines = Lines::new(file, len, Instant::now());
+            let (mut skipped, mut read, mut last) = (0, 0, Vec::new());
+            while let Some(line) = lines.next() {
+                match line {
+                    Line::Json(bytes) => {
+                        read += 1;
+                        last = bytes.to_vec();
+                    }
+                    _ => skipped += 1,
+                }
+            }
+            assert!(read < 40, "{pause_ms} ms: {read} read");
+            assert!(skipped >= 2, "{pause_ms} ms: {skipped} skipped");
+            assert_eq!(last == b"\"last\"", is_last_read, "{pause_ms} ms");
+        }
+    }
+
+    #[test]
+    fn what_was_cut_of_a_line_is_found_wherever_a_read_ends() {
+        let line = |end: &str| json!("x".repeat(MAX_STRING_BYTES + 50) + end).to_string();
+        let text = format!("{}\n{}\n3", line("<tag>"), line("<other>"));
+        for chunk in 90..100 {
+            let file = BufReader::with_capacity(chunk, Cursor::new(text.as_bytes()));
+            let mut lines = Lines::new(file, text.len() as u64, far());
+            assert!(matches!(lines.next(), Some(Line::Json(_))));
+            assert!(lines.line_holds(|text| text.contains("<tag>")));
+            assert!(matches!(lines.next(), Some(Line::Json(_))));
+            assert!(!lines.line_holds(|text| text.contains("<tag>")));
+            assert!(matches!(lines.next(), Some(Line::Json(b"3"))));
+            assert!(lines.next().is_none());
+        }
     }
 }

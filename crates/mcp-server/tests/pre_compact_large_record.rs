@@ -337,17 +337,21 @@ async fn hooks_hold_little_of_a_record_of(mib: usize) {
         let bodies = api.take("/api/v1/transcripts");
         assert_eq!(bodies.len(), 1);
         assert!(bodies[0].len() <= API_BODY_LIMIT, "{}", bodies[0].len());
-        assert!(
-            bodies[0].len() > API_BODY_LIMIT * 9 / 10,
-            "{}",
-            bodies[0].len()
-        );
         let body: Value = serde_json::from_str(&bodies[0]).unwrap();
         let sent = body["messages"].as_array().unwrap();
         let last = sent.last().unwrap()["content"].as_str().unwrap();
         assert!(last.starts_with(&format!("Reply {} ", messages / 2 - 1)));
+        // The snapshot and the event at the end say of their counts what the transcript says.
+        let events = api.take("/api/v1/memory/events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].contains("counts_are_partial"),
+            body["metadata"]["counts_are_partial"] == true
+        );
         // A slow machine may have gone to the end of the file before it had read all of it.
         if body["metadata"]["counts_are_partial"].is_null() {
+            let size = bodies[0].len();
+            assert!(size > API_BODY_LIMIT * 9 / 10, "{size}");
             let left_out = messages - sent.len();
             assert_eq!(body["metadata"]["older_messages_left_out"], left_out);
             assert_eq!(body["metadata"]["tool_call_count"], messages / 2 + 1);

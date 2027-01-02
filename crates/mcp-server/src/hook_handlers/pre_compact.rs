@@ -389,7 +389,7 @@ async fn save_snapshot(
             .map(|request| format!("Working on: {}", request))
             .unwrap_or_else(|| format!("Recent session snapshot captured ({})", trigger))
     };
-    let snapshot_content = serde_json::json!({
+    let mut snapshot_content = serde_json::json!({
         "version": "v1",
         "session_id": session_id,
         "trigger": trigger,
@@ -404,6 +404,7 @@ async fn save_snapshot(
         "started_at": data.started_at,
         "auto_captured": true,
     });
+    data.note_partial_counts(&mut snapshot_content);
 
     let mut payload = serde_json::json!({
         "event_type": "session_snapshot",
@@ -426,6 +427,7 @@ async fn save_snapshot(
         "tags": ["session_snapshot", "pre_compaction", "auto_captured"],
         "source_type": "hook",
     });
+    data.note_partial_counts(&mut payload["metadata"]);
 
     if let Some(ref ws_id) = config.workspace_id {
         payload

@@ -204,7 +204,7 @@ async fn save_summary_event(
     stats: &TranscriptStats,
     reason: &str,
 ) -> Result<()> {
-    let summary_content = serde_json::json!({
+    let mut summary_content = serde_json::json!({
         "session_id": session_id,
         "reason": reason,
         "stats": {
@@ -215,6 +215,7 @@ async fn save_summary_event(
         },
         "ended_at": chrono::Utc::now().to_rfc3339(),
     });
+    stats.note_partial_counts(&mut summary_content["stats"]);
 
     let mut payload = serde_json::json!({
         "event_type": "uncategorized",

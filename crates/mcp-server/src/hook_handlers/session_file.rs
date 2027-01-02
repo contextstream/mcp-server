@@ -10,10 +10,11 @@
 
 mod lines;
 
-use lines::{Line, Lines, MAX_STRING_BYTES};
+use lines::{Line, Lines, CUT, MAX_STRING_BYTES};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::io::{BufRead, Seek};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -30,7 +31,8 @@ pub(crate) struct SessionFile {
     pub(crate) messages: Vec<Value>,
     /// How many messages the file has, those left out of `messages` too.
     pub(crate) message_count: usize,
-    /// The time was up before the whole file was read: the counts are of its beginning and end.
+    /// Not the whole file was read, as the time was up or the disk failed: the counts are of what
+    /// was.
     pub(crate) is_partly_read: bool,
     /// The last texts the agent wrote in its latest reply, oldest first, at most [`LATEST_TEXTS`]. A
     /// long run is one reply: the message that holds it begins with what was said at its start.
@@ -44,8 +46,13 @@ impl SessionFile {
         if self.message_count > self.messages.len() {
             metadata["older_messages_left_out"] = (self.message_count - self.messages.len()).into();
         }
+        self.note_partial_counts(metadata);
+    }
+
+    /// Say beside the counts in `fields` that they are not of the whole file, if so.
+    pub(crate) fn note_partial_counts(&self, fields: &mut Value) {
         if self.is_partly_read {
-            metadata["counts_are_partial"] = true.into();
+            fields["counts_are_partial"] = true.into();
         }
     }
 }
@@ -202,14 +209,35 @@ fn sendable(text: &str, account_setup: bool) -> String {
     } else {
         super::common::scrub_credential_tokens(text)
     };
-    // A text this long may have been cut while it was read (an escape takes up to six bytes for
-    // one), and a secret with it. Its end is sent only if scrubbing left less than the cap.
-    let end = if text.len() >= MAX_STRING_BYTES / 6 {
-        scrubbed.len().saturating_sub(1024)
-    } else {
-        scrubbed.len()
+    capped(&scrubbed)
+}
+
+/// The words of a string of the file. Where it was cut while it was read, its last word and a
+/// phone number before it are left out: what is left of a secret there could pass the scrub.
+fn words(text: &str) -> &str {
+    let Some(kept) = text.strip_suffix(CUT) else {
+        return text.trim();
     };
-    capped(super::common::prefix_within_bytes(&scrubbed, end))
+    // A longer piece of a key still looks like one, and is masked.
+    let last = &kept[kept.floor_char_boundary(kept.len().saturating_sub(1024))..];
+    let last_word = last.len() - last.trim_end_matches(|c: char| c.is_ascii_graphic()).len();
+    kept[..kept.len() - last_word]
+        .trim_end_matches(|c: char| c.is_ascii_digit() || " -()".contains(c))
+        .trim_end_matches('+')
+        .trim()
+}
+
+/// Whether a text of a message was cut while it was read.
+fn is_cut(content: Option<&Value>) -> bool {
+    let is_cut = |text: &Value| text.as_str().is_some_and(|text| text.ends_with(CUT));
+    match content {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text"))
+            .any(is_cut),
+        Some(text) => is_cut(text),
+        None => false,
+    }
 }
 
 /// Parse a host session file: one user message per typed prompt and one assistant message per
@@ -221,7 +249,8 @@ fn sendable(text: &str, account_setup: bool) -> String {
 /// flat lines (a top-level `content` string, top-level `tool_use` lines). Meta lines (a command's
 /// output, a caveat) and subagent lines are not the person's prompts and are left out.
 ///
-/// At `read_until` the rest of a large file is passed over but for its end.
+/// At `read_until` the rest of a large file is passed over but for its end, which takes two seconds
+/// more at most.
 pub(crate) fn parse_session_file(transcript_path: &str, read_until: Instant) -> SessionFile {
     // Looked at before it is opened: opening a pipe would wait for its writer.
     let Some((file, len)) = std::fs::metadata(transcript_path)
@@ -232,8 +261,10 @@ pub(crate) fn parse_session_file(transcript_path: &str, read_until: Instant) -> 
         return SessionFile::default();
     };
     let file = std::io::BufReader::with_capacity(READ_BYTES, file);
-    let mut lines = Lines::new(file, len, read_until);
+    parse_lines(Lines::new(file, len, read_until))
+}
 
+fn parse_lines<R: BufRead + Seek>(mut lines: Lines<R>) -> SessionFile {
     let mut stats = SessionFile::default();
     // Only counted, so a hash stands for each path.
     let mut modified_files = HashSet::new();
@@ -346,6 +377,10 @@ pub(crate) fn parse_session_file(transcript_path: &str, read_until: Instant) -> 
                     continue;
                 }
                 if let Some(prompt) = typed_prompt(content) {
+                    // The host's own mark may be in what was cut.
+                    if is_cut(content) && lines.line_holds(is_harness_text) {
+                        continue;
+                    }
                     turn.flush(&mut messages, &mut latest_texts);
                     messages.push(serde_json::json!({
                         "role": "user",
@@ -356,8 +391,8 @@ pub(crate) fn parse_session_file(transcript_path: &str, read_until: Instant) -> 
             }
             "assistant" => {
                 match content {
-                    Some(Value::String(text)) if !text.trim().is_empty() => {
-                        turn.say(text.trim());
+                    Some(Value::String(text)) if !words(text).is_empty() => {
+                        turn.say(words(text));
                     }
                     Some(Value::Array(blocks)) => {
                         for block in blocks {
@@ -366,7 +401,7 @@ pub(crate) fn parse_session_file(transcript_path: &str, read_until: Instant) -> 
                                     if let Some(text) = block
                                         .get("text")
                                         .and_then(Value::as_str)
-                                        .map(str::trim)
+                                        .map(words)
                                         .filter(|text| !text.is_empty())
                                     {
                                         turn.say(text);
@@ -418,7 +453,7 @@ pub(crate) fn parse_session_file(transcript_path: &str, read_until: Instant) -> 
 /// The words of a prompt the person typed: a string, or text blocks with no tool result.
 fn typed_prompt(content: Option<&Value>) -> Option<String> {
     let text = match content? {
-        Value::String(text) => text.trim().to_string(),
+        Value::String(text) => words(text).to_string(),
         Value::Array(blocks) => {
             if blocks
                 .iter()
@@ -430,7 +465,7 @@ fn typed_prompt(content: Option<&Value>) -> Option<String> {
                 .iter()
                 .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .map(str::trim)
+                .map(words)
                 .filter(|text| !text.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -681,6 +716,93 @@ mod tests {
         let mut metadata = serde_json::json!({});
         stats.note_gaps(&mut metadata);
         assert_eq!(metadata, serde_json::json!({"counts_are_partial": true}));
+    }
+
+    #[test]
+    fn a_phone_number_cut_after_many_spaces_is_not_sent() {
+        let account = serde_json::json!({"type": "tool_use", "name": "account", "input": {}});
+        // The cut falls in the middle of the number.
+        for (before, number) in [
+            (" ".repeat(MAX_STRING_BYTES - 7), "+15555550123"),
+            (" ".repeat(MAX_STRING_BYTES - 10), "+1 555 555 0123"),
+        ] {
+            let text = before + number;
+            for content in [
+                serde_json::json!(text),
+                serde_json::json!([{"type": "text", "text": text}]),
+            ] {
+                for role in ["user", "assistant"] {
+                    let stats = parse(&[
+                        account.clone(),
+                        serde_json::json!({"type": role, "content": content}),
+                    ]);
+                    assert!(stats.messages.is_empty(), "{role}: {:?}", stats.messages);
+                    assert!(stats.latest_texts.is_empty(), "{:?}", stats.latest_texts);
+                }
+            }
+        }
+        assert_eq!(
+            words("\u{4e16}\u{754c} sk-half\u{FDD0}"),
+            "\u{4e16}\u{754c}"
+        );
+        assert_eq!(words("\u{4e16}\u{754c}\u{FDD0}"), "\u{4e16}\u{754c}");
+    }
+
+    #[test]
+    fn a_prompt_with_many_pictures_keeps_its_words() {
+        let picture = serde_json::json!({"type": "image", "source":
+            {"type": "base64", "media_type": "image/png", "data": "QUFB".repeat(75_000)}});
+        let mut blocks = vec![serde_json::json!({"type": "text", "text": "What is on these?"})];
+        blocks.extend(vec![picture; 40]);
+        blocks.push(serde_json::json!({"type": "text", "text": "The code is 123456"}));
+        let stats = parse(&[serde_json::json!({"type": "user", "message": {"content": blocks}})]);
+        assert_eq!(stats.messages.len(), 1);
+        assert_eq!(
+            stats.messages[0]["content"],
+            "What is on these?\nThe code is 123456"
+        );
+    }
+
+    #[test]
+    fn what_the_host_wrote_is_not_sent_where_its_mark_was_cut_off() {
+        let long = "word ".repeat(MAX_STRING_BYTES / 5 + 10);
+        let marked = format!("{long}<bash-stdout>out</bash-stdout>");
+        let stats = parse(&[
+            serde_json::json!({"type": "user", "content": marked}),
+            serde_json::json!({"type": "user", "content": [{"type": "text", "text": marked}]}),
+            serde_json::json!({"type": "user", "content": format!("Mine: {long}")}),
+            serde_json::json!({"type": "user", "content": "Next"}),
+        ]);
+        let sent: Vec<&str> = stats
+            .messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .collect();
+        assert_eq!(sent, [capped(&format!("Mine: {long}")).as_str(), "Next"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_on_is_scrubbed_in_full_and_counted_as_partial() {
+        struct Broken(std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for Broken {
+            fn read(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.read(piece)? {
+                    0 => Err(std::io::Error::other("the disk is broken")),
+                    read => Ok(read),
+                }
+            }
+        }
+        impl Seek for Broken {
+            fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let text = serde_json::json!({"type": "user", "content": "123456 and +15555550123"});
+        let file = Broken(std::io::Cursor::new(format!("{text}\n").into_bytes()));
+        let file = std::io::BufReader::new(file);
+        let stats = parse_lines(Lines::new(file, 1000, far()));
+        assert!(stats.is_partly_read);
+        assert_eq!(stats.messages[0]["content"], "[code] and [phone]");
     }
 
     #[test]

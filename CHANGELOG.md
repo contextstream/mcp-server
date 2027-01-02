@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.234
 
 - **The `check` tool gives the real reason when there is no remote result.** It began most reasons with "the remote machine can't match this one", also when no machine was to blame, for instance because an account was low on credits. Now you read the service's own reason, and "the remote machine can't stand in for this one" only where the check needs your machine.
 - **The `check` tool no longer says "was not run remotely" of a check that was ended early.** It says "has no remote result".

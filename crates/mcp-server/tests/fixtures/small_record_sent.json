@@ -1,0 +1,516 @@
+[
+ {
+  "messages": [
+   {
+    "content": "Use [redacted-credential], or call +1 555 555 0123 with 123456",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:01.000Z"
+   },
+   {
+    "content": "On it.\n\nBoth are changed.",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:05.000Z",
+    "tool_calls": [
+     {
+      "name": "Edit"
+     },
+     {
+      "name": "Write"
+     }
+    ]
+   },
+   {
+    "content": "What is on it?\nAnd why?",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:06.000Z"
+   },
+   {
+    "content": "16384 bytes, f5e2a3e361454318",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:07.000Z"
+   },
+   {
+    "content": "16384 bytes, 53602e43f939277f",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:08.000Z"
+   },
+   {
+    "content": "A flat line",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "(edited files)",
+    "role": "assistant",
+    "timestamp": null,
+    "tool_calls": [
+     {
+      "name": "NotebookEdit"
+     }
+    ]
+   },
+   {
+    "content": "No type",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "252 bytes, c97ca864b8ec2a7c",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:21.000Z"
+   },
+   {
+    "content": "Not all � UTF-8",
+    "role": "user",
+    "timestamp": null
+   }
+  ],
+  "metadata": {
+   "files_modified_count": 3,
+   "tool_call_count": 4,
+   "tool_counts": {
+    "Edit": 1,
+    "NotebookEdit": 1,
+    "Read": 1,
+    "Write": 1
+   },
+   "trigger": "auto"
+  },
+  "project_id": "33333333-3333-4333-8333-333333333333",
+  "session_id": "made-up-session",
+  "source_type": "pre_compact",
+  "started_at": "2026-01-01T00:00:01.000Z",
+  "tags": [
+   "pre_compaction",
+   "auto"
+  ],
+  "title": "Pre-compaction save (auto)",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ },
+ {
+  "content": {
+   "auto_captured": true,
+   "captured_at": "now",
+   "files_modified_count": 3,
+   "last_assistant_summary": "Step 4, code 654321\n\nStep 5, code 654321\n\nStep 6, code 654321\n\nStep 7, code 654321\n\nStep 8, code 654321\n\nStep 9, code 654321\n\nStep 10, code 654321\n\nStep 11, code 654321",
+   "last_tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "NotebookEdit"
+   ],
+   "message_count": 10,
+   "recent_user_requests": [
+    "A flat line",
+    "No type",
+    "Not all � UTF-8"
+   ],
+   "session_id": "made-up-session",
+   "started_at": "2026-01-01T00:00:01.000Z",
+   "summary": "Step 4, code 654321\n\nStep 5, code 654321\n\nStep 6, code 654321\n\nStep 7, code 654321\n\nStep 8, code 654321\n\nStep 9, code 654321\n\nStep 10, code 654321\n\nStep 11, code 654321",
+   "tool_call_count": 4,
+   "trigger": "auto",
+   "version": "v1"
+  },
+  "event_type": "session_snapshot",
+  "importance": "high",
+  "metadata": {
+   "auto_captured": true,
+   "captured_at": "now",
+   "files_modified_count": 3,
+   "last_tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "NotebookEdit"
+   ],
+   "message_count": 10,
+   "project_id": "33333333-3333-4333-8333-333333333333",
+   "session_id": "made-up-session",
+   "source_hook": "pre_compact",
+   "summary": "Step 4, code 654321\n\nStep 5, code 654321\n\nStep 6, code 654321\n\nStep 7, code 654321\n\nStep 8, code 654321\n\nStep 9, code 654321\n\nStep 10, code 654321\n\nStep 11, code 654321",
+   "tool_call_count": 4,
+   "trigger": "auto"
+  },
+  "project_id": "33333333-3333-4333-8333-333333333333",
+  "source_type": "hook",
+  "tags": [
+   "session_snapshot",
+   "pre_compaction",
+   "auto_captured"
+  ],
+  "title": "Auto Pre-compaction Snapshot (auto)",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ },
+ {
+  "messages": [
+   {
+    "content": "Use [redacted-credential], or call +1 555 555 0123 with 123456",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:01.000Z"
+   },
+   {
+    "content": "On it.\n\nBoth are changed.",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:05.000Z",
+    "tool_calls": [
+     {
+      "name": "Edit"
+     },
+     {
+      "name": "Write"
+     }
+    ]
+   },
+   {
+    "content": "What is on it?\nAnd why?",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:06.000Z"
+   },
+   {
+    "content": "16384 bytes, f5e2a3e361454318",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:07.000Z"
+   },
+   {
+    "content": "16384 bytes, 53602e43f939277f",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:08.000Z"
+   },
+   {
+    "content": "A flat line",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "(edited files)",
+    "role": "assistant",
+    "timestamp": null,
+    "tool_calls": [
+     {
+      "name": "NotebookEdit"
+     }
+    ]
+   },
+   {
+    "content": "No type",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "252 bytes, c97ca864b8ec2a7c",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:21.000Z"
+   },
+   {
+    "content": "Not all � UTF-8",
+    "role": "user",
+    "timestamp": null
+   }
+  ],
+  "metadata": {
+   "duration_seconds": 20,
+   "files_modified_count": 3,
+   "reason": "prompt_input_exit",
+   "tool_call_count": 4,
+   "tool_counts": {
+    "Edit": 1,
+    "NotebookEdit": 1,
+    "Read": 1,
+    "Write": 1
+   }
+  },
+  "project_id": "33333333-3333-4333-8333-333333333333",
+  "session_id": "made-up-session",
+  "source_type": "session_end",
+  "started_at": "2026-01-01T00:00:01.000Z",
+  "tags": [
+   "session_end",
+   "prompt_input_exit"
+  ],
+  "title": "Session transcript (prompt_input_exit)",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ },
+ {
+  "content": {
+   "ended_at": "now",
+   "reason": "prompt_input_exit",
+   "session_id": "made-up-session",
+   "stats": {
+    "duration_seconds": 20,
+    "files_modified": 3,
+    "messages": 10,
+    "tool_calls": 4
+   }
+  },
+  "event_type": "uncategorized",
+  "importance": "low",
+  "source_type": "hook",
+  "tags": [
+   "session",
+   "end",
+   "prompt_input_exit"
+  ],
+  "title": "Session Ended: prompt_input_exit",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ },
+ {
+  "messages": [
+   {
+    "content": "Use [redacted-credential], or call [phone]with [code]",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:01.000Z"
+   },
+   {
+    "content": "On it.\n\nBoth are changed.",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:05.000Z",
+    "tool_calls": [
+     {
+      "name": "Edit"
+     },
+     {
+      "name": "Write"
+     }
+    ]
+   },
+   {
+    "content": "What is on it?\nAnd why?",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:06.000Z"
+   },
+   {
+    "content": "16384 bytes, f5e2a3e361454318",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:07.000Z"
+   },
+   {
+    "content": "16384 bytes, 53602e43f939277f",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:08.000Z"
+   },
+   {
+    "content": "A flat line",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "(edited files)",
+    "role": "assistant",
+    "timestamp": null,
+    "tool_calls": [
+     {
+      "name": "NotebookEdit"
+     }
+    ]
+   },
+   {
+    "content": "No type",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "252 bytes, 831b5e805bea2fff",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:21.000Z"
+   },
+   {
+    "content": "Not all � UTF-8",
+    "role": "user",
+    "timestamp": null
+   }
+  ],
+  "metadata": {
+   "files_modified_count": 3,
+   "tool_call_count": 5,
+   "tool_counts": {
+    "Edit": 1,
+    "NotebookEdit": 1,
+    "Read": 1,
+    "Write": 1,
+    "mcp__contextstream__account": 1
+   },
+   "trigger": "auto"
+  },
+  "project_id": "33333333-3333-4333-8333-333333333333",
+  "session_id": "made-up-session",
+  "source_type": "pre_compact",
+  "started_at": "2026-01-01T00:00:01.000Z",
+  "tags": [
+   "pre_compaction",
+   "auto"
+  ],
+  "title": "Pre-compaction save (auto)",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ },
+ {
+  "content": {
+   "auto_captured": true,
+   "captured_at": "now",
+   "files_modified_count": 3,
+   "last_assistant_summary": "Step 4, code [code]\n\nStep 5, code [code]\n\nStep 6, code [code]\n\nStep 7, code [code]\n\nStep 8, code [code]\n\nStep 9, code [code]\n\nStep 10, code [code]\n\nStep 11, code [code]",
+   "last_tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "mcp__contextstream__account"
+   ],
+   "message_count": 10,
+   "recent_user_requests": [
+    "A flat line",
+    "No type",
+    "Not all � UTF-8"
+   ],
+   "session_id": "made-up-session",
+   "started_at": "2026-01-01T00:00:01.000Z",
+   "summary": "Step 4, code [code]\n\nStep 5, code [code]\n\nStep 6, code [code]\n\nStep 7, code [code]\n\nStep 8, code [code]\n\nStep 9, code [code]\n\nStep 10, code [code]\n\nStep 11, code [code]",
+   "tool_call_count": 5,
+   "trigger": "auto",
+   "version": "v1"
+  },
+  "event_type": "session_snapshot",
+  "importance": "high",
+  "metadata": {
+   "auto_captured": true,
+   "captured_at": "now",
+   "files_modified_count": 3,
+   "last_tools": [
+    "Read",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "mcp__contextstream__account"
+   ],
+   "message_count": 10,
+   "project_id": "33333333-3333-4333-8333-333333333333",
+   "session_id": "made-up-session",
+   "source_hook": "pre_compact",
+   "summary": "Step 4, code [code]\n\nStep 5, code [code]\n\nStep 6, code [code]\n\nStep 7, code [code]\n\nStep 8, code [code]\n\nStep 9, code [code]\n\nStep 10, code [code]\n\nStep 11, code [code]",
+   "tool_call_count": 5,
+   "trigger": "auto"
+  },
+  "project_id": "33333333-3333-4333-8333-333333333333",
+  "source_type": "hook",
+  "tags": [
+   "session_snapshot",
+   "pre_compaction",
+   "auto_captured"
+  ],
+  "title": "Auto Pre-compaction Snapshot (auto)",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ },
+ {
+  "messages": [
+   {
+    "content": "Use [redacted-credential], or call [phone]with [code]",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:01.000Z"
+   },
+   {
+    "content": "On it.\n\nBoth are changed.",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:05.000Z",
+    "tool_calls": [
+     {
+      "name": "Edit"
+     },
+     {
+      "name": "Write"
+     }
+    ]
+   },
+   {
+    "content": "What is on it?\nAnd why?",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:06.000Z"
+   },
+   {
+    "content": "16384 bytes, f5e2a3e361454318",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:07.000Z"
+   },
+   {
+    "content": "16384 bytes, 53602e43f939277f",
+    "role": "user",
+    "timestamp": "2026-01-01T00:00:08.000Z"
+   },
+   {
+    "content": "A flat line",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "(edited files)",
+    "role": "assistant",
+    "timestamp": null,
+    "tool_calls": [
+     {
+      "name": "NotebookEdit"
+     }
+    ]
+   },
+   {
+    "content": "No type",
+    "role": "user",
+    "timestamp": null
+   },
+   {
+    "content": "252 bytes, 831b5e805bea2fff",
+    "role": "assistant",
+    "timestamp": "2026-01-01T00:00:21.000Z"
+   },
+   {
+    "content": "Not all � UTF-8",
+    "role": "user",
+    "timestamp": null
+   }
+  ],
+  "metadata": {
+   "duration_seconds": 20,
+   "files_modified_count": 3,
+   "reason": "prompt_input_exit",
+   "tool_call_count": 5,
+   "tool_counts": {
+    "Edit": 1,
+    "NotebookEdit": 1,
+    "Read": 1,
+    "Write": 1,
+    "mcp__contextstream__account": 1
+   }
+  },
+  "project_id": "33333333-3333-4333-8333-333333333333",
+  "session_id": "made-up-session",
+  "source_type": "session_end",
+  "started_at": "2026-01-01T00:00:01.000Z",
+  "tags": [
+   "session_end",
+   "prompt_input_exit"
+  ],
+  "title": "Session transcript (prompt_input_exit)",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ },
+ {
+  "content": {
+   "ended_at": "now",
+   "reason": "prompt_input_exit",
+   "session_id": "made-up-session",
+   "stats": {
+    "duration_seconds": 20,
+    "files_modified": 3,
+    "messages": 10,
+    "tool_calls": 5
+   }
+  },
+  "event_type": "uncategorized",
+  "importance": "low",
+  "source_type": "hook",
+  "tags": [
+   "session",
+   "end",
+   "prompt_input_exit"
+  ],
+  "title": "Session Ended: prompt_input_exit",
+  "workspace_id": "11111111-1111-4111-8111-111111111111"
+ }
+]

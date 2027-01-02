@@ -1509,7 +1509,7 @@ fn may_name_account_tool(line: &str) -> bool {
             .any(|(at, _)| matches!(line.as_bytes().get(at + 4), Some(b'6' | b'7')))
 }
 
-fn names_account_tool(value: &serde_json::Value) -> bool {
+pub(crate) fn names_account_tool(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(object) => {
             ["name", "tool_name", "toolName"].iter().any(|key| {

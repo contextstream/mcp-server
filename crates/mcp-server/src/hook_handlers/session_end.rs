@@ -6,9 +6,14 @@
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::common::ApiConfig;
 use super::{read_stdin_json, write_stdout_json, HookOutput};
+
+/// How long the session file is read at most. Claude Code stops this hook at 10 s (the limit setup
+/// writes), and what was read has still to be sent.
+const READ_TIME: Duration = Duration::from_secs(3);
 
 /// Handle the Stop/SessionEnd hook.
 pub async fn handle() -> Result<()> {
@@ -61,7 +66,7 @@ pub async fn handle() -> Result<()> {
 
     // Parse transcript
     let mut stats = if !transcript_path.is_empty() && Path::new(transcript_path).exists() {
-        parse_transcript_stats(transcript_path)
+        parse_transcript_stats(transcript_path, Instant::now() + READ_TIME)
     } else {
         TranscriptStats::default()
     };
@@ -77,6 +82,7 @@ pub async fn handle() -> Result<()> {
                 "content": message,
                 "timestamp": chrono::Utc::now().to_rfc3339(),
             }));
+            stats.message_count = 1;
         }
     }
 
@@ -164,6 +170,7 @@ async fn save_full_transcript(
         },
         "tags": ["session_end", reason],
     });
+    stats.note_gaps(&mut payload["metadata"]);
 
     if let Some(ref ws_id) = config.workspace_id {
         payload
@@ -201,7 +208,7 @@ async fn save_summary_event(
         "session_id": session_id,
         "reason": reason,
         "stats": {
-            "messages": stats.messages.len(),
+            "messages": stats.message_count,
             "tool_calls": stats.tool_call_count,
             "duration_seconds": stats.duration_seconds,
             "files_modified": stats.files_modified,

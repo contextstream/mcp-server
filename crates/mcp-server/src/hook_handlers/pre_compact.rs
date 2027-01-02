@@ -9,9 +9,20 @@
 
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use super::answer::{self, Answer};
 use super::{read_stdin_json, write_stdout_json, HookOutput};
+
+/// How long this hook takes at most, counted from its process's start: Claude Code stops it at
+/// 30 s and Cursor at 15 s (the limits setup writes), and the compaction waits for it. At the
+/// deadline it answers as ever and ends, and what it had not sent is not sent.
+const BUDGET: Duration = Duration::from_secs(25);
+const CURSOR_BUDGET: Duration = Duration::from_secs(12);
+/// The process ends this long after its deadline at the latest.
+const END_AFTER_DEADLINE: Duration = Duration::from_millis(500);
 
 /// Handle the PreCompact hook.
 pub async fn handle() -> Result<()> {
@@ -24,11 +35,40 @@ pub async fn handle() -> Result<()> {
         return Ok(());
     }
 
+    let started = answer::process_started();
     let input = read_stdin_json()?;
+    let budget = if super::input_is_cursor(&input) {
+        CURSOR_BUDGET
+    } else {
+        BUDGET
+    };
+    let budget = answer::default_budget(budget, answer::START_IS_READ);
+    let deadline = started + budget;
+
+    // Claude Code's PreCompact hook schema does not accept hook-specific output.
+    // The answer is empty whatever becomes of the saves below, so that the
+    // hook validates cleanly across supported editors.
+    let empty = Answer::new(super::stdout_json_line(&HookOutput::empty()).ok().flatten());
+    answer::publish(empty.clone());
+    answer::answer_by(deadline, deadline + END_AFTER_DEADLINE);
+
+    // The rest of the budget is for the two requests.
+    save(&input, started + budget * 3 / 5).await;
+
+    answer::give(empty);
+    Ok(())
+}
+
+/// Save the snapshot and the transcript of the session `input` names, reading its file until
+/// `read_until`. Nothing while another process does.
+async fn save(input: &Value, read_until: Instant) {
+    let Ok(_turn) = Turn::take(input) else {
+        return;
+    };
 
     // The compaction goes in the session's journal, which is kept on this
     // machine and only where it is turned on (`journal`).
-    if let Some(session) = super::common::host_session_key(&input) {
+    if let Some(session) = super::common::host_session_key(input) {
         super::journal::record(&session, super::journal::Event::Compacted);
     }
 
@@ -47,18 +87,18 @@ pub async fn handle() -> Result<()> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let cwd = super::common::extract_cwd(&input);
+    let cwd = super::common::extract_cwd(input);
 
     // The key, address, workspace and project the session's context is asked
     // with, and the transcript policy of the env and the editors' MCP configs.
-    let config = load_config(&input, &cwd);
+    let config = load_config(input, &cwd);
 
     // Auto-save if enabled and we have an API key (enabled by default).
     // Priority:
     // 1) What the person said of this conversation (`save_choice`)
     // 2) Hook payload override (`transcripts_enabled` / `auto_save`)
     // 3) Environment / remote HTTP headers / local stdio env policy
-    let auto_save = super::save_choice::may_be_copied_whole(&input)
+    let auto_save = super::save_choice::may_be_copied_whole(input)
         && input
             .get("transcripts_enabled")
             .and_then(|v| v.as_bool())
@@ -69,7 +109,7 @@ pub async fn handle() -> Result<()> {
     if auto_save && !config.api_key.is_empty() {
         let transcript_data = if !transcript_path.is_empty() && Path::new(transcript_path).exists()
         {
-            parse_transcript(transcript_path)
+            parse_transcript(transcript_path, read_until)
         } else {
             TranscriptData::default()
         };
@@ -103,13 +143,61 @@ pub async fn handle() -> Result<()> {
     }
 
     let _ = save_status;
+}
 
-    // Claude Code's PreCompact hook schema does not accept hook-specific output.
-    // Keep the snapshot/transcript side effects, but emit no JSON payload so the
-    // hook validates cleanly across supported editors.
-    write_stdout_json(&HookOutput::empty())?;
+// ============================================================================
+// One save at a time
+// ============================================================================
 
-    Ok(())
+/// Held while this process saves a session. Two of these hooks have been seen at work for one
+/// session at the same moment, each reading the same file to send the same thing.
+struct Turn {
+    /// The lock file, and its path. The system lets go of the lock when the process ends, however
+    /// it ends. `None` where no lock can be had: the session is saved all the same.
+    lock: Option<(File, PathBuf)>,
+}
+
+/// Another process saves the session.
+struct Taken;
+
+impl Turn {
+    fn take(input: &Value) -> std::result::Result<Self, Taken> {
+        let Some((lock, path)) = Self::open(input) else {
+            return Ok(Self { lock: None });
+        };
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => Ok(Self {
+                lock: Some((lock, path)),
+            }),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Err(Taken)
+            }
+            Err(_) => Ok(Self { lock: None }),
+        }
+    }
+
+    fn open(input: &Value) -> Option<(File, PathBuf)> {
+        let session = super::common::host_session_key(input)?;
+        let dir = super::durable_capture::state_dir()?.join("pre-compact");
+        std::fs::create_dir_all(&dir).ok()?;
+        let name = super::durable_capture::sha256_hex(session.as_bytes());
+        let path = dir.join(format!("{name}.lock"));
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        Some((lock, path))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some((_, path)) = &self.lock {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 // ============================================================================
@@ -187,8 +275,8 @@ fn read_contextstream_ids(path: &Path) -> Option<(Option<String>, Option<String>
 type TranscriptData = super::session_file::SessionFile;
 
 /// Parse a host session file (shared with `session-end`).
-fn parse_transcript(transcript_path: &str) -> TranscriptData {
-    super::session_file::parse_session_file(transcript_path)
+fn parse_transcript(transcript_path: &str, read_until: Instant) -> TranscriptData {
+    super::session_file::parse_session_file(transcript_path, read_until)
 }
 
 // ============================================================================
@@ -235,6 +323,7 @@ async fn save_full_transcript(
         },
         "tags": ["pre_compaction", trigger],
     });
+    data.note_gaps(&mut payload["metadata"]);
 
     if let Some(ref ws_id) = config.workspace_id {
         payload
@@ -310,7 +399,7 @@ async fn save_snapshot(
         "recent_user_requests": recent_requests,
         "last_assistant_summary": assistant_summary,
         "tool_call_count": data.tool_call_count,
-        "message_count": data.messages.len(),
+        "message_count": data.message_count,
         "last_tools": data.last_tools,
         "started_at": data.started_at,
         "auto_captured": true,
@@ -331,7 +420,7 @@ async fn save_snapshot(
             "files_modified_count": data.files_modified,
             "last_tools": data.last_tools,
             "tool_call_count": data.tool_call_count,
-            "message_count": data.messages.len()
+            "message_count": data.message_count
         },
         "importance": "high",
         "tags": ["session_snapshot", "pre_compaction", "auto_captured"],
@@ -457,7 +546,10 @@ mod tests {
             ),
         )
         .unwrap();
-        let data = parse_transcript(path.to_str().unwrap());
+        let data = parse_transcript(
+            path.to_str().unwrap(),
+            Instant::now() + Duration::from_secs(60),
+        );
         assert_eq!(recent_user_requests(&data), vec!["Hello"]);
         assert_eq!(last_assistant_summary(&data), "Done editing");
         assert_eq!(data.started_at, "2026-01-01T00:00:00Z");

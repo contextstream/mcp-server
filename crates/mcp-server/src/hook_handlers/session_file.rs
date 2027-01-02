@@ -31,8 +31,8 @@ pub(crate) struct SessionFile {
     pub(crate) messages: Vec<Value>,
     /// How many messages the file has, those left out of `messages` too.
     pub(crate) message_count: usize,
-    /// Not the whole file was read, as the time was up or the disk failed: the counts are of what
-    /// was.
+    /// Not the whole file was read, as the time was up, the disk failed or a line was too large: the
+    /// counts are of what was.
     pub(crate) is_partly_read: bool,
     /// The last texts the agent wrote in its latest reply, oldest first, at most [`LATEST_TEXTS`]. A
     /// long run is one reply: the message that holds it begins with what was said at its start.
@@ -60,6 +60,9 @@ impl SessionFile {
 /// The most the messages take as JSON. The API answers a body over 2 MiB with 413 and keeps
 /// nothing of it; the rest is room for the other fields.
 const MAX_MESSAGES_BYTES: usize = (2 * 1024 - 64) * 1024;
+/// The most left out as the last word of a text that was cut. A web token shows what it is only in
+/// its second part.
+const MAX_CUT_WORD_BYTES: usize = 16 * 1024;
 /// Bytes read at a time.
 const READ_BYTES: usize = 1024 * 1024;
 
@@ -203,28 +206,64 @@ impl Newest {
 /// `text` as it may leave the machine. Account-setup secrets (codes, phone numbers, keys) never
 /// enter a transcript. The text is scrubbed first, then capped as the live capture does: a secret
 /// cut by the cap could pass the scrub.
+///
+/// Of a text that was cut while it was read ([`CUT`]), its end is left out as well: what is there of
+/// a secret may not look like one. Only after the scrub, which needs the whole secrets before it.
 fn sendable(text: &str, account_setup: bool) -> String {
-    let scrubbed = if account_setup {
-        super::common::scrub_setup_secrets(text)
+    let scrub = if account_setup {
+        super::common::scrub_setup_secrets
     } else {
-        super::common::scrub_credential_tokens(text)
+        super::common::scrub_credential_tokens
     };
+    let mut parts = text.split(CUT);
+    let whole = parts.next_back().map(scrub).unwrap_or_default();
+    let mut scrubbed: String = parts
+        .map(|cut| without_cut_word(&scrub(without_open_key(cut))).to_string())
+        .collect();
+    scrubbed.push_str(&whole);
     capped(&scrubbed)
 }
 
-/// The words of a string of the file. Where it was cut while it was read, its last word and a
-/// phone number before it are left out: what is left of a secret there could pass the scrub.
-fn words(text: &str) -> &str {
-    let Some(kept) = text.strip_suffix(CUT) else {
-        return text.trim();
+/// `cut` up to a private key that has no end in it.
+fn without_open_key(cut: &str) -> &str {
+    let Some(at) = cut.rfind("-----BEGIN") else {
+        return cut;
     };
+    let is_closed = cut[at..]
+        .split_once("-----END")
+        .is_some_and(|(_, title)| title.contains("-----"));
+    if is_closed {
+        cut
+    } else {
+        &cut[..at]
+    }
+}
+
+/// `cut` without its last word, and without a phone number that word may have belonged to.
+fn without_cut_word(cut: &str) -> &str {
     // A longer piece of a key still looks like one, and is masked.
-    let last = &kept[kept.floor_char_boundary(kept.len().saturating_sub(1024))..];
-    let last_word = last.len() - last.trim_end_matches(|c: char| c.is_ascii_graphic()).len();
-    kept[..kept.len() - last_word]
-        .trim_end_matches(|c: char| c.is_ascii_digit() || " -()".contains(c))
-        .trim_end_matches('+')
-        .trim()
+    let last = &cut[cut.floor_char_boundary(cut.len().saturating_sub(MAX_CUT_WORD_BYTES))..];
+    let word = last.len() - last.trim_end_matches(|c: char| c.is_ascii_graphic()).len();
+    let cut = &cut[..cut.len() - word];
+    cut.trim_end_matches(|c: char| c.is_ascii_digit() || " -()".contains(c))
+        .strip_suffix('+')
+        .unwrap_or(cut)
+        .trim_end()
+}
+
+/// The words of a string of the file, with the mark where it was cut. None where nothing of them
+/// can be sent.
+fn words(text: &str) -> &str {
+    let text = text.trim();
+    let is_lost = text.ends_with(CUT)
+        && [false, true]
+            .iter()
+            .any(|account_setup| sendable(text, *account_setup).is_empty());
+    if is_lost {
+        ""
+    } else {
+        text
+    }
 }
 
 /// Whether a text of a message was cut while it was read.
@@ -308,7 +347,8 @@ fn parse_lines<R: BufRead + Seek>(mut lines: Lines<R>) -> SessionFile {
             // A line that is not all UTF-8 is read with its bad bytes replaced.
             Line::Json(bytes) => String::from_utf8_lossy(bytes),
             Line::PassedOver => {
-                // What was not read cannot rule out account setup.
+                // What was not read cannot rule out account setup, and is not counted.
+                stats.is_partly_read = true;
                 account_setup = true;
                 continue;
             }
@@ -391,8 +431,11 @@ fn parse_lines<R: BufRead + Seek>(mut lines: Lines<R>) -> SessionFile {
             }
             "assistant" => {
                 match content {
-                    Some(Value::String(text)) if !words(text).is_empty() => {
-                        turn.say(words(text));
+                    Some(Value::String(text)) => {
+                        let text = words(text);
+                        if !text.is_empty() {
+                            turn.say(text);
+                        }
                     }
                     Some(Value::Array(blocks)) => {
                         for block in blocks {
@@ -697,6 +740,8 @@ mod tests {
         ]);
         assert_eq!(stats.messages[0]["content"], "The code is [code]");
         assert_eq!(stats.messages[1]["content"], "Thanks");
+        // Nor are its calls counted.
+        assert!(stats.is_partly_read);
     }
 
     #[test]
@@ -741,11 +786,130 @@ mod tests {
                 }
             }
         }
-        assert_eq!(
-            words("\u{4e16}\u{754c} sk-half\u{FDD0}"),
-            "\u{4e16}\u{754c}"
+    }
+
+    /// A text that was cut, as it is sent.
+    fn sent_of_cut(text: &str, account_setup: bool) -> String {
+        sendable(words(&format!("{text}{CUT}")), account_setup)
+    }
+
+    #[test]
+    fn of_a_cut_text_only_the_last_word_is_left_out() {
+        for (text, sent) in [
+            ("\u{4e16}\u{754c} sk-half", "\u{4e16}\u{754c}"),
+            ("\u{4e16}\u{754c}", "\u{4e16}\u{754c}"),
+            ("In 2026 (May) - 12 wor", "In 2026 (May) - 12"),
+            ("Call +1 555 555 01", "Call"),
+        ] {
+            assert_eq!(sent_of_cut(text, false), sent);
+            assert_eq!(sent_of_cut(text, true), sent);
+        }
+    }
+
+    /// Letters and digits in the order no word has them; made here, no key.
+    fn made(len: usize) -> String {
+        "a7Kq2Zr9Xw4Tb6Lm3Vc8Nd5Hf1Jg0Ps"
+            .chars()
+            .cycle()
+            .take(len)
+            .collect()
+    }
+
+    /// Invented secrets, and whether only a session that set an account up masks them.
+    fn secrets() -> Vec<(String, bool)> {
+        let caps = made(16).to_uppercase();
+        let key_line = |mark: &str| format!("-----{mark} RSA PRIVATE KEY-----");
+        let key = format!("{}\n{}\n{}", made(64), made(64), "Qz7Xw4Tb6Lm3Vc8w==");
+        let mut secrets: Vec<(String, bool)> = [
+            ("cbiq_", made(32)),
+            ("cbst_", made(32)),
+            ("https://example.com/claim#h=", made(43)),
+            ("sk-ant-", format!("api03-{}-{}_AA", made(40), made(30))),
+            ("sk-", made(48)),
+            ("sk_live_", made(24)),
+            ("whsec_", made(32)),
+            ("ghp_", made(36)),
+            ("github_pat_", format!("{}_{}", made(22), made(59))),
+            // It ends in a digit.
+            ("glpat-", made(20)),
+            ("npm_", made(36)),
+            ("hf_", made(34)),
+            ("AIza", made(35)),
+            ("AKIA", caps[2..].to_string() + "47"),
+            ("xoxb-", format!("123456789012-{}", made(24))),
+            ("eyJ", format!("{}.eyJ{}.{}", made(20), made(40), made(43))),
+            (
+                "",
+                format!("{}\n{key}\n{}", key_line("BEGIN"), key_line("END")),
+            ),
+        ]
+        .into_iter()
+        .map(|(mark, body)| (format!("{mark}{body}"), false))
+        .collect();
+        secrets.extend(
+            [
+                "+15555550123",
+                "+1 (555) 555-0123",
+                "482913",
+                "QRST-UV23",
+                "QR34-5678",
+            ]
+            .map(|secret| (secret.to_string(), true)),
         );
-        assert_eq!(words("\u{4e16}\u{754c}\u{FDD0}"), "\u{4e16}\u{754c}");
+        secrets
+    }
+
+    /// No four characters of `secret` in a row, but for an address it stands in.
+    fn assert_nothing_of(secret: &str, sent: &str, place: &str) {
+        let secret = secret.split_once('#').map_or(secret, |(_, secret)| secret);
+        let secret: Vec<char> = secret.chars().collect();
+        for piece in secret.windows(4) {
+            let piece: String = piece.iter().collect();
+            assert!(!sent.contains(&piece), "{place}: {piece:?} in {sent:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_secret_is_sent_wherever_the_text_is_cut() {
+        for (secret, only_in_setup) in secrets() {
+            for before in ["", "It is ", "\u{4e16}", "Two:\n", "the \"", "(12) 34 - "] {
+                for after in [" wordless", "\nwordless", ", 12 wordless", " 7"] {
+                    let text = format!("{before}{secret}{after}");
+                    for cut in (before.len()..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                        for account_setup in [only_in_setup, true] {
+                            let sent = sent_of_cut(&text[..cut], account_setup);
+                            assert_nothing_of(&secret, &sent, &format!("{:?}", &text[..cut]));
+                            assert!(!sent.contains(CUT));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_secret_before_the_place_of_the_cut_is_not_sent() {
+        for (secret, _) in secrets() {
+            // The cut falls in the word after it, or in its end.
+            for left in [secret.len() + 3, secret.len() - 5] {
+                // In the file a line break takes two bytes.
+                let breaks = secret[..left.min(secret.len())].matches('\n').count();
+                let before = " ".repeat(MAX_STRING_BYTES - left - breaks);
+                let text = format!("{before}{secret} wordless");
+                for role in ["user", "assistant"] {
+                    let stats = parse(&[
+                        serde_json::json!({"type": "tool_use", "name": "account", "input": {}}),
+                        serde_json::json!({"type": role, "content": text}),
+                        serde_json::json!({"type": role, "content": "Next"}),
+                    ]);
+                    let sent = serde_json::to_string(&stats.messages).unwrap();
+                    assert_nothing_of(&secret, &sent, role);
+                    assert_nothing_of(&secret, &stats.latest_texts.join(" "), role);
+                    assert!(sent.contains("Next"), "{sent}");
+                    assert!(!sent.contains(CUT), "{sent}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -755,12 +919,17 @@ mod tests {
         let mut blocks = vec![serde_json::json!({"type": "text", "text": "What is on these?"})];
         blocks.extend(vec![picture; 40]);
         blocks.push(serde_json::json!({"type": "text", "text": "The code is 123456"}));
-        let stats = parse(&[serde_json::json!({"type": "user", "message": {"content": blocks}})]);
-        assert_eq!(stats.messages.len(), 1);
-        assert_eq!(
-            stats.messages[0]["content"],
-            "What is on these?\nThe code is 123456"
-        );
+        let line = serde_json::json!({"type": "user", "message": {"content": blocks}}).to_string();
+        for data in [r#""data":""#, r#""data": ""#, "\"data\" :\t \""] {
+            let line = line.replace(r#""data":""#, data).into_bytes();
+            let len = line.len() as u64;
+            let stats = parse_lines(Lines::new(std::io::Cursor::new(line), len, far()));
+            assert_eq!(stats.messages.len(), 1, "{data}");
+            assert_eq!(
+                stats.messages[0]["content"],
+                "What is on these?\nThe code is 123456"
+            );
+        }
     }
 
     #[test]
@@ -800,6 +969,12 @@ mod tests {
         let text = serde_json::json!({"type": "user", "content": "123456 and +15555550123"});
         let file = Broken(std::io::Cursor::new(format!("{text}\n").into_bytes()));
         let file = std::io::BufReader::new(file);
+        let stats = parse_lines(Lines::new(file, 1000, far()));
+        assert!(stats.is_partly_read);
+        assert_eq!(stats.messages[0]["content"], "[code] and [phone]");
+
+        // The same where the file was made shorter while it was read.
+        let file = std::io::Cursor::new(format!("{text}\n").into_bytes());
         let stats = parse_lines(Lines::new(file, 1000, far()));
         assert!(stats.is_partly_read);
         assert_eq!(stats.messages[0]["content"], "[code] and [phone]");

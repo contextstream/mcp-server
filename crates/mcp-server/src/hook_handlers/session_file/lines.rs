@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_STRING_BYTES: usize = 256 * 1024;
 /// Ends a string that was cut. Unicode gives this character to no text.
 pub(super) const CUT: char = '\u{FDD0}';
-/// How a picture begins in the content of a message. Nothing of it is kept, so that the words of a
-/// prompt with many of them are.
-const PICTURE: &[u8] = br#""data":""#;
+/// The name of a picture's bytes in the content of a message. Nothing of them is kept, so that the
+/// words of a prompt with many pictures are.
+const PICTURE: &[u8] = br#""data""#;
 /// A line longer than this with its strings cut, or with more values than that, is passed over.
 /// A small value takes many times its own length in memory once it is parsed. A value has two
 /// bytes at least with its comma, so no line as short as one kept string has too many.
@@ -41,6 +41,8 @@ pub(super) struct Lines<R> {
     /// When to go on with the next of `ends`, or to stop where none is left.
     read_until: Instant,
     ends: &'static [u64],
+    /// Something of the current line stayed unknown; the next says so.
+    is_gap: bool,
     is_over: bool,
 }
 
@@ -54,6 +56,7 @@ impl<R: BufRead + Seek> Lines<R> {
             len,
             read_until,
             ends: ENDS_BYTES,
+            is_gap: false,
             is_over: false,
         }
     }
@@ -62,6 +65,9 @@ impl<R: BufRead + Seek> Lines<R> {
     pub(super) fn next(&mut self) -> Option<Line<'_>> {
         self.line.clear();
         self.line_at = self.at;
+        if std::mem::take(&mut self.is_gap) {
+            return Some(Line::Skipped);
+        }
         let mut is_begun = false;
         while !self.is_over {
             if Instant::now() >= self.read_until && self.at < self.len {
@@ -87,7 +93,9 @@ impl<R: BufRead + Seek> Lines<R> {
                 }
             };
             if bytes.is_empty() && !is_begun {
-                return None;
+                self.is_over = true;
+                // The file was made shorter while it was read.
+                return (self.at < self.len).then_some(Line::Skipped);
             }
             // JSON writes no line break inside a string, so each one ends a line.
             let line_end = bytes.iter().position(|byte| *byte == b'\n');
@@ -115,16 +123,18 @@ impl<R: BufRead + Seek> Lines<R> {
     }
 
     /// Whether the current line, with what was cut of it, holds what `is_found` looks for. It is
-    /// read once more for that. Yes where it cannot be read to its end.
+    /// read once more for that. Yes where it cannot be read to its end; then lines count as skipped.
     pub(super) fn line_holds(&mut self, is_found: impl Fn(&str) -> bool) -> bool {
         let end = self.at;
         let mut at = self.line_at;
         let mut part = Vec::new();
-        let mut is_held = self.file.seek(SeekFrom::Start(at)).is_err();
+        self.is_gap = self.file.seek(SeekFrom::Start(at)).is_err();
+        let mut is_held = self.is_gap;
         while !is_held && at < end {
             let bytes = match self.file.fill_buf() {
                 Ok(bytes) if !bytes.is_empty() && Instant::now() < self.read_until => bytes,
                 _ => {
+                    self.is_gap = true;
                     is_held = true;
                     break;
                 }
@@ -137,9 +147,8 @@ impl<R: BufRead + Seek> Lines<R> {
             part.drain(..part.len().saturating_sub(OVERLAP_BYTES));
         }
         if self.file.seek(SeekFrom::Start(end)).is_err() {
-            // The next line says that the rest is left out.
-            self.read_until = Instant::now();
-            self.ends = &[];
+            self.is_gap = true;
+            self.is_over = true;
         }
         is_held
     }
@@ -194,7 +203,7 @@ impl Shortened {
                     if quote.is_some() {
                         self.place = Place::String;
                         self.string_len = 0;
-                        self.max_string_len = if self.bytes.ends_with(PICTURE) {
+                        self.max_string_len = if begins_picture(&self.bytes) {
                             0
                         } else {
                             MAX_STRING_BYTES
@@ -283,6 +292,13 @@ impl Shortened {
             ])
         )
     }
+}
+
+/// Whether the string that begins at the end of `line` is a picture: `"data": "`.
+fn begins_picture(line: &[u8]) -> bool {
+    line.strip_suffix(b"\"")
+        .and_then(|line| line.trim_ascii_end().strip_suffix(b":"))
+        .is_some_and(|line| line.trim_ascii_end().ends_with(PICTURE))
 }
 
 #[cfg(test)]
@@ -444,6 +460,31 @@ mod tests {
         let mut lines = Lines::new(BufReader::new(disk), len, far());
         assert!(matches!(lines.next(), Some(Line::Json(b"1"))));
         assert!(matches!(lines.next(), Some(Line::Json(b"2"))));
+        assert!(matches!(lines.next(), Some(Line::Skipped)));
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn a_file_made_shorter_while_it_is_read_says_that_lines_are_missing() {
+        // With the last line whole, and cut in two.
+        for (text, read) in [("1\n2\n", 2), ("1\n2\n\"hal", 3)] {
+            let mut lines = Lines::new(Cursor::new(text.as_bytes()), 100, far());
+            for _ in 0..read {
+                assert!(matches!(lines.next(), Some(Line::Json(_))), "{text}");
+            }
+            assert!(matches!(lines.next(), Some(Line::Skipped)), "{text}");
+            assert!(lines.next().is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_last_line_that_could_not_be_looked_through_says_that_lines_are_missing() {
+        let text = b"1\n2";
+        let mut lines = Lines::new(Cursor::new(text), text.len() as u64, far());
+        assert!(matches!(lines.next(), Some(Line::Json(b"1"))));
+        assert!(matches!(lines.next(), Some(Line::Json(b"2"))));
+        lines.read_until = Instant::now();
+        assert!(lines.line_holds(|_| false));
         assert!(matches!(lines.next(), Some(Line::Skipped)));
         assert!(lines.next().is_none());
     }
